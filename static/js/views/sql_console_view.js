@@ -1,18 +1,27 @@
 /**
- * Data.O.G 桌面模块 2：数据探查 (SqlConsoleView)
- * 共享左侧 DataGrip 风格四级数据库清单 (DatabaseTree) + 双模工作区（SQL 查询 | AI 只读智能探查）
+ * Data.O.G 桌面模块 2：数据探查与在线编辑 (SqlConsoleView)
+ * 共享左侧 DataGrip 风格四级数据库清单 (DatabaseTree) + 双模工作区（SQL 查询与在线编辑 | AI 只读智能探查）
  */
 
+import { explorerApi } from "../api/explorer_api.js";
 import { isAbortError } from "../core/http.js";
 import { platformApi } from "../core/platform_api.js";
 import { badge, clearEl, el, statusDot, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
 import { DataGrid } from "../ui/data_grid.js";
 import { DatabaseTree } from "../ui/database_tree.js";
+import { Modal } from "../ui/modal.js";
 import { ObjectPicker } from "../ui/object_picker.js";
 import { SqlCodeBox } from "../ui/sql_code_box.js";
 import { TaskActivityBar } from "../ui/task_activity_bar.js";
 import { Toast } from "../ui/toast.js";
+import { DataEditorGrid } from "./explorer/data_editor_grid.js";
+import {
+  openInsertDeleteConfirmModal,
+  openSqlPreviewModal,
+  openVirtualKeyModal,
+} from "./explorer/data_editor_modals.js";
+import { EditChangelogPanel } from "./explorer/edit_changelog_panel.js";
 import { ExplorerAiPane } from "./explorer_ai_pane.js";
 
 export class SqlConsoleView {
@@ -23,21 +32,30 @@ export class SqlConsoleView {
     this.schemaName = "";
     this.tableName = "";
     this.limit = 200;
-    this.activeTab = "rows"; // rows | structure | ddl
+    this.activeTab = "rows"; // rows | structure | ddl | changelog
     this.sidebarVisible = true;
     this.lastResult = null;
+    this.lastEditContext = null;
     this.lastTableMeta = null;
+    this.lastQueryMode = ""; // "browse" | "sql"
+    this.lastExecutedSql = "";
+    this.browseState = { whereClause: "", orderBy: "", page: 1 };
+    this.customKeyColumns = [];
+    this.pendingSummary = {
+      insertCount: 0,
+      updateRowCount: 0,
+      updateCellCount: 0,
+      deleteCount: 0,
+      totalOps: 0,
+      hasInsertOrDelete: false,
+    };
     this.refreshHeader = null;
 
     this.treeHost = el("aside", { className: "mac-sidebar mac-sidebar-wide" });
     this.dbTree = new DatabaseTree(this.treeHost, {
       selectionMode: "single",
       onPreviewTable: ({ connectionId, schemaName, tableName }) => {
-        this.connectionId = connectionId;
-        this.schemaName = schemaName;
-        this.tableName = tableName;
-        this.picker.setValue({ connectionId, schemaName, tableName });
-        this.previewSelectedTable();
+        this._openTablePreviewWithGuard({ connectionId, schemaName, tableName });
       },
       onFocusSelectionChange: ({ connectionId, schemaName, focusTables }) => {
         this.connectionId = connectionId;
@@ -51,6 +69,11 @@ export class SqlConsoleView {
       onActiveConnectionChange: (connId) => {
         this.connectionId = connId;
         this.picker.setValue({ connectionId: connId });
+        this.changelogPanel.setContext({
+          connectionId: connId,
+          schemaName: this.schemaName,
+          tableName: this.tableName,
+        });
         if (this.mode === "ai") {
           this.aiPane.syncScope({
             connectionId: connId,
@@ -87,7 +110,7 @@ export class SqlConsoleView {
       title: "SQL",
       value: "SELECT 1;",
       frameless: true,
-      minHeight: "128px",
+      minHeight: "120px",
       filename: "query.sql",
       onRun: (sql) => this.runSql(sql),
     });
@@ -105,14 +128,81 @@ export class SqlConsoleView {
     this.activityBar.el.style.margin = "6px 10px";
     this.activityBar.el.style.flexShrink = "0";
 
+    this.editorGrid = new DataEditorGrid({
+      onApplyFilter: ({ whereClause, orderBy, page }) => {
+        this._applyBrowseFilter({ whereClause, orderBy, page });
+      },
+      onChangePage: (nextPage) => {
+        this._applyBrowseFilter({
+          whereClause: this.browseState.whereClause,
+          orderBy: this.browseState.orderBy,
+          page: nextPage,
+        });
+      },
+      onOpenVirtualKey: () => this._handleOpenVirtualKey(),
+      onPreviewSql: () => this._handlePreviewSql(),
+      onCommit: () => this._handleCommitEdits(),
+      onDirtyChange: (summary) => {
+        const prevTotal = this.pendingSummary.totalOps;
+        this.pendingSummary = summary;
+        if (prevTotal !== summary.totalOps) {
+          this._syncTabLabels();
+          this.refreshHeader?.();
+        }
+      },
+    });
+
+    this.changelogPanel = new EditChangelogPanel({
+      onSendSqlToEditor: (sqlText) => {
+        if (!sqlText) return;
+        this.sqlBox.setValue(sqlText, "rollback.sql");
+        Toast.success("SQL 已填入主编辑器");
+      },
+      onRolledBack: (batch) => {
+        if (
+          batch &&
+          batch.connection_id === this.connectionId &&
+          String(batch.table_name || "").toLowerCase() === String(this.tableName || "").toLowerCase()
+        ) {
+          this._reloadCurrentResult({ skipGuard: true });
+        }
+      },
+      runTracked: (title, fn, opts) => this.activityBar.track(title, fn, opts),
+    });
+
+    this._rowsTabBtn = null;
     this.rightPane = el("div", { className: "mac-pane", style: { overflow: "hidden" } });
     this.root = el("div", { className: "mac-split-view" });
   }
 
   destroy() {
     this.activityBar?.destroy();
+    this.editorGrid?.destroy();
     this.dbTree.destroy();
     this.aiPane.destroy();
+  }
+
+  async _confirmDiscardUnsavedEdits(actionLabel = "切换当前视图") {
+    if (!this.editorGrid.hasPendingChanges()) return true;
+    const s = this.editorGrid.getPendingSummary();
+    return Modal.confirm({
+      title: "存在未提交的数据修改",
+      message: `当前有 ${s.totalOps} 条行变更草稿（+${s.insertCount} 新增 / ~${s.updateRowCount} 修改 / -${s.deleteCount} 删除）尚未保存。继续${actionLabel}将丢弃这些未提交的改动，确定继续吗？`,
+      confirmText: "丢弃并继续",
+      danger: true,
+    });
+  }
+
+  async _openTablePreviewWithGuard({ connectionId, schemaName, tableName }) {
+    const ok = await this._confirmDiscardUnsavedEdits("打开新表预览");
+    if (!ok) return;
+    this.connectionId = connectionId;
+    this.schemaName = schemaName;
+    this.tableName = tableName;
+    this.customKeyColumns = [];
+    this.browseState = { whereClause: "", orderBy: "", page: 1 };
+    this.picker.setValue({ connectionId, schemaName, tableName });
+    await this.previewSelectedTable({ resetFilter: true, skipGuard: true });
   }
 
   async switchMode(nextMode) {
@@ -141,12 +231,14 @@ export class SqlConsoleView {
 
   getHeaderParts() {
     this.picker.renderOptions();
+    const dirtySuffix =
+      this.pendingSummary.totalOps > 0 ? ` · ${this.pendingSummary.totalOps} 未保存` : "";
     const summaryText =
       this.mode === "ai"
         ? "AI 探查"
         : this.tableName
-        ? `${this.tableName}`
-        : "SQL 查询";
+        ? `${this.tableName}${dirtySuffix}`
+        : `SQL 查询${dirtySuffix}`;
     store.setAppSummary("explorer", summaryText);
 
     const modeSeg = el(
@@ -194,7 +286,7 @@ export class SqlConsoleView {
           type: "button",
           className: "mac-btn mac-btn-sm",
           text: "预览",
-          onClick: () => this.previewSelectedTable(),
+          onClick: () => this.previewSelectedTable({ resetFilter: true }),
         })
       );
     }
@@ -213,13 +305,20 @@ export class SqlConsoleView {
       "select",
       {
         className: "mac-input mac-input-sm",
-        "aria-label": "最大行数",
+        "aria-label": "每页/最大行数",
         onChange: (e) => {
           this.limit = Number(e.target.value) || 200;
+          if (this.lastQueryMode === "browse" && this.connectionId && this.tableName) {
+            this._applyBrowseFilter({
+              whereClause: this.browseState.whereClause,
+              orderBy: this.browseState.orderBy,
+              page: 1,
+            });
+          }
         },
       },
-      [100, 200, 500, 1000, 2000].map((n) => {
-        const o = el("option", { value: String(n), text: `${n} 行` });
+      [50, 100, 200, 500, 1000, 2000].map((n) => {
+        const o = el("option", { value: String(n), text: `${n} 行/页` });
         if (this.limit === n) o.selected = true;
         return o;
       })
@@ -268,6 +367,11 @@ export class SqlConsoleView {
       schemaName: this.schemaName,
       tableName: this.tableName,
     });
+    this.changelogPanel.setContext({
+      connectionId: this.connectionId,
+      schemaName: this.schemaName,
+      tableName: this.tableName,
+    });
 
     if (context?.mode === "ai") {
       if (this.connectionId && this.tableName) {
@@ -286,52 +390,88 @@ export class SqlConsoleView {
     this.refreshHeader?.();
 
     if (context?.action === "preview_table" && this.connectionId && this.tableName) {
-      await this.previewSelectedTable();
+      await this.previewSelectedTable({ resetFilter: true, skipGuard: true });
     }
   }
 
-  async previewSelectedTable() {
+  async _applyBrowseFilter({ whereClause, orderBy, page }) {
+    const ok = await this._confirmDiscardUnsavedEdits("筛选或翻页");
+    if (!ok) return;
+    this.browseState = {
+      whereClause: String(whereClause || ""),
+      orderBy: String(orderBy || ""),
+      page: Math.max(1, Number(page || 1)),
+    };
+    await this.previewSelectedTable({ resetFilter: false, skipGuard: true });
+  }
+
+  async previewSelectedTable({ resetFilter = false, skipGuard = false } = {}) {
     const { connectionId, schemaName, tableName } = this.picker.getValue();
     if (!connectionId || !tableName) {
       Toast.warn("请选择连接与表名");
       return;
     }
+    if (!skipGuard) {
+      const ok = await this._confirmDiscardUnsavedEdits("重新加载表预览");
+      if (!ok) return;
+    }
+
+    const tableChanged =
+      connectionId !== this.connectionId ||
+      schemaName !== this.schemaName ||
+      tableName !== this.tableName;
+    if (resetFilter || tableChanged) {
+      this.browseState = { whereClause: "", orderBy: "", page: 1 };
+      if (tableChanged) this.customKeyColumns = [];
+    }
+
     this.connectionId = connectionId;
     this.schemaName = schemaName;
     this.tableName = tableName;
     const targetLabel = `${schemaName ? `${schemaName}.` : ""}${tableName}`;
 
     try {
-      const { previewRes, metaRes } = await this.activityBar.track(
-        `预览表 ${targetLabel}`,
+      const res = await this.activityBar.track(
+        `加载表 ${targetLabel}`,
         async ({ taskId, signal }) => {
-          const [pRes, mRes] = await Promise.all([
-            platformApi.previewTable(
-              connectionId,
-              schemaName,
-              tableName,
-              Math.min(this.limit, 500),
-              { taskId, signal }
-            ),
-            platformApi
-              .getTableDetail(connectionId, schemaName, tableName, false, { signal })
-              .catch(() => null),
-          ]);
+          const out = await explorerApi.browseTable(
+            {
+              connection_id: connectionId,
+              schema_name: schemaName,
+              table_name: tableName,
+              where_clause: this.browseState.whereClause,
+              order_by: this.browseState.orderBy,
+              page: this.browseState.page,
+              page_size: Math.min(this.limit, 2000),
+              custom_key_columns: this.customKeyColumns,
+            },
+            { taskId, signal }
+          );
           return {
-            previewRes: pRes,
-            metaRes: mRes,
-            message: pRes?.result?.message || `已加载 ${targetLabel}`,
-            warning: pRes?.warning || "",
+            ...out,
+            message: out?.result?.message || `已加载 ${targetLabel}`,
           };
         },
         { prefix: "prv" }
       );
-      this.lastResult = previewRes.result;
-      this.lastTableMeta = metaRes?.table || null;
-      const shownSql = this.lastResult?.sql || this.lastResult?.executed_sql;
+      this.lastResult = res.result;
+      this.lastEditContext = res.edit_context || null;
+      this.lastTableMeta = res.table_meta || null;
+      this.lastQueryMode = "browse";
+      this.activeTab = "rows";
+
+      const shownSql = this.lastResult?.sql || "";
       if (shownSql) {
         this.sqlBox.setValue(shownSql, targetLabel);
+        this.lastExecutedSql = shownSql;
       }
+
+      this.changelogPanel.setContext({
+        connectionId: this.connectionId,
+        schemaName: this.lastEditContext?.schema_name || this.schemaName,
+        tableName: this.lastEditContext?.table_name || this.tableName,
+      });
+      this.editorGrid.setData(this.lastResult, this.lastEditContext);
       this.render();
       this.refreshHeader?.();
     } catch (err) {
@@ -340,7 +480,7 @@ export class SqlConsoleView {
     }
   }
 
-  async runSql(sqlText) {
+  async runSql(sqlText, { skipGuard = false } = {}) {
     const { connectionId } = this.picker.getValue();
     const effConnId = connectionId || this.connectionId;
     if (!effConnId) {
@@ -351,16 +491,23 @@ export class SqlConsoleView {
       Toast.warn("请输入 SQL");
       return;
     }
+    if (!skipGuard) {
+      const ok = await this._confirmDiscardUnsavedEdits("执行新的 SQL 查询");
+      if (!ok) return;
+    }
+
+    this.connectionId = effConnId;
     try {
       const res = await this.activityBar.track(
         "执行 SQL 查询",
         async ({ taskId, signal }) => {
-          const out = await platformApi.executeQuery(
+          const out = await explorerApi.queryEditableSql(
             {
               connection_id: effConnId,
               sql: sqlText,
               limit: Number(this.limit) || 200,
               timeout_sec: 30,
+              custom_key_columns: this.customKeyColumns,
             },
             { taskId, signal }
           );
@@ -372,12 +519,149 @@ export class SqlConsoleView {
         { prefix: "qry" }
       );
       this.lastResult = res.result;
+      this.lastEditContext = res.edit_context || null;
+      if (res.table_meta) {
+        this.lastTableMeta = res.table_meta;
+        this.schemaName = res.table_meta.schema_name || this.schemaName;
+        this.tableName = res.table_meta.table_name || this.tableName;
+        this.picker.setValue({
+          connectionId: this.connectionId,
+          schemaName: this.schemaName,
+          tableName: this.tableName,
+        });
+      }
+      this.lastQueryMode = "sql";
+      this.lastExecutedSql = sqlText;
       this.activeTab = "rows";
+
+      this.changelogPanel.setContext({
+        connectionId: this.connectionId,
+        schemaName: this.lastEditContext?.schema_name || this.schemaName,
+        tableName: this.lastEditContext?.table_name || this.tableName,
+      });
+      this.editorGrid.setData(this.lastResult, this.lastEditContext);
       this.render();
       this.refreshHeader?.();
     } catch (err) {
       if (isAbortError(err)) return;
       Toast.error(err.message);
+    }
+  }
+
+  async _reloadCurrentResult({ skipGuard = true } = {}) {
+    if (this.lastQueryMode === "browse" && this.connectionId && this.tableName) {
+      await this.previewSelectedTable({ resetFilter: false, skipGuard });
+    } else if (this.lastQueryMode === "sql" && this.lastExecutedSql) {
+      await this.runSql(this.lastExecutedSql, { skipGuard });
+    }
+  }
+
+  async _handleOpenVirtualKey() {
+    if (!this.lastEditContext?.editable) return;
+    openVirtualKeyModal({
+      editContext: this.lastEditContext,
+      currentCustomKeys: this.customKeyColumns,
+      onApply: async (pickedCols) => {
+        const ok = await this._confirmDiscardUnsavedEdits("切换行定位键策略");
+        if (!ok) return;
+        this.customKeyColumns = pickedCols || [];
+        await this._reloadCurrentResult({ skipGuard: true });
+        Toast.success(
+          this.customKeyColumns.length
+            ? `已启用虚拟唯一键 (${this.customKeyColumns.join(", ")})`
+            : "已恢复自动四级行定位探测"
+        );
+      },
+    });
+  }
+
+  async _handlePreviewSql() {
+    const payload = this.editorGrid.buildOperationsPayload();
+    if (!payload.operations.length) {
+      Toast.warn("当前没有待提交的数据修改");
+      return;
+    }
+    try {
+      const res = await explorerApi.previewEdits(payload);
+      if (res.preview) {
+        openSqlPreviewModal(res.preview);
+      }
+    } catch (err) {
+      Toast.error(err.message || "生成 SQL 预览失败");
+    }
+  }
+
+  async _executeCommitRequest(commitPayload) {
+    try {
+      const res = await this.activityBar.track(
+        `提交数据修改 (${commitPayload.operations.length} 条)`,
+        async ({ taskId, signal }) =>
+          explorerApi.commitEdits(commitPayload, { taskId, signal }),
+        { prefix: "cmt" }
+      );
+      Toast.success(res.message || "数据修改已原子提交保存");
+      this.editorGrid.discardAllChanges();
+      await this._reloadCurrentResult({ skipGuard: true });
+      if (this.activeTab === "changelog") {
+        await this.changelogPanel.refresh();
+      }
+      return true;
+    } catch (err) {
+      if (isAbortError(err)) return false;
+      if (err?.data?.error_code === "ROW_MATCH_CONFLICT" && err.data.failed_row_ref) {
+        this.editorGrid.setFailedRow(err.data.failed_row_ref);
+      }
+      if (err?.data?.error_code !== "INVALID_VERIFICATION_CODE") {
+        Toast.error(err.message || "提交失败，事务已回滚");
+      }
+      throw err;
+    }
+  }
+
+  async _handleCommitEdits() {
+    const payload = this.editorGrid.buildOperationsPayload();
+    if (!payload.operations.length) {
+      Toast.warn("当前没有任何待提交的数据修改");
+      return;
+    }
+
+    const hasInsertOrDelete = payload.operations.some(
+      (op) => op.op_type === "INSERT" || op.op_type === "DELETE"
+    );
+
+    // 纯 UPDATE：点击保存直接原子提交（省一步，同时自动写本地回滚日志）
+    if (!hasInsertOrDelete) {
+      try {
+        await this._executeCommitRequest({
+          ...payload,
+          challenge_id: "",
+          verification_code: "",
+          note: "",
+        });
+      } catch (_err) {
+        // 错误已通过 Toast 与冲突行高亮呈现
+      }
+      return;
+    }
+
+    // 包含 INSERT 或 DELETE：弹出二次确认窗 + 后端签发 4 位随机数字验证码
+    try {
+      const res = await explorerApi.previewEdits(payload);
+      openInsertDeleteConfirmModal({
+        preview: res.preview,
+        connectionId: payload.connection_id,
+        schemaName: payload.schema_name,
+        tableName: payload.table_name,
+        onConfirmCommit: async ({ challengeId, verificationCode, note }) =>
+          this._executeCommitRequest({
+            ...payload,
+            challenge_id: challengeId,
+            verification_code: verificationCode,
+            note,
+          }),
+      });
+    } catch (err) {
+      Toast.error(err.message || "生成二次确认预览失败");
     }
   }
 
@@ -404,6 +688,17 @@ export class SqlConsoleView {
     }
   }
 
+  _formatRowsTabLabel() {
+    const base = this.lastResult ? `结果 (${this.lastResult.row_count})` : "结果";
+    return this.pendingSummary.totalOps > 0 ? `${base} · ${this.pendingSummary.totalOps} 待提交` : base;
+  }
+
+  _syncTabLabels() {
+    if (this._rowsTabBtn) {
+      this._rowsTabBtn.textContent = this._formatRowsTabLabel();
+    }
+  }
+
   render() {
     if (this.mode === "ai") {
       this.aiPane.render();
@@ -413,7 +708,7 @@ export class SqlConsoleView {
     }
 
     const tabDefs = [
-      { id: "rows", label: this.lastResult ? `结果 (${this.lastResult.row_count})` : "结果" },
+      { id: "rows", label: this._formatRowsTabLabel() },
       {
         id: "structure",
         label: this.lastTableMeta
@@ -421,13 +716,15 @@ export class SqlConsoleView {
           : "结构",
       },
       { id: "ddl", label: "DDL" },
+      { id: "changelog", label: "变更日志" },
     ];
 
+    this._rowsTabBtn = null;
     const tabsBar = el(
       "div",
       { className: "content-tablist", role: "tablist", "aria-label": "查询结果视图" },
-      ...tabDefs.map((t) =>
-        el("button", {
+      ...tabDefs.map((t) => {
+        const btn = el("button", {
           type: "button",
           role: "tab",
           className: "content-tab",
@@ -435,17 +732,27 @@ export class SqlConsoleView {
           text: t.label,
           onClick: () => {
             this.activeTab = t.id;
+            if (t.id === "changelog") {
+              this.changelogPanel.setContext({
+                connectionId: this.connectionId,
+                schemaName: this.lastEditContext?.schema_name || this.schemaName,
+                tableName: this.lastEditContext?.table_name || this.tableName,
+              });
+              this.changelogPanel.refresh();
+            }
             this.render();
           },
-        })
-      ),
+        });
+        if (t.id === "rows") this._rowsTabBtn = btn;
+        return btn;
+      }),
       el(
         "div",
         { style: { marginLeft: "auto", display: "inline-flex", alignItems: "center", gap: "8px" } },
         this.lastResult
           ? statusDot(
               `${this.lastResult.elapsed_ms ?? 0} ms${
-                this.lastResult.truncated ? " · 已截断" : ""
+                this.lastResult.truncated ? " · 有更多页" : ""
               }`,
               this.lastResult.truncated ? "warn" : "success"
             )
@@ -484,34 +791,8 @@ export class SqlConsoleView {
 
     let tabPanelBody;
     if (this.activeTab === "rows") {
-      if (!this.lastResult) {
-        tabPanelBody = el("div", {
-          className: "grid-empty",
-          text: "点击左侧表名预览，或输入 SQL 按 ⌘+Enter 执行",
-        });
-      } else {
-        const cols = (this.lastResult.columns || []).map((c, colIdx) => {
-          const colName = typeof c === "string" ? c : c.name;
-          return {
-            key: String(colIdx),
-            label: colName,
-            render: (row) => {
-              const v = Array.isArray(row) ? row[colIdx] : row?.[colName];
-              if (v === null || v === undefined) {
-                return el("span", { style: { color: "var(--os-muted)" }, text: "NULL" });
-              }
-              return String(v);
-            },
-          };
-        });
-        tabPanelBody = new DataGrid({
-          ariaLabel: "查询结果",
-          columns: cols,
-          rows: this.lastResult.rows || [],
-          rowKey: (_r, idx) => String(idx),
-          emptyText: "0 行记录",
-        }).root;
-      }
+      this.editorGrid.render();
+      tabPanelBody = this.editorGrid.root;
     } else if (this.activeTab === "structure") {
       const colsMeta = this.lastTableMeta?.columns || [];
       const distSet = new Set(
@@ -519,6 +800,9 @@ export class SqlConsoleView {
       );
       const partSet = new Set(
         (this.lastTableMeta?.partition_keys || []).map((k) => String(k).toLowerCase())
+      );
+      const ukSet = new Set(
+        (this.lastTableMeta?.unique_keys || []).flat().map((k) => String(k).toLowerCase())
       );
       tabPanelBody = new DataGrid({
         ariaLabel: "表结构",
@@ -543,9 +827,10 @@ export class SqlConsoleView {
               const tags = [];
               const low = String(r.column_name || "").toLowerCase();
               if (r.is_primary_key) tags.push(badge("PK", "info"));
+              if (ukSet.has(low)) tags.push(badge("UK", "success"));
               if (r.is_distribute_key || distSet.has(low)) tags.push(badge("分布键", "warn"));
               if (r.is_partition_key || partSet.has(low)) tags.push(badge("分区键", "success"));
-              return tags.length ? el("div", { style: { display: "flex", gap: "4px" } }, tags) : "-";
+              return tags.length ? el("div", { style: { display: "flex", gap: "4px", flexWrap: "wrap" } }, tags) : "-";
             },
           },
           { key: "column_comment", label: "注释", render: (r) => r.column_comment || "-" },
@@ -554,7 +839,7 @@ export class SqlConsoleView {
         rowKey: "column_name",
         emptyText: "请先选择一张表点击「预览」",
       }).root;
-    } else {
+    } else if (this.activeTab === "ddl") {
       const ddlText =
         this.lastTableMeta?.raw_ddl ||
         this.lastTableMeta?.view_definition ||
@@ -569,6 +854,9 @@ export class SqlConsoleView {
         minHeight: "340px",
         filename: `${this.tableName || "table"}_ddl.sql`,
       }).root;
+    } else {
+      this.changelogPanel.render();
+      tabPanelBody = this.changelogPanel.root;
     }
 
     clearEl(
