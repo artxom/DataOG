@@ -18,6 +18,7 @@ import {
 } from "../core/dom.js";
 import { DESKTOP_APPS, store } from "../core/state.js";
 import { Modal } from "../ui/modal.js";
+import { SidebarResizer } from "../ui/sidebar_resizer.js";
 import { Toast } from "../ui/toast.js";
 import { ConnectionsView, renderDriversSection } from "./connections_view.js";
 import { DiagnosticsView } from "./diagnostics_view.js";
@@ -62,6 +63,14 @@ export class SettingsView {
     this.refreshHeader = null;
 
     this.root = el("div", { className: "mac-split-view" });
+    this._sidebarResizerCtrl = new SidebarResizer({
+      storageKey: "dataog:settings:sidebar_width",
+      rootEl: this.root,
+      defaultWidth: 210,
+      minWidth: 168,
+      maxWidth: 420,
+    });
+    this.sidebarResizer = this._sidebarResizerCtrl.el;
     this._unsub = store.subscribe((_state, reason) => {
       if (reason === "workspace_switched") {
         this.connectionsPane.resetToNew();
@@ -73,6 +82,7 @@ export class SettingsView {
   }
 
   destroy() {
+    this._sidebarResizerCtrl?.destroy();
     this.knowledgePane?.destroy();
     this.pluginsPane?.destroy();
     this.updatesPane?.destroy();
@@ -912,9 +922,11 @@ export class SettingsView {
       paneBody = this._renderLlmSection();
     }
 
+    this._sidebarResizerCtrl.attach(sidebar);
     clearEl(
       this.root,
       sidebar,
+      this.sidebarResizer,
       el("div", { className: "mac-pane mac-pane-padded" }, paneBody)
     );
   }

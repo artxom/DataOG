@@ -13,6 +13,7 @@ import { platformApi } from "../../core/platform_api.js";
 import { store } from "../../core/state.js";
 import { DataGrid } from "../../ui/data_grid.js";
 import { Modal } from "../../ui/modal.js";
+import { SidebarResizer } from "../../ui/sidebar_resizer.js";
 import { TaskActivityBar } from "../../ui/task_activity_bar.js";
 import { Toast } from "../../ui/toast.js";
 import { assistantApi } from "./api.js";
@@ -195,6 +196,14 @@ export class AiAssistantView {
     });
 
     this.root = el("div", { className: "ai-asst-shell" });
+    this._sidebarResizerCtrl = new SidebarResizer({
+      storageKey: "dataog:ai_assistant:sidebar_width",
+      rootEl: this.root,
+      defaultWidth: 242,
+      minWidth: 190,
+      maxWidth: 520,
+    });
+    this.sidebarResizer = this._sidebarResizerCtrl.el;
     this._unsub = store.subscribe((_st, reason) => {
       if (["llm", "connections", "catalog", "bootstrap"].includes(reason)) {
         this._ensureSelectedModel();
@@ -217,6 +226,7 @@ export class AiAssistantView {
       }
       this._activeRunAbort = null;
     }
+    this._sidebarResizerCtrl?.destroy();
     this.activityBar?.destroy();
     this._unsub?.();
   }
@@ -3004,9 +3014,14 @@ export class AiAssistantView {
       composer
     );
 
+    const sidebarNode = this._renderSidebar();
+    if (sidebarNode) {
+      this._sidebarResizerCtrl.attach(sidebarNode);
+    }
     clearEl(
       this.root,
-      this._renderSidebar(),
+      sidebarNode,
+      sidebarNode ? this.sidebarResizer : null,
       mainCol,
       this.drawerOpen ? this.drawer.root : null
     );

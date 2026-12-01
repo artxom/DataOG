@@ -18,6 +18,16 @@
   background: var(--os-sidebar-bg);
 }
 
+.ai-asst-sidebar.is-resizable {
+  min-width: 190px;
+  max-width: min(520px, 55%);
+}
+
+.ai-asst-shell.is-col-resizing {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
 .ai-asst-sidebar-top {
   padding: 10px;
   display: flex;

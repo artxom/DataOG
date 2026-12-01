@@ -9,9 +9,10 @@ import { platformApi } from "../core/platform_api.js";
 import { badge, clearEl, el, statusDot, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
 import { DataGrid } from "../ui/data_grid.js";
-import { DatabaseTree } from "../ui/database_tree.js";
+import { DatabaseTree, openIgnoredSchemasModal } from "../ui/database_tree.js";
 import { Modal } from "../ui/modal.js";
 import { ObjectPicker } from "../ui/object_picker.js";
+import { SidebarResizer } from "../ui/sidebar_resizer.js";
 import { SqlCodeBox } from "../ui/sql_code_box.js";
 import { TaskActivityBar } from "../ui/task_activity_bar.js";
 import { Toast } from "../ui/toast.js";
@@ -50,12 +51,40 @@ export class SqlConsoleView {
       hasInsertOrDelete: false,
     };
     this.refreshHeader = null;
+    this._ignoredSchemaSaving = false;
 
-    this.treeHost = el("aside", { className: "mac-sidebar mac-sidebar-wide" });
+    this.root = el("div", { className: "mac-split-view" });
+    this.treeHost = el("aside", { className: "mac-sidebar mac-sidebar-wide is-resizable" });
+    this._sidebarResizerCtrl = new SidebarResizer({
+      storageKey: "dataog:explorer:sidebar_width",
+      rootEl: this.root,
+      sidebarEl: this.treeHost,
+      defaultWidth: 248,
+      minWidth: 180,
+      maxWidth: 560,
+    });
+    this.sidebarResizer = this._sidebarResizerCtrl.el;
+
     this.dbTree = new DatabaseTree(this.treeHost, {
       selectionMode: "single",
       onPreviewTable: ({ connectionId, schemaName, tableName }) => {
         this._openTablePreviewWithGuard({ connectionId, schemaName, tableName });
+      },
+      onIgnoreSchema: async ({ connectionId, schemaName }) => {
+        await this._ignoreSchema(connectionId || this.connectionId, schemaName);
+      },
+      onIgnoreOtherSchemas: async ({ connectionId, keepSchemaName, otherSchemas }) => {
+        await this._ignoreOtherSchemas(
+          connectionId || this.connectionId,
+          keepSchemaName,
+          otherSchemas
+        );
+      },
+      onManageIgnoredSchemas: ({ connectionId }) => {
+        openIgnoredSchemasModal({
+          connectionId: connectionId || this.connectionId,
+          onChanged: () => this.picker.renderOptions(),
+        });
       },
       onFocusSelectionChange: ({ connectionId, schemaName, focusTables }) => {
         this.connectionId = connectionId;
@@ -172,14 +201,121 @@ export class SqlConsoleView {
 
     this._rowsTabBtn = null;
     this.rightPane = el("div", { className: "mac-pane", style: { overflow: "hidden" } });
-    this.root = el("div", { className: "mac-split-view" });
   }
 
   destroy() {
+    this._sidebarResizerCtrl?.destroy();
     this.activityBar?.destroy();
     this.editorGrid?.destroy();
     this.dbTree.destroy();
     this.aiPane.destroy();
+  }
+
+  _getIgnoredSchemas(connId = this.connectionId) {
+    const conn = (store.state.connections || []).find((c) => c.connection_id === connId);
+    return Array.isArray(conn?.ignored_schemas) ? [...conn.ignored_schemas] : [];
+  }
+
+  async _saveIgnoredSchemas(connId, nextSchemas, { feedback = "" } = {}) {
+    const cid = connId || this.connectionId;
+    if (!cid || this._ignoredSchemaSaving) return;
+    const dedup = [];
+    const seen = new Set();
+    for (const raw of nextSchemas || []) {
+      const cleaned = String(raw || "").trim().replace(/^["'`]+|["'`]+$/g, "");
+      if (!cleaned) continue;
+      const low = cleaned.toLowerCase();
+      if (!seen.has(low)) {
+        seen.add(low);
+        dedup.push(cleaned);
+      }
+    }
+    this._ignoredSchemaSaving = true;
+    try {
+      const res = await platformApi.updateConnectionIgnoredSchemas(cid, dedup);
+      if (Array.isArray(res.connections)) {
+        store.updateConnections(res.connections, res.catalog_tree || null, cid);
+      } else if (res.catalog_tree) {
+        store.updateCatalogTree(cid, res.catalog_tree);
+      }
+      const ignoredSet = new Set(dedup.map((s) => s.toLowerCase()));
+      if (
+        cid === this.connectionId &&
+        this.schemaName &&
+        ignoredSet.has(String(this.schemaName).trim().toLowerCase())
+      ) {
+        this.schemaName = "";
+        this.tableName = "";
+        this.picker.setValue({ connectionId: cid, schemaName: "", tableName: "" });
+      }
+      this.picker.renderOptions();
+      Toast.success(feedback || res.message || "忽略 Schema 清单已保存");
+    } catch (err) {
+      Toast.error(err.message || "更新忽略 Schema 失败");
+    } finally {
+      this._ignoredSchemaSaving = false;
+    }
+  }
+
+  async _ignoreSchema(connId, rawSchemaInput) {
+    const cid = connId || this.connectionId;
+    if (!cid) return;
+    const existing = this._getIgnoredSchemas(cid);
+    const incoming = Array.isArray(rawSchemaInput) ? rawSchemaInput : [rawSchemaInput];
+    const existingLow = new Set(existing.map((s) => String(s || "").trim().toLowerCase()));
+    const cleanNew = [];
+    for (const raw of incoming) {
+      const cleaned = String(raw || "").trim().replace(/^["'`]+|["'`]+$/g, "");
+      if (!cleaned) continue;
+      const low = cleaned.toLowerCase();
+      if (!existingLow.has(low)) {
+        existingLow.add(low);
+        cleanNew.push(cleaned);
+      }
+    }
+    if (!cleanNew.length) {
+      Toast.info("该 Schema 已在忽略清单中");
+      return;
+    }
+    await this._saveIgnoredSchemas(cid, [...existing, ...cleanNew], {
+      feedback: `已忽略 Schema「${cleanNew.join("、")}」（随工作区保存，可点击「管理」恢复）`,
+    });
+  }
+
+  async _ignoreOtherSchemas(connId, keepSchemaName, otherSchemas = []) {
+    const cid = connId || this.connectionId;
+    const keepClean = String(keepSchemaName || "").trim();
+    const keepLow = keepClean.toLowerCase();
+    if (!cid || !keepLow) return;
+
+    const existing = this._getIgnoredSchemas(cid);
+    const seen = new Set();
+    const nextList = [];
+    for (const s of existing) {
+      const cleaned = String(s || "").trim();
+      const low = cleaned.toLowerCase();
+      if (!cleaned || low === keepLow || seen.has(low)) continue;
+      seen.add(low);
+      nextList.push(cleaned);
+    }
+
+    let addedCount = 0;
+    for (const raw of otherSchemas || []) {
+      const cleaned = String(raw || "").trim();
+      const low = cleaned.toLowerCase();
+      if (!cleaned || low === keepLow || seen.has(low)) continue;
+      seen.add(low);
+      nextList.push(cleaned);
+      addedCount += 1;
+    }
+
+    if (addedCount === 0) {
+      Toast.info(`当前已仅保留 Schema「${keepClean}」`);
+      return;
+    }
+    await this._saveIgnoredSchemas(cid, nextList, {
+      feedback: `已仅保留 Schema「${keepClean}」，忽略其余 ${addedCount} 个 Schema（可点击「管理」恢复）`,
+    });
   }
 
   async _confirmDiscardUnsavedEdits(actionLabel = "切换当前视图") {
@@ -703,7 +839,12 @@ export class SqlConsoleView {
     if (this.mode === "ai") {
       this.aiPane.render();
       clearEl(this.rightPane, this.aiPane.root);
-      clearEl(this.root, this.sidebarVisible ? this.treeHost : null, this.rightPane);
+      clearEl(
+        this.root,
+        this.sidebarVisible ? this.treeHost : null,
+        this.sidebarVisible ? this.sidebarResizer : null,
+        this.rightPane
+      );
       return;
     }
 
@@ -871,6 +1012,11 @@ export class SqlConsoleView {
       )
     );
 
-    clearEl(this.root, this.sidebarVisible ? this.treeHost : null, this.rightPane);
+    clearEl(
+      this.root,
+      this.sidebarVisible ? this.treeHost : null,
+      this.sidebarVisible ? this.sidebarResizer : null,
+      this.rightPane
+    );
   }
 }

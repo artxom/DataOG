@@ -1330,24 +1330,40 @@ body.is-col-resizing,
   white-space: nowrap;
 }
 
-.tree-schema-ignore-btn {
+.tree-schema-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  max-width: 0;
+  overflow: hidden;
   opacity: 0;
+  flex-shrink: 0;
+  transition: max-width 0.16s ease, opacity 0.14s ease, gap 0.14s ease;
+}
+
+.tree-node-row:hover .tree-schema-actions,
+.tree-node-row:focus-within .tree-schema-actions {
+  max-width: 140px;
+  gap: 2px;
+  opacity: 1;
+}
+
+.tree-schema-ignore-btn {
   padding: 0 5px;
   height: 18px;
   font-size: 10.5px;
   color: var(--os-muted);
-  transition: opacity 0.14s ease, color 0.14s ease;
+  white-space: nowrap;
+  transition: color 0.14s ease, background 0.14s ease;
   flex-shrink: 0;
-}
-
-.tree-node-row:hover .tree-schema-ignore-btn,
-.tree-node-row:focus-within .tree-schema-ignore-btn,
-.tree-schema-ignore-btn:focus-visible {
-  opacity: 1;
 }
 
 .tree-schema-ignore-btn:hover {
   color: var(--os-danger, #ff3b30);
+}
+
+.tree-schema-ignore-other-btn:hover {
+  color: var(--os-accent);
 }
 
 .tree-ignored-hint {

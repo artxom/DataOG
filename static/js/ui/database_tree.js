@@ -10,8 +10,113 @@ import { isAbortError } from "../core/http.js";
 import { platformApi } from "../core/platform_api.js";
 import { badge, clearEl, el, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { Modal } from "./modal.js";
 import { TaskActivityBar } from "./task_activity_bar.js";
 import { Toast } from "./toast.js";
+
+/**
+ * 通用「已忽略 Schema 管理」模态框（供数据探查等无对标抽屉的模块直接复用）
+ */
+export function openIgnoredSchemasModal({ connectionId, onChanged = null } = {}) {
+  const cid = String(connectionId || "").trim();
+  if (!cid) return;
+  let saving = false;
+
+  const listWrap = el("div", {
+    style: { display: "flex", flexWrap: "wrap", gap: "6px", marginTop: "8px" },
+  });
+  const emptyHint = el("div", {
+    className: "muted",
+    style: { fontSize: "12px", padding: "10px 0" },
+    text: "当前连接暂无已忽略的 Schema。",
+  });
+  const body = el("div", { style: { display: "flex", flexDirection: "column", gap: "8px" } });
+
+  const getConn = () =>
+    (store.state.connections || []).find((c) => c.connection_id === cid) || null;
+
+  const saveList = async (nextList, feedback) => {
+    if (saving) return;
+    saving = true;
+    renderBody();
+    try {
+      const res = await platformApi.updateConnectionIgnoredSchemas(cid, nextList);
+      if (Array.isArray(res.connections)) {
+        store.updateConnections(res.connections, res.catalog_tree || null, cid);
+      } else if (res.catalog_tree) {
+        store.updateCatalogTree(cid, res.catalog_tree);
+      }
+      Toast.success(feedback || res.message || "忽略 Schema 清单已更新");
+      onChanged?.({ connectionId: cid, ignoredSchemas: nextList });
+    } catch (err) {
+      Toast.error(err.message || "更新忽略 Schema 失败");
+    } finally {
+      saving = false;
+      renderBody();
+    }
+  };
+
+  const renderBody = () => {
+    const conn = getConn();
+    const list = Array.isArray(conn?.ignored_schemas) ? [...conn.ignored_schemas] : [];
+    clearEl(listWrap);
+    for (const s of list) {
+      listWrap.appendChild(
+        el(
+          "span",
+          {
+            className: "badge badge-warn",
+            style: { display: "inline-flex", alignItems: "center", gap: "4px", padding: "3px 7px" },
+          },
+          el("span", { className: "mono", text: s }),
+          el("button", {
+            type: "button",
+            className: "btn btn-xs btn-ghost",
+            style: { padding: "0 3px", height: "16px", minHeight: "16px" },
+            disabled: saving,
+            title: `恢复显示 Schema「${s}」`,
+            text: "×",
+            onClick: () => {
+              const targetLow = String(s).trim().toLowerCase();
+              const next = list.filter((x) => String(x).trim().toLowerCase() !== targetLow);
+              saveList(next, `已恢复 Schema「${s}」（若此前未采集，可点击 ↻ 刷新目录）`);
+            },
+          })
+        )
+      );
+    }
+    clearEl(
+      body,
+      el("div", {
+        style: { fontSize: "12px", color: "var(--os-text-secondary)", lineHeight: "1.5" },
+        text: `数据源「${conn?.name || cid}」的忽略 Schema 清单随当前工作区保存并导出。点击标签右侧 × 可恢复单个 Schema，或点击下方按钮一键全部恢复。`,
+      }),
+      list.length ? listWrap : emptyHint
+    );
+  };
+
+  renderBody();
+  Modal.open({
+    title: "管理已忽略的 Schema",
+    width: "min(480px, 90vw)",
+    body,
+    footer: [
+      el("button", {
+        type: "button",
+        className: "mac-btn mac-btn-ghost",
+        text: "全部恢复",
+        onClick: () =>
+          saveList([], "已恢复全部被忽略的 Schema（如需拉取最新库表可点击 ↻ 刷新）"),
+      }),
+      el("button", {
+        type: "button",
+        className: "mac-btn mac-btn-primary",
+        text: "完成",
+        onClick: () => Modal.close("done"),
+      }),
+    ],
+  });
+}
 
 function makeAbortError() {
   const err = new Error("AbortError");
@@ -26,6 +131,7 @@ export class DatabaseTree {
       onPreviewTable = null,
       onSelectSchema = null,
       onIgnoreSchema = null,
+      onIgnoreOtherSchemas = null,
       onManageIgnoredSchemas = null,
       onFocusSelectionChange = null,
       onActiveConnectionChange = null,
@@ -38,6 +144,7 @@ export class DatabaseTree {
     this.onPreviewTable = onPreviewTable;
     this.onSelectSchema = onSelectSchema;
     this.onIgnoreSchema = onIgnoreSchema;
+    this.onIgnoreOtherSchemas = onIgnoreOtherSchemas;
     this.onManageIgnoredSchemas = onManageIgnoredSchemas;
     this.onFocusSelectionChange = onFocusSelectionChange;
     this.onActiveConnectionChange = onActiveConnectionChange;
@@ -490,9 +597,17 @@ export class DatabaseTree {
           );
         }
 
+        const allVisibleSchemaNames = Array.from(bySchema.keys());
+        const hasIgnoreAction =
+          typeof this.onIgnoreSchema === "function" ||
+          typeof this.onIgnoreOtherSchemas === "function";
+
         for (const [schemaName, schemaTables] of bySchema.entries()) {
           if (this.filterText && schemaTables.length === 0) continue;
           const skey = `${cid}::${schemaName}`;
+          const otherSchemas = allVisibleSchemaNames.filter(
+            (sn) => String(sn || "").trim().toLowerCase() !== String(schemaName || "").trim().toLowerCase()
+          );
           const schemaExpanded =
             Boolean(this.filterText) ||
             this.expandedSchemas.has(skey) ||
@@ -549,19 +664,53 @@ export class DatabaseTree {
               : null,
             svgIcon("folder", 13),
             el("span", { className: "tree-node-title", text: schemaName }),
-            typeof this.onIgnoreSchema === "function"
-              ? el("button", {
-                  type: "button",
-                  className: "tree-schema-ignore-btn btn btn-xs btn-ghost",
-                  dataset: { ignoreSchema: schemaName, connectionId: cid },
-                  title: `忽略 Schema「${schemaName}」（从目录树与落标范围中隐藏，随工作区保存导出）`,
-                  "aria-label": `忽略 Schema ${schemaName}`,
-                  text: "忽略",
-                  onClick: (e) => {
-                    e.stopPropagation();
-                    this.onIgnoreSchema({ connectionId: cid, schemaName });
-                  },
-                })
+            hasIgnoreAction
+              ? el(
+                  "span",
+                  { className: "tree-schema-actions" },
+                  typeof this.onIgnoreSchema === "function"
+                    ? el("button", {
+                        type: "button",
+                        className: "tree-schema-ignore-btn btn btn-xs btn-ghost",
+                        dataset: { ignoreSchema: schemaName, connectionId: cid },
+                        title: `忽略 Schema「${schemaName}」（从目录树与落标范围中隐藏，随工作区保存导出）`,
+                        "aria-label": `忽略 Schema ${schemaName}`,
+                        text: "忽略",
+                        onClick: (e) => {
+                          e.stopPropagation();
+                          this.onIgnoreSchema({ connectionId: cid, schemaName });
+                        },
+                      })
+                    : null,
+                  otherSchemas.length > 0
+                    ? el("button", {
+                        type: "button",
+                        className:
+                          "tree-schema-ignore-btn tree-schema-ignore-other-btn btn btn-xs btn-ghost",
+                        dataset: { ignoreOtherSchema: schemaName, connectionId: cid },
+                        title: `仅保留 Schema「${schemaName}」，忽略其余 ${otherSchemas.length} 个 Schema（随工作区保存导出）`,
+                        "aria-label": `仅保留 Schema ${schemaName}，忽略其他 Schema`,
+                        text: "忽略其他",
+                        onClick: (e) => {
+                          e.stopPropagation();
+                          if (typeof this.onIgnoreOtherSchemas === "function") {
+                            this.onIgnoreOtherSchemas({
+                              connectionId: cid,
+                              keepSchemaName: schemaName,
+                              otherSchemas,
+                            });
+                          } else if (typeof this.onIgnoreSchema === "function") {
+                            this.onIgnoreSchema({
+                              connectionId: cid,
+                              schemaName: otherSchemas,
+                              keepSchemaName: schemaName,
+                              mode: "others",
+                            });
+                          }
+                        },
+                      })
+                    : null
+                )
               : null,
             el("span", {
               style: { fontSize: "10.5px", color: "var(--os-muted)" },
