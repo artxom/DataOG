@@ -8,6 +8,33 @@
 
 ---
 
+## [4.2.0] - 2026-12-01
+
+> **数据探查全面升级：DBeaver 风格在线数据编辑工作台、跨库/分布式四级智能行定位、4 位随机数字验证码二次确认与本地私有回滚日志**：彻底补齐「数据探查」编辑与浏览短板，支持表预览与任意单表 `SELECT` 直接双击修改、新增/复制/标记删除行、顶部快速 `WHERE`/`ORDER BY` 筛选与服务端分页；针对无主键及分布式集群表建立四级智能唯一键定位链 + 单行精确守卫原子事务回滚；涉及 `INSERT`/`DELETE` 或一键在线回滚时强制弹出 4 位数字验证码二次确认，并在 Layer 2 本地私有保险箱留存完整前后值快照与精准逆向回滚脚本。
+
+### Added
+- **跨库唯一索引元数据采集与原子事务支撑 (`core/platform/models.py`, `metadata_hub.py`, `driver_manager.py`, `storage/schema.py`, `storage/platform_repos.py`)**：
+  - `TableMeta` 新增 `unique_keys`（幂等演进 `meta_tables.unique_keys_json`，严格维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"`），跨 PG/DWS/Kingbase（兼容 PG 9.2 `pg_index.indkey` 并排除部分索引与表达式索引）、MySQL/OceanBase/TiDB/Doris/StarRocks（`information_schema.STATISTICS`）、SQLite（`PRAGMA index_list`）与自定义 JDBC（`DatabaseMetaData.getIndexInfo`）全面采集唯一索引；
+  - `JdbcConnectionAdapter` 新增 `set_autocommit()` 以统一支撑 JDBC 多语句原子事务写提交与回滚。
+- **跨数据库/分布式四级智能行定位与在线编辑引擎 (`modules/data_explorer/data_editor_sql.py`, `data_editor_service.py`, `router.py`, `schemas.py`)**：
+  - **单表 `SELECT` 词法分析器**：自动识别单表查询启用在线编辑，对多表 `JOIN` / `GROUP BY` / `DISTINCT` / `UNION` / CTE / 子查询 / 聚合函数 / 视图自动降级为只读并说明原因；
+  - **四级行定位优先级链**：`主键 PK → 最小全非空唯一键 UK → 物理/分布式系统行号（DWS 分布式行存 (xc_node_id, tableoid, ctid) / PG·Kingbase (tableoid, ctid) / Oracle·DM8 ROWID / SQLite rowid）→ 全字段快照匹配`，单表查询支持静默附带隐藏定位列（失败无感回退原 SQL、结果剥离零污染），并支持用户手动指定自定义「虚拟唯一键」；
+  - **严格单行精确守卫 + 整批原子事务回滚**：无强键语句及非事务 OLAP 库写前先做 `SELECT COUNT(*)` 预检，每条 `UPDATE`/`DELETE` 强制校验 `affected_rows == 1`，任一行命中 `0` 行或 `>1` 行立即整批 `ROLLBACK` 并返回冲突行定位；DWS 分布键锁定禁止原地 `UPDATE`（允许新增行填写），新增行留空的 `DEFAULT`/自增列自动省略并捕获生成主键，`BLOB/BYTEA` 截断字段自动只读保护；
+  - **分级确认与 4 位纯数字验证码门禁**：纯 `UPDATE` 点保存直提；包含任一 `INSERT` / `DELETE` 或执行「一键回滚」时，后端独立校验一次性 4 位随机数字验证码（5 分钟 TTL、作用域绑定、防重放与错误次数熔断）；
+  - **Layer 2 本地私有库变更审计日志与一键在线回滚**：新增 `explorer_edit_batches` 与 `explorer_edit_items`（物理隔离于私有保险箱，绝不随 `.dataog.db` 团队工作区导出，同步写摘要到 `execution_logs`），记录每行 `before_row`/`after_row`、正向 SQL 与 LIFO 精确逆向回滚 SQL（PG/DWS MVCC `UPDATE` 回滚自动规避失效 `ctid`），支持一键原子在线回滚并防重复回滚。
+- **macOS 风格在线数据编辑工作台与变更日志 UI (`static/js/views/explorer/*`, `sql_console_view.js`, `explorer_api.js`, `workbench.css`)**：
+  - 新增顶部快速 `WHERE` / `ORDER BY` 筛选栏与跨库服务端分页条、定位策略徽章与「只读保护锁」开关；
+  - 打造 Light/Dark 双色适配的脏态视觉高亮：已修改单元格琥珀底色+角标+悬停 `旧值 → 新值` 对比、新增行翠绿状态条、待删行珊瑚红删除线、冲突行红框高亮；行内编辑明确区分 `NULL` / `(空串)` / `DEFAULT` 并支持 `Tab`/`Enter`/`Esc`/`⌘S` 键盘工作流；底部毛玻璃悬浮变更暂存条提供「预览 SQL」「全部撤销」「提交保存」；
+  - 新增「变更日志」独立页签，支持按当前表/当前连接/全部连接筛选、展开逐行字段 Diff、复制/下载 `.sql` 回滚脚本与 4 位数字验证码保护的一键在线回滚。
+- **自动化测试 (`tests/test_data_editor.py`)**：
+  - 新增 4 组全链路回归测试，覆盖单表分析/注入防线、DWS/PG/Oracle/MySQL 分布式与多方言定位及分布键拦截、分页筛选/纯 UPDATE 直提/INSERT+DELETE 4 位验证码/重复行冲突原子回滚/工作区导出零泄露/一键在线回滚，以及前端零 XSS 与 Node.js 网格交互状态测试，总测试增至 **144 项**。
+
+### Changed
+- **版本号同步发布 (`v4.2.0`)**：
+  - 同步升级 `4.1.1 -> 4.2.0` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（严格维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；**144 项**自动化单元测试全绿）。
+
+---
+
 ## [4.1.1] - 2026-12-01
 
 > **PgSQL 分区子表聚合收敛、工作区可导出忽略 Schema 清单与「2. 落标绑定与贯标」全筛选页签排序修复**：解决 PostgreSQL 分区子表在目录与落标工作中被拆分为大量独立表的问题；新增连接级人工忽略 Schema 清单（持久化于 Layer 3 共享工作区并完整随 `.dataog.db` 导出/导入/增量合并）；彻底修复「2. 落标绑定与贯标」中切换到「未落标」「仅差注释」「部分落标」「未绑标」等具体筛选页签后列头排序失效的问题。

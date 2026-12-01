@@ -14,7 +14,7 @@ import logging
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.platform.connection_hub import ConnectionHub
 from core.platform.diagnostics_hub import annotate_current_span, trace_span
@@ -66,6 +66,74 @@ class MetadataHub:
                 "negative_cache_entries": len(self._missing_table_cache),
                 "negative_cache_ttl_sec": self._neg_ttl_sec,
             }
+
+    @staticmethod
+    def _normalize_unique_keys(
+        raw_groups: Iterable[Sequence[str]],
+        pk_cols: Optional[Sequence[str]] = None,
+    ) -> List[List[str]]:
+        """去重、排除与主键等价的唯一键，并按列数由少到多排序（优先选择最小唯一键）."""
+        pk_sig = tuple(str(c).strip().lower() for c in (pk_cols or []) if str(c).strip())
+        seen: Set[Tuple[str, ...]] = set()
+        if pk_sig:
+            seen.add(pk_sig)
+        cleaned: List[List[str]] = []
+        for grp in raw_groups:
+            cols = [str(c).strip() for c in (grp or []) if str(c).strip()]
+            if not cols:
+                continue
+            sig = tuple(c.lower() for c in cols)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            cleaned.append(cols)
+        cleaned.sort(key=lambda cols: (len(cols), [c.lower() for c in cols]))
+        return cleaned
+
+    @classmethod
+    def _assemble_pg_unique_keys(
+        cls,
+        rows: Iterable[Tuple[Any, ...]],
+        pk_cols: Optional[Sequence[str]] = None,
+    ) -> List[List[str]]:
+        """将 PG/DWS pg_index 查询行 (indexrelid, attnum, attname, indkey_text) 按索引键序组装为 unique_keys."""
+        att_by_idx: Dict[Any, Dict[int, str]] = {}
+        keyspec_by_idx: Dict[Any, str] = {}
+        for row in rows:
+            if not row or len(row) < 4:
+                continue
+            idx_oid, attnum, attname, key_txt = row[0], row[1], row[2], row[3]
+            try:
+                anum = int(attnum)
+            except (TypeError, ValueError):
+                continue
+            if anum > 0 and attname:
+                att_by_idx.setdefault(idx_oid, {})[anum] = str(attname)
+            if key_txt is not None and idx_oid not in keyspec_by_idx:
+                keyspec_by_idx[idx_oid] = str(key_txt)
+
+        groups: List[List[str]] = []
+        for idx_oid, key_txt in keyspec_by_idx.items():
+            amap = att_by_idx.get(idx_oid) or {}
+            tokens = [tok for tok in re.split(r"[\s,{}]+", key_txt.strip()) if tok]
+            if not tokens:
+                continue
+            cols: List[str] = []
+            valid = True
+            for tok in tokens:
+                try:
+                    anum = int(tok)
+                except ValueError:
+                    valid = False
+                    break
+                if anum <= 0 or anum not in amap:
+                    # 含表达式索引列 (attnum = 0) 或已删列，无法直接用于 WHERE 列匹配
+                    valid = False
+                    break
+                cols.append(amap[anum])
+            if valid and cols:
+                groups.append(cols)
+        return cls._normalize_unique_keys(groups, pk_cols=pk_cols)
 
     @staticmethod
     def _finalize_table_meta(meta: TableMeta) -> TableMeta:
@@ -1069,6 +1137,28 @@ class MetadataHub:
                 self._rollback_pg_if_needed(conn)
                 pk_cols = []
 
+            uk_cols_list: List[List[str]] = []
+            if obj_type == "TABLE":
+                try:
+                    cur.execute(
+                        """
+                        SELECT i.indexrelid, a.attnum, a.attname, i.indkey::text
+                        FROM pg_catalog.pg_index i
+                        JOIN pg_catalog.pg_attribute a
+                          ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey::smallint[])
+                        WHERE i.indrelid = %s
+                          AND i.indisunique
+                          AND NOT i.indisprimary
+                          AND i.indisvalid
+                          AND i.indpred IS NULL;
+                        """,
+                        (rel_oid,),
+                    )
+                    uk_cols_list = self._assemble_pg_unique_keys(cur.fetchall(), pk_cols=pk_cols)
+                except Exception:
+                    self._rollback_pg_if_needed(conn)
+                    uk_cols_list = []
+
             if obj_type in ("VIEW", "MATVIEW"):
                 try:
                     cur.execute("SELECT pg_catalog.pg_get_viewdef(%s, true);", (rel_oid,))
@@ -1221,6 +1311,7 @@ class MetadataHub:
                 partition_clause=part_clause,
                 partition_keys=part_keys,
                 primary_keys=pk_cols,
+                unique_keys=uk_cols_list,
                 columns=cols,
                 raw_ddl=raw_ddl,
                 object_type=obj_type,
@@ -1349,6 +1440,29 @@ class MetadataHub:
                 except Exception:
                     self._recover_pg_tx(conn, cur, profile)
                     pk_by_oid = {}
+
+                uk_rows_by_oid: Dict[Any, List[Tuple[Any, ...]]] = {}
+                try:
+                    cur.execute(
+                        """
+                        SELECT i.indrelid, i.indexrelid, a.attnum, a.attname, i.indkey::text
+                        FROM pg_catalog.pg_index i
+                        JOIN pg_catalog.pg_attribute a
+                          ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey::smallint[])
+                        WHERE i.indrelid IN %s
+                          AND i.indisunique
+                          AND NOT i.indisprimary
+                          AND i.indisvalid
+                          AND i.indpred IS NULL;
+                        """,
+                        (oid_tuple,),
+                    )
+                    for row_u in cur.fetchall():
+                        if row_u and len(row_u) >= 5:
+                            uk_rows_by_oid.setdefault(row_u[0], []).append(row_u[1:])
+                except Exception:
+                    self._recover_pg_tx(conn, cur, profile)
+                    uk_rows_by_oid = {}
 
                 try:
                     cur.execute(
@@ -1546,6 +1660,9 @@ class MetadataHub:
                     orientation = "COLUMN" if "orientation=column" in str(reloptions_str or "").lower() else "ROW"
                     with_clause = format_reloptions_with_clause(reloptions_str)
                     pk_cols = list(pk_by_oid.get(oid_v, []))
+                    uk_cols_list = self._assemble_pg_unique_keys(
+                        uk_rows_by_oid.get(oid_v, []), pk_cols=pk_cols
+                    )
                     cols = [
                         ColumnMeta(
                             ordinal_position=c.ordinal_position,
@@ -1615,6 +1732,7 @@ class MetadataHub:
                         partition_clause=part_clause,
                         partition_keys=part_keys,
                         primary_keys=pk_cols,
+                        unique_keys=uk_cols_list,
                         columns=cols,
                         raw_ddl=raw_ddl,
                         object_type=obj_type,
@@ -2032,6 +2150,40 @@ class MetadataHub:
                     )
                 )
 
+            uk_cols_list: List[List[str]] = []
+            if obj_type == "TABLE":
+                try:
+                    cur.execute(
+                        """
+                        SELECT INDEX_NAME, SEQ_IN_INDEX, COLUMN_NAME
+                        FROM information_schema.STATISTICS
+                        WHERE TABLE_SCHEMA = %s
+                          AND TABLE_NAME = %s
+                          AND NON_UNIQUE = 0
+                          AND INDEX_NAME <> 'PRIMARY'
+                        ORDER BY INDEX_NAME ASC, SEQ_IN_INDEX ASC
+                        """,
+                        (actual_sch, actual_tbl),
+                    )
+                    by_idx: Dict[str, List[Tuple[int, str]]] = {}
+                    invalid_idx: Set[str] = set()
+                    for idx_nm, seq_no, col_nm in cur.fetchall():
+                        inm = str(idx_nm or "")
+                        if not inm:
+                            continue
+                        if not col_nm:
+                            invalid_idx.add(inm)
+                            continue
+                        by_idx.setdefault(inm, []).append((int(seq_no or 0), str(col_nm)))
+                    groups = [
+                        [c for _, c in sorted(items, key=lambda x: x[0])]
+                        for inm, items in by_idx.items()
+                        if inm not in invalid_idx and items
+                    ]
+                    uk_cols_list = self._normalize_unique_keys(groups, pk_cols=pk_cols)
+                except Exception:
+                    uk_cols_list = []
+
             raw_ddl = ""
             view_def = ""
             try:
@@ -2052,6 +2204,7 @@ class MetadataHub:
                 table_comment=tbl_comm,
                 distribute_keys=list(pk_cols),
                 primary_keys=pk_cols,
+                unique_keys=uk_cols_list,
                 columns=cols,
                 raw_ddl=raw_ddl,
                 object_type=obj_type,
@@ -2126,6 +2279,7 @@ class MetadataHub:
 
                 cols_map: Dict[Tuple[str, str], List[ColumnMeta]] = {}
                 pks_map: Dict[Tuple[str, str], List[str]] = {}
+                uks_map: Dict[Tuple[str, str], List[List[str]]] = {}
                 if actual_tbls and actual_schs:
                     as_list = list(actual_schs)
                     at_list = list(actual_tbls)
@@ -2159,6 +2313,43 @@ class MetadataHub:
                                 is_primary_key=is_pk,
                             )
                         )
+                    try:
+                        cur.execute(
+                            f"""
+                            SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX, COLUMN_NAME
+                            FROM information_schema.STATISTICS
+                            WHERE TABLE_SCHEMA IN ({as_ph}) AND TABLE_NAME IN ({at_ph})
+                              AND NON_UNIQUE = 0
+                              AND INDEX_NAME <> 'PRIMARY'
+                            ORDER BY TABLE_SCHEMA ASC, TABLE_NAME ASC, INDEX_NAME ASC, SEQ_IN_INDEX ASC
+                            """,
+                            tuple(as_list + at_list),
+                        )
+                        by_tbl_idx: Dict[Tuple[str, str], Dict[str, List[Tuple[int, str]]]] = {}
+                        invalid_tbl_idx: Dict[Tuple[str, str], Set[str]] = {}
+                        for ts_v, tn_v, idx_nm, seq_no, col_nm in cur.fetchall():
+                            mk = (str(ts_v).lower(), str(tn_v).lower())
+                            inm = str(idx_nm or "")
+                            if not inm:
+                                continue
+                            if not col_nm:
+                                invalid_tbl_idx.setdefault(mk, set()).add(inm)
+                                continue
+                            by_tbl_idx.setdefault(mk, {}).setdefault(inm, []).append(
+                                (int(seq_no or 0), str(col_nm))
+                            )
+                        for mk, idx_dict in by_tbl_idx.items():
+                            bad_set = invalid_tbl_idx.get(mk, set())
+                            grps = [
+                                [c for _, c in sorted(items, key=lambda x: x[0])]
+                                for inm, items in idx_dict.items()
+                                if inm not in bad_set and items
+                            ]
+                            uks_map[mk] = self._normalize_unique_keys(
+                                grps, pk_cols=pks_map.get(mk, [])
+                            )
+                    except Exception:
+                        uks_map = {}
 
                 for idx_b, ((orig_s, orig_t), (eff_s, _)) in enumerate(zip(batch, norm_batch), start=1):
                     rk = (orig_s.lower(), orig_t.lower())
@@ -2200,6 +2391,7 @@ class MetadataHub:
                                     table_comment=t_cm,
                                     distribute_keys=list(pk_cols),
                                     primary_keys=pk_cols,
+                                    unique_keys=uks_map.get(mk, []),
                                     columns=cols_map.get(mk, []),
                                     raw_ddl=raw_ddl,
                                     object_type=obj_type,
@@ -2298,12 +2490,44 @@ class MetadataHub:
                 )
             )
 
+        uk_cols_list: List[List[str]] = []
+        if obj_type == "TABLE":
+            try:
+                idx_rows = conn.execute(f"PRAGMA index_list({q_tbl})").fetchall()
+                raw_groups: List[List[str]] = []
+                for idx_r in idx_rows:
+                    # (seq, name, unique, origin, partial)
+                    if len(idx_r) < 3:
+                        continue
+                    idx_name = str(idx_r[1] or "")
+                    is_unique = int(idx_r[2] or 0) == 1
+                    origin = str(idx_r[3] or "").lower() if len(idx_r) > 3 else ""
+                    is_partial = int(idx_r[4] or 0) == 1 if len(idx_r) > 4 else False
+                    if not idx_name or not is_unique or origin == "pk" or is_partial:
+                        continue
+                    q_idx = '"' + idx_name.replace('"', '""') + '"'
+                    info_cols = conn.execute(f"PRAGMA index_info({q_idx})").fetchall()
+                    col_list: List[str] = []
+                    valid_idx = True
+                    for ic in sorted(info_cols, key=lambda x: int(x[0] or 0)):
+                        c_nm = ic[2] if len(ic) > 2 else None
+                        if not c_nm:
+                            valid_idx = False
+                            break
+                        col_list.append(str(c_nm))
+                    if valid_idx and col_list:
+                        raw_groups.append(col_list)
+                uk_cols_list = self._normalize_unique_keys(raw_groups, pk_cols=pk_cols)
+            except Exception:
+                uk_cols_list = []
+
         return TableMeta(
             schema_name="main",
             table_name=actual_tbl,
             exists=True,
             distribute_keys=list(pk_cols),
             primary_keys=pk_cols,
+            unique_keys=uk_cols_list,
             columns=cols,
             raw_ddl=raw_sql,
             object_type=obj_type,
@@ -2523,6 +2747,42 @@ class MetadataHub:
         finally:
             rs_col.close()
 
+        uk_cols_list: List[List[str]] = []
+        if obj_type == "TABLE":
+            try:
+                rs_idx = dbmd.getIndexInfo(None, actual_sch, actual_tbl, True, True)
+                try:
+                    by_idx: Dict[str, List[Tuple[int, str]]] = {}
+                    invalid_idx: Set[str] = set()
+                    while rs_idx.next():
+                        idx_type = int(rs_idx.getShort("TYPE") or 0) if hasattr(rs_idx, "getShort") else int(rs_idx.getInt("TYPE") or 0)
+                        if idx_type == 0:
+                            # tableIndexStatistic
+                            continue
+                        non_u = rs_idx.getBoolean("NON_UNIQUE") if hasattr(rs_idx, "getBoolean") else False
+                        if non_u:
+                            continue
+                        idx_nm = str(rs_idx.getString("INDEX_NAME") or "").strip()
+                        if not idx_nm:
+                            continue
+                        col_nm = str(rs_idx.getString("COLUMN_NAME") or "").strip()
+                        filt = str(rs_idx.getString("FILTER_CONDITION") or "").strip() if hasattr(rs_idx, "getString") else ""
+                        if not col_nm or filt:
+                            invalid_idx.add(idx_nm)
+                            continue
+                        ord_p = int(rs_idx.getShort("ORDINAL_POSITION") or 0) if hasattr(rs_idx, "getShort") else int(rs_idx.getInt("ORDINAL_POSITION") or 0)
+                        by_idx.setdefault(idx_nm, []).append((ord_p, col_nm))
+                    raw_groups = [
+                        [c for _, c in sorted(items, key=lambda x: x[0])]
+                        for inm, items in by_idx.items()
+                        if inm not in invalid_idx and items
+                    ]
+                    uk_cols_list = self._normalize_unique_keys(raw_groups, pk_cols=pk_cols)
+                finally:
+                    rs_idx.close()
+            except Exception:
+                uk_cols_list = []
+
         cols.sort(key=lambda c: c.ordinal_position)
         return TableMeta(
             schema_name=actual_sch,
@@ -2531,6 +2791,7 @@ class MetadataHub:
             table_comment=tbl_comm,
             distribute_keys=list(pk_cols),
             primary_keys=pk_cols,
+            unique_keys=uk_cols_list,
             columns=cols,
             object_type=obj_type,
         )

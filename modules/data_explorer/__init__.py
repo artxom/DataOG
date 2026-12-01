@@ -4,18 +4,30 @@
 """
 
 from core.platform.module_registry import ModuleSpec
+from modules.data_explorer.data_editor_service import DataEditorService
 from modules.data_explorer.router import router
 from modules.data_explorer.service import DataExplorerService
 
+
+def _init_module(ctx) -> None:
+    DataEditorService.ensure_schema(ctx.store)
+
+
 MODULE_SPEC = ModuleSpec(
     module_id="data_explorer",
-    title="AI 只读智能数据探查",
-    subtitle="硬件级只读沙箱与多轮自动采样画像会话",
+    title="数据探查与在线编辑",
+    subtitle="在线数据编辑、跨库智能行定位、变更回滚日志与 AI 只读探查",
     api_prefix="/api/modules/data_explorer",
     router=router,
     desktop_app_id="explorer",
-    private_tables=("explorer_sessions", "explorer_messages"),
+    private_tables=(
+        "explorer_sessions",
+        "explorer_messages",
+        "explorer_edit_batches",
+        "explorer_edit_items",
+    ),
+    init_hook=_init_module,
     order=40,
 )
 
-__all__ = ["DataExplorerService", "MODULE_SPEC", "router"]
+__all__ = ["DataEditorService", "DataExplorerService", "MODULE_SPEC", "router"]

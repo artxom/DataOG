@@ -214,6 +214,7 @@ class TableMeta:
     view_definition: str = ""
     penetrated_base_tables: List[str] = field(default_factory=list)
     primary_keys: List[str] = field(default_factory=list)
+    unique_keys: List[List[str]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)

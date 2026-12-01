@@ -546,6 +546,7 @@ class _PlatformReposMixin:
                         prev["partition_clause"] if prev else "",
                         prev["partition_keys_json"] if prev else "[]",
                         prev["primary_keys_json"] if prev else "[]",
+                        (prev["unique_keys_json"] if "unique_keys_json" in prev.keys() else "[]") if prev else "[]",
                         prev["penetrated_base_tables_json"] if prev else "[]",
                         int(t.get("row_count") or (prev["row_count"] if prev else 0)),
                         prev["raw_ddl"] if prev else "",
@@ -584,10 +585,10 @@ class _PlatformReposMixin:
                     INSERT OR REPLACE INTO meta_tables (
                         connection_id, schema_name, table_name, object_type, table_comment,
                         orientation, with_clause, distribute_clause, distribute_keys_json,
-                        partition_clause, partition_keys_json, primary_keys_json,
+                        partition_clause, partition_keys_json, primary_keys_json, unique_keys_json,
                         penetrated_base_tables_json, row_count, raw_ddl, view_definition,
                         columns_cached, refreshed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     table_rows,
                 )
@@ -625,10 +626,10 @@ class _PlatformReposMixin:
                 INSERT OR REPLACE INTO meta_tables (
                     connection_id, schema_name, table_name, object_type, table_comment,
                     orientation, with_clause, distribute_clause, distribute_keys_json,
-                    partition_clause, partition_keys_json, primary_keys_json,
+                    partition_clause, partition_keys_json, primary_keys_json, unique_keys_json,
                     penetrated_base_tables_json, row_count, raw_ddl, view_definition,
                     columns_cached, refreshed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     connection_id,
@@ -643,6 +644,7 @@ class _PlatformReposMixin:
                     meta.partition_clause or "",
                     json.dumps(meta.partition_keys or [], ensure_ascii=False),
                     json.dumps(meta.primary_keys or [], ensure_ascii=False),
+                    json.dumps(meta.unique_keys or [], ensure_ascii=False),
                     json.dumps(meta.penetrated_base_tables or [], ensure_ascii=False),
                     int(meta.row_count or 0),
                     meta.raw_ddl or "",
@@ -795,6 +797,10 @@ class _PlatformReposMixin:
                 partition_clause=t_row["partition_clause"] or "",
                 partition_keys=json.loads(t_row["partition_keys_json"] or "[]"),
                 primary_keys=json.loads(t_row["primary_keys_json"] or "[]"),
+                unique_keys=json.loads(
+                    (t_row["unique_keys_json"] if "unique_keys_json" in t_row.keys() else "[]")
+                    or "[]"
+                ),
                 penetrated_base_tables=json.loads(
                     t_row["penetrated_base_tables_json"] or "[]"
                 ),
@@ -906,6 +912,10 @@ class _PlatformReposMixin:
                 partition_clause=t_row["partition_clause"] or "",
                 partition_keys=json.loads(t_row["partition_keys_json"] or "[]"),
                 primary_keys=json.loads(t_row["primary_keys_json"] or "[]"),
+                unique_keys=json.loads(
+                    (t_row["unique_keys_json"] if "unique_keys_json" in t_row.keys() else "[]")
+                    or "[]"
+                ),
                 penetrated_base_tables=json.loads(
                     t_row["penetrated_base_tables_json"] or "[]"
                 ),
@@ -947,6 +957,7 @@ class _PlatformReposMixin:
                 m.partition_clause or "",
                 json.dumps(m.partition_keys or [], ensure_ascii=False),
                 json.dumps(m.primary_keys or [], ensure_ascii=False),
+                json.dumps(m.unique_keys or [], ensure_ascii=False),
                 json.dumps(m.penetrated_base_tables or [], ensure_ascii=False),
                 int(m.row_count or 0),
                 m.raw_ddl or "",
@@ -997,10 +1008,10 @@ class _PlatformReposMixin:
                 INSERT OR REPLACE INTO meta_tables (
                     connection_id, schema_name, table_name, object_type, table_comment,
                     orientation, with_clause, distribute_clause, distribute_keys_json,
-                    partition_clause, partition_keys_json, primary_keys_json,
+                    partition_clause, partition_keys_json, primary_keys_json, unique_keys_json,
                     penetrated_base_tables_json, row_count, raw_ddl, view_definition,
                     columns_cached, refreshed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 table_params,
             )

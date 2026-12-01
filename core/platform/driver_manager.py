@@ -302,6 +302,15 @@ class JdbcConnectionAdapter:
         except Exception as exc:
             logger.debug("JDBC setReadOnly(%s) 驱动提示: %s", readonly, exc)
 
+    def set_autocommit(self, enabled: bool) -> None:
+        """显式控制 JDBC 自动提交开关（用于多语句原子事务写操作）."""
+        if self._readonly and enabled:
+            raise RuntimeError("JDBC 只读探查会话严禁开启自动提交")
+        try:
+            self.raw_jdbc_conn.setAutoCommit(bool(enabled))
+        except Exception as exc:
+            logger.debug("JDBC setAutoCommit(%s) 驱动提示: %s", enabled, exc)
+
     def commit(self) -> None:
         if self._readonly:
             raise RuntimeError("JDBC 只读探查会话严禁执行 commit()")
