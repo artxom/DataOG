@@ -8,6 +8,33 @@
 
 ---
 
+## [4.1.1] - 2026-12-01
+
+> **PgSQL 分区子表聚合收敛、工作区可导出忽略 Schema 清单与「2. 落标绑定与贯标」全筛选页签排序修复**：解决 PostgreSQL 分区子表在目录与落标工作中被拆分为大量独立表的问题；新增连接级人工忽略 Schema 清单（持久化于 Layer 3 共享工作区并完整随 `.dataog.db` 导出/导入/增量合并）；彻底修复「2. 落标绑定与贯标」中切换到「未落标」「仅差注释」「部分落标」「未绑标」等具体筛选页签后列头排序失效的问题。
+
+### Added
+- **连接级人工忽略 Schema 清单与 Layer 3 工作区持久化/导出 (`core/platform/models.py`, `storage/schema.py`, `storage/platform_repos.py`, `workspace_hub.py`, `connection_hub.py`, `routes/data_sources.py`)**：
+  - 在 Layer 3 共享工作区 `connection_topology` 表幂等新增 `ignored_schemas_json` 列（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 前后向无损兼容），新增 `PUT /api/platform/connections/{connection_id}/ignored-schemas` 接口并支持在连接创建/编辑表单中维护；
+  - 忽略清单自动随 `.dataog.db` 工作区导出、导入、克隆及引导式增量合并流转（`supplement` 模式按端点指纹做大小写不敏感并集合并，`newer`/`overwrite` 按策略同步，继续严守零密码导出红线）；
+  - 全链路静默屏蔽已忽略 Schema：涵盖 `MetadataHub.get_catalog_tree` / `refresh_catalog`（SQL 层即跳过扫描，避免消耗 3000 表上限）/ `search_objects`、`StandardCatalog.get_connection_binding_stats`、全库落标核验、对照模板预填与离线 HTML/Excel 报告，恢复忽略后原本地缓存可即时重新显现；
+  - 前端在 `DatabaseTree` Schema 行悬停新增一键「忽略」与底部「已忽略 N 个 Schema · 管理」快捷入口，在「2. 落标绑定与贯标 → 对标设置」抽屉新增「忽略 Schema 清单」标签化管理区（支持下拉快选、手动输入、单条 `×` 恢复与全部恢复），并在「数据源连接」表单与卡片同步展示。
+- **自动化测试 (`tests/test_platform.py`, `tests/test_workspace_separation.py`, `tests/test_modules_and_api.py`)**：
+  - 新增 `test_pg_partition_child_exclusion_and_ignored_schemas_filtering`、`test_ignored_schemas_workspace_export_import_and_merge` 与 `test_migrator_bindings_and_queue_sorting_across_filters_and_ignored_ui_via_node`，覆盖原生 PG10+/旧版兼容/PG JDBC/从库读取分区剔除、忽略 Schema 工作区导出导入合并，以及 Node.js 真实 DOM 排序与忽略交互验证，总自动化测试增至 **140 项**。
+
+### Fixed
+- **PgSQL 分区子表不再单独展示为独立表 (`core/platform/metadata_hub.py`, `core/dws_engine.py`)**：
+  - 原生 PG/DWS/Kingbase 目录探查 (`_probe_pg_dws_catalog`) 与「从库读取」(`load_tables_from_database`) 动态探测 `pg_class.relispartition` 列存在性，联合 `NOT COALESCE(c.relispartition, false)` 与 `NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits ...)` 精准剔除所有声明式子分区、多级子分区与传统继承子分区，仅保留声明式分区父表 (`relkind='p'`) 与常规表/视图/物化视图，同时 100% 兼容无 `relispartition` 列的 DWS/openGauss/旧版 PG；刷新目录时自动清退历史缓存的分区子表；
+  - PG 系 JDBC 探查 (`_probe_jdbc_catalog` / `_probe_jdbc_table`) 同步纳入 `PARTITIONED TABLE` 父表识别并按 `pg_inherits` 过滤子分区。
+- **修复「2. 落标绑定与贯标」在具体筛选页签下排序不生效问题 (`static/js/ui/data_grid.js`, `static/js/views/standard_migrator_view.js`)**：
+  - 增强 `DataGrid` 支持列级 `sortCompare` / `sortValue` / `defaultSortAsc`、`aria-sort` 状态标注与空字符串沉底；
+  - 修复「字段落标绑定与核验」默认未标记 `# ▲` 导致首次点击 `#` 无变化、切换「未落标 / 部分落标 / 仅差注释 / 已落标 / 未绑标」后所有行 `compliance_status` 相同导致点击「落标核验结果」完全僵死、以及「未绑标」点击「绑定数据标准」无响应的问题：现为全部可排序列提供分层语义比较器（`落标核验结果` 在同状态内按失败维度严重度「改名+改类型 → 改名 → 改类型 → 差注释」与差异明细排序），并同步升级「贯标改造执行队列」在「待改 / 整表重建 / L1~L4」等筛选下的 `库表`、`策略`、`危险等级`、`状态` 排序体验。
+
+### Changed
+- **版本号同步发布 (`v4.1.1`)**：
+  - 同步升级 `4.1.0 -> 4.1.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（严格维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；**140 项**自动化单元测试全绿）。
+
+---
+
 ## [4.1.0] - 2026-11-27
 
 > **SQL 脚本改写引擎补齐基于通用 ANSI 标准 SQL 的 L2/L3 类型转换自动改写能力**：在原有字段改名精准底座之上，全面实现跨类型字段变更（字符 ↔ 数值 / 日期 / 时间戳 / 布尔及精度调整）的十大高发场景确定性双向改写，优先输出跨库通用的标准 SQL（`CAST(... AS VARCHAR|INTEGER|BIGINT|DECIMAL(p,s)|DATE|TIMESTAMP|BOOLEAN)`、`IS NULL` / `IS NOT NULL`、`= NULL`、`CAST('YYYY-MM-DD' AS DATE)` 等），并同步支持前端策略开关、交互合成与自动化校验。

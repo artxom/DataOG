@@ -137,7 +137,11 @@ class MetadataHub:
     # =========================================================================
 
     def get_catalog_tree(
-        self, connection_id: str, auto_refresh: bool = False
+        self,
+        connection_id: str,
+        auto_refresh: bool = False,
+        *,
+        include_ignored: bool = False,
     ) -> Dict[str, Any]:
         with trace_span(
             "metadata",
@@ -148,10 +152,28 @@ class MetadataHub:
             if auto_refresh and not cached["schemas"] and not cached["tables"]:
                 annotate_current_span(cache_hit=False)
                 return self.refresh_catalog(connection_id)
-            annotate_current_span(cache_hit=True, table_count=len(cached["tables"]))
             profile = self.connection_hub.get_profile(connection_id)
+            ignored_list = list(profile.ignored_schemas) if profile else []
+            ignored_set = (
+                profile.ignored_schema_set()
+                if (profile and not include_ignored)
+                else set()
+            )
+            if ignored_set:
+                cached["schemas"] = [
+                    s
+                    for s in (cached.get("schemas") or [])
+                    if str(s.get("schema_name") or "").strip().lower() not in ignored_set
+                ]
+                cached["tables"] = [
+                    t
+                    for t in (cached.get("tables") or [])
+                    if str(t.get("schema_name") or "").strip().lower() not in ignored_set
+                ]
+            annotate_current_span(cache_hit=True, table_count=len(cached["tables"]))
             cached["default_schema"] = profile.effective_default_schema() if profile else "public"
             cached["db_type"] = profile.db_type if profile else ""
+            cached["ignored_schemas"] = ignored_list
             return cached
 
     def refresh_catalog(
@@ -167,6 +189,7 @@ class MetadataHub:
         ):
             profile = self.connection_hub.require_profile(connection_id)
             clean_schema = clean_identifier_input(schema_name or "") or None
+            ignored_set = set() if clean_schema else profile.ignored_schema_set()
             self.invalidate_negative_cache(connection_id)
 
             progress_cb(
@@ -195,6 +218,16 @@ class MetadataHub:
                 else:
                     schemas, tables = self._probe_pg_dws_catalog(conn, profile, clean_schema)
 
+            if ignored_set:
+                schemas = [
+                    s for s in schemas if str(s.schema_name or "").strip().lower() not in ignored_set
+                ]
+                tables = [
+                    t
+                    for t in tables
+                    if str(t.get("schema_name") or "").strip().lower() not in ignored_set
+                ]
+
             progress_cb(
                 82,
                 "写入本地缓存",
@@ -208,10 +241,11 @@ class MetadataHub:
                 tables=tables,
                 target_schema=clean_schema,
             )
+            ignored_hint = f"（已跳过 {len(ignored_set)} 个忽略 Schema）" if ignored_set else ""
             self.store.add_log(
                 "INFO",
                 "元数据中枢",
-                f"已刷新数据源 [{profile.name}] 目录缓存：{len(schemas)} 个模式，{len(tables)} 个表/视图对象",
+                f"已刷新数据源 [{profile.name}] 目录缓存：{len(schemas)} 个模式，{len(tables)} 个表/视图对象{ignored_hint}",
             )
             annotate_current_span(schema_count=len(schemas), table_count=len(tables))
             return self.get_catalog_tree(connection_id, auto_refresh=False)
@@ -748,13 +782,83 @@ class MetadataHub:
     def search_objects(
         self, keyword: str, connection_id: Optional[str] = None, limit: int = 100
     ) -> List[Dict[str, Any]]:
-        return self.store.search_cached_metadata(
-            keyword=keyword, connection_id=connection_id, limit=limit
+        fetch_limit = min(500, max(int(limit or 100) * 3, int(limit or 100)))
+        hits = self.store.search_cached_metadata(
+            keyword=keyword, connection_id=connection_id, limit=fetch_limit
         )
+        if not hits:
+            return []
+        ignored_by_conn: Dict[str, Set[str]] = {}
+        if connection_id:
+            prof = self.connection_hub.get_profile(connection_id)
+            if prof:
+                ignored_by_conn[connection_id] = prof.ignored_schema_set()
+        else:
+            for prof in self.store.list_connection_profiles():
+                ig = prof.ignored_schema_set()
+                if ig:
+                    ignored_by_conn[prof.connection_id] = ig
+        if not ignored_by_conn:
+            return hits[:limit]
+        filtered = [
+            h
+            for h in hits
+            if str(h.get("schema_name") or "").strip().lower()
+            not in ignored_by_conn.get(str(h.get("connection_id") or ""), set())
+        ]
+        return filtered[:limit]
 
     # =========================================================================
     # 1. PostgreSQL / 华为云 GaussDB(DWS) 定制探查器
     # =========================================================================
+
+    @classmethod
+    def _pg_has_relispartition(
+        cls, conn: Any, cur: Any, profile: ConnectionProfile
+    ) -> bool:
+        """安全探测当前 PG / 兼容引擎的 pg_class 是否具备 relispartition 列（PG 10+ 支持，旧版 PG / DWS 无此列）."""
+        try:
+            cur.execute(
+                """
+                SELECT 1
+                FROM pg_catalog.pg_attribute a
+                JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'pg_catalog'
+                  AND c.relname = 'pg_class'
+                  AND a.attname = 'relispartition'
+                  AND NOT a.attisdropped
+                LIMIT 1;
+                """
+            )
+            return bool(cur.fetchone())
+        except Exception:
+            cls._recover_pg_tx(conn, cur, profile)
+            return False
+
+    @classmethod
+    def _pg_partition_child_exclusion_sql(
+        cls, conn: Any, cur: Any, profile: ConnectionProfile
+    ) -> str:
+        """构造兼容 PG 9.x~17+ / DWS / openGauss / KingbaseES 的分区子表剔除 WHERE 片段.
+
+        - 保留声明式分区父表（relkind = 'p' 且非子分区）与常规表/视图/物化视图；
+        - 剔除所有 PG 10+ 声明式分区子表及多级子分区（relispartition = true 或在 pg_inherits 中作为子表）；
+        - 剔除传统 PG 继承分区子表（在 pg_inherits 中继承自父表）；
+        - 不影响华为 DWS 原生分区表（DWS 子分区存于 pg_partition 而非 pg_class / pg_inherits）。
+        """
+        clauses = [
+            """AND NOT EXISTS (
+                      SELECT 1
+                      FROM pg_catalog.pg_inherits inh
+                      JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                      WHERE inh.inhrelid = c.oid
+                        AND p.relkind IN ('r', 'p', 'f')
+                  )"""
+        ]
+        if cls._pg_has_relispartition(conn, cur, profile):
+            clauses.insert(0, "AND NOT COALESCE(c.relispartition, false)")
+        return "\n                  ".join(clauses)
 
     def _probe_pg_dws_catalog(
         self, conn: Any, profile: ConnectionProfile, target_schema: Optional[str]
@@ -770,16 +874,25 @@ class MetadataHub:
             except Exception:
                 self._rollback_pg_if_needed(conn)
 
+            ignored_lower = tuple(sorted(profile.ignored_schema_set())) if not target_schema else ()
+            ignored_nsp_sql = "AND LOWER(nspname) NOT IN %s" if ignored_lower else ""
+            ignored_n_sql = "AND LOWER(n.nspname) NOT IN %s" if ignored_lower else ""
+
             if target_schema:
                 schema_names = [target_schema]
             else:
+                sch_params: List[Any] = [SYSTEM_SCHEMAS]
+                if ignored_lower:
+                    sch_params.append(ignored_lower)
+                sch_params.append(current_schema)
                 cur.execute(
-                    """
+                    f"""
                     SELECT nspname
                     FROM pg_catalog.pg_namespace
                     WHERE nspname NOT IN %s
                       AND nspname NOT LIKE 'pg_toast%%'
                       AND nspname NOT LIKE 'pg_temp%%'
+                      {ignored_nsp_sql}
                     ORDER BY
                         CASE WHEN nspname = %s THEN 0
                              WHEN nspname = 'public' THEN 1
@@ -787,14 +900,17 @@ class MetadataHub:
                         END,
                         nspname ASC;
                     """,
-                    (SYSTEM_SCHEMAS, current_schema),
+                    tuple(sch_params),
                 )
                 schema_names = [str(row[0]) for row in cur.fetchall() if row and row[0]]
-                if not schema_names:
+                if not schema_names and current_schema.lower() not in set(ignored_lower):
                     schema_names = [current_schema]
 
+            part_excl_sql = self._pg_partition_child_exclusion_sql(conn, cur, profile)
             where_extra = "AND LOWER(n.nspname) = LOWER(%s)" if target_schema else ""
             params: List[Any] = [SYSTEM_SCHEMAS]
+            if ignored_lower:
+                params.append(ignored_lower)
             if target_schema:
                 params.append(target_schema)
             params.append(current_schema)
@@ -812,7 +928,9 @@ class MetadataHub:
                 WHERE n.nspname NOT IN %s
                   AND n.nspname NOT LIKE 'pg_toast%%'
                   AND n.nspname NOT LIKE 'pg_temp%%'
+                  {ignored_n_sql}
                   AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                  {part_excl_sql}
                   AND c.relname NOT LIKE '__mig_%%'
                   AND c.relname NOT LIKE '%%__bak_%%'
                   {where_extra}
@@ -904,7 +1022,16 @@ class MetadataHub:
                       AND n.nspname NOT IN %s
                       AND n.nspname NOT LIKE 'pg_toast%%'
                       AND n.nspname NOT LIKE 'pg_temp%%'
-                    ORDER BY CASE WHEN LOWER(n.nspname) = LOWER(%s) THEN 0 ELSE 1 END, n.nspname ASC
+                    ORDER BY
+                        CASE WHEN NOT EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_inherits inh
+                            JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                            WHERE inh.inhrelid = c.oid
+                              AND p.relkind IN ('r', 'p', 'f')
+                        ) THEN 0 ELSE 1 END,
+                        CASE WHEN LOWER(n.nspname) = LOWER(%s) THEN 0 ELSE 1 END,
+                        n.nspname ASC
                     LIMIT 1;
                     """,
                     (table_name, SYSTEM_SCHEMAS, schema_name),
@@ -1157,7 +1284,15 @@ class MetadataHub:
                       AND n.nspname NOT IN %s
                       AND n.nspname NOT LIKE 'pg_toast%%'
                       AND n.nspname NOT LIKE 'pg_temp%%'
-                    ORDER BY n.nspname ASC;
+                    ORDER BY
+                        CASE WHEN NOT EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_inherits inh
+                            JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                            WHERE inh.inhrelid = c.oid
+                              AND p.relkind IN ('r', 'p', 'f')
+                        ) THEN 0 ELSE 1 END,
+                        n.nspname ASC;
                     """,
                     (lower_names, SYSTEM_SCHEMAS),
                 )
@@ -1773,14 +1908,15 @@ class MetadataHub:
     def _probe_mysql_catalog(
         self, conn: Any, profile: ConnectionProfile, target_schema: Optional[str]
     ) -> Tuple[List[SchemaMeta], List[Dict[str, Any]]]:
-        excluded = ("information_schema", "performance_schema", "mysql", "sys")
+        ignored_set = set() if target_schema else profile.ignored_schema_set()
+        excluded_set = {"information_schema", "performance_schema", "mysql", "sys", *ignored_set}
         with conn.cursor() as cur:
             if target_schema:
                 schema_names = [target_schema]
             else:
                 cur.execute("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME ASC")
                 schema_names = [
-                    str(r[0]) for r in cur.fetchall() if r and r[0] and str(r[0]).lower() not in excluded
+                    str(r[0]) for r in cur.fetchall() if r and r[0] and str(r[0]).lower() not in excluded_set
                 ]
 
             if target_schema:
@@ -1795,14 +1931,17 @@ class MetadataHub:
                     (target_schema,),
                 )
             else:
+                excl_list = sorted(excluded_set)
+                excl_ph = ", ".join(["%s"] * len(excl_list))
                 cur.execute(
-                    """
+                    f"""
                     SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_COMMENT, ''), COALESCE(TABLE_ROWS, 0)
                     FROM information_schema.TABLES
-                    WHERE LOWER(TABLE_SCHEMA) NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys')
+                    WHERE LOWER(TABLE_SCHEMA) NOT IN ({excl_ph})
                     ORDER BY TABLE_SCHEMA ASC, TABLE_NAME ASC
                     LIMIT 3000
-                    """
+                    """,
+                    tuple(excl_list),
                 )
             counts: Dict[str, List[int]] = {s: [0, 0] for s in schema_names}
             tables: List[Dict[str, Any]] = []
@@ -2184,6 +2323,7 @@ class MetadataHub:
         dbmd = conn.raw_jdbc_conn.getMetaData()
         schema_names: List[str] = []
 
+        ignored_set = set() if target_schema else profile.ignored_schema_set()
         if target_schema:
             schema_names = [target_schema]
         else:
@@ -2192,7 +2332,7 @@ class MetadataHub:
                 try:
                     while rs_sch.next():
                         sn = str(rs_sch.getString(1) or "").strip()
-                        if sn and sn.lower() not in SYSTEM_SCHEMAS:
+                        if sn and sn.lower() not in SYSTEM_SCHEMAS and sn.lower() not in ignored_set:
                             schema_names.append(sn)
                 finally:
                     rs_sch.close()
@@ -2204,31 +2344,71 @@ class MetadataHub:
                     try:
                         while rs_cat.next():
                             cn = str(rs_cat.getString(1) or "").strip()
-                            if cn:
+                            if cn and cn.lower() not in ignored_set:
                                 schema_names.append(cn)
                     finally:
                         rs_cat.close()
                 except Exception:
                     pass
             if not schema_names:
-                schema_names = [profile.default_schema or profile.user or "PUBLIC"]
+                fallback_sch = profile.default_schema or profile.user or "PUBLIC"
+                if fallback_sch.lower() not in ignored_set:
+                    schema_names = [fallback_sch]
+
+        pg_family_jdbc = (
+            profile.db_type in ("PGSQL", "DWS", "KINGBASE")
+            or "postgresql" in (profile.jdbc_url or "").lower()
+            or "kingbase" in (profile.jdbc_url or "").lower()
+        )
+        pg_child_partitions: Set[Tuple[str, str]] = set()
+        if pg_family_jdbc:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT LOWER(n.nspname), LOWER(c.relname)
+                        FROM pg_catalog.pg_inherits inh
+                        JOIN pg_catalog.pg_class c ON c.oid = inh.inhrelid
+                        JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        WHERE p.relkind IN ('r', 'p', 'f')
+                        """
+                    )
+                    for row in cur.fetchall() or []:
+                        if row and len(row) >= 2 and row[0] and row[1]:
+                            pg_child_partitions.add((str(row[0]).lower(), str(row[1]).lower()))
+            except Exception:
+                pg_child_partitions = set()
 
         counts: Dict[str, List[int]] = {s: [0, 0] for s in schema_names}
         tables: List[Dict[str, Any]] = []
         sch_pattern = target_schema if target_schema else None
-        rs_tbl = dbmd.getTables(None, sch_pattern, "%", ["TABLE", "VIEW", "MATERIALIZED VIEW"])
+        table_types = (
+            ["TABLE", "PARTITIONED TABLE", "VIEW", "MATERIALIZED VIEW"]
+            if pg_family_jdbc
+            else ["TABLE", "VIEW", "MATERIALIZED VIEW"]
+        )
+        try:
+            rs_tbl = dbmd.getTables(None, sch_pattern, "%", table_types)
+        except Exception:
+            rs_tbl = dbmd.getTables(None, sch_pattern, "%", ["TABLE", "VIEW", "MATERIALIZED VIEW"])
         try:
             fetched = 0
+            seen_jdbc_tbls: Set[Tuple[str, str]] = set()
             while rs_tbl.next() and fetched < 3000:
                 t_cat = str(rs_tbl.getString("TABLE_CAT") or "").strip()
                 t_sch = str(rs_tbl.getString("TABLE_SCHEM") or t_cat or profile.default_schema or "PUBLIC").strip()
-                if t_sch.lower() in SYSTEM_SCHEMAS:
+                if t_sch.lower() in SYSTEM_SCHEMAS or t_sch.lower() in ignored_set:
                     continue
                 t_name = str(rs_tbl.getString("TABLE_NAME") or "").strip()
                 t_type_raw = str(rs_tbl.getString("TABLE_TYPE") or "TABLE").upper()
                 remarks = str(rs_tbl.getString("REMARKS") or "").strip()
                 if not t_name:
                     continue
+                key_low = (t_sch.lower(), t_name.lower())
+                if key_low in pg_child_partitions or key_low in seen_jdbc_tbls:
+                    continue
+                seen_jdbc_tbls.add(key_low)
                 obj_type = "MATVIEW" if "MATERIALIZED" in t_type_raw else ("VIEW" if "VIEW" in t_type_raw else "TABLE")
                 counts.setdefault(t_sch, [0, 0])
                 counts[t_sch][1 if obj_type in ("VIEW", "MATVIEW") else 0] += 1
@@ -2267,8 +2447,20 @@ class MetadataHub:
         tbl_comm = ""
         found_tbl = False
 
+        table_types_probe = (
+            ["TABLE", "PARTITIONED TABLE", "VIEW", "MATERIALIZED VIEW"]
+            if (
+                profile.db_type in ("PGSQL", "DWS", "KINGBASE")
+                or "postgresql" in (profile.jdbc_url or "").lower()
+                or "kingbase" in (profile.jdbc_url or "").lower()
+            )
+            else ["TABLE", "VIEW", "MATERIALIZED VIEW"]
+        )
         for cand_s, cand_t in candidates:
-            rs_t = dbmd.getTables(None, cand_s or None, cand_t, ["TABLE", "VIEW", "MATERIALIZED VIEW"])
+            try:
+                rs_t = dbmd.getTables(None, cand_s or None, cand_t, table_types_probe)
+            except Exception:
+                rs_t = dbmd.getTables(None, cand_s or None, cand_t, ["TABLE", "VIEW", "MATERIALIZED VIEW"])
             try:
                 if rs_t.next():
                     found_tbl = True

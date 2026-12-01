@@ -1836,6 +1836,90 @@ console.log("NODE_WORKSPACE_UI_OK");
         dialog_hdr_block = css_text[dialog_hdr_idx : css_text.index("}", dialog_hdr_idx)]
         self.assertIn("flex-shrink: 0;", dialog_hdr_block)
 
+    def test_ignored_schemas_workspace_export_import_and_merge(self) -> None:
+        """端到端验证连接级忽略 Schema 清单随 Layer 3 工作区导出、导入与增量合并（supplement 并集 / overwrite 覆盖）完整流转."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. 源工作区配置带忽略 Schema 的连接并导出 .dataog.db
+            app_src = create_app(private_root=os.path.join(tmp, "vault_src"))
+            cli_src = TestClient(app_src)
+            ctx_src: PlatformContext = app_src.state.platform_ctx
+            ctx_src.connection_hub.save_profile(
+                {
+                    "connection_id": "conn-pg-shared",
+                    "name": "生产PgSQL",
+                    "db_type": "PGSQL",
+                    "host": "10.66.1.10",
+                    "port": 5432,
+                    "dbname": "core_pg",
+                    "user": "pg_admin",
+                    "password": "SuperSecretPgPassword!88",
+                    "ignored_schemas": ["tmp_etl", "archive_2023"],
+                }
+            )
+            exp_resp = cli_src.get("/api/platform/workspaces/export")
+            self.assertEqual(exp_resp.status_code, 200)
+            ws_bytes = exp_resp.content
+            # 确认导出文件中零密码但包含忽略清单
+            self.assertNotIn(b"SuperSecretPgPassword!88", ws_bytes)
+            self.assertIn(b"tmp_etl", ws_bytes)
+            self.assertIn(b"archive_2023", ws_bytes)
+
+            # 2. 导入至全新环境，忽略 Schema 清单 100% 保留且凭据物理隔离
+            app_imp = create_app(private_root=os.path.join(tmp, "vault_imp"))
+            cli_imp = TestClient(app_imp)
+            ctx_imp: PlatformContext = app_imp.state.platform_ctx
+            imp_resp = cli_imp.post(
+                "/api/platform/workspaces/import",
+                data={"name": "导入Pg工作区", "switch_immediately": "true"},
+                files={"file": ("shared_pg.dataog.db", ws_bytes, "application/octet-stream")},
+            )
+            self.assertEqual(imp_resp.status_code, 200, imp_resp.text)
+            imp_prof = ctx_imp.connection_hub.require_profile("conn-pg-shared")
+            self.assertEqual(imp_prof.ignored_schemas, ["tmp_etl", "archive_2023"])
+            self.assertEqual(imp_prof.password, "")
+
+            # 3. 增量合并：supplement 模式按端点指纹匹配后做并集合并，overwrite 模式以来源覆盖
+            for strategy, expected in (
+                ("supplement", ["local_tmp", "tmp_etl", "archive_2023"]),
+                ("overwrite", ["tmp_etl", "archive_2023"]),
+            ):
+                app_m = create_app(private_root=os.path.join(tmp, f"vault_merge_{strategy}"))
+                cli_m = TestClient(app_m)
+                ctx_m: PlatformContext = app_m.state.platform_ctx
+                ctx_m.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-local-pg",
+                        "name": "本地PgSQL",
+                        "db_type": "PGSQL",
+                        "host": "10.66.1.10",
+                        "port": 5432,
+                        "dbname": "core_pg",
+                        "user": "my_user",
+                        "password": "MyOwnPassword!99",
+                        "ignored_schemas": ["local_tmp", "TMP_ETL"],
+                    }
+                )
+                insp = cli_m.post(
+                    "/api/platform/workspaces/merge/inspect",
+                    files={"file": ("shared_pg.dataog.db", ws_bytes, "application/octet-stream")},
+                ).json()
+                self.assertTrue(insp["ok"])
+                exec_res = cli_m.post(
+                    "/api/platform/workspaces/merge/execute",
+                    json={
+                        "merge_token": insp["merge_token"],
+                        "selected_modules": ["connection_topology"],
+                        "strategy": strategy,
+                    },
+                ).json()
+                self.assertTrue(exec_res["ok"])
+                merged_prof = ctx_m.connection_hub.require_profile("conn-local-pg")
+                self.assertEqual(
+                    [s.lower() for s in merged_prof.ignored_schemas],
+                    [s.lower() for s in expected],
+                )
+                self.assertEqual(merged_prof.password, "MyOwnPassword!99")
+
 
 if __name__ == "__main__":
     unittest.main()

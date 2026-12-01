@@ -15,7 +15,7 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 from core.platform.diagnostics_hub import annotate_current_span, trace_span
 from core.platform.driver_manager import DriverManager, JdbcConnectionAdapter
 from core.platform.inceptor_client import InceptorThriftClient
-from core.platform.models import ConnectionProfile
+from core.platform.models import ConnectionProfile, normalize_ignored_schemas
 from core.platform.standard_catalog import VALID_FORMAT_PROFILE_VALUES
 from core.platform.storage import PlatformStateStore
 
@@ -240,6 +240,11 @@ class ConnectionHub:
                 payload.get("standard_format") if "standard_format" in payload else None,
                 fallback=existing.standard_format if existing else "AUTO",
             ),
+            ignored_schemas=(
+                normalize_ignored_schemas(payload.get("ignored_schemas"))
+                if "ignored_schemas" in payload
+                else (list(existing.ignored_schemas) if existing else [])
+            ),
             created_at=existing.created_at if existing else "",
         )
 
@@ -270,6 +275,22 @@ class ConnectionHub:
             "INFO",
             "连接中心",
             f"已更新数据源 [{saved.name}] 默认数据标准格式为 [{saved.standard_format}]",
+        )
+        return saved
+
+    def update_ignored_schemas(
+        self, connection_id: str, ignored_schemas: Any
+    ) -> ConnectionProfile:
+        existing = self.get_profile(connection_id)
+        if not existing:
+            raise LookupError(f"未找到数据源连接档案 ({connection_id})")
+        existing.ignored_schemas = normalize_ignored_schemas(ignored_schemas)
+        saved = self.store.upsert_connection_profile(existing)
+        desc = "、".join(saved.ignored_schemas) if saved.ignored_schemas else "无"
+        self.store.add_log(
+            "INFO",
+            "连接中心",
+            f"已更新数据源 [{saved.name}] 忽略 Schema 清单（共 {len(saved.ignored_schemas)} 项：{desc}）",
         )
         return saved
 

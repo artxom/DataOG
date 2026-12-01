@@ -33,6 +33,7 @@ from core.platform.connection_hub import ConnectionHub
 from core.platform.metadata_hub import MetadataHub
 from core.platform.models import (
     compute_connection_fingerprint,
+    normalize_ignored_schemas,
     sanitize_jdbc_url,
     split_extra_props_secrets,
 )
@@ -87,6 +88,7 @@ _TOPOLOGY_SAFE_COLS: Tuple[str, ...] = (
     "jdbc_driver_class",
     "extra_props_json",
     "standard_format",
+    "ignored_schemas_json",
     "created_at",
     "updated_at",
 )
@@ -248,6 +250,25 @@ def _read_whitelisted_meta(
     return out
 
 
+def _parse_ignored_schemas_json(raw: Any) -> List[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        txt = raw.strip()
+        if not txt:
+            return []
+        try:
+            parsed = json.loads(txt)
+            return normalize_ignored_schemas(parsed)
+        except Exception:
+            return normalize_ignored_schemas(txt)
+    return normalize_ignored_schemas(raw)
+
+
+def _normalize_ignored_schemas_json(raw: Any) -> str:
+    return json.dumps(_parse_ignored_schemas_json(raw), ensure_ascii=False)
+
+
 def _read_safe_topology_rows(conn: sqlite3.Connection, tables: Set[str]) -> List[Dict[str, Any]]:
     """从来源库读取纯无密码连接拓扑（严禁查询 user / password 列；兼容旧版 connection_profiles 回退）."""
     candidates: List[str] = []
@@ -288,6 +309,9 @@ def _read_safe_topology_rows(conn: sqlite3.Connection, tables: Set[str]) -> List
                     r["extra_props_json"] if "extra_props_json" in select_cols else "{}"
                 ),
                 "standard_format": str((r["standard_format"] if "standard_format" in select_cols else "AUTO") or "AUTO"),
+                "ignored_schemas_json": _normalize_ignored_schemas_json(
+                    r["ignored_schemas_json"] if "ignored_schemas_json" in select_cols else "[]"
+                ),
                 "created_at": str(r["created_at"] if "created_at" in select_cols else "") or "",
                 "updated_at": str(r["updated_at"] if "updated_at" in select_cols else "") or "",
             }
@@ -404,8 +428,8 @@ def _extract_sanitized_workspace_to_file(
                     host, port, dbname, default_schema,
                     sslmode, auth_mode, sqlite_path,
                     jdbc_driver_id, jdbc_url, jdbc_driver_class,
-                    extra_props_json, standard_format, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    extra_props_json, standard_format, ignored_schemas_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     tuple(t[c] for c in _TOPOLOGY_SAFE_COLS)
@@ -1688,8 +1712,8 @@ class WorkspaceManager:
                         host, port, dbname, default_schema,
                         sslmode, auth_mode, sqlite_path,
                         jdbc_driver_id, jdbc_url, jdbc_driver_class,
-                        extra_props_json, standard_format, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        extra_props_json, standard_format, ignored_schemas_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mapped_cid,
@@ -1708,6 +1732,7 @@ class WorkspaceManager:
                         src["jdbc_driver_class"],
                         src["extra_props_json"],
                         src["standard_format"],
+                        _normalize_ignored_schemas_json(src.get("ignored_schemas_json")),
                         src["created_at"] or now,
                         src["updated_at"] or now,
                     ),
@@ -1723,20 +1748,32 @@ class WorkspaceManager:
                 if str(src.get("updated_at") or "") > str(loc.get("updated_at") or ""):
                     should_update = True
             elif strategy == "supplement":
-                # 仅在本地为 AUTO 且对方显式配置了落标标准格式时温和补全
-                if (loc.get("standard_format") or "AUTO") == "AUTO" and (src.get("standard_format") or "AUTO") != "AUTO":
+                # 温和补全：标准格式仅在本地为 AUTO 时补全；忽略 Schema 清单做大小写不敏感并集合并
+                loc_fmt = loc.get("standard_format") or "AUTO"
+                src_fmt = src.get("standard_format") or "AUTO"
+                next_fmt = src_fmt if (loc_fmt == "AUTO" and src_fmt != "AUTO") else loc_fmt
+                loc_ignored = _parse_ignored_schemas_json(loc.get("ignored_schemas_json"))
+                src_ignored = _parse_ignored_schemas_json(src.get("ignored_schemas_json"))
+                merged_ignored = normalize_ignored_schemas([*loc_ignored, *src_ignored])
+                ignored_changed = len(merged_ignored) > len(loc_ignored)
+                fmt_changed = next_fmt != loc_fmt
+                if fmt_changed or ignored_changed:
+                    merged_json = json.dumps(merged_ignored, ensure_ascii=False)
                     lconn.execute(
-                        "UPDATE connection_topology SET standard_format = ?, updated_at = ? WHERE connection_id = ?",
-                        (src["standard_format"], now, mapped_cid),
+                        "UPDATE connection_topology SET standard_format = ?, ignored_schemas_json = ?, updated_at = ? WHERE connection_id = ?",
+                        (next_fmt, merged_json, now, mapped_cid),
                     )
+                    loc["standard_format"] = next_fmt
+                    loc["ignored_schemas_json"] = merged_json
                     updated += 1
                     continue
 
             if should_update:
+                src_ignored_json = _normalize_ignored_schemas_json(src.get("ignored_schemas_json"))
                 lconn.execute(
                     """
                     UPDATE connection_topology
-                    SET name = ?, default_schema = ?, standard_format = ?,
+                    SET name = ?, default_schema = ?, standard_format = ?, ignored_schemas_json = ?,
                         sslmode = ?, auth_mode = ?, jdbc_driver_class = ?,
                         extra_props_json = ?, updated_at = ?
                     WHERE connection_id = ?
@@ -1745,6 +1782,7 @@ class WorkspaceManager:
                         src["name"],
                         src["default_schema"],
                         src["standard_format"],
+                        src_ignored_json,
                         src["sslmode"],
                         src["auth_mode"],
                         src["jdbc_driver_class"],

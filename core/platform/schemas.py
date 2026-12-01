@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, Field
 
@@ -35,11 +35,16 @@ class ConnectionPayload(BaseModel):
     jdbc_driver_class: str = ""
     extra_props: Dict[str, Any] = Field(default_factory=dict)
     standard_format: Optional[str] = None
+    ignored_schemas: Optional[Union[List[str], str]] = None
     auto_refresh_metadata: bool = False
 
 
 class ConnectionStandardFormatPayload(BaseModel):
     standard_format: str = "AUTO"
+
+
+class ConnectionIgnoredSchemasPayload(BaseModel):
+    ignored_schemas: Union[List[str], str] = Field(default_factory=list)
 
 
 class MetadataRefreshPayload(BaseModel):

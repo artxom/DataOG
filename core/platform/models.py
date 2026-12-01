@@ -251,6 +251,39 @@ class DriverPackage:
         return asdict(self)
 
 
+def normalize_ignored_schemas(raw: Any) -> List[str]:
+    """规范化需要忽略的 Schema 清单（支持数组或逗号/分号/换行分隔文本，按大小写不敏感去重并保序）."""
+    if raw is None:
+        return []
+    tokens: List[str] = []
+    if isinstance(raw, str):
+        for piece in re.split(r"[,，;；\r\n]+", raw):
+            tokens.append(piece)
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if item is None:
+                continue
+            if isinstance(item, str):
+                for piece in re.split(r"[,，;；\r\n]+", item):
+                    tokens.append(piece)
+            else:
+                tokens.append(str(item))
+    else:
+        tokens.append(str(raw))
+
+    result: List[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        cleaned = str(tok or "").strip().strip('"').strip("`").strip("'")
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if low not in seen:
+            seen.add(low)
+            result.append(cleaned)
+    return result
+
+
 @dataclass
 class ConnectionProfile:
     """全局命名数据源连接档案（ConnectionHub 管理，模块通过 connection_id 引用）."""
@@ -273,9 +306,17 @@ class ConnectionProfile:
     jdbc_driver_class: str = ""
     extra_props: Dict[str, Any] = field(default_factory=dict)
     standard_format: str = "AUTO"
+    ignored_schemas: List[str] = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
     credential_status: str = "BOUND"  # BOUND | AUTO_MATCHED | MISSING
+
+    def ignored_schema_set(self) -> set[str]:
+        return {s.lower() for s in normalize_ignored_schemas(self.ignored_schemas)}
+
+    def is_schema_ignored(self, schema_name: str) -> bool:
+        cleaned = str(schema_name or "").strip().strip('"').strip("`").lower()
+        return bool(cleaned and cleaned in self.ignored_schema_set())
 
     def endpoint_fingerprint(self) -> str:
         return compute_connection_fingerprint(
@@ -329,6 +370,7 @@ class ConnectionProfile:
             "jdbc_driver_class": self.jdbc_driver_class,
             "extra_props": public_props,
             "standard_format": self.standard_format or "AUTO",
+            "ignored_schemas": normalize_ignored_schemas(self.ignored_schemas),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }

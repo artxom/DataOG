@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from core.platform.context import PlatformContext, get_platform_context
 from core.platform.http_utils import extract_task_id, json_error as _err
 from core.platform.schemas import (
+    ConnectionIgnoredSchemasPayload,
     ConnectionPayload,
     ConnectionStandardFormatPayload,
     MetadataRefreshPayload,
@@ -126,13 +127,16 @@ def api_update_connection(
     ctx: PlatformContext = Depends(get_platform_context),
 ):
     try:
+        dump = payload.model_dump(exclude_unset=True)
         saved = ctx.connection_hub.save_profile(
-            payload.model_dump(exclude_unset=True),
+            dump,
             connection_id=connection_id,
         )
         tree = None
         if payload.auto_refresh_metadata:
             tree = ctx.metadata_hub.refresh_catalog(saved.connection_id)
+        elif "ignored_schemas" in dump:
+            tree = ctx.metadata_hub.get_catalog_tree(saved.connection_id, auto_refresh=False)
         return {
             "ok": True,
             "connection": saved.to_public_dict(),
@@ -159,6 +163,36 @@ def api_update_connection_standard_format(
             "connection": saved.to_public_dict(),
             "connections": ctx.connection_hub.list_profiles(),
             "message": f"数据源 [{saved.name}] 的落标标准格式已保存为 [{saved.standard_format}]",
+        }
+    except LookupError as exc:
+        return _err(str(exc), 404)
+    except Exception as exc:
+        return _err(str(exc), 400)
+
+
+@router.put("/connections/{connection_id}/ignored-schemas")
+def api_update_connection_ignored_schemas(
+    connection_id: str,
+    payload: ConnectionIgnoredSchemasPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        saved = ctx.connection_hub.update_ignored_schemas(
+            connection_id, payload.ignored_schemas
+        )
+        tree = ctx.metadata_hub.get_catalog_tree(saved.connection_id, auto_refresh=False)
+        cnt = len(saved.ignored_schemas)
+        msg = (
+            f"已更新数据源 [{saved.name}] 的忽略 Schema 清单（共忽略 {cnt} 个，随工作区保存导出）"
+            if cnt > 0
+            else f"已清空数据源 [{saved.name}] 的忽略 Schema 清单"
+        )
+        return {
+            "ok": True,
+            "connection": saved.to_public_dict(),
+            "connections": ctx.connection_hub.list_profiles(),
+            "catalog_tree": tree,
+            "message": msg,
         }
     except LookupError as exc:
         return _err(str(exc), 404)

@@ -45,9 +45,19 @@ class _StandardReportMixin:
         def _norm_probe_schema(raw_s: str) -> str:
             return self._norm_dialect_schema(raw_s, eff_def, prof.db_type)
 
-        selected_schemas, selected_schema_set, _schema_matches = self._build_schema_filter(
+        selected_schemas, selected_schema_set, _base_schema_matches = self._build_schema_filter(
             schemas, eff_def, prof.db_type
         )
+        ignored_schema_set = (
+            prof.ignored_schema_set() if hasattr(prof, "ignored_schema_set") else set()
+        )
+        if selected_schema_set:
+            _schema_matches = _base_schema_matches
+        else:
+            _schema_matches = (
+                lambda raw: (clean_identifier_input(raw or "") or eff_def).lower()
+                not in ignored_schema_set
+            )
 
         raw_list = [x.strip() for x in (tables or "").split(",") if x.strip()]
         targets = self._parse_table_targets(
@@ -184,6 +194,8 @@ class _StandardReportMixin:
         target_key_set = {(s.lower(), t.lower()) for s, t in targets}
         mig_items = []
         for it in raw_mig:
+            if not explicit_tables and not _schema_matches(str(it.get("schema_name") or "")):
+                continue
             if selected_schema_set and not _schema_matches(str(it.get("schema_name") or "")):
                 continue
             item_cid = str(it.get("connection_id") or "")
