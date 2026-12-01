@@ -25,6 +25,8 @@ export class DatabaseTree {
     {
       onPreviewTable = null,
       onSelectSchema = null,
+      onIgnoreSchema = null,
+      onManageIgnoredSchemas = null,
       onFocusSelectionChange = null,
       onActiveConnectionChange = null,
       renderTableBadge = null,
@@ -35,6 +37,8 @@ export class DatabaseTree {
     this.mountEl = mountEl;
     this.onPreviewTable = onPreviewTable;
     this.onSelectSchema = onSelectSchema;
+    this.onIgnoreSchema = onIgnoreSchema;
+    this.onManageIgnoredSchemas = onManageIgnoredSchemas;
     this.onFocusSelectionChange = onFocusSelectionChange;
     this.onActiveConnectionChange = onActiveConnectionChange;
     this.renderTableBadge = renderTableBadge;
@@ -447,14 +451,22 @@ export class DatabaseTree {
 
       const childrenNodes = [];
       if (isExpanded) {
+        const ignoredSchemas = Array.isArray(conn.ignored_schemas)
+          ? conn.ignored_schemas
+          : Array.isArray(tree.ignored_schemas)
+          ? tree.ignored_schemas
+          : [];
+        const ignoredSet = new Set(ignoredSchemas.map((s) => String(s || "").trim().toLowerCase()));
+
         const tables = tree.tables || [];
         const bySchema = new Map();
         for (const s of tree.schemas || []) {
           const sn = typeof s === "string" ? s : s.schema_name;
-          if (sn) bySchema.set(sn, []);
+          if (sn && !ignoredSet.has(sn.trim().toLowerCase())) bySchema.set(sn, []);
         }
         for (const t of tables) {
           const sn = t.schema_name || conn.default_schema || "default";
+          if (ignoredSet.has(String(sn || "").trim().toLowerCase())) continue;
           if (!bySchema.has(sn)) bySchema.set(sn, []);
           if (
             !this.filterText ||
@@ -470,7 +482,10 @@ export class DatabaseTree {
           childrenNodes.push(
             el("div", {
               style: { padding: "6px 12px", fontSize: "11.5px", color: "var(--os-muted)" },
-              text: "点击 ↻ 采集库表",
+              text:
+                ignoredSchemas.length > 0
+                  ? `暂无可见 Schema（已忽略 ${ignoredSchemas.length} 个）`
+                  : "点击 ↻ 采集库表",
             })
           );
         }
@@ -534,6 +549,20 @@ export class DatabaseTree {
               : null,
             svgIcon("folder", 13),
             el("span", { className: "tree-node-title", text: schemaName }),
+            typeof this.onIgnoreSchema === "function"
+              ? el("button", {
+                  type: "button",
+                  className: "tree-schema-ignore-btn btn btn-xs btn-ghost",
+                  dataset: { ignoreSchema: schemaName, connectionId: cid },
+                  title: `忽略 Schema「${schemaName}」（从目录树与落标范围中隐藏，随工作区保存导出）`,
+                  "aria-label": `忽略 Schema ${schemaName}`,
+                  text: "忽略",
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    this.onIgnoreSchema({ connectionId: cid, schemaName });
+                  },
+                })
+              : null,
             el("span", {
               style: { fontSize: "10.5px", color: "var(--os-muted)" },
               text: String(schemaTables.length),
@@ -642,6 +671,34 @@ export class DatabaseTree {
               { className: "tree-children" },
               schemaRow,
               schemaExpanded ? el("div", { className: "tree-children" }, tableListNodes) : null
+            )
+          );
+        }
+
+        if (ignoredSchemas.length > 0) {
+          childrenNodes.push(
+            el(
+              "div",
+              {
+                className: "tree-ignored-hint",
+                title: `已忽略 Schema：${ignoredSchemas.join("、")}`,
+              },
+              el("span", {
+                className: "tree-ignored-hint-text",
+                text: `已忽略 ${ignoredSchemas.length} 个 Schema`,
+              }),
+              typeof this.onManageIgnoredSchemas === "function"
+                ? el("button", {
+                    type: "button",
+                    className: "btn btn-xs btn-ghost",
+                    dataset: { action: "manage_ignored_schemas", connectionId: cid },
+                    text: "管理",
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      this.onManageIgnoredSchemas({ connectionId: cid });
+                    },
+                  })
+                : null
             )
           );
         }

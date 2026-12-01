@@ -48,6 +48,7 @@ export class ConnectionsView {
       jdbc_driver_id: "",
       jdbc_url: "",
       jdbc_driver_class: "",
+      ignored_schemas_text: "",
       auto_refresh_metadata: true,
       has_saved_password: false,
       credential_status: "BOUND",
@@ -106,11 +107,27 @@ export class ConnectionsView {
       jdbc_driver_id: prof.jdbc_driver_id || "",
       jdbc_url: prof.jdbc_url || "",
       jdbc_driver_class: prof.jdbc_driver_class || "",
+      ignored_schemas_text: Array.isArray(prof.ignored_schemas) ? prof.ignored_schemas.join(", ") : "",
       auto_refresh_metadata: false,
       has_saved_password: Boolean(prof.has_saved_password),
       credential_status: prof.credential_status || "BOUND",
     };
     this.render();
+  }
+
+  _parseIgnoredSchemasInput(raw) {
+    const seen = new Set();
+    const out = [];
+    for (const part of String(raw || "").split(/[,，;；\r\n]+/)) {
+      const cleaned = part.trim().replace(/^["'`]+|["'`]+$/g, "");
+      if (!cleaned) continue;
+      const low = cleaned.toLowerCase();
+      if (!seen.has(low)) {
+        seen.add(low);
+        out.push(cleaned);
+      }
+    }
+    return out;
   }
 
   _buildPayload() {
@@ -131,6 +148,7 @@ export class ConnectionsView {
       jdbc_driver_id: f.jdbc_driver_id,
       jdbc_url: f.jdbc_url.trim(),
       jdbc_driver_class: f.jdbc_driver_class.trim(),
+      ignored_schemas: this._parseIgnoredSchemasInput(f.ignored_schemas_text),
       auto_refresh_metadata: Boolean(f.auto_refresh_metadata),
     };
     if (f.password) {
@@ -303,6 +321,12 @@ export class ConnectionsView {
         el("div", { className: "form-field" }, el("label", { className: "form-label", text: "类型" }), dbTypeSelect),
         ...dynamicFields,
         el(
+          "div",
+          { className: "form-field span-2" },
+          el("label", { className: "form-label", text: "忽略 Schema（逗号分隔，随工作区保存导出）" }),
+          bindInput("ignored_schemas_text", { placeholder: "例如：tmp_etl, archive_old, pg_partman" })
+        ),
+        el(
           "label",
           { className: "form-field span-2", style: { flexDirection: "row", alignItems: "center", gap: "7px", marginTop: "2px" } },
           el("input", {
@@ -346,6 +370,9 @@ export class ConnectionsView {
                   ? badge("已自动匹配个人凭据", "info")
                   : c.credential_status === "MISSING"
                   ? badge("待填个人账号密码", "warn")
+                  : null,
+                Array.isArray(c.ignored_schemas) && c.ignored_schemas.length > 0
+                  ? badge(`已忽略 ${c.ignored_schemas.length} 个 Schema`, "neutral")
                   : null
               ),
               el("div", {

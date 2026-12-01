@@ -15,6 +15,7 @@ from core.platform.models import (
     SchemaMeta,
     TableMeta,
     compute_connection_fingerprint,
+    normalize_ignored_schemas,
     sanitize_jdbc_url,
     split_extra_props_secrets,
 )
@@ -118,6 +119,15 @@ class _PlatformReposMixin:
             extra_props = {}
         row_keys = set(row.keys()) if hasattr(row, "keys") else set()
         raw_std_fmt = (row["standard_format"] if "standard_format" in row_keys else "AUTO") or "AUTO"
+        try:
+            raw_ignored = (
+                json.loads(row["ignored_schemas_json"] or "[]")
+                if "ignored_schemas_json" in row_keys
+                else []
+            )
+            ignored_schemas = normalize_ignored_schemas(raw_ignored)
+        except Exception:
+            ignored_schemas = []
         cid = str(row["connection_id"])
         driver_track = str(row["driver_track"] or "NATIVE")
         db_type = str(row["db_type"] or "DWS")
@@ -180,6 +190,7 @@ class _PlatformReposMixin:
             jdbc_driver_class=row["jdbc_driver_class"] or "",
             extra_props=extra_props,
             standard_format=str(raw_std_fmt).strip() or "AUTO",
+            ignored_schemas=ignored_schemas,
             created_at=row["created_at"] or "",
             updated_at=row["updated_at"] or "",
             credential_status=cred_status,
@@ -221,6 +232,8 @@ class _PlatformReposMixin:
         extra_json = json.dumps(pub_extra, ensure_ascii=False)
         sec_extra_json = json.dumps(sec_extra, ensure_ascii=False)
         standard_format = (profile.standard_format or "AUTO").strip() or "AUTO"
+        ignored_schemas_clean = normalize_ignored_schemas(profile.ignored_schemas)
+        ignored_schemas_json = json.dumps(ignored_schemas_clean, ensure_ascii=False)
         clean_jdbc_url, jdbc_user, jdbc_pwd = sanitize_jdbc_url(profile.jdbc_url or "")
         eff_user = (profile.user or "").strip() or jdbc_user
         eff_password = profile.password if profile.password else jdbc_pwd
@@ -244,8 +257,8 @@ class _PlatformReposMixin:
                         host, port, dbname, default_schema,
                         sslmode, auth_mode, sqlite_path,
                         jdbc_driver_id, jdbc_url, jdbc_driver_class,
-                        extra_props_json, standard_format, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        extra_props_json, standard_format, ignored_schemas_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(connection_id) DO UPDATE SET
                         name = excluded.name,
                         driver_track = excluded.driver_track,
@@ -262,6 +275,7 @@ class _PlatformReposMixin:
                         jdbc_driver_class = excluded.jdbc_driver_class,
                         extra_props_json = excluded.extra_props_json,
                         standard_format = excluded.standard_format,
+                        ignored_schemas_json = excluded.ignored_schemas_json,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -281,6 +295,7 @@ class _PlatformReposMixin:
                         profile.jdbc_driver_class,
                         extra_json,
                         standard_format,
+                        ignored_schemas_json,
                         created_at,
                         updated_at,
                     ),

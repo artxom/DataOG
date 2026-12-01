@@ -142,6 +142,11 @@ export const platformApi = {
       method: "PUT",
       body: { standard_format: standardFormat || "AUTO" },
     }),
+  updateConnectionIgnoredSchemas: (connId, ignoredSchemas) =>
+    requestJson(`/api/platform/connections/${encodeURIComponent(connId)}/ignored-schemas`, {
+      method: "PUT",
+      body: { ignored_schemas: Array.isArray(ignoredSchemas) ? ignoredSchemas : [] },
+    }),
   deleteConnection: (connId) =>
     requestJson(`/api/platform/connections/${encodeURIComponent(connId)}`, { method: "DELETE" }),
   testUnsavedConnection: (payload) =>

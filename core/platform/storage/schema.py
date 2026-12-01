@@ -152,6 +152,7 @@ CREATE TABLE IF NOT EXISTS connection_topology (
     jdbc_driver_class TEXT NOT NULL DEFAULT '',
     extra_props_json TEXT NOT NULL DEFAULT '{}',
     standard_format TEXT NOT NULL DEFAULT 'AUTO',
+    ignored_schemas_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -525,6 +526,7 @@ class _SchemaColumnMixin:
                 ("jdbc_driver_class", "TEXT NOT NULL DEFAULT ''"),
                 ("extra_props_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("standard_format", "TEXT NOT NULL DEFAULT 'AUTO'"),
+                ("ignored_schemas_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("created_at", "TEXT NOT NULL DEFAULT ''"),
                 ("updated_at", "TEXT NOT NULL DEFAULT ''"),
             ],

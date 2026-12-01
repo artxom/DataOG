@@ -216,10 +216,16 @@ export class StandardMigratorModalsMixin {
     let liveCatalog = store.state.catalogTrees[cid] || null;
 
     const buildSchemaItems = () => {
+      const ignoredSet = new Set(
+        (Array.isArray(conn?.ignored_schemas) ? conn.ignored_schemas : []).map((s) =>
+          String(s || "").trim().toLowerCase()
+        )
+      );
       const map = new Map();
       const ensureEntry = (schName) => {
         const norm = normSch(schName);
         const low = norm.toLowerCase();
+        if (ignoredSet.has(low)) return null;
         if (!map.has(low)) {
           map.set(low, { name: norm, totalSet: new Set(), boundSet: new Set() });
         }
@@ -234,7 +240,7 @@ export class StandardMigratorModalsMixin {
         const tName = String(t?.table_name || "").trim().toLowerCase();
         if (!tName) continue;
         const entry = ensureEntry(t?.schema_name || defSchema);
-        entry.totalSet.add(tName);
+        if (entry) entry.totalSet.add(tName);
       }
       for (const [k, st] of Object.entries(liveStats || {})) {
         if (!st || Number(st.bound_count || 0) <= 0) continue;
@@ -243,8 +249,10 @@ export class StandardMigratorModalsMixin {
         const rawT = (dotIdx >= 0 ? k.slice(dotIdx + 1) : k).trim().toLowerCase();
         if (!rawT) continue;
         const entry = ensureEntry(rawS);
-        entry.boundSet.add(rawT);
-        entry.totalSet.add(rawT);
+        if (entry) {
+          entry.boundSet.add(rawT);
+          entry.totalSet.add(rawT);
+        }
       }
 
       return Array.from(map.values())

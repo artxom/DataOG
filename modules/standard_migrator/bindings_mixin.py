@@ -144,6 +144,21 @@ class _StandardBindingsMixin:
                 return saved
         return "AUTO"
 
+    @staticmethod
+    def _filter_ignored_table_stats(
+        prof: Optional[Any], stats: Dict[str, Dict[str, int]]
+    ) -> Dict[str, Dict[str, int]]:
+        if not prof or not stats:
+            return stats or {}
+        ignored = prof.ignored_schema_set() if hasattr(prof, "ignored_schema_set") else set()
+        if not ignored:
+            return stats
+        return {
+            k: v
+            for k, v in stats.items()
+            if (k.split(".", 1)[0].strip().lower() if "." in k else "") not in ignored
+        }
+
     def get_bindings_overview(
         self,
         connection_id: str = "",
@@ -166,6 +181,7 @@ class _StandardBindingsMixin:
             if (include_catalog and cid)
             else {"schemas": [], "tables": []}
         )
+        raw_stats = self.ctx.standard_catalog.get_connection_binding_stats(cid) if cid else {}
         return {
             "ok": True,
             "active_connection_id": cid,
@@ -175,7 +191,7 @@ class _StandardBindingsMixin:
             "dict_summary": self.ctx.standard_catalog.get_summary(),
             "format_profiles": self.ctx.standard_catalog.list_format_profiles(),
             "format_profile": eff_format,
-            "table_stats": self.ctx.standard_catalog.get_connection_binding_stats(cid) if cid else {},
+            "table_stats": self._filter_ignored_table_stats(prof, raw_stats),
             "migration_summary": self.ctx.store.get_summary(),
         }
 
@@ -733,13 +749,23 @@ class _StandardBindingsMixin:
             if eff_scope == "schema" and not raw_schema_items:
                 raw_schema_items.append(eff_def_schema)
 
+        ignored_set = prof.ignored_schema_set() if hasattr(prof, "ignored_schema_set") else set()
         if eff_scope == "all_schemas":
             selected_schemas: List[str] = []
-            _schema_matches: Callable[[str], bool] = lambda _raw: True
+            _selected_schema_set: Set[str] = set()
+            _schema_matches: Callable[[str], bool] = (
+                lambda raw: (clean_identifier_input(raw or "") or eff_def_schema).lower() not in ignored_set
+            )
         else:
-            selected_schemas, _selected_schema_set, _schema_matches = self._build_schema_filter(
+            selected_schemas, _selected_schema_set, _base_schema_matches = self._build_schema_filter(
                 raw_schema_items, eff_def_schema, prof.db_type
             )
+            if _selected_schema_set:
+                _schema_matches = _base_schema_matches
+            else:
+                _schema_matches = (
+                    lambda raw: (clean_identifier_input(raw or "") or eff_def_schema).lower() not in ignored_set
+                )
 
         target_refresh_schema = (
             selected_schemas[0]
@@ -823,7 +849,11 @@ class _StandardBindingsMixin:
                 raise ValueError("当前连接下未发现可核验的库表")
 
         if not targets:
-            targets = self.ctx.standard_catalog.list_bound_tables_for_connection(prof.connection_id)
+            targets = [
+                (s, t)
+                for s, t in self.ctx.standard_catalog.list_bound_tables_for_connection(prof.connection_id)
+                if _schema_matches(s)
+            ]
         if not targets:
             tree = catalog_data or self.ctx.metadata_hub.get_catalog_tree(
                 prof.connection_id, auto_refresh=False
@@ -1141,9 +1171,19 @@ class _StandardBindingsMixin:
                     bound_tables = self.ctx.standard_catalog.list_bound_tables_for_connection(
                         prof.connection_id
                     )
-                    selected_schemas, selected_schema_set, _tpl_schema_matches = self._build_schema_filter(
+                    selected_schemas, selected_schema_set, _base_tpl_matches = self._build_schema_filter(
                         eff_schemas_param, eff_def, prof.db_type
                     )
+                    ignored_tpl_set = (
+                        prof.ignored_schema_set() if hasattr(prof, "ignored_schema_set") else set()
+                    )
+                    if selected_schema_set:
+                        _tpl_schema_matches = _base_tpl_matches
+                    else:
+                        _tpl_schema_matches = (
+                            lambda raw: (clean_identifier_input(raw or "") or eff_def).lower()
+                            not in ignored_tpl_set
+                        )
                     has_matched_cat = any(
                         bool(clean_identifier_input(t.get("table_name") or ""))
                         and _tpl_schema_matches(

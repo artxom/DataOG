@@ -2150,6 +2150,22 @@ class StandardCatalog:
                 ).fetchall()
                 if not fb_rows:
                     return {}
+                ignored_schemas_set: Set[str] = set()
+                try:
+                    ig_row = conn.execute(
+                        "SELECT ignored_schemas_json FROM connection_topology WHERE connection_id = ?",
+                        (connection_id,),
+                    ).fetchone()
+                    if ig_row and ig_row["ignored_schemas_json"]:
+                        raw_ig = json.loads(ig_row["ignored_schemas_json"])
+                        if isinstance(raw_ig, list):
+                            ignored_schemas_set = {
+                                str(x or "").strip().lower()
+                                for x in raw_ig
+                                if str(x or "").strip()
+                            }
+                except Exception:
+                    ignored_schemas_set = set()
                 mc_rows = conn.execute(
                     """
                     SELECT schema_name, table_name, column_name
@@ -2170,6 +2186,8 @@ class StandardCatalog:
             stats: Dict[str, Dict[str, int]] = {}
             for fr in fb_rows:
                 s_k = str(fr["schema_name"] or "").strip().lower()
+                if ignored_schemas_set and s_k in ignored_schemas_set:
+                    continue
                 t_k = str(fr["table_name"] or "").strip().lower()
                 c_k = str(fr["column_name"] or "").strip().lower()
                 tk = (s_k, t_k)

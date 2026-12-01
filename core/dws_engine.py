@@ -211,13 +211,41 @@ class DWSMigratorEngine:
         with contextlib.closing(self._open_dws_connection()) as conn:
             conn.autocommit = True
             with conn.cursor() as cur:
+                has_relispartition = False
+                try:
+                    cur.execute(
+                        """
+                        SELECT 1
+                        FROM pg_catalog.pg_attribute a
+                        JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'pg_catalog'
+                          AND c.relname = 'pg_class'
+                          AND a.attname = 'relispartition'
+                          AND NOT a.attisdropped
+                        LIMIT 1;
+                        """
+                    )
+                    has_relispartition = bool(cur.fetchone())
+                except Exception:
+                    self._rollback_if_needed(conn)
+
                 params: List[Any] = [SYSTEM_SCHEMAS]
                 where_clauses = [
                     "n.nspname NOT IN %s",
                     "n.nspname NOT LIKE 'pg_toast%%'",
                     "n.nspname NOT LIKE 'pg_temp%%'",
                     "c.relkind NOT IN ('i', 'I', 'S', 't', 'c')",
+                    """NOT EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_inherits inh
+                        JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                        WHERE inh.inhrelid = c.oid
+                          AND p.relkind IN ('r', 'p', 'f')
+                    )""",
                 ]
+                if has_relispartition:
+                    where_clauses.append("NOT COALESCE(c.relispartition, false)")
                 if schema_name.strip():
                     where_clauses.append("LOWER(n.nspname) = LOWER(%s)")
                     params.append(schema_name.strip())

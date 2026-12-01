@@ -7160,6 +7160,361 @@ process.exit(0);
             finally:
                 ctx.close()
 
+    def test_migrator_bindings_and_queue_sorting_across_filters_and_ignored_ui_via_node(self) -> None:
+        """通过 Node.js 真实执行 StandardMigratorView + DataGrid + DatabaseTree，验证「2. 落标绑定与贯标」各筛选页签排序与忽略 Schema UI 交互."""
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("Node.js unavailable")
+
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const root = process.argv[1];
+const importMod = (rel) => import(pathToFileURL(path.join(root, rel)).href);
+
+class FakeNode {
+  constructor(tag) {
+    this.nodeType = 1;
+    this.tagName = String(tag || "DIV").toUpperCase();
+    this.children = [];
+    this.style = {};
+    this.dataset = {};
+    this._attrs = {};
+    this._listeners = {};
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.selected = false;
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.classList = {
+      add: (...cls) => {
+        const s = new Set(this.className.split(/\s+/).filter(Boolean));
+        cls.forEach((c) => c && s.add(c));
+        this.className = [...s].join(" ");
+      },
+      remove: (...cls) => {
+        const s = new Set(this.className.split(/\s+/).filter(Boolean));
+        cls.forEach((c) => s.delete(c));
+        this.className = [...s].join(" ");
+      },
+      toggle: (c, force) => {
+        const s = new Set(this.className.split(/\s+/).filter(Boolean));
+        const has = s.has(c);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) s.add(c);
+        else s.delete(c);
+        this.className = [...s].join(" ");
+        return next;
+      },
+      contains: (c) => this.className.split(/\s+/).includes(c),
+    };
+  }
+  appendChild(c) {
+    if (c && c._isFragment) {
+      for (const ch of c.children) this.children.push(ch);
+      c.children = [];
+      return c;
+    }
+    this.children.push(c);
+    return c;
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    for (const n of nodes) this.appendChild(n);
+  }
+  setAttribute(k, v) { this._attrs[k] = String(v); }
+  getAttribute(k) { return this._attrs[k] ?? null; }
+  addEventListener(type, fn) {
+    (this._listeners[type] ||= []).push(fn);
+  }
+  removeEventListener(type, fn) {
+    this._listeners[type] = (this._listeners[type] || []).filter((f) => f !== fn);
+  }
+  dispatchEvent(ev) {
+    const e = { target: this, currentTarget: this, stopPropagation() {}, preventDefault() {}, ...ev };
+    for (const fn of [...(this._listeners[e.type] || [])]) fn(e);
+  }
+  click() { this.dispatchEvent({ type: "click" }); }
+  contains(other) {
+    if (other === this) return true;
+    return this.children.some((c) => c.contains?.(other));
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      if (sel === "tr[data-row-key]" && n.tagName === "TR" && n.dataset?.rowKey !== undefined) out.push(n);
+      else if (sel === "[data-table-key]" && n.dataset?.tableKey !== undefined) out.push(n);
+      else if (sel === "[data-schema-key]" && n.dataset?.schemaKey !== undefined) out.push(n);
+      for (const c of n.children || []) walk(c);
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+globalThis.Node = FakeNode;
+globalThis.window = {
+  innerWidth: 1400,
+  addEventListener() {},
+  removeEventListener() {},
+  location: { origin: "http://127.0.0.1:18080" },
+};
+globalThis.document = {
+  body: new FakeNode("body"),
+  activeElement: null,
+  createElement: (t) => new FakeNode(t),
+  createElementNS: (_ns, t) => new FakeNode(t),
+  createTextNode: (t) => { const n = new FakeNode("#text"); n.nodeType = 3; n.textContent = String(t); return n; },
+  createDocumentFragment: () => { const f = new FakeNode("#frag"); f._isFragment = true; return f; },
+  getElementById: () => null,
+};
+globalThis.localStorage = { _m: {}, getItem(k){ return this._m[k] ?? null; }, setItem(k,v){ this._m[k] = String(v); } };
+
+const findAll = (node, pred, out = []) => {
+  if (!node) return out;
+  if (pred(node)) out.push(node);
+  for (const ch of node.children || []) findAll(ch, pred, out);
+  return out;
+};
+const rowKeysOf = (view) =>
+  findAll(view.gridMount, (n) => n.tagName === "TR" && n.dataset?.rowKey !== undefined).map(
+    (tr) => tr.dataset.rowKey
+  );
+const headerOf = (view, labelPrefix) =>
+  findAll(view.gridMount, (n) => n.tagName === "TH" && n.textContent.startsWith(labelPrefix))[0];
+const pillOf = (view, labelPrefix) =>
+  findAll(view.subbarMount, (n) => n.tagName === "BUTTON" && n.className.includes("filter-pill") && n.textContent.startsWith(labelPrefix))[0];
+
+let mockIgnored = [];
+const fullSchemas = [
+  { schema_name: "public", table_count: 1, view_count: 0 },
+  { schema_name: "tmp_bak", table_count: 1, view_count: 0 },
+];
+const fullTables = [
+  { schema_name: "public", table_name: "t_orders", object_type: "TABLE" },
+  { schema_name: "tmp_bak", table_name: "t_tmp", object_type: "TABLE" },
+];
+const buildTree = () => {
+  const ig = new Set(mockIgnored.map((s) => s.toLowerCase()));
+  return {
+    schemas: fullSchemas.filter((s) => !ig.has(s.schema_name.toLowerCase())),
+    tables: fullTables.filter((t) => !ig.has(t.schema_name.toLowerCase())),
+    ignored_schemas: [...mockIgnored],
+  };
+};
+const buildConns = () => [
+  {
+    connection_id: "c1",
+    name: "PgProd",
+    db_type: "PGSQL",
+    default_schema: "public",
+    standard_format: "AUTO",
+    ignored_schemas: [...mockIgnored],
+  },
+];
+
+globalThis.fetch = async (url, opts = {}) => {
+  const u = String(url);
+  if (u.includes("/ignored-schemas")) {
+    const body = JSON.parse(opts.body || "{}");
+    mockIgnored = Array.isArray(body.ignored_schemas) ? body.ignored_schemas : [];
+    const conns = buildConns();
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({
+        ok: true,
+        connection: conns[0],
+        connections: conns,
+        catalog_tree: buildTree(),
+        message: "ok",
+      }),
+    };
+  }
+  if (u.includes("/bindings/overview")) {
+    const conns = buildConns();
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      json: async () => ({
+        ok: true,
+        active_connection_id: "c1",
+        active_connection: conns[0],
+        connections: conns,
+        table_stats: {},
+        format_profile: "AUTO",
+      }),
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    json: async () => ({ ok: true }),
+  };
+};
+
+const { store } = await importMod("static/js/core/state.js");
+const { StandardMigratorView } = await importMod("static/js/views/standard_migrator_view.js");
+
+store.updateConnections(buildConns(), buildTree(), "c1");
+const view = new StandardMigratorView();
+view.loadedOnce = true;
+view.activeConnId = "c1";
+view.activeSchema = "public";
+view.activeTable = "t_orders";
+view.tree.expandedConns.add("c1");
+view.tree.renderTreeBody();
+
+view.tableCheck = {
+  table: { schema_name: "public", table_name: "t_orders" },
+  summary: {
+    total_cols: 9,
+    bound_cols: 7,
+    compliant_cols: 2,
+    comment_only_cols: 2,
+    partial_compliant_cols: 0,
+    non_compliant_cols: 3,
+    unbound_cols: 2,
+    coverage_pct: 77.8,
+  },
+  columns: [
+    { ordinal_position: 1, column_name: "z_type_only", data_type: "varchar(10)", std_code: "STD_300", std_cn_name: "渠道码", std_en_abbr: "z_type_only", compliance_status: "NON_COMPLIANT", compliance_detail: "类型不符: 期望 VARCHAR(32)", name_ok: true, type_ok: false, comment_ok: true },
+    { ordinal_position: 2, column_name: "a_name_and_type", data_type: "int", std_code: "STD_100", std_cn_name: "客户号", std_en_abbr: "cust_id", compliance_status: "NON_COMPLIANT", compliance_detail: "字段名不符；类型不符", name_ok: false, type_ok: false, comment_ok: true },
+    { ordinal_position: 3, column_name: "m_name_only", data_type: "varchar(32)", std_code: "STD_200", std_cn_name: "机构号", std_en_abbr: "org_id", compliance_status: "NON_COMPLIANT", compliance_detail: "字段名不符", name_ok: false, type_ok: true, comment_ok: true },
+    { ordinal_position: 4, column_name: "c_comm_b", data_type: "varchar(8)", std_code: "STD_402", std_cn_name: "币种", std_en_abbr: "c_comm_b", compliance_status: "COMMENT_ONLY", compliance_detail: "注释应包含「币种」", name_ok: true, type_ok: true, comment_ok: false },
+    { ordinal_position: 5, column_name: "c_comm_a", data_type: "varchar(8)", std_code: "STD_401", std_cn_name: "状态", std_en_abbr: "c_comm_a", compliance_status: "COMMENT_ONLY", compliance_detail: "注释应包含「状态」", name_ok: true, type_ok: true, comment_ok: false },
+    { ordinal_position: 6, column_name: "ok_b", data_type: "date", std_code: "STD_502", std_cn_name: "到期日", std_en_abbr: "ok_b", compliance_status: "COMPLIANT", compliance_detail: "", name_ok: true, type_ok: true, comment_ok: true },
+    { ordinal_position: 7, column_name: "ok_a", data_type: "date", std_code: "STD_501", std_cn_name: "开户日", std_en_abbr: "ok_a", compliance_status: "COMPLIANT", compliance_detail: "", name_ok: true, type_ok: true, comment_ok: true },
+    { ordinal_position: 8, column_name: "unb_z", data_type: "text", std_code: "", std_cn_name: "", std_en_abbr: "", compliance_status: "UNBOUND", compliance_detail: "", name_ok: false, type_ok: false, comment_ok: false },
+    { ordinal_position: 9, column_name: "unb_a", data_type: "text", std_code: "", std_cn_name: "", std_en_abbr: "", compliance_status: "UNBOUND", compliance_detail: "", name_ok: false, type_ok: false, comment_ok: false },
+  ],
+};
+view.render();
+
+const assertEq = (actual, expected, msg) => {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    throw new Error(`${msg}\nExpected: ${JSON.stringify(expected)}\nActual:   ${JSON.stringify(actual)}`);
+  }
+};
+
+// 1. 「全部」下：默认 `# ▲`，首次点击 `#` 立即降序；点击「绑定数据标准」空值不排首位
+assertEq(headerOf(view, "#").getAttribute("aria-sort"), "ascending", "initial # should be ascending");
+headerOf(view, "#").click();
+assertEq(rowKeysOf(view)[0], "unb_a", "first click on # should immediately sort descending");
+headerOf(view, "绑定数据标准").click();
+assertEq(rowKeysOf(view)[0], "a_name_and_type", "std_code ASC should put bound code STD_100 first, not empty");
+assertEq(rowKeysOf(view).slice(-2), ["unb_a", "unb_z"], "unbound rows sink to bottom on std_code ASC");
+
+// 2. 切换至「未落标」筛选页签：4 个可排序列（#、库内字段、绑定数据标准、落标核验结果）正反排序全部生效！
+pillOf(view, "未落标").click();
+assertEq(rowKeysOf(view), ["a_name_and_type", "m_name_only", "z_type_only"], "kept std_code ASC in NON_COMPLIANT");
+
+// 2a. 点击「落标核验结果」：按严重度（改名+改类型 -> 仅改名 -> 仅改类型）排序，再点反转
+headerOf(view, "落标核验结果").click();
+assertEq(rowKeysOf(view), ["a_name_and_type", "m_name_only", "z_type_only"], "NON_COMPLIANT compliance_status ASC");
+headerOf(view, "落标核验结果").click();
+assertEq(rowKeysOf(view), ["z_type_only", "m_name_only", "a_name_and_type"], "NON_COMPLIANT compliance_status DESC");
+
+// 2b. 点击「库内字段」正/反序
+headerOf(view, "库内字段").click();
+assertEq(rowKeysOf(view), ["a_name_and_type", "m_name_only", "z_type_only"], "NON_COMPLIANT column_name ASC");
+headerOf(view, "库内字段").click();
+assertEq(rowKeysOf(view), ["z_type_only", "m_name_only", "a_name_and_type"], "NON_COMPLIANT column_name DESC");
+
+// 2c. 点击「#」正/反序
+headerOf(view, "#").click();
+assertEq(rowKeysOf(view), ["z_type_only", "a_name_and_type", "m_name_only"], "NON_COMPLIANT ordinal ASC");
+headerOf(view, "#").click();
+assertEq(rowKeysOf(view), ["m_name_only", "a_name_and_type", "z_type_only"], "NON_COMPLIANT ordinal DESC");
+
+// 2d. 点击「绑定数据标准」正/反序
+headerOf(view, "绑定数据标准").click();
+assertEq(rowKeysOf(view), ["a_name_and_type", "m_name_only", "z_type_only"], "NON_COMPLIANT std_code ASC");
+headerOf(view, "绑定数据标准").click();
+assertEq(rowKeysOf(view), ["z_type_only", "m_name_only", "a_name_and_type"], "NON_COMPLIANT std_code DESC");
+
+// 3. 切换至「未绑标」和「仅差注释」：点击「落标核验结果」和「绑定数据标准」同样生效不僵死
+pillOf(view, "未绑标").click();
+headerOf(view, "绑定数据标准").click();
+assertEq(rowKeysOf(view), ["unb_a", "unb_z"], "UNBOUND std_code ASC falls back to column_name");
+headerOf(view, "绑定数据标准").click();
+assertEq(rowKeysOf(view), ["unb_z", "unb_a"], "UNBOUND std_code DESC reverses cleanly");
+headerOf(view, "落标核验结果").click();
+assertEq(rowKeysOf(view), ["unb_a", "unb_z"], "UNBOUND compliance_status ASC");
+headerOf(view, "落标核验结果").click();
+assertEq(rowKeysOf(view), ["unb_z", "unb_a"], "UNBOUND compliance_status DESC");
+
+pillOf(view, "仅差注释").click();
+headerOf(view, "落标核验结果").click();
+const commAsc = rowKeysOf(view);
+headerOf(view, "落标核验结果").click();
+assertEq(rowKeysOf(view), [...commAsc].reverse(), "COMMENT_ONLY compliance_status toggles cleanly");
+
+// 4. 贯标队列视图在「待改」筛选下，策略/状态/危险等级列排序同样生效
+view.subMode = "queue";
+view.ws = {
+  items: [
+    { id: 11, schema_name: "public", table_name: "t_b", ordinal_position: 2, old_col_name: "c_comm", new_col_name: "c_comm", old_col_type: "varchar(32)", new_col_type: "varchar(32)", old_col_comment: "旧", new_col_comment: "新", risk_level: "L4", risk_rank: 4, risk_code: "COMMENT_ONLY", strategy: "DIRECT_ALTER", status: "PENDING" },
+    { id: 12, schema_name: "public", table_name: "t_a", ordinal_position: 1, old_col_name: "c_ren", new_col_name: "cust_id", old_col_type: "varchar(16)", new_col_type: "varchar(32)", old_col_comment: "", new_col_comment: "客户号", risk_level: "L1", risk_rank: 1, risk_code: "RENAME", strategy: "TABLE_REBUILD", status: "PENDING" },
+    { id: 13, schema_name: "public", table_name: "t_c", ordinal_position: 3, old_col_name: "c_typ", new_col_name: "c_typ", old_col_type: "int", new_col_type: "varchar(32)", old_col_comment: "", new_col_comment: "类型", risk_level: "L2", risk_rank: 2, risk_code: "TYPE_CHANGE", strategy: "DIRECT_ALTER", status: "PENDING" },
+  ],
+  summary: { total: 3, pending: 3 },
+};
+view.statusFilter = "PENDING";
+view.render();
+headerOf(view, "策略").click();
+assertEq(rowKeysOf(view), ["12", "13", "11"], "Queue strategy ASC separates REBUILD -> ALTER -> COMMENT_ONLY");
+headerOf(view, "策略").click();
+assertEq(rowKeysOf(view), ["11", "13", "12"], "Queue strategy DESC reverses cleanly");
+headerOf(view, "状态").click();
+assertEq(rowKeysOf(view), ["12", "13", "11"], "Queue status ASC tie-breaks by risk_rank under PENDING filter");
+headerOf(view, "状态").click();
+assertEq(rowKeysOf(view), ["11", "13", "12"], "Queue status DESC reverses cleanly");
+
+// 5. 目录树内一键忽略 Schema + 抽屉内恢复 Schema 闭环交互
+const ignoreBtn = findAll(view.treeMount, (n) => n.tagName === "BUTTON" && n.dataset?.ignoreSchema === "tmp_bak")[0];
+if (!ignoreBtn) throw new Error("Expected inline ignore button for tmp_bak schema in DatabaseTree");
+ignoreBtn.click();
+await new Promise((r) => setTimeout(r, 25));
+assertEq(mockIgnored, ["tmp_bak"], "clicking tree ignore button persists tmp_bak");
+const remainingSchemas = findAll(view.treeMount, (n) => n.dataset?.schemaKey !== undefined).map((n) => n.dataset.schemaKey);
+assertEq(remainingSchemas, ["c1::public"], "tmp_bak disappears immediately from DatabaseTree");
+
+view.toggleSettingsDrawer(true);
+const restoreBtn = findAll(view.settingsDrawerMount, (n) => n.tagName === "BUTTON" && n.dataset?.restoreIgnoredSchema === "tmp_bak")[0];
+if (!restoreBtn) throw new Error("Expected restore chip button for tmp_bak in settings drawer");
+restoreBtn.click();
+await new Promise((r) => setTimeout(r, 25));
+assertEq(mockIgnored, [], "clicking restore chip removes tmp_bak from ignored schemas");
+const restoredSchemas = findAll(view.treeMount, (n) => n.dataset?.schemaKey !== undefined).map((n) => n.dataset.schemaKey);
+assertEq(restoredSchemas, ["c1::public", "c1::tmp_bak"], "tmp_bak reappears in DatabaseTree after restore");
+
+view.destroy();
+console.log("NODE_MIGRATOR_SORT_AND_IGNORE_OK");
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", script, project_root],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node.js StandardMigratorView 排序/忽略 Schema 验证失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("NODE_MIGRATOR_SORT_AND_IGNORE_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1330,6 +1330,45 @@ body.is-col-resizing,
   white-space: nowrap;
 }
 
+.tree-schema-ignore-btn {
+  opacity: 0;
+  padding: 0 5px;
+  height: 18px;
+  font-size: 10.5px;
+  color: var(--os-muted);
+  transition: opacity 0.14s ease, color 0.14s ease;
+  flex-shrink: 0;
+}
+
+.tree-node-row:hover .tree-schema-ignore-btn,
+.tree-node-row:focus-within .tree-schema-ignore-btn,
+.tree-schema-ignore-btn:focus-visible {
+  opacity: 1;
+}
+
+.tree-schema-ignore-btn:hover {
+  color: var(--os-danger, #ff3b30);
+}
+
+.tree-ignored-hint {
+  margin: 4px 6px 2px 14px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px dashed var(--os-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--os-muted);
+}
+
+.tree-ignored-hint-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .tree-children {
   padding-left: 12px;
 }
@@ -2721,6 +2760,46 @@ dialog::backdrop {
   align-items: center;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+.ignored-schema-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ignored-schema-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  font-size: 11px;
+  color: var(--os-text);
+  max-width: 100%;
+}
+
+.ignored-schema-chip-remove {
+  border: none;
+  background: transparent;
+  color: var(--os-muted);
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  font-size: 12px;
+  border-radius: 4px;
+}
+
+.ignored-schema-chip-remove:hover {
+  color: var(--os-danger, #ff3b30);
+}
+
+.ignored-schema-add-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
 }
 
 .sidebar-stat-toggles {

@@ -3509,6 +3509,333 @@ class TestDataOGPlatformFoundation(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_pg_partition_child_exclusion_and_ignored_schemas_filtering(self) -> None:
+        """验证 PgSQL 分区子表剔除（原生 PG10+/旧版兼容/JDBC/从库读取）与忽略 Schema 全链路生效."""
+        from app import create_app
+        from core.dws_engine import DWSMigratorEngine
+        from core.platform.driver_manager import JdbcConnectionAdapter
+        from core.platform.models import ColumnMeta, SchemaMeta, TableMeta
+        from modules.standard_migrator.service import StandardMigratorService
+        from tests.test_modules_and_api import TestClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(db_path=os.path.join(tmp, "state.db"))
+            ctx: PlatformContext = app.state.platform_ctx
+            client = TestClient(app)
+            try:
+                pg_prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-pg-part",
+                        "name": "测试PgSQL分区库",
+                        "db_type": "PGSQL",
+                        "host": "127.0.0.1",
+                        "port": 5432,
+                        "dbname": "biz_pg",
+                        "default_schema": "public",
+                        "user": "pguser",
+                        "password": "pgsecret",
+                    }
+                )
+
+                # 先向本地缓存注入历史分区子表，验证刷新后会被自动清退
+                ctx.store.save_catalog_snapshot(
+                    pg_prof.connection_id,
+                    schemas=[SchemaMeta("public", 3, 0), SchemaMeta("tmp_bak", 1, 0)],
+                    tables=[
+                        {"schema_name": "public", "table_name": "orders", "object_type": "TABLE"},
+                        {"schema_name": "public", "table_name": "orders_2025_01", "object_type": "TABLE"},
+                        {"schema_name": "public", "table_name": "orders_2025_02", "object_type": "TABLE"},
+                        {"schema_name": "tmp_bak", "table_name": "t_tmp", "object_type": "TABLE"},
+                    ],
+                )
+
+                def _make_fake_pg_conn(has_relispartition: bool):
+                    executed: List[Tuple[str, Any]] = []
+
+                    class _Cur:
+                        def __init__(self) -> None:
+                            self._last_sql = ""
+
+                        def __enter__(self):
+                            return self
+
+                        def __exit__(self, *args):
+                            return False
+
+                        def execute(self, sql: str, params: Any = None) -> None:
+                            self._last_sql = sql
+                            executed.append((sql, params))
+
+                        def fetchone(self):
+                            if "current_schema" in self._last_sql:
+                                return ("public",)
+                            if "relispartition" in self._last_sql and "pg_attribute" in self._last_sql:
+                                return (1,) if has_relispartition else None
+                            return None
+
+                        def fetchall(self):
+                            if "FROM pg_catalog.pg_namespace" in self._last_sql:
+                                return [("public",), ("ods",)]
+                            if "FROM pg_catalog.pg_class" in self._last_sql:
+                                # 模拟过滤分区子表后仅返回父分区表 orders (relkind='p') 及常规表
+                                return [
+                                    ("public", "orders", "订单分区父表", "", "p"),
+                                    ("ods", "ods_cust", "客户贴源表", "", "r"),
+                                ]
+                            return []
+
+                    class _Conn:
+                        autocommit = True
+
+                        def cursor(self):
+                            return _Cur()
+
+                        def rollback(self) -> None:
+                            pass
+
+                    return _Conn(), executed
+
+                # 1A. PG 10+ 具备 relispartition：SQL 同时包含 relispartition 与 pg_inherits 剔除，且自动清退旧缓存分区子表
+                fake_pg14, sqls_pg14 = _make_fake_pg_conn(has_relispartition=True)
+                with mock.patch.object(
+                    ctx.connection_hub,
+                    "probe_session",
+                    return_value=contextlib.nullcontext(fake_pg14),
+                ):
+                    tree_pg14 = ctx.metadata_hub.refresh_catalog(pg_prof.connection_id)
+
+                catalog_sql_14 = next(s for s, _ in sqls_pg14 if "FROM pg_catalog.pg_class" in s)
+                self.assertIn("COALESCE(c.relispartition, false)", catalog_sql_14)
+                self.assertIn("pg_catalog.pg_inherits", catalog_sql_14)
+                tbl_names = {t["table_name"] for t in tree_pg14["tables"]}
+                self.assertEqual(tbl_names, {"orders", "ods_cust"})
+                self.assertNotIn("orders_2025_01", tbl_names)
+                self.assertNotIn("orders_2025_02", tbl_names)
+
+                # 1B. 旧版 PG / DWS 不具备 relispartition：不引用 c.relispartition，仍应用 pg_inherits 剔除
+                fake_legacy, sqls_legacy = _make_fake_pg_conn(has_relispartition=False)
+                with mock.patch.object(
+                    ctx.connection_hub,
+                    "probe_session",
+                    return_value=contextlib.nullcontext(fake_legacy),
+                ):
+                    ctx.metadata_hub.refresh_catalog(pg_prof.connection_id)
+                catalog_sql_legacy = next(s for s, _ in sqls_legacy if "FROM pg_catalog.pg_class" in s)
+                self.assertNotIn("c.relispartition", catalog_sql_legacy)
+                self.assertIn("pg_catalog.pg_inherits", catalog_sql_legacy)
+
+                # 1C. PG JDBC 通道：保留 PARTITIONED TABLE 父表并过滤 pg_inherits 子分区
+                class _FakeRS:
+                    def __init__(self, rows: List[Dict[str, str]]) -> None:
+                        self._rows = rows
+                        self._idx = -1
+
+                    def next(self) -> bool:
+                        self._idx += 1
+                        return self._idx < len(self._rows)
+
+                    def getString(self, col: Any) -> str:
+                        row = self._rows[self._idx]
+                        if isinstance(col, int):
+                            return list(row.values())[col - 1]
+                        return row.get(str(col), "")
+
+                    def close(self) -> None:
+                        pass
+
+                raw_jdbc = mock.MagicMock()
+                dbmd = mock.MagicMock()
+                dbmd.getSchemas.return_value = _FakeRS([{"TABLE_SCHEM": "public"}, {"TABLE_SCHEM": "tmp_bak"}])
+                dbmd.getTables.return_value = _FakeRS(
+                    [
+                        {"TABLE_CAT": "", "TABLE_SCHEM": "public", "TABLE_NAME": "orders", "TABLE_TYPE": "PARTITIONED TABLE", "REMARKS": "父表"},
+                        {"TABLE_CAT": "", "TABLE_SCHEM": "public", "TABLE_NAME": "orders_2025_01", "TABLE_TYPE": "TABLE", "REMARKS": "子分区"},
+                        {"TABLE_CAT": "", "TABLE_SCHEM": "tmp_bak", "TABLE_NAME": "tmp_t1", "TABLE_TYPE": "TABLE", "REMARKS": "忽略库表"},
+                    ]
+                )
+                raw_jdbc.getMetaData.return_value = dbmd
+                jdbc_adapter = JdbcConnectionAdapter(raw_jdbc)
+                jdbc_prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-pg-jdbc",
+                        "name": "PG JDBC",
+                        "driver_track": "JDBC",
+                        "db_type": "PGSQL",
+                        "jdbc_url": "jdbc:postgresql://127.0.0.1:5432/biz_pg",
+                        "ignored_schemas": ["tmp_bak"],
+                    }
+                )
+                fake_jdbc_cur = mock.MagicMock()
+                fake_jdbc_cur.__enter__.return_value = fake_jdbc_cur
+                fake_jdbc_cur.fetchall.return_value = [("public", "orders_2025_01")]
+                with mock.patch.object(jdbc_adapter, "cursor", return_value=fake_jdbc_cur):
+                    j_schemas, j_tables = ctx.metadata_hub._probe_jdbc_catalog(jdbc_adapter, jdbc_prof, None)
+                self.assertEqual([s.schema_name for s in j_schemas], ["public"])
+                self.assertEqual([t["table_name"] for t in j_tables], ["orders"])
+
+                # 1D. DWSMigratorEngine.load_tables_from_database 同样剔除 PG 分区子表
+                eng = DWSMigratorEngine(ctx.store)
+                dws_sqls: List[str] = []
+
+                class _DwsCur:
+                    def __init__(self) -> None:
+                        self._last = ""
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def execute(self, sql: str, params: Any = None) -> None:
+                        self._last = sql
+                        dws_sqls.append(sql)
+
+                    def fetchone(self):
+                        return (1,) if "relispartition" in self._last else None
+
+                    def fetchall(self):
+                        if "FROM pg_catalog.pg_class" in self._last:
+                            return [(101, "public", "orders")]
+                        return [(101, 1, "order_id", "bigint", "订单号")]
+
+                class _DwsConn:
+                    autocommit = False
+
+                    def cursor(self):
+                        return _DwsCur()
+
+                    def close(self) -> None:
+                        pass
+
+                with mock.patch.object(eng, "_open_dws_connection", return_value=_DwsConn()), mock.patch.object(
+                    eng, "sync_all_items_with_db"
+                ):
+                    loaded_cnt = eng.load_tables_from_database()
+                self.assertEqual(loaded_cnt, 1)
+                tbl_q = next(s for s in dws_sqls if "FROM pg_catalog.pg_class c" in s)
+                self.assertIn("pg_catalog.pg_inherits", tbl_q)
+                self.assertIn("COALESCE(c.relispartition, false)", tbl_q)
+
+                # 2. 忽略 Schema 清单 CRUD、目录树/全文检索/统计/核验/模板/报告全链路过滤与即时恢复
+                ctx.store.save_catalog_snapshot(
+                    pg_prof.connection_id,
+                    schemas=[
+                        SchemaMeta("public", 1, 0),
+                        SchemaMeta("ods", 1, 0),
+                        SchemaMeta("tmp_bak", 1, 0),
+                        SchemaMeta("pg_partman", 1, 0),
+                    ],
+                    tables=[
+                        {"schema_name": "public", "table_name": "orders", "object_type": "TABLE"},
+                        {"schema_name": "ods", "table_name": "ods_cust", "object_type": "TABLE"},
+                        {"schema_name": "tmp_bak", "table_name": "tmp_orders", "object_type": "TABLE"},
+                        {"schema_name": "pg_partman", "table_name": "part_config", "object_type": "TABLE"},
+                    ],
+                )
+                for sch, tbl, col in (
+                    ("public", "orders", "cust_no"),
+                    ("ods", "ods_cust", "cust_no"),
+                    ("tmp_bak", "tmp_orders", "cust_no"),
+                ):
+                    ctx.store.save_table_meta(
+                        pg_prof.connection_id,
+                        TableMeta(
+                            schema_name=sch,
+                            table_name=tbl,
+                            exists=True,
+                            columns=[ColumnMeta(1, col, "varchar(32)", column_comment="客户号")],
+                        ),
+                    )
+                ctx.standard_catalog.upsert_item(
+                    {"std_code": "STD_CUST", "cn_name": "客户号", "en_abbr": "cust_no", "type_dws": "VARCHAR(32)"}
+                )
+                ctx.standard_catalog.upsert_field_bindings(
+                    pg_prof.connection_id,
+                    [
+                        {"schema_name": "public", "table_name": "orders", "column_name": "cust_no", "std_code": "STD_CUST"},
+                        {"schema_name": "tmp_bak", "table_name": "tmp_orders", "column_name": "cust_no", "std_code": "STD_CUST"},
+                    ],
+                )
+
+                # 通过 API 设置忽略 Schema（含大小写与重复去重校验）
+                r_ig = client.put(
+                    f"/api/platform/connections/{pg_prof.connection_id}/ignored-schemas",
+                    json={"ignored_schemas": ["tmp_bak", "PG_PARTMAN", "TMP_BAK"]},
+                )
+                self.assertEqual(r_ig.status_code, 200, r_ig.text)
+                d_ig = r_ig.json()
+                self.assertTrue(d_ig["ok"])
+                self.assertEqual(d_ig["connection"]["ignored_schemas"], ["tmp_bak", "PG_PARTMAN"])
+                vis_schemas = {s["schema_name"] for s in d_ig["catalog_tree"]["schemas"]}
+                vis_tables = {(t["schema_name"], t["table_name"]) for t in d_ig["catalog_tree"]["tables"]}
+                self.assertEqual(vis_schemas, {"public", "ods"})
+                self.assertEqual(vis_tables, {("public", "orders"), ("ods", "ods_cust")})
+
+                # 全文检索与绑标统计自动排除忽略 Schema
+                hits = ctx.metadata_hub.search_objects("orders", connection_id=pg_prof.connection_id)
+                self.assertEqual({(h["schema_name"], h["table_name"]) for h in hits}, {("public", "orders")})
+                b_stats = ctx.standard_catalog.get_connection_binding_stats(pg_prof.connection_id)
+                self.assertIn("public.orders", b_stats)
+                self.assertNotIn("tmp_bak.tmp_orders", b_stats)
+
+                # 全库核验、全库预填模板、全库报告均排除忽略 Schema
+                mig_svc = StandardMigratorService(ctx)
+                chk_all = mig_svc.check_compliance(
+                    connection_id=pg_prof.connection_id,
+                    scope="all_schemas",
+                    force_refresh=False,
+                    only_bound_tables=False,
+                )
+                chk_tbls = {(t["table"]["schema_name"], t["table"]["table_name"]) for t in chk_all["tables"]}
+                self.assertEqual(chk_tbls, {("public", "orders"), ("ods", "ods_cust")})
+
+                tpl_bytes = mig_svc.generate_binding_template_bytes(
+                    connection_id=pg_prof.connection_id,
+                    scope="all",
+                )
+                wb_tpl = openpyxl.load_workbook(io.BytesIO(tpl_bytes), data_only=True)
+                tpl_schemas = {r[0] for r in wb_tpl["字段与数据标准对照"].iter_rows(min_row=2, values_only=True) if r[0]}
+                self.assertEqual(tpl_schemas, {"public", "ods"})
+
+                rep_data = mig_svc.build_database_compliance_report_data(
+                    connection_id=pg_prof.connection_id,
+                    only_bound_tables=False,
+                )
+                rep_schemas = {t["table"]["schema_name"] for t in rep_data["tables"]}
+                self.assertEqual(rep_schemas, {"public", "ods"})
+
+                # 全量刷新时在 PG SQL 层即跳过忽略 Schema
+                fake_pg_ig, sqls_pg_ig = _make_fake_pg_conn(has_relispartition=True)
+                with mock.patch.object(
+                    ctx.connection_hub,
+                    "probe_session",
+                    return_value=contextlib.nullcontext(fake_pg_ig),
+                ):
+                    ctx.metadata_hub.refresh_catalog(pg_prof.connection_id)
+                ig_sql_entry = next((s, p) for s, p in sqls_pg_ig if "FROM pg_catalog.pg_class" in s)
+                self.assertIn("LOWER(n.nspname) NOT IN %s", ig_sql_entry[0])
+                self.assertIn(("pg_partman", "tmp_bak"), ig_sql_entry[1])
+
+                # 恢复全部忽略 Schema 后，原缓存表立即重新可见
+                ctx.store.save_catalog_snapshot(
+                    pg_prof.connection_id,
+                    schemas=[SchemaMeta("public", 1, 0), SchemaMeta("tmp_bak", 1, 0)],
+                    tables=[
+                        {"schema_name": "public", "table_name": "orders", "object_type": "TABLE"},
+                        {"schema_name": "tmp_bak", "table_name": "tmp_orders", "object_type": "TABLE"},
+                    ],
+                )
+                r_restore = client.put(
+                    f"/api/platform/connections/{pg_prof.connection_id}/ignored-schemas",
+                    json={"ignored_schemas": []},
+                )
+                self.assertEqual(r_restore.status_code, 200)
+                restored_schemas = {s["schema_name"] for s in r_restore.json()["catalog_tree"]["schemas"]}
+                self.assertEqual(restored_schemas, {"public", "tmp_bak"})
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

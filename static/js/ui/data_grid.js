@@ -9,7 +9,15 @@ export class DataGrid {
   /**
    * @param {{
    *   ariaLabel?: string,
-   *   columns: Array<{ key: string, label: string, sortable?: boolean, render?: (row: any, idx: number) => Node | string }>,
+   *   columns: Array<{
+   *     key: string,
+   *     label: string,
+   *     sortable?: boolean,
+   *     defaultSortAsc?: boolean,
+   *     sortValue?: (row: any) => any,
+   *     sortCompare?: (a: any, b: any, dir: number) => number,
+   *     render?: (row: any, idx: number) => Node | string
+   *   }>,
    *   rows?: any[],
    *   rowKey?: string | ((row: any, idx: number) => string),
    *   rowClassName?: (row: any, idx: number) => string,
@@ -71,13 +79,29 @@ export class DataGrid {
     if (!this.sortKey) return this.rows;
     const key = this.sortKey;
     const dir = this.sortAsc ? 1 : -1;
+    const col = this.columns.find((c) => c.key === key) || null;
+    if (typeof col?.sortCompare === "function") {
+      return [...this.rows].sort((a, b) => col.sortCompare(a, b, dir));
+    }
+    const getVal = typeof col?.sortValue === "function" ? col.sortValue : (r) => r?.[key];
+    const isEmpty = (v) =>
+      v === null || v === undefined || (typeof v === "string" && v.trim() === "");
     return [...this.rows].sort((a, b) => {
-      const va = a?.[key];
-      const vb = b?.[key];
-      if (va == null && vb == null) return 0;
-      if (va == null) return 1;
-      if (vb == null) return -1;
-      if (typeof va === "number" && typeof vb === "number") return (va - vb) * dir;
+      const va = getVal(a);
+      const vb = getVal(b);
+      const ea = isEmpty(va);
+      const eb = isEmpty(vb);
+      if (ea && eb) return 0;
+      if (ea) return 1;
+      if (eb) return -1;
+      if (
+        typeof va === "number" &&
+        typeof vb === "number" &&
+        Number.isFinite(va) &&
+        Number.isFinite(vb)
+      ) {
+        return (va - vb) * dir;
+      }
       return String(va).localeCompare(String(vb), "zh-CN", { numeric: true }) * dir;
     });
   }
@@ -141,9 +165,17 @@ export class DataGrid {
 
     for (const col of this.columns) {
       const sortable = col.sortable !== false;
-      const indicator = this.sortKey === col.key ? (this.sortAsc ? " ▲" : " ▼") : "";
+      const isActiveSort = this.sortKey === col.key;
+      const indicator = isActiveSort ? (this.sortAsc ? " ▲" : " ▼") : "";
       const th = el("th", {
         className: sortable ? "is-sortable" : "",
+        "aria-sort": sortable
+          ? isActiveSort
+            ? this.sortAsc
+              ? "ascending"
+              : "descending"
+            : "none"
+          : undefined,
         text: `${col.label}${indicator}`,
         onClick: sortable
           ? () => {
@@ -151,7 +183,8 @@ export class DataGrid {
                 this.sortAsc = !this.sortAsc;
               } else {
                 this.sortKey = col.key;
-                this.sortAsc = true;
+                this.sortAsc =
+                  col.defaultSortAsc !== undefined ? Boolean(col.defaultSortAsc) : true;
               }
               this.onSortChange?.(this.sortKey, this.sortAsc);
               this.render();

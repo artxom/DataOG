@@ -52,6 +52,59 @@ const COMP_STATUS_META = {
   UNBOUND: { label: "未绑标", tone: "muted" },
 };
 
+const COMP_STATUS_SORT_RANK = {
+  NON_COMPLIANT: 1,
+  STD_MISSING: 2,
+  PARTIAL_COMPLIANT: 3,
+  COMMENT_ONLY: 4,
+  UNBOUND: 5,
+  COMPLIANT: 6,
+};
+
+const MIG_STATUS_SORT_RANK = {
+  FAILED: 1,
+  MISSING_TABLE: 2,
+  MISSING_COLUMN: 3,
+  PENDING: 4,
+  PARTIAL: 5,
+  UNCHECKED: 6,
+  COMPLETED: 7,
+};
+
+function cmpNaturalText(a, b, dir = 1) {
+  return String(a ?? "").localeCompare(String(b ?? ""), "zh-CN", { numeric: true }) * dir;
+}
+
+function bindingIssueSeverityRank(row) {
+  const st = String(row?.compliance_status || "");
+  if (st === "COMPLIANT") return 80;
+  if (st === "UNBOUND") return 90;
+  if (st === "STD_MISSING") return 15;
+  const nameBad = row?.name_ok === false;
+  const typeBad = row?.type_ok === false;
+  const commentBad = row?.comment_ok === false;
+  if (nameBad && typeBad && commentBad) return 10;
+  if (nameBad && typeBad) return 20;
+  if (nameBad && commentBad) return 30;
+  if (nameBad) return 40;
+  if (typeBad && commentBad) return 50;
+  if (typeBad) return 60;
+  if (commentBad) return 70;
+  return 75;
+}
+
+function bindingComplianceDetailText(row) {
+  const altProfiles = Array.isArray(row?.matched_alt_profiles) ? row.matched_alt_profiles : [];
+  const altText = altProfiles
+    .map((p) => `${p?.label || p?.value || ""}${p?.target_type ? ` ${p.target_type}` : ""}`)
+    .join(" ");
+  const diffText =
+    row?.compliance_status === "PARTIAL_COMPLIANT" && altProfiles.length > 0
+      ? row?.compliance_current_diff || row?.compliance_detail || ""
+      : row?.compliance_detail || "";
+  return `${altText} ${diffText}`.trim();
+}
+
 const DEFAULT_FORMAT_PROFILES = [
   { value: "AUTO", label: "自动按库匹配" },
   { value: "type_dws", label: "仓库DWS数据格式" },
@@ -111,11 +164,13 @@ export class StandardMigratorView {
     this._queueClearHighRiskBtn = null;
     this._bindingsGrid = null;
     this._bindingsGridTableKey = "";
-    this._bindingsSort = { sortKey: "", sortAsc: true };
+    this._bindingsSortTableKey = "";
+    this._bindingsSort = { sortKey: "ordinal_position", sortAsc: true };
     this._stageBtnByCol = new Map();
     this._queueTabBtn = null;
     this._queueGrid = null;
     this._queueSort = { sortKey: "", sortAsc: true };
+    this._ignoredSchemaSaving = false;
     this._clearingCompletedIds = new Set();
     this._clearingBatches = new Set();
     this.drawerOpen = false;
@@ -247,6 +302,16 @@ export class StandardMigratorView {
         }
         this.selectedSchema = schemaName || "";
         this._renderSettingsDrawer();
+      },
+      onIgnoreSchema: async ({ connectionId, schemaName }) => {
+        await this._ignoreSchema(connectionId || this.activeConnId, schemaName);
+      },
+      onManageIgnoredSchemas: ({ connectionId }) => {
+        if (connectionId && connectionId !== this.activeConnId) {
+          this.activeConnId = connectionId;
+          this._syncFormatFromConnection(connectionId);
+        }
+        this.toggleSettingsDrawer(true);
       },
       onPreviewTable: async ({ connectionId, schemaName, tableName }) => {
         const switchedConn = connectionId !== this.activeConnId;
@@ -577,6 +642,126 @@ export class StandardMigratorView {
     }
   }
 
+  _getIgnoredSchemas(connId = this.activeConnId) {
+    const conn = this._findConnection(connId);
+    return Array.isArray(conn?.ignored_schemas) ? [...conn.ignored_schemas] : [];
+  }
+
+  async _saveIgnoredSchemas(connId, nextSchemas, { feedback = "" } = {}) {
+    const cid = connId || this.activeConnId;
+    if (!cid || this._ignoredSchemaSaving) return;
+    const dedup = [];
+    const seen = new Set();
+    for (const raw of nextSchemas || []) {
+      for (const piece of String(raw || "").split(/[,，;；\r\n]+/)) {
+        const cleaned = piece.trim().replace(/^["'`]+|["'`]+$/g, "");
+        if (!cleaned) continue;
+        const low = cleaned.toLowerCase();
+        if (!seen.has(low)) {
+          seen.add(low);
+          dedup.push(cleaned);
+        }
+      }
+    }
+    this._ignoredSchemaSaving = true;
+    this._renderSettingsDrawer();
+    try {
+      const res = await platformApi.updateConnectionIgnoredSchemas(cid, dedup);
+      if (this._destroyed) return;
+      if (Array.isArray(res.connections)) {
+        store.updateConnections(res.connections, res.catalog_tree || null, cid);
+        if (this.ws) this.ws.connections = res.connections;
+      } else if (res.catalog_tree) {
+        store.updateCatalogTree(cid, res.catalog_tree);
+      }
+      const ignoredSet = new Set(dedup.map((s) => s.toLowerCase()));
+      if (
+        cid === this.activeConnId &&
+        this.activeSchema &&
+        ignoredSet.has(String(this.activeSchema).trim().toLowerCase())
+      ) {
+        this.activeSchema = "";
+        this.selectedSchema = "";
+        this.activeTable = "";
+        this.tableCheck = null;
+        this.selectedBindCols.clear();
+      }
+      if (
+        cid === this.activeConnId &&
+        this.selectedSchema &&
+        ignoredSet.has(String(this.selectedSchema).trim().toLowerCase())
+      ) {
+        this.selectedSchema = "";
+      }
+      Toast.success(feedback || res.message || "忽略 Schema 清单已保存");
+      if (cid === this.activeConnId) {
+        await this.loadBindingsOverview();
+      } else {
+        this.tree?.renderTreeBody?.();
+        this._renderSettingsDrawer();
+      }
+    } catch (err) {
+      Toast.error(err.message);
+    } finally {
+      this._ignoredSchemaSaving = false;
+      if (!this._destroyed) {
+        this._renderSettingsDrawer();
+      }
+    }
+  }
+
+  async _ignoreSchema(connId, rawSchemaInput) {
+    const cid = connId || this.activeConnId;
+    if (!cid) {
+      Toast.warn("请先选择一个数据源连接");
+      return;
+    }
+    const existing = this._getIgnoredSchemas(cid);
+    const incoming = Array.isArray(rawSchemaInput) ? rawSchemaInput : [rawSchemaInput];
+    const cleanNew = [];
+    const existingLow = new Set(existing.map((s) => String(s || "").trim().toLowerCase()));
+    for (const raw of incoming) {
+      for (const piece of String(raw || "").split(/[,，;；\r\n]+/)) {
+        const cleaned = piece.trim().replace(/^["'`]+|["'`]+$/g, "");
+        if (!cleaned) continue;
+        const low = cleaned.toLowerCase();
+        if (!existingLow.has(low)) {
+          existingLow.add(low);
+          cleanNew.push(cleaned);
+        }
+      }
+    }
+    if (!cleanNew.length) {
+      Toast.info("该 Schema 已在忽略清单中或名称为空");
+      return;
+    }
+    const nextList = [...existing, ...cleanNew];
+    const label = cleanNew.join("、");
+    await this._saveIgnoredSchemas(cid, nextList, {
+      feedback: `已忽略 Schema「${label}」（随工作区保存，可在「对标设置」恢复）`,
+    });
+  }
+
+  async _restoreIgnoredSchema(connId, schemaName) {
+    const cid = connId || this.activeConnId;
+    const targetLow = String(schemaName || "").trim().toLowerCase();
+    if (!cid || !targetLow) return;
+    const nextList = this._getIgnoredSchemas(cid).filter(
+      (s) => String(s || "").trim().toLowerCase() !== targetLow
+    );
+    await this._saveIgnoredSchemas(cid, nextList, {
+      feedback: `已恢复 Schema「${schemaName}」（若此前未采集过该 Schema，请点击 ↻ 刷新目录）`,
+    });
+  }
+
+  async _clearIgnoredSchemas(connId) {
+    const cid = connId || this.activeConnId;
+    if (!cid) return;
+    await this._saveIgnoredSchemas(cid, [], {
+      feedback: "已恢复全部被忽略的 Schema（如需拉取最新库表可点击 ↻ 刷新）",
+    });
+  }
+
   _loadBoolPref(key, fallback = true) {
     try {
       const raw = globalThis.localStorage?.getItem?.(key);
@@ -728,11 +913,17 @@ export class StandardMigratorView {
   _collectAvailableSchemas(connId = this.activeConnId) {
     const tree = store.state.catalogTrees?.[connId] || { schemas: [], tables: [] };
     const conn = this._findConnection(connId);
+    const ignoredSet = new Set(
+      (Array.isArray(conn?.ignored_schemas) ? conn.ignored_schemas : []).map((s) =>
+        String(s || "").trim().toLowerCase()
+      )
+    );
     const byLow = new Map();
     const ensureSch = (rawName) => {
       const name = String(rawName || "").trim();
       if (!name) return null;
       const low = name.toLowerCase();
+      if (ignoredSet.has(low)) return null;
       if (!byLow.has(low)) {
         byLow.set(low, { name, tableCount: 0 });
       }
@@ -746,9 +937,12 @@ export class StandardMigratorView {
     let totalTables = 0;
     const defSch = conn?.effective_default_schema || conn?.default_schema || "public";
     for (const t of tree.tables || []) {
-      totalTables += 1;
-      const entry = ensureSch(t?.schema_name || defSch);
-      if (entry) entry.tableCount += 1;
+      const sn = t?.schema_name || defSch;
+      const entry = ensureSch(sn);
+      if (entry) {
+        totalTables += 1;
+        entry.tableCount += 1;
+      }
     }
     ensureSch(this.selectedSchema);
     ensureSch(this.activeSchema);
@@ -950,6 +1144,130 @@ export class StandardMigratorView {
               })
             ),
           ],
+        }),
+        this._buildDrawerSection({
+          key: "ignored_schemas",
+          title: "忽略 Schema 清单",
+          badgeEl: (() => {
+            const igList = this._getIgnoredSchemas(this.activeConnId);
+            return igList.length > 0 ? badge(`已忽略 ${igList.length} 个`, "warn") : null;
+          })(),
+          desc: "被忽略的 Schema 将从目录树、全库核验、模板及报告中隐藏；配置随当前工作区保存并导出。",
+          children: (() => {
+            const igList = this._getIgnoredSchemas(this.activeConnId);
+            const igInput = el("input", {
+              className: "mac-input mac-input-sm",
+              type: "text",
+              placeholder: "输入要忽略的 Schema（可逗号分隔）",
+              "aria-label": "输入要忽略的 Schema",
+              dataset: { ignoredSchemaInput: "true" },
+              disabled: !conn || this._ignoredSchemaSaving,
+              style: { flex: "1", minWidth: "0" },
+              onKeydown: (e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const val = igInput.value.trim();
+                  if (val) {
+                    igInput.value = "";
+                    this._ignoreSchema(this.activeConnId, val);
+                  }
+                }
+              },
+            });
+            const quickIgnoreOptions = schemaItems.filter(
+              (s) => !igList.some((x) => x.toLowerCase() === s.name.toLowerCase())
+            );
+            const quickPick =
+              quickIgnoreOptions.length > 0
+                ? el(
+                    "select",
+                    {
+                      className: "mac-input mac-input-sm",
+                      "aria-label": "快速选择当前库 Schema 忽略",
+                      dataset: { ignoredSchemaQuickSelect: "true" },
+                      disabled: !conn || this._ignoredSchemaSaving,
+                      style: { width: "100%" },
+                      onChange: (e) => {
+                        const chosen = e.target.value;
+                        e.target.value = "";
+                        if (chosen) {
+                          this._ignoreSchema(this.activeConnId, chosen);
+                        }
+                      },
+                    },
+                    [
+                      el("option", { value: "", text: "从当前可见 Schema 中快速选择忽略..." }),
+                      ...quickIgnoreOptions.map((s) =>
+                        el("option", {
+                          value: s.name,
+                          text: s.tableCount > 0 ? `${s.name}（${s.tableCount} 表）` : s.name,
+                        })
+                      ),
+                    ]
+                  )
+                : null;
+            return [
+              quickPick,
+              el(
+                "div",
+                { className: "ignored-schema-add-row" },
+                igInput,
+                el("button", {
+                  type: "button",
+                  className: "mac-btn mac-btn-sm",
+                  dataset: { action: "add_ignored_schema" },
+                  disabled: !conn || this._ignoredSchemaSaving,
+                  text: "忽略",
+                  onClick: () => {
+                    const val = igInput.value.trim();
+                    if (!val) {
+                      Toast.info("请输入要忽略的 Schema 名称");
+                      return;
+                    }
+                    igInput.value = "";
+                    this._ignoreSchema(this.activeConnId, val);
+                  },
+                })
+              ),
+              igList.length > 0
+                ? el(
+                    "div",
+                    { className: "ignored-schema-chips", dataset: { ignoredSchemaList: "true" } },
+                    igList.map((sch) =>
+                      el(
+                        "span",
+                        { className: "ignored-schema-chip" },
+                        el("span", { className: "mono", text: sch }),
+                        el("button", {
+                          type: "button",
+                          className: "ignored-schema-chip-remove",
+                          dataset: { restoreIgnoredSchema: sch },
+                          disabled: this._ignoredSchemaSaving,
+                          title: `恢复显示 Schema「${sch}」`,
+                          "aria-label": `恢复 Schema ${sch}`,
+                          text: "×",
+                          onClick: () => this._restoreIgnoredSchema(this.activeConnId, sch),
+                        })
+                      )
+                    )
+                  )
+                : el("div", {
+                    style: { fontSize: "11px", color: "var(--os-muted)" },
+                    text: "暂无已忽略的 Schema（也可在左侧目录树悬停 Schema 点击「忽略」）",
+                  }),
+              igList.length > 0
+                ? el("button", {
+                    type: "button",
+                    className: "btn btn-xs btn-ghost",
+                    dataset: { action: "clear_ignored_schemas" },
+                    disabled: this._ignoredSchemaSaving,
+                    style: { alignSelf: "flex-start" },
+                    text: "恢复全部已忽略 Schema",
+                    onClick: () => this._clearIgnoredSchemas(this.activeConnId),
+                  })
+                : null,
+            ];
+          })(),
         }),
         this._buildDrawerSection({
           key: "schema_refresh",
@@ -2428,8 +2746,10 @@ export class StandardMigratorView {
         else if (ds.bindCol) focusedAction = { attr: "bindCol", val: ds.bindCol };
         else if (ds.unbindCol) focusedAction = { attr: "unbindCol", val: ds.unbindCol };
       }
-    } else {
-      this._bindingsSort = { sortKey: "", sortAsc: true };
+    }
+    if (curTableKey !== this._bindingsSortTableKey) {
+      this._bindingsSortTableKey = curTableKey;
+      this._bindingsSort = { sortKey: "ordinal_position", sortAsc: true };
     }
 
     this._stageBtnByCol = new Map();
@@ -2453,10 +2773,21 @@ export class StandardMigratorView {
       rows,
       emptyText: "当前筛选条件下无字段",
       columns: [
-        { key: "ordinal_position", label: "#", render: (r) => String(r.ordinal_position || "-") },
+        {
+          key: "ordinal_position",
+          label: "#",
+          sortCompare: (a, b, dir) =>
+            ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir ||
+            cmpNaturalText(a?.column_name, b?.column_name, dir),
+          render: (r) => String(r.ordinal_position || "-"),
+        },
         {
           key: "column_name",
           label: "库内字段 / 物理类型",
+          sortCompare: (a, b, dir) =>
+            cmpNaturalText(a?.column_name, b?.column_name, dir) ||
+            cmpNaturalText(a?.data_type, b?.data_type, dir) ||
+            ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir,
           render: (r) =>
             el(
               "div",
@@ -2479,6 +2810,26 @@ export class StandardMigratorView {
         {
           key: "std_code",
           label: "绑定数据标准（点击选绑）",
+          sortCompare: (a, b, dir) => {
+            const sa = String(a?.std_code || "").trim();
+            const sb = String(b?.std_code || "").trim();
+            if (Boolean(sa) !== Boolean(sb)) {
+              return (sa ? -1 : 1) * dir;
+            }
+            if (sa && sb) {
+              return (
+                cmpNaturalText(sa, sb, dir) ||
+                cmpNaturalText(a?.std_cn_name, b?.std_cn_name, dir) ||
+                cmpNaturalText(a?.std_en_abbr, b?.std_en_abbr, dir) ||
+                cmpNaturalText(a?.column_name, b?.column_name, dir) ||
+                ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir
+              );
+            }
+            return (
+              cmpNaturalText(a?.column_name, b?.column_name, dir) ||
+              ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir
+            );
+          },
           render: (r) => {
             if (!r.std_code) {
               return el(
@@ -2527,6 +2878,20 @@ export class StandardMigratorView {
         {
           key: "compliance_status",
           label: "落标核验结果",
+          sortCompare: (a, b, dir) => {
+            const ra = COMP_STATUS_SORT_RANK[a?.compliance_status] ?? 50;
+            const rb = COMP_STATUS_SORT_RANK[b?.compliance_status] ?? 50;
+            if (ra !== rb) return (ra - rb) * dir;
+            const ia = bindingIssueSeverityRank(a);
+            const ib = bindingIssueSeverityRank(b);
+            if (ia !== ib) return (ia - ib) * dir;
+            return (
+              cmpNaturalText(bindingComplianceDetailText(a), bindingComplianceDetailText(b), dir) ||
+              cmpNaturalText(a?.std_code, b?.std_code, dir) ||
+              cmpNaturalText(a?.column_name, b?.column_name, dir) ||
+              ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir
+            );
+          },
           render: (r) => {
             const meta = COMP_STATUS_META[r.compliance_status] || { label: r.compliance_status, tone: "muted" };
             const altProfiles = Array.isArray(r.matched_alt_profiles) ? r.matched_alt_profiles : [];
@@ -2841,6 +3206,10 @@ export class StandardMigratorView {
         {
           key: "table_name",
           label: "库表",
+          sortCompare: (a, b, dir) =>
+            cmpNaturalText(`${a?.schema_name || ""}.${a?.table_name || ""}`, `${b?.schema_name || ""}.${b?.table_name || ""}`, dir) ||
+            ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir ||
+            cmpNaturalText(a?.old_col_name, b?.old_col_name, dir),
           render: (r) => {
             const srcConn = r.connection_id ? this._findConnection(r.connection_id) : null;
             return el(
@@ -2853,10 +3222,27 @@ export class StandardMigratorView {
             );
           },
         },
-        { key: "ordinal_position", label: "#", render: (r) => (r.ordinal_position ? String(r.ordinal_position) : "-") },
+        {
+          key: "ordinal_position",
+          label: "#",
+          sortCompare: (a, b, dir) =>
+            ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir ||
+            cmpNaturalText(`${a?.schema_name || ""}.${a?.table_name || ""}`, `${b?.schema_name || ""}.${b?.table_name || ""}`, dir) ||
+            cmpNaturalText(a?.old_col_name, b?.old_col_name, dir),
+          render: (r) => (r.ordinal_position ? String(r.ordinal_position) : "-"),
+        },
         {
           key: "old_col_name",
           label: "原字段 → 标准字段",
+          sortCompare: (a, b, dir) => {
+            const ca = a?.db_current_col_name || a?.current_db_col_name || a?.old_col_name || "";
+            const cb = b?.db_current_col_name || b?.current_db_col_name || b?.old_col_name || "";
+            return (
+              cmpNaturalText(ca, cb, dir) ||
+              cmpNaturalText(a?.new_col_name, b?.new_col_name, dir) ||
+              cmpNaturalText(`${a?.schema_name || ""}.${a?.table_name || ""}`, `${b?.schema_name || ""}.${b?.table_name || ""}`, dir)
+            );
+          },
           render: (r) => {
             const curN = r.db_current_col_name || r.current_db_col_name || r.old_col_name;
             const tgtN = r.new_col_name || curN;
@@ -2889,6 +3275,16 @@ export class StandardMigratorView {
         {
           key: "new_col_comment",
           label: "注释",
+          sortCompare: (a, b, dir) => {
+            const ca = String(a?.new_col_comment || a?.db_current_comment || a?.old_col_comment || "").trim();
+            const cb = String(b?.new_col_comment || b?.db_current_comment || b?.old_col_comment || "").trim();
+            if (Boolean(ca) !== Boolean(cb)) return (ca ? -1 : 1) * dir;
+            return (
+              cmpNaturalText(ca, cb, dir) ||
+              cmpNaturalText(`${a?.schema_name || ""}.${a?.table_name || ""}`, `${b?.schema_name || ""}.${b?.table_name || ""}`, dir) ||
+              ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir
+            );
+          },
           render: (r) => {
             const oldC = String(r.db_current_comment ?? r.old_col_comment ?? "").trim();
             const newC = String(r.new_col_comment || "").trim();
@@ -2901,11 +3297,35 @@ export class StandardMigratorView {
         {
           key: "risk_rank",
           label: "危险等级",
+          sortCompare: (a, b, dir) => {
+            const ra = Number(a?.risk_rank ?? 4);
+            const rb = Number(b?.risk_rank ?? 4);
+            if (ra !== rb) return (ra - rb) * dir;
+            return (
+              cmpNaturalText(a?.risk_code || a?.risk_label, b?.risk_code || b?.risk_label, dir) ||
+              cmpNaturalText(`${a?.schema_name || ""}.${a?.table_name || ""}`, `${b?.schema_name || ""}.${b?.table_name || ""}`, dir) ||
+              ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir
+            );
+          },
           render: (r) => createRiskBadge(r),
         },
         {
           key: "strategy",
           label: "策略",
+          sortCompare: (a, b, dir) => {
+            const rankOf = (it) =>
+              this._isRebuildItem(it) ? 1 : this._isCommentOnlyItem(it) ? 3 : 2;
+            const ra = rankOf(a);
+            const rb = rankOf(b);
+            if (ra !== rb) return (ra - rb) * dir;
+            const rka = Number(a?.risk_rank ?? 4);
+            const rkb = Number(b?.risk_rank ?? 4);
+            if (rka !== rkb) return (rka - rkb) * dir;
+            return (
+              cmpNaturalText(`${a?.schema_name || ""}.${a?.table_name || ""}`, `${b?.schema_name || ""}.${b?.table_name || ""}`, dir) ||
+              ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir
+            );
+          },
           render: (r) =>
             this._isRebuildItem(r)
               ? badge("保序重建", "warn")
@@ -2916,6 +3336,17 @@ export class StandardMigratorView {
         {
           key: "status",
           label: "状态",
+          sortCompare: (a, b, dir) => {
+            const ra = MIG_STATUS_SORT_RANK[a?.status] ?? 50;
+            const rb = MIG_STATUS_SORT_RANK[b?.status] ?? 50;
+            if (ra !== rb) return (ra - rb) * dir;
+            return (
+              cmpNaturalText(a?.error_message || a?.status_detail, b?.error_message || b?.status_detail, dir) ||
+              (Number(a?.risk_rank ?? 4) - Number(b?.risk_rank ?? 4)) * dir ||
+              cmpNaturalText(`${a?.schema_name || ""}.${a?.table_name || ""}`, `${b?.schema_name || ""}.${b?.table_name || ""}`, dir) ||
+              ((Number(a?.ordinal_position) || 0) - (Number(b?.ordinal_position) || 0)) * dir
+            );
+          },
           render: (r) => {
             const m = MIG_STATUS_META[r.status] || { label: r.status || "-", tone: "muted" };
             return el(
