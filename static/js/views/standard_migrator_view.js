@@ -13,6 +13,7 @@ import { store } from "../core/state.js";
 import { DataGrid } from "../ui/data_grid.js";
 import { DatabaseTree } from "../ui/database_tree.js";
 import { Modal } from "../ui/modal.js";
+import { SidebarResizer } from "../ui/sidebar_resizer.js";
 import { openStandardPickerModal } from "../ui/standard_picker_modal.js";
 import { TaskActivityBar } from "../ui/task_activity_bar.js";
 import { Toast } from "../ui/toast.js";
@@ -191,45 +192,25 @@ export class StandardMigratorView {
     this.changelogPanel = new ChangelogPanel(this);
     this.sqlRewritePanel = new SqlRewritePanel(this);
 
-    let initWidth = SIDEBAR_WIDTH_DEFAULT;
-    try {
-      const savedW = globalThis.localStorage?.getItem?.(SIDEBAR_WIDTH_STORAGE_KEY);
-      if (savedW !== null && savedW !== undefined && savedW !== "") {
-        initWidth = Math.max(
-          SIDEBAR_WIDTH_MIN,
-          Math.min(SIDEBAR_WIDTH_MAX, Math.round(Number(savedW) || SIDEBAR_WIDTH_DEFAULT))
-        );
-      }
-    } catch (_e) {
-      // ignore storage access errors
-    }
-    this._sidebarWidth = initWidth;
-    this._resizeCleanup = null;
-
     this.root = el("div", {
       className: "mac-split-view",
     });
     this.sidebarMount = el("aside", {
       className: "mac-sidebar mac-sidebar-wide is-resizable",
-      style: { width: `${this._sidebarWidth}px` },
     });
-    this.sidebarResizer = el("div", {
-      className: "mac-split-resizer",
-      role: "separator",
-      "aria-orientation": "vertical",
-      "aria-label": "调整左侧栏宽度",
-      "aria-valuemin": String(SIDEBAR_WIDTH_MIN),
-      "aria-valuemax": String(SIDEBAR_WIDTH_MAX),
-      "aria-valuenow": String(this._sidebarWidth),
-      tabindex: "0",
-      title: "左右拖拽调整侧栏宽度（双击恢复默认宽度）",
-      onPointerdown: (e) => this._startSidebarResize(e),
-      onDblclick: (e) => {
-        e.preventDefault?.();
-        this._applySidebarWidth(SIDEBAR_WIDTH_DEFAULT, { persist: true });
+    this._sidebarResizerCtrl = new SidebarResizer({
+      storageKey: SIDEBAR_WIDTH_STORAGE_KEY,
+      rootEl: this.root,
+      sidebarEl: this.sidebarMount,
+      defaultWidth: SIDEBAR_WIDTH_DEFAULT,
+      minWidth: SIDEBAR_WIDTH_MIN,
+      maxWidth: SIDEBAR_WIDTH_MAX,
+      onWidthChange: (w) => {
+        this._sidebarWidth = w;
       },
-      onKeydown: (e) => this._handleSidebarResizerKeydown(e),
     });
+    this._sidebarWidth = this._sidebarResizerCtrl.width;
+    this.sidebarResizer = this._sidebarResizerCtrl.el;
     this.treeMount = el("div", {
       style: { flex: "1", minHeight: "0", display: "flex", flexDirection: "column", overflow: "hidden" },
     });
@@ -305,6 +286,13 @@ export class StandardMigratorView {
       },
       onIgnoreSchema: async ({ connectionId, schemaName }) => {
         await this._ignoreSchema(connectionId || this.activeConnId, schemaName);
+      },
+      onIgnoreOtherSchemas: async ({ connectionId, keepSchemaName, otherSchemas }) => {
+        await this._ignoreOtherSchemas(
+          connectionId || this.activeConnId,
+          keepSchemaName,
+          otherSchemas
+        );
       },
       onManageIgnoredSchemas: ({ connectionId }) => {
         if (connectionId && connectionId !== this.activeConnId) {
@@ -394,7 +382,7 @@ export class StandardMigratorView {
 
   destroy() {
     this._destroyed = true;
-    this._stopSidebarResize();
+    this._sidebarResizerCtrl?.destroy();
     clearTimeout(this._bindingSearchTimer);
     clearTimeout(this._queueSearchTimer);
     for (const batch of [...this._clearingBatches]) {
@@ -415,99 +403,12 @@ export class StandardMigratorView {
     this.tree?.destroy();
   }
 
-  _applySidebarWidth(widthPx, { persist = false, maxWidth = SIDEBAR_WIDTH_MAX } = {}) {
-    const clamped = Math.max(
-      SIDEBAR_WIDTH_MIN,
-      Math.min(maxWidth, Math.round(Number(widthPx) || SIDEBAR_WIDTH_DEFAULT))
-    );
-    this._sidebarWidth = clamped;
-    this.sidebarMount.style.width = `${clamped}px`;
-    this.sidebarResizer.setAttribute("aria-valuenow", String(clamped));
-    if (persist) {
-      try {
-        globalThis.localStorage?.setItem?.(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped));
-      } catch (_e) {
-        // ignore storage restriction
-      }
-    }
+  _applySidebarWidth(widthPx, opts = {}) {
+    return this._sidebarResizerCtrl?.applyWidth(widthPx, opts);
   }
 
   _stopSidebarResize() {
-    if (typeof this._resizeCleanup === "function") {
-      this._resizeCleanup();
-      this._resizeCleanup = null;
-    }
-  }
-
-  _startSidebarResize(e) {
-    if (e.button !== undefined && e.button !== 0) return;
-    e.preventDefault?.();
-    this._stopSidebarResize();
-
-    const startX = Number(e.clientX ?? 0);
-    const rectW = this.sidebarMount.getBoundingClientRect?.().width;
-    const startWidth = Number.isFinite(rectW) && rectW > 0 ? rectW : this._sidebarWidth;
-    const rootW = this.root.getBoundingClientRect?.().width || globalThis.window?.innerWidth || 1200;
-    const dynamicMax = Math.max(320, Math.min(SIDEBAR_WIDTH_MAX, Math.floor(rootW * 0.55)));
-    const pointerId = e.pointerId;
-
-    this.sidebarResizer.classList.add("is-resizing");
-    this.root.classList.add("is-col-resizing");
-    globalThis.document?.body?.classList?.add?.("is-col-resizing");
-    if (pointerId !== undefined && typeof this.sidebarResizer.setPointerCapture === "function") {
-      try {
-        this.sidebarResizer.setPointerCapture(pointerId);
-      } catch (_e) {
-        // ignore in synthetic test environments
-      }
-    }
-
-    const onMove = (ev) => {
-      const dx = Number(ev.clientX ?? 0) - startX;
-      this._applySidebarWidth(startWidth + dx, { persist: false, maxWidth: dynamicMax });
-    };
-
-    const finish = () => {
-      this._stopSidebarResize();
-      this._applySidebarWidth(this._sidebarWidth, { persist: true, maxWidth: dynamicMax });
-    };
-
-    const win = globalThis.window || globalThis;
-    win.addEventListener?.("pointermove", onMove);
-    win.addEventListener?.("pointerup", finish);
-    win.addEventListener?.("pointercancel", finish);
-
-    this._resizeCleanup = () => {
-      win.removeEventListener?.("pointermove", onMove);
-      win.removeEventListener?.("pointerup", finish);
-      win.removeEventListener?.("pointercancel", finish);
-      this.sidebarResizer.classList.remove("is-resizing");
-      this.root.classList.remove("is-col-resizing");
-      globalThis.document?.body?.classList?.remove?.("is-col-resizing");
-      if (pointerId !== undefined && typeof this.sidebarResizer.releasePointerCapture === "function") {
-        try {
-          this.sidebarResizer.releasePointerCapture(pointerId);
-        } catch (_e) {
-          // ignore
-        }
-      }
-    };
-  }
-
-  _handleSidebarResizerKeydown(e) {
-    if (e.key === "ArrowLeft") {
-      e.preventDefault?.();
-      this._applySidebarWidth(this._sidebarWidth - 16, { persist: true });
-    } else if (e.key === "ArrowRight") {
-      e.preventDefault?.();
-      this._applySidebarWidth(this._sidebarWidth + 16, { persist: true });
-    } else if (e.key === "Home") {
-      e.preventDefault?.();
-      this._applySidebarWidth(SIDEBAR_WIDTH_MIN, { persist: true });
-    } else if (e.key === "Enter" || e.key === "0") {
-      e.preventDefault?.();
-      this._applySidebarWidth(SIDEBAR_WIDTH_DEFAULT, { persist: true });
-    }
+    this._sidebarResizerCtrl?.stopResize();
   }
 
   async _runTracked(title, fn, { cancellable = true, exclusive = true } = {}) {
@@ -739,6 +640,42 @@ export class StandardMigratorView {
     const label = cleanNew.join("、");
     await this._saveIgnoredSchemas(cid, nextList, {
       feedback: `已忽略 Schema「${label}」（随工作区保存，可在「对标设置」恢复）`,
+    });
+  }
+
+  async _ignoreOtherSchemas(connId, keepSchemaName, otherSchemas = []) {
+    const cid = connId || this.activeConnId;
+    const keepClean = String(keepSchemaName || "").trim();
+    const keepLow = keepClean.toLowerCase();
+    if (!cid || !keepLow) return;
+
+    const existing = this._getIgnoredSchemas(cid);
+    const seen = new Set();
+    const nextList = [];
+    for (const s of existing) {
+      const cleaned = String(s || "").trim();
+      const low = cleaned.toLowerCase();
+      if (!cleaned || low === keepLow || seen.has(low)) continue;
+      seen.add(low);
+      nextList.push(cleaned);
+    }
+
+    let addedCount = 0;
+    for (const raw of otherSchemas || []) {
+      const cleaned = String(raw || "").trim();
+      const low = cleaned.toLowerCase();
+      if (!cleaned || low === keepLow || seen.has(low)) continue;
+      seen.add(low);
+      nextList.push(cleaned);
+      addedCount += 1;
+    }
+
+    if (addedCount === 0) {
+      Toast.info(`当前已仅保留 Schema「${keepClean}」`);
+      return;
+    }
+    await this._saveIgnoredSchemas(cid, nextList, {
+      feedback: `已仅保留 Schema「${keepClean}」，忽略其余 ${addedCount} 个 Schema（可在「对标设置」恢复）`,
     });
   }
 

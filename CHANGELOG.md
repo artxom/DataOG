@@ -8,6 +8,26 @@
 
 ---
 
+## [4.2.1] - 2026-12-01
+
+> **目录树 Schema「忽略其他」快捷操作与全平台统一可拖拽左侧边栏规范**：在目录树 Schema 行「忽略」按钮旁新增「忽略其他」（一键仅保留当前 Schema，隐藏其余全部可见 Schema，支持在搜索过滤状态下使用）；抽离公共组件 `SidebarResizer` 并统一落地至「数据探查」「数据落标」「系统配置」「AI 助手」全部左侧边栏，且写入项目工程规范确保后续所有左侧栏界面保持一致体验。
+
+### Added
+- **Schema 行「忽略其他」一键专注与数据探查目录树全对齐 (`static/js/ui/database_tree.js`, `static/js/views/standard_migrator_view.js`, `static/js/views/sql_console_view.js`, `static/css/workbench.css`)**：
+  - 在 `DatabaseTree` Schema 行悬停/聚焦操作区 `.tree-schema-actions` 中，于「忽略」旁新增「忽略其他」按钮（当该连接存在多于 1 个可见 Schema 时显示；不悬停时零占位不挤压长 Schema 名称，搜索筛选后依然可一键忽略该连接下其余全部 Schema）；
+  - 为「数据探查」(`SqlConsoleView`) 的左侧目录树同步接入「忽略」「忽略其他」及「已忽略 N 个 Schema · 管理」模态恢复弹窗 (`openIgnoredSchemasModal`)，与「数据落标」及 Layer 3 `.dataog.db` 工作区完全共享同一份忽略清单。
+- **全平台统一左侧栏拖拽调宽组件 (`static/js/ui/sidebar_resizer.js`)**：
+  - 抽离零业务耦合公共组件 `SidebarResizer`，统一支持指针拖拽调宽（自动限制不超过容器 55%）、双击恢复默认宽度、键盘无障碍调节 (`ArrowLeft`/`ArrowRight`/`Home`/`Enter`/`0`) 及分模块 `localStorage` 持久化；
+  - 全面落地至「数据探查」（SQL 与 AI 探查双模共享并随显隐开关联动）、「数据落标」（复用并保持既有存储键兼容）、「系统配置」与「AI 助手」全部左侧栏，并在 `AGENTS.md` 固化为所有后续左侧栏界面的统一工程规范。
+- **自动化测试 (`tests/test_data_editor.py`)**：
+  - 新增 `test_sidebar_resizer_and_ignore_other_schemas_ui_via_node`，通过 Node.js 真实验证「数据探查」「系统配置」「AI 助手」的 `SidebarResizer` 拖拽/双击/键盘/显隐与 `DatabaseTree` 搜索筛选态「忽略其他」全链路，总自动化测试增至 **145 项**。
+
+### Changed
+- **版本号同步发布 (`v4.2.1`)**：
+  - 同步升级 `4.2.0 -> 4.2.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（严格维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；**145 项**自动化单元测试全绿）。
+
+---
+
 ## [4.2.0] - 2026-12-01
 
 > **数据探查全面升级：DBeaver 风格在线数据编辑工作台、跨库/分布式四级智能行定位、4 位随机数字验证码二次确认与本地私有回滚日志**：彻底补齐「数据探查」编辑与浏览短板，支持表预览与任意单表 `SELECT` 直接双击修改、新增/复制/标记删除行、顶部快速 `WHERE`/`ORDER BY` 筛选与服务端分页；针对无主键及分布式集群表建立四级智能唯一键定位链 + 单行精确守卫原子事务回滚；涉及 `INSERT`/`DELETE` 或一键在线回滚时强制弹出 4 位数字验证码二次确认，并在 Layer 2 本地私有保险箱留存完整前后值快照与精准逆向回滚脚本。

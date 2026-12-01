@@ -763,6 +763,266 @@ console.log("DATA_EDITOR_GRID_NODE_OK");
         )
         self.assertIn("DATA_EDITOR_GRID_NODE_OK", proc.stdout)
 
+    def test_sidebar_resizer_and_ignore_other_schemas_ui_via_node(self) -> None:
+        """验证「忽略其他」按钮与全局统一 SidebarResizer（数据探查 / 数据落标 / 系统配置 / AI 助手）在 Node.js 中真实交互."""
+        static_dir = resolve_static_dir()
+        for rel in (
+            ("js", "ui", "sidebar_resizer.js"),
+            ("js", "ui", "database_tree.js"),
+            ("js", "views", "sql_console_view.js"),
+            ("js", "views", "standard_migrator_view.js"),
+            ("js", "views", "settings_view.js"),
+            ("js", "apps", "ai_assistant", "view.js"),
+        ):
+            fpath = os.path.join(static_dir, *rel)
+            with open(fpath, encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertNotRegex(
+                src,
+                r"\.(?:innerHTML|outerHTML)\b|\.insertAdjacentHTML\s*\(|\bwindow\.(?:alert|confirm|prompt)\s*\(",
+                f"{fpath} 违反零 XSS/非阻塞红线",
+            )
+
+        if getattr(sys, "frozen", False) or not shutil.which("node"):
+            return
+
+        project_root = os.path.dirname(static_dir)
+        node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class MockNode {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.style = {};
+    this.dataset = {};
+    this.className = "";
+    this.value = "";
+    this.hidden = false;
+    this.textContent = "";
+    const self = this;
+    this.classList = {
+      add(...cs) { self.className = [...new Set([...(self.className||"").split(/\s+/).filter(Boolean), ...cs])].join(" "); },
+      remove(...cs) { const s = new Set(cs); self.className = (self.className||"").split(/\s+/).filter(x => x && !s.has(x)).join(" "); },
+      toggle(c, f) { const has = (self.className||"").split(/\s+/).includes(c); const on = f === undefined ? !has : Boolean(f); if (on) this.add(c); else this.remove(c); },
+      contains(c) { return (self.className||"").split(/\s+/).includes(c); },
+    };
+  }
+  appendChild(c) { this.children.push(c); return c; }
+  replaceChildren(...ns) { this.children = ns.filter(Boolean); }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.get(k) ?? null; }
+  addEventListener(e, fn) { (this.listeners.get(e) || this.listeners.set(e, []).get(e)).push(fn); }
+  removeEventListener(e, fn) {
+    const arr = this.listeners.get(e);
+    if (arr) this.listeners.set(e, arr.filter((x) => x !== fn));
+  }
+  dispatchEvent(ev) {
+    const evt = { preventDefault() {}, stopPropagation() {}, ...ev };
+    for (const fn of [...(this.listeners.get(evt.type) || [])]) fn(evt);
+  }
+  getBoundingClientRect() {
+    const w = parseFloat(this.style.width) || (this.className.includes("mac-split-view") ? 1400 : 248);
+    return { width: w, height: 600, left: 0, top: 0, right: w, bottom: 600 };
+  }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  closest() { return null; }
+  focus() {}
+}
+
+function findAll(node, pred, out = []) {
+  if (!node) return out;
+  if (pred(node)) out.push(node);
+  for (const ch of node.children || []) findAll(ch, pred, out);
+  return out;
+}
+
+const winListeners = new Map();
+const storageMap = new Map();
+globalThis.Node = MockNode;
+globalThis.localStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => storageMap.set(k, String(v)),
+};
+globalThis.window = {
+  innerWidth: 1400,
+  innerHeight: 900,
+  addEventListener(e, fn) { (winListeners.get(e) || winListeners.set(e, []).get(e)).push(fn); },
+  removeEventListener(e, fn) {
+    const arr = winListeners.get(e);
+    if (arr) winListeners.set(e, arr.filter((x) => x !== fn));
+  },
+  dispatchEvent(ev) {
+    for (const fn of [...(winListeners.get(ev.type) || [])]) fn(ev);
+  },
+};
+globalThis.document = {
+  head: new MockNode("head"),
+  body: new MockNode("body"),
+  createElement: (tag) => new MockNode(tag),
+  createElementNS: (_ns, tag) => new MockNode(tag),
+  createTextNode: (t) => Object.assign(new MockNode("#text"), { textContent: String(t) }),
+  getElementById: () => null,
+  querySelector: () => null,
+  addEventListener() {},
+  removeEventListener() {},
+};
+
+let serverIgnored = [];
+const allSchemas = ["public", "ods", "tmp_bak"];
+const allTables = [
+  { schema_name: "public", table_name: "t_main", object_type: "TABLE" },
+  { schema_name: "ods", table_name: "t_ods", object_type: "TABLE" },
+  { schema_name: "tmp_bak", table_name: "t_tmp", object_type: "TABLE" },
+];
+const putCalls = [];
+
+globalThis.fetch = async (url, opts = {}) => {
+  const method = String(opts.method || "GET").toUpperCase();
+  if (method === "PUT" && String(url).includes("/ignored-schemas")) {
+    const body = JSON.parse(opts.body || "{}");
+    serverIgnored = body.ignored_schemas || [];
+    putCalls.push([...serverIgnored]);
+    const igSet = new Set(serverIgnored.map((s) => s.toLowerCase()));
+    const tree = {
+      schemas: allSchemas.filter((s) => !igSet.has(s)).map((s) => ({ schema_name: s })),
+      tables: allTables.filter((t) => !igSet.has(t.schema_name)),
+      ignored_schemas: [...serverIgnored],
+    };
+    const payload = {
+      ok: true,
+      connections: [{ connection_id: "c1", name: "PG测试", db_type: "PGSQL", default_schema: "public", ignored_schemas: [...serverIgnored] }],
+      catalog_tree: tree,
+      message: "ok",
+    };
+    return { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), json: async () => payload };
+  }
+  return { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), json: async () => ({ ok: true }) };
+};
+
+const root = process.argv[1];
+const imp = (rel) => import(pathToFileURL(path.join(root, rel)).href);
+const { store } = await imp("static/js/core/state.js");
+const { SqlConsoleView } = await imp("static/js/views/sql_console_view.js");
+const { SettingsView } = await imp("static/js/views/settings_view.js");
+const { AiAssistantView } = await imp("static/js/apps/ai_assistant/view.js");
+
+store.state.connections = [
+  { connection_id: "c1", name: "PG测试", db_type: "PGSQL", default_schema: "public", ignored_schemas: [] },
+];
+store.state.catalogTrees = {
+  c1: {
+    schemas: allSchemas.map((s) => ({ schema_name: s })),
+    tables: allTables,
+    ignored_schemas: [],
+  },
+};
+
+// 1. 数据探查 (SqlConsoleView)：左侧可拖拽调宽 + 隐藏时同步隐藏分隔条 + 「忽略其他」
+const exp = new SqlConsoleView();
+exp.dbTree.expandedConns.add("c1");
+exp.dbTree.renderTreeBody();
+exp.render();
+
+if (exp.root.children.length !== 3 || exp.root.children[1] !== exp.sidebarResizer) {
+  throw new Error("SqlConsoleView should render [treeHost, sidebarResizer, rightPane]");
+}
+if (!exp.treeHost.classList.contains("is-resizable")) {
+  throw new Error("SqlConsoleView treeHost should have is-resizable class");
+}
+
+// 拖拽宽度 248 -> 348 并持久化
+exp.sidebarResizer.dispatchEvent({ type: "pointerdown", button: 0, clientX: 248, pointerId: 1 });
+globalThis.window.dispatchEvent({ type: "pointermove", clientX: 348 });
+globalThis.window.dispatchEvent({ type: "pointerup", clientX: 348 });
+if (exp.treeHost.style.width !== "348px" || storageMap.get("dataog:explorer:sidebar_width") !== "348") {
+  throw new Error(`Expected explorer sidebar 348px persisted, got width=${exp.treeHost.style.width} storage=${storageMap.get("dataog:explorer:sidebar_width")}`);
+}
+
+// 双击恢复默认 248px；Home 键缩至 180px
+exp.sidebarResizer.dispatchEvent({ type: "dblclick" });
+if (exp.treeHost.style.width !== "248px") throw new Error("Expected dblclick reset to 248px");
+exp.sidebarResizer.dispatchEvent({ type: "keydown", key: "Home" });
+if (exp.treeHost.style.width !== "180px") throw new Error("Expected Home key to clamp to 180px");
+
+// 隐藏侧栏时应连同 sidebarResizer 一起隐藏
+exp.sidebarVisible = false;
+exp.render();
+if (exp.root.children.length !== 1) throw new Error("Expected only rightPane when sidebarVisible=false");
+exp.sidebarVisible = true;
+exp.render();
+
+// 即使搜索框筛选出单个 Schema（public），点击「忽略其他」仍应把 ods 和 tmp_bak 一并忽略！
+exp.dbTree.filterText = "public";
+exp.dbTree.renderTreeBody();
+const ignoreOtherBtn = findAll(
+  exp.treeHost,
+  (n) => n.tagName === "BUTTON" && n.dataset?.ignoreOtherSchema === "public"
+)[0];
+if (!ignoreOtherBtn) {
+  throw new Error("Expected 忽略其他 button on public schema row");
+}
+ignoreOtherBtn.dispatchEvent({ type: "click" });
+await new Promise((r) => setTimeout(r, 20));
+
+if (putCalls.length !== 1 || putCalls[0].sort().join(",") !== "ods,tmp_bak") {
+  throw new Error(`Expected PUT ignored-schemas ['ods','tmp_bak'], got ${JSON.stringify(putCalls)}`);
+}
+exp.dbTree.filterText = "";
+exp.dbTree.renderTreeBody();
+const remainingOtherBtns = findAll(
+  exp.treeHost,
+  (n) => n.tagName === "BUTTON" && Boolean(n.dataset?.ignoreOtherSchema)
+);
+if (remainingOtherBtns.length !== 0) {
+  throw new Error("When only 1 schema remains visible, 忽略其他 button should not render");
+}
+exp.destroy();
+
+// 2. 系统配置 (SettingsView) 与 AI 助手 (AiAssistantView) 均具备统一可拖拽侧栏
+const sv = new SettingsView();
+sv.render();
+if (sv.root.children.length !== 3 || sv.root.children[1] !== sv.sidebarResizer) {
+  throw new Error("SettingsView should render [sidebar, sidebarResizer, pane]");
+}
+sv.sidebarResizer.dispatchEvent({ type: "keydown", key: "ArrowRight" });
+if (storageMap.get("dataog:settings:sidebar_width") !== "226") {
+  throw new Error(`Expected SettingsView sidebar 226px, got ${storageMap.get("dataog:settings:sidebar_width")}`);
+}
+sv.destroy();
+
+const av = new AiAssistantView();
+av.render();
+if (av.root.children[1] !== av.sidebarResizer) {
+  throw new Error("AiAssistantView should render sidebarResizer right after sidebar");
+}
+av.sidebarResizer.dispatchEvent({ type: "keydown", key: "ArrowRight" });
+if (storageMap.get("dataog:ai_assistant:sidebar_width") !== "258") {
+  throw new Error(`Expected AiAssistantView sidebar 258px, got ${storageMap.get("dataog:ai_assistant:sidebar_width")}`);
+}
+av.destroy();
+
+console.log("SIDEBAR_RESIZER_AND_IGNORE_OTHER_OK");
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script, project_root],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node 侧栏拖拽与忽略其他 Schema 验证失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("SIDEBAR_RESIZER_AND_IGNORE_OTHER_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
