@@ -8,6 +8,31 @@
 
 ---
 
+## [4.3.1] - 2026-12-02
+
+> **XML 改写引擎安全防线、边界投影与交互式良构实时核验加固**：修复非相邻 JBO 属性类型同步误吞 `name`/`label` 补丁、MyBatis `<foreach>` SQL 条件子句漏改、带引号表名 `<include>` 宿主解析失效、JBO `<property name="from" value="O ..."/>` 隐式别名未展开等问题；以原生 `expat` 解析器回调封堵含引号 `>` 的内部 DTD 子集绕过与多根节点片段顶层杂散文本误放行，并为前端 XML 面板补齐勾选补丁后的实时 `DOMParser` 良构核验。
+
+### Fixed
+- **JBO 穿插属性类型补丁与隐式 `O` 别名 `from` 属性修复 (`modules/standard_migrator/xml_rewriter.py`)**：
+  - 将 `_build_atomic_jbo_type_patch` 升级为 `_build_atomic_jbo_type_patches`：常规相邻 `type / length / scale` 维持单条原子补丁不变；当 `name`/`label` 等属性穿插在 `type` 与 `length`/`scale` 之间时按最大连续段分组生成非重叠补丁，彻底消除 `XML_TYPE_SPEC_SYNC` 吞噬 `XML_ATTR_RENAME` / `XML_LABEL_SYNC` 导致孤儿 `keyAttributes` 的隐患；
+  - 修复 JBO `<property name="from" value="O LEFT JOIN ..."/>` 因设置 `synth_prefix` 导致隐式主表别名 `O` 未展开、关联条件列漏改的问题。
+- **MyBatis `<foreach>` SQL 谓词与带引号表名 `<include>` 宿主解析修复 (`modules/standard_migrator/xml_rewriter.py`)**：
+  - `_build_mybatis_virtual_sql` 精准区分纯参数列表循环（`IN (#{id})` 继续占位 `(NULL)`）与包含 SQL 谓词/表达式的 `<foreach>`，对后者递归展开确定性改写列名与类型表达式，消除静默漏改；
+  - 扩展 MyBatis 宿主表/别名提取正则以兼容双引号（`"dwd"."t_cust"`）、反引号与方括号标识，确保 `<sql id="...">` 共享片段完整命中。
+- **前端 XML 面板交互式良构状态实时核验 (`static/js/views/code_adjust/xml_rewrite_panel.js`)**：
+  - 新增 `_evaluateLiveWellFormed`：在默认输出与无 `DOMParser` 环境下沿用后端 `expat` 权威结论，当用户在「逐条审校」手动反选/勾选补丁导致输出偏离初始结果时实时调用浏览器 `DOMParser`（叠加 XXE/内部 DTD 与多根节点顶层杂散文本守卫）动态刷新 `XML 良构 ✓ / XML 语法异常` 徽章。
+
+### Security
+- **原生 `expat` 回调封堵 DTD 内部子集绕过与片段顶层杂散文本 (`modules/standard_migrator/xml_rewrite_llm.py`, `xml_rewrite_mixin.py`)**：
+  - 在 `_check_xml_well_formed_safe` 中接入 `expat` 原生 `StartDoctypeDeclHandler` (`has_internal_subset`)、`EntityDeclHandler`、`UnparsedEntityDeclHandler` 与 `NotationDeclHandler`，彻底封堵 `<!DOCTYPE root SYSTEM "a>b" [ ... ]>` 利用引号内 `>` 绕过正则的风险，并消除合法注释内文本误报；
+  - 多根节点片段回退校验强制剥离 UTF-8 BOM 后检查 prolog，并通过 `StartElementHandler` / `EndElementHandler` / `CharacterDataHandler` 深度跟踪拦截顶层元素间非空白杂散文本（如 `<class a="1"/> GARBAGE <class b="2"/>`）及空片段，同时修复 BOM 前缀多 `<class>` 片段误报问题。
+
+### Changed
+- **版本号同步发布 (`v4.3.1`)**：
+  - 同步升级 `4.3.0 -> 4.3.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；补充 7 组深度回归与安全断言，**153 项**自动化单元测试全绿）。
+
+---
+
 ## [4.3.0] - 2026-12-02
 
 > **多方言 XML 映射/脚本智能改写引擎、库表元数据漂移比对与独立「4. 贯标后代码调整」工作台**：将 SQL 脚本改写从「2. 落标绑定与贯标」抽离并与全新 XML 映射/脚本改写合并升级为数据标准独立第 4 步「4. 贯标后代码调整」全宽双子工作台；新增纯标准库零 `lxml` 依赖的 Exact-Span 确定性 XML 改写与结构体检引擎（深度覆盖 Amarsoft JBO 实体及内嵌 SQL、MyBatis Mapper `<resultMap>` + SQL 桥接、Hibernate `.hbm.xml` 与通用 XML 兜底），配套可选「库表元数据漂移比对」与 `<class>` 级分批 AI 手术刀 6 道安全反幻觉门禁。

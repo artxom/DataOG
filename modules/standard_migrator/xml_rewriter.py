@@ -881,15 +881,15 @@ def compute_mybatis_jdbc_type(target_sql_type: str, db_type: str = "") -> Option
     return None
 
 
-def _build_atomic_jbo_type_patch(
+def _build_atomic_jbo_type_patches(
     xml_text: str,
     elem: XmlElement,
     *,
     tgt_type: str,
     tgt_length: Optional[str],
     tgt_scale: Optional[str],
-) -> Optional[Tuple[int, int, str, str]]:
-    """构造单条原子 `type / length / scale` 替换区间，杜绝用户反选产生非法半截属性."""
+) -> List[Tuple[int, int, str, str]]:
+    """构造 JBO `type / length / scale` 替换补丁：相邻时合并为单条原子补丁，存在穿插属性时分组非重叠替换绝不吞噬 name/label."""
     type_attr = elem.get_attr("type")
     len_attr = elem.get_attr("length")
     scale_attr = elem.get_attr("scale")
@@ -898,7 +898,6 @@ def _build_atomic_jbo_type_patch(
     cur_len_raw = len_attr.value if len_attr else None
     cur_scale_raw = scale_attr.value if scale_attr else None
 
-    # Check if already identical (strictly preserving trailing-space anomaly only if unchanged? No, if we touch it we clean it)
     cur_type_ok = cur_type_raw.upper() == tgt_type.upper()
     cur_len_ok = (
         (cur_len_raw is None and tgt_length is None)
@@ -909,24 +908,24 @@ def _build_atomic_jbo_type_patch(
         or (cur_scale_raw is not None and tgt_scale is not None and cur_scale_raw.strip() == tgt_scale)
     )
     if cur_type_ok and cur_len_ok and cur_scale_ok:
-        return None
+        return []
 
     quote = type_attr.quote if type_attr else (len_attr.quote if len_attr else '"')
 
     # Case 1: None of type/length/scale exists -> insert before closing delimiter
     present_type_attrs = [a for a in (type_attr, len_attr, scale_attr) if a is not None]
     if not present_type_attrs:
-        parts = [f'type={quote}{tgt_type}{quote}']
+        parts = [f"type={quote}{tgt_type}{quote}"]
         if tgt_length is not None:
-            parts.append(f'length={quote}{tgt_length}{quote}')
+            parts.append(f"length={quote}{tgt_length}{quote}")
         if tgt_scale is not None:
-            parts.append(f'scale={quote}{tgt_scale}{quote}')
+            parts.append(f"scale={quote}{tgt_scale}{quote}")
         insert_str = " " + " ".join(parts)
         if elem.is_self_closing:
             ins_pos = elem.open_end - len(elem.close_style)
         else:
             ins_pos = elem.open_end - 1
-        return ins_pos, ins_pos, "", insert_str
+        return [(ins_pos, ins_pos, "", insert_str)]
 
     # Sort present type attrs by position in tag
     present_sorted = sorted(present_type_attrs, key=lambda a: a.attr_start)
@@ -941,9 +940,8 @@ def _build_atomic_jbo_type_patch(
         and a.name.lower() not in ("type", "length", "scale")
     ]
 
-    orig_span_text = xml_text[span_start:span_end]
-
     if not intervening:
+        orig_span_text = xml_text[span_start:span_end]
         # Preserve original inter-attribute whitespace/newline indentation where possible
         sep_after_type = " "
         if type_attr and len_attr and len_attr.attr_start > type_attr.attr_end:
@@ -967,42 +965,93 @@ def _build_atomic_jbo_type_patch(
             out_parts.append(f"scale={quote}{tgt_scale}{quote}")
 
         new_span_text = "".join(out_parts)
-    else:
-        # Rare case: another attribute sits between type & length/scale; rebuild preserving intervening attrs verbatim
-        all_in_span = [
-            a for a in elem.attrs if a.attr_start >= span_start and a.attr_end <= span_end
-        ]
-        all_in_span.sort(key=lambda a: a.attr_start)
-        rebuilt_items: List[str] = []
-        placed_type = False
-        placed_len = False
-        placed_scale = False
-        for a in all_in_span:
+        if new_span_text == orig_span_text:
+            return []
+        return [(span_start, span_end, orig_span_text, new_span_text)]
+
+    # Intervening non-type attributes exist (e.g. type="..." name="OLD_COL" length="10"):
+    # Group type/length/scale into maximal contiguous runs so we NEVER span across or clobber name/label!
+    runs: List[List[XmlAttr]] = []
+    for attr in present_sorted:
+        if not runs:
+            runs.append([attr])
+            continue
+        prev = runs[-1][-1]
+        has_between = any(
+            a.attr_start > prev.attr_end and a.attr_end < attr.attr_start
+            for a in elem.attrs
+        )
+        if has_between:
+            runs.append([attr])
+        else:
+            runs[-1].append(attr)
+
+    missing_prepend: List[str] = []
+    if type_attr is None:
+        missing_prepend.append(f"type={quote}{tgt_type}{quote}")
+    missing_append: List[str] = []
+    if len_attr is None and tgt_length is not None:
+        missing_append.append(f"length={quote}{tgt_length}{quote}")
+    if scale_attr is None and tgt_scale is not None:
+        missing_append.append(f"scale={quote}{tgt_scale}{quote}")
+
+    tag_name_end = elem.open_start + 1 + len(elem.tag)
+    result_patches: List[Tuple[int, int, str, str]] = []
+    for run_idx, run in enumerate(runs):
+        r_start = run[0].attr_start
+        r_end = run[-1].attr_end
+        orig_run = xml_text[r_start:r_end]
+
+        kept: List[Tuple[XmlAttr, str]] = []
+        for a in run:
             al = a.name.lower()
             if al == "type":
-                rebuilt_items.append(f"type={a.quote}{tgt_type}{a.quote}")
-                placed_type = True
+                kept.append((a, f"type={a.quote}{tgt_type}{a.quote}"))
             elif al == "length":
                 if tgt_length is not None:
-                    rebuilt_items.append(f"length={a.quote}{tgt_length}{a.quote}")
-                placed_len = True
+                    kept.append((a, f"length={a.quote}{tgt_length}{a.quote}"))
             elif al == "scale":
                 if tgt_scale is not None:
-                    rebuilt_items.append(f"scale={a.quote}{tgt_scale}{a.quote}")
-                placed_scale = True
-            else:
-                rebuilt_items.append(xml_text[a.attr_start : a.attr_end])
-        if not placed_type:
-            rebuilt_items.insert(0, f"type={quote}{tgt_type}{quote}")
-        if not placed_len and tgt_length is not None:
-            rebuilt_items.append(f"length={quote}{tgt_length}{quote}")
-        if not placed_scale and tgt_scale is not None:
-            rebuilt_items.append(f"scale={quote}{tgt_scale}{quote}")
-        new_span_text = " ".join(rebuilt_items)
+                    kept.append((a, f"scale={a.quote}{tgt_scale}{a.quote}"))
 
-    if new_span_text == orig_span_text:
-        return None
-    return span_start, span_end, orig_span_text, new_span_text
+        pieces: List[str] = []
+        if run_idx == 0 and missing_prepend:
+            pieces.extend(missing_prepend)
+        for k_idx, (ka, k_txt) in enumerate(kept):
+            if pieces:
+                if k_idx > 0:
+                    prev_a = kept[k_idx - 1][0]
+                    sep = xml_text[prev_a.attr_end : ka.attr_start]
+                    # Only reuse verbatim separator if no removed attribute sat between them
+                    if prev_a.attr_end <= ka.attr_start and all(
+                        not (prev_a.attr_end < other.attr_start and other.attr_end < ka.attr_start)
+                        for other in run
+                    ):
+                        pieces.append(sep)
+                    else:
+                        pieces.append(" ")
+                else:
+                    pieces.append(" ")
+            pieces.append(k_txt)
+        if run_idx == len(runs) - 1 and missing_append:
+            for mp in missing_append:
+                if pieces:
+                    pieces.append(" ")
+                pieces.append(mp)
+
+        new_run = "".join(pieces)
+        if not new_run:
+            # Pure deletion of detached length/scale: also consume preceding horizontal spaces so no double space remains
+            del_start = r_start
+            while del_start > tag_name_end and xml_text[del_start - 1] in (" ", "\t"):
+                del_start -= 1
+            orig_del = xml_text[del_start:r_end]
+            if orig_del:
+                result_patches.append((del_start, r_end, orig_del, ""))
+        elif new_run != orig_run:
+            result_patches.append((r_start, r_end, orig_run, new_run))
+
+    return result_patches
 
 
 # =========================================================================
@@ -1101,6 +1150,7 @@ class _VirtualSqlBuilder:
         quote: str = '"',
         replace_mybatis_params: bool = False,
         jbo_alias_table_fqn: str = "",
+        jbo_leading_from_alias: bool = False,
     ) -> None:
         if not raw_text:
             return
@@ -1122,6 +1172,7 @@ class _VirtualSqlBuilder:
                         kind,
                         quote,
                         jbo_alias_table_fqn=jbo_alias_table_fqn,
+                        jbo_leading_from_alias=(jbo_leading_from_alias and pos == 0),
                     )
                 prefix = m.group(1)
                 if prefix == "$":
@@ -1139,6 +1190,7 @@ class _VirtualSqlBuilder:
                     kind,
                     quote,
                     jbo_alias_table_fqn=jbo_alias_table_fqn,
+                    jbo_leading_from_alias=False,
                 )
             return
 
@@ -1149,6 +1201,7 @@ class _VirtualSqlBuilder:
             kind,
             quote,
             jbo_alias_table_fqn=jbo_alias_table_fqn,
+            jbo_leading_from_alias=jbo_leading_from_alias,
         )
 
     def _emit_decoded_slice(
@@ -1160,23 +1213,38 @@ class _VirtualSqlBuilder:
         quote: str,
         *,
         jbo_alias_table_fqn: str = "",
+        jbo_leading_from_alias: bool = False,
     ) -> None:
-        # Handle Amarsoft JBO `FROM O` / `JOIN O` where `O` is the implicit alias of the <class> table
-        if jbo_alias_table_fqn and re.search(r"(?i)\b(?:FROM|JOIN)\s+O\b", decoded):
-            pos = 0
-            for m in re.finditer(r"(?i)(\b(?:FROM|JOIN)\s+)(O)(\b)", decoded):
-                if m.start(2) > pos:
-                    for idx in range(pos, m.start(2)):
+        # Handle Amarsoft JBO `FROM O` / `JOIN O` (and leading `O` in <property name="from" value="O LEFT JOIN ..."/>)
+        if jbo_alias_table_fqn:
+            lead_m = (
+                re.match(r"(?i)^(\s*)(O)(\b)", decoded)
+                if jbo_leading_from_alias
+                else None
+            )
+            has_inline_o = bool(re.search(r"(?i)\b(?:FROM|JOIN)\s+O\b", decoded))
+            if lead_m or has_inline_o:
+                pos = 0
+                if lead_m:
+                    for idx in range(0, lead_m.start(2)):
                         rs, re_ = rel_map[idx]
                         self.chunks.append(decoded[idx])
                         self.char_map.append((kind, raw_base_offset + rs, raw_base_offset + re_, quote))
-                self.append_synth(f"{jbo_alias_table_fqn} O")
-                pos = m.end(2)
-            for idx in range(pos, len(decoded)):
-                rs, re_ = rel_map[idx]
-                self.chunks.append(decoded[idx])
-                self.char_map.append((kind, raw_base_offset + rs, raw_base_offset + re_, quote))
-            return
+                    self.append_synth(f"{jbo_alias_table_fqn} O")
+                    pos = lead_m.end(2)
+                for m in re.finditer(r"(?i)(\b(?:FROM|JOIN)\s+)(O)(\b)", decoded, pos):
+                    if m.start(2) > pos:
+                        for idx in range(pos, m.start(2)):
+                            rs, re_ = rel_map[idx]
+                            self.chunks.append(decoded[idx])
+                            self.char_map.append((kind, raw_base_offset + rs, raw_base_offset + re_, quote))
+                    self.append_synth(f"{jbo_alias_table_fqn} O")
+                    pos = m.end(2)
+                for idx in range(pos, len(decoded)):
+                    rs, re_ = rel_map[idx]
+                    self.chunks.append(decoded[idx])
+                    self.char_map.append((kind, raw_base_offset + rs, raw_base_offset + re_, quote))
+                return
 
         self.chunks.append(decoded)
         for rs, re_ in rel_map:
@@ -1861,15 +1929,14 @@ def _rewrite_jbo_xml(
                             )
                         )
                     elif tgt_t is not None:
-                        tp = _build_atomic_jbo_type_patch(
+                        t_patches = _build_atomic_jbo_type_patches(
                             xml_text,
                             a_el,
                             tgt_type=tgt_t,
                             tgt_length=tgt_len,
                             tgt_scale=tgt_sc,
                         )
-                        if tp is not None:
-                            sp_s, sp_e, orig_t_snip, new_t_snip = tp
+                        for sp_s, sp_e, orig_t_snip, new_t_snip in t_patches:
                             t_ln, t_cl = _offset_to_line_col(offsets, sp_s)
                             t_end_ln, _ = _offset_to_line_col(offsets, max(sp_s, sp_e - 1))
                             next_patch_seq[0] += 1
@@ -2044,47 +2111,47 @@ def _rewrite_jbo_xml(
                                 )
                             )
                         elif tgt_t is not None:
-                            tp = _build_atomic_jbo_type_patch(
+                            t_patches = _build_atomic_jbo_type_patches(
                                 xml_text,
                                 a_el,
                                 tgt_type=tgt_t,
                                 tgt_length=tgt_len,
                                 tgt_scale=tgt_sc,
                             )
-                            if tp is not None:
+                            if t_patches:
                                 health["metadata_drift_count"] += 1
-                                sp_s, sp_e, orig_t_snip, new_t_snip = tp
-                                t_ln, t_cl = _offset_to_line_col(offsets, sp_s)
-                                t_end_ln, _ = _offset_to_line_col(offsets, max(sp_s, sp_e - 1))
                                 cur_fam = _normalize_jbo_type_name(type_attr.value if type_attr else "")
-                                next_patch_seq[0] += 1
-                                patches.append(
-                                    RewritePatch(
-                                        patch_id=f"xp_{next_patch_seq[0]}",
-                                        start=sp_s,
-                                        end=sp_e,
-                                        line=t_ln,
-                                        col=t_cl,
-                                        end_line=t_end_ln,
-                                        original_text=orig_t_snip,
-                                        replacement_text=new_t_snip,
-                                        kind="XML_META_TYPE_SYNC",
-                                        confidence="HIGH",
-                                        source="DETERMINISTIC",
-                                        selected=True,
-                                        schema_name=meta_spec.schema_name,
-                                        table_name=meta_spec.table_name,
-                                        original_col=col_stripped,
-                                        current_col=mcol.column_name,
-                                        risk_level="L2" if cur_fam != tgt_t else "L3",
-                                        reason=(
-                                            f"[库表元数据漂移同步] `{meta_spec.fqn}.{mcol.column_name}` 当前库表类型为 "
-                                            f"`{db_sql_type}`：{orig_t_snip} → {new_t_snip}"
-                                        ),
-                                        line_context=_get_line_text(lines, t_ln),
-                                        phase=1,
+                                for sp_s, sp_e, orig_t_snip, new_t_snip in t_patches:
+                                    t_ln, t_cl = _offset_to_line_col(offsets, sp_s)
+                                    t_end_ln, _ = _offset_to_line_col(offsets, max(sp_s, sp_e - 1))
+                                    next_patch_seq[0] += 1
+                                    patches.append(
+                                        RewritePatch(
+                                            patch_id=f"xp_{next_patch_seq[0]}",
+                                            start=sp_s,
+                                            end=sp_e,
+                                            line=t_ln,
+                                            col=t_cl,
+                                            end_line=t_end_ln,
+                                            original_text=orig_t_snip,
+                                            replacement_text=new_t_snip,
+                                            kind="XML_META_TYPE_SYNC",
+                                            confidence="HIGH",
+                                            source="DETERMINISTIC",
+                                            selected=True,
+                                            schema_name=meta_spec.schema_name,
+                                            table_name=meta_spec.table_name,
+                                            original_col=col_stripped,
+                                            current_col=mcol.column_name,
+                                            risk_level="L2" if cur_fam != tgt_t else "L3",
+                                            reason=(
+                                                f"[库表元数据漂移同步] `{meta_spec.fqn}.{mcol.column_name}` 当前库表类型为 "
+                                                f"`{db_sql_type}`：{orig_t_snip} → {new_t_snip}"
+                                            ),
+                                            line_context=_get_line_text(lines, t_ln),
+                                            phase=1,
+                                        )
                                     )
-                                )
                     if (
                         options.rewrite_comments
                         and label_attr is not None
@@ -2432,6 +2499,10 @@ def _rewrite_jbo_xml(
                     else:
                         synth_prefix = "SELECT * FROM "
 
+            use_jbo_alias = jbo_table_fqn if (not synth_prefix or prop_kind == "from") else ""
+            use_leading_from = bool(
+                prop_kind == "from" and synth_prefix.upper().endswith("FROM ") and use_jbo_alias
+            )
             if synth_prefix:
                 builder.append_synth(synth_prefix)
             if has_attr_sql and val_attr is not None:
@@ -2441,9 +2512,11 @@ def _rewrite_jbo_xml(
                     kind="XML_ATTR",
                     quote=val_attr.quote,
                     replace_mybatis_params=False,
-                    jbo_alias_table_fqn=jbo_table_fqn if not synth_prefix else "",
+                    jbo_alias_table_fqn=use_jbo_alias,
+                    jbo_leading_from_alias=use_leading_from,
                 )
             else:
+                lead_pending = use_leading_from
                 for nkind, nval in prop_el.nodes:
                     if nkind == "text":
                         seg: XmlTextSegment = nval
@@ -2451,8 +2524,11 @@ def _rewrite_jbo_xml(
                             seg.raw,
                             seg.start,
                             kind="XML_CDATA" if seg.is_cdata else "XML_TEXT",
-                            jbo_alias_table_fqn=jbo_table_fqn if not synth_prefix else "",
+                            jbo_alias_table_fqn=use_jbo_alias,
+                            jbo_leading_from_alias=lead_pending,
                         )
+                        if seg.raw.strip():
+                            lead_pending = False
             if synth_suffix:
                 builder.append_synth(synth_suffix)
             if builder.build().strip():
@@ -2593,10 +2669,29 @@ def _build_mybatis_virtual_sql(
         elif lt == "foreach":
             open_s = child.attr_val("open")
             close_s = child.attr_val("close")
-            if "(" in open_s or ")" in close_s:
-                builder.append_synth(" (NULL) ")
+            has_child_elems = any(nk == "elem" for nk, _ in child.nodes)
+            raw_inner = "".join(
+                (nv.raw if nv.is_cdata else _unescape_xml_simple(nv.raw))
+                for nk, nv in child.nodes
+                if nk == "text"
+            )
+            has_dollar_inner = "${" in raw_inner
+            stripped_params = _MYBATIS_PARAM_RE.sub("", raw_inner)
+            is_pure_param_list = (
+                not has_child_elems
+                and not has_dollar_inner
+                and not re.sub(r"[\s,()]+", "", stripped_params)
+            )
+            if is_pure_param_list:
+                if "(" in open_s or ")" in close_s:
+                    builder.append_synth(" (NULL) ")
+                else:
+                    builder.append_synth(" NULL ")
             else:
-                builder.append_synth(" NULL ")
+                # Contains SQL clauses/column references (e.g. OR predicates, CASE WHEN, batch UPDATE) -> recurse!
+                builder.append_synth(f" {open_s} " if open_s else " ")
+                _build_mybatis_virtual_sql(child, builder, included_refids)
+                builder.append_synth(f" {close_s} " if close_s else " ")
         elif lt == "include":
             refid = child.attr_val("refid").strip()
             if refid:
@@ -2701,11 +2796,20 @@ def _rewrite_mybatis_xml(
         inferred_aliases: Dict[str, Set[str]] = {}
         vsql = builder.build()
         for m in re.finditer(
-            r"(?i)\b(?:FROM|JOIN|INTO|UPDATE)\s+([A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)?)(?:\s+(?:AS\s+)?([A-Za-z_][\w$]*))?",
+            r'(?i)\b(?:FROM|JOIN|INTO|UPDATE)\s+'
+            r'((?:["`\[]?[A-Za-z_][\w$]*["`\]]?)(?:\.(?:["`\[]?[A-Za-z_][\w$]*["`\]]?))?)'
+            r'(?:\s+(?:AS\s+)?(["`\[]?[A-Za-z_][\w$]*["`\]]?))?',
             vsql,
         ):
-            tref = m.group(1)
-            raw_alias = (m.group(2) or "").strip()
+            raw_tref = m.group(1)
+            if "." in raw_tref:
+                p_sch, p_tbl = raw_tref.split(".", 1)
+                c_sch = clean_identifier_input(p_sch)
+                c_tbl = clean_identifier_input(p_tbl)
+                tref = f"{c_sch}.{c_tbl}" if c_sch and c_tbl else (c_tbl or raw_tref)
+            else:
+                tref = clean_identifier_input(raw_tref) or raw_tref
+            raw_alias = clean_identifier_input((m.group(2) or "").strip())
             eff_alias = raw_alias if (raw_alias and raw_alias.upper() not in _CLAUSE_STOP_ALIAS and not raw_alias.startswith("__mb_")) else ""
             resolved_fqn = ""
             sp, _, _, _ = _resolve_xml_table_spec(

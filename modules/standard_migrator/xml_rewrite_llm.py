@@ -43,9 +43,8 @@ from modules.standard_migrator.xml_rewriter import (
 _IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 _LABEL_ATTR_RE = re.compile(r"""\blabel\s*=\s*(?:"[^"]*"|'[^']*')""", re.I)
 _KEY_ATTR_VAL_RE = re.compile(r"""\bkeyAttributes\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.I)
-_ENTITY_DECL_RE = re.compile(r"<!\s*ENTITY\b", re.I)
-_DTD_INTERNAL_SUBSET_RE = re.compile(r"<!\s*DOCTYPE\b[^>]*\[", re.I | re.S)
 _PI_OR_DTD_RE = re.compile(r"(?:<\?|<!\s*DOCTYPE\b|<!\s*ENTITY\b)", re.I)
+_PROLOG_START_RE = re.compile(r"^\s*(?:<\?xml\b|<!\s*DOCTYPE\b)", re.I)
 
 _ALLOWED_XML_LLM_CATEGORIES: Set[str] = {
     "STALE_KEY_REPAIR",
@@ -106,13 +105,9 @@ _SAFE_XML_VOCAB: Set[str] = {
 
 
 def _check_xml_well_formed_safe(xml_text: str, *, allow_fragment_wrap: bool = False) -> Tuple[bool, str]:
-    """使用纯标准库 expat 校验良构性，硬拦截 <!ENTITY 与内部 DTD 子集，放行标准外部 <!DOCTYPE>."""
-    if _ENTITY_DECL_RE.search(xml_text):
-        return False, "禁止包含 <!ENTITY 实体声明（XXE 安全防线）"
-    if _DTD_INTERNAL_SUBSET_RE.search(xml_text):
-        return False, "禁止包含 DTD 内部子集 `[...]`（XXE 安全防线）"
+    """使用纯标准库 expat 校验良构性，基于解析器回调硬拦截 <!ENTITY/内部 DTD 子集与片段顶层杂散文本，放行标准外部 <!DOCTYPE>."""
 
-    def _run_expat(src: str) -> None:
+    def _run_expat(src: str, *, strict_frag_root: bool = False) -> None:
         # Explicitly override encoding to UTF-8 because `src` is already a decoded Python str
         # (so XML headers declaring encoding="GBK"/"GB18030" do not fail with unsupported multi-byte encoding)
         parser = expat.ParserCreate("UTF-8")
@@ -122,23 +117,72 @@ def _check_xml_well_formed_safe(xml_text: str, *, allow_fragment_wrap: bool = Fa
         def _ban_entity(*args: Any) -> None:
             raise ValueError("ENTITY_FORBIDDEN")
 
+        def _check_doctype(
+            _doctype_name: Any, _system_id: Any, _public_id: Any, has_internal_subset: int
+        ) -> None:
+            if has_internal_subset:
+                raise ValueError("DTD_INTERNAL_SUBSET_FORBIDDEN")
+
         parser.EntityDeclHandler = _ban_entity
+        parser.UnparsedEntityDeclHandler = _ban_entity
+        parser.NotationDeclHandler = _ban_entity
+        parser.StartDoctypeDeclHandler = _check_doctype
+
+        depth = [0]
+        top_elems = [0]
+        if strict_frag_root:
+            def _on_start(_name: str, _attrs: Any) -> None:
+                if depth[0] == 1:
+                    top_elems[0] += 1
+                depth[0] += 1
+
+            def _on_end(_name: str) -> None:
+                depth[0] -= 1
+
+            def _on_cdata(data: str) -> None:
+                if depth[0] == 1 and data.strip():
+                    raise ValueError("TOP_LEVEL_TEXT_FORBIDDEN")
+
+            parser.StartElementHandler = _on_start
+            parser.EndElementHandler = _on_end
+            parser.CharacterDataHandler = _on_cdata
+
         parser.Parse(src.encode("utf-8"), True)
+        if strict_frag_root and top_elems[0] < 1:
+            raise ValueError("EMPTY_FRAGMENT")
 
     try:
         _run_expat(xml_text)
         return True, ""
+    except ValueError as vexc:
+        vmsg = str(vexc)
+        if "ENTITY_FORBIDDEN" in vmsg:
+            return False, "禁止包含 <!ENTITY / <!NOTATION 实体声明（XXE 安全防线）"
+        if "DTD_INTERNAL_SUBSET_FORBIDDEN" in vmsg:
+            return False, "禁止包含 DTD 内部子集 `[...]`（XXE 安全防线）"
+        return False, vmsg
     except Exception as exc:
-        if not allow_fragment_wrap:
-            return False, str(exc)
+        err_str = str(exc)
+        if not allow_fragment_wrap or "junk after document element" not in err_str.lower():
+            return False, err_str
 
-    # Fragment fallback: strip leading <?xml ...?> / <!DOCTYPE ...> and wrap in synthetic root
-    stripped = re.sub(r"^\s*<\?xml\b[^?]*\?>", "", xml_text, flags=re.I)
-    stripped = re.sub(r"^\s*<!DOCTYPE\b[^>]*>", "", stripped, flags=re.I | re.S)
-    wrapped = f"<__dataog_frag__>{stripped}</__dataog_frag__>"
+    # Strict multi-element fragment fallback (only when NO <?xml / <!DOCTYPE prolog and zero stray top-level text)
+    clean_src = xml_text.lstrip("\ufeff")
+    if _PROLOG_START_RE.match(clean_src):
+        return False, err_str
+    wrapped = f"<__dataog_frag__>{clean_src}</__dataog_frag__>"
     try:
-        _run_expat(wrapped)
+        _run_expat(wrapped, strict_frag_root=True)
         return True, ""
+    except ValueError as vexc2:
+        vmsg2 = str(vexc2)
+        if "ENTITY_FORBIDDEN" in vmsg2:
+            return False, "禁止包含 <!ENTITY / <!NOTATION 实体声明（XXE 安全防线）"
+        if "DTD_INTERNAL_SUBSET_FORBIDDEN" in vmsg2:
+            return False, "禁止包含 DTD 内部子集 `[...]`（XXE 安全防线）"
+        if "TOP_LEVEL_TEXT_FORBIDDEN" in vmsg2:
+            return False, "多节点片段顶层存在非 XML 杂散文本"
+        return False, vmsg2
     except Exception as exc2:
         return False, str(exc2)
 
