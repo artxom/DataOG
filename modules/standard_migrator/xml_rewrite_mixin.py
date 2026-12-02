@@ -6,7 +6,6 @@ import datetime
 import io
 import json
 import os
-import re
 import zipfile
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -339,20 +338,8 @@ class _StandardXmlRewriteMixin:
             diff_text = build_unified_diff(xml_text, rewritten_xml, filename=fname)
             health_sum = dict(final_res.get("health_summary") or {})
             wf_ok, wf_err = _check_xml_well_formed_safe(
-                rewritten_xml, allow_fragment_wrap=False
+                rewritten_xml, allow_fragment_wrap=True
             )
-            if (
-                not wf_ok
-                and "junk after document element" in wf_err.lower()
-                and not re.match(r"^\s*(?:<\?xml\b|<!DOCTYPE\b)", rewritten_xml, re.I)
-                and rewritten_xml.strip().startswith("<")
-                and rewritten_xml.strip().endswith(">")
-            ):
-                frag_ok, _ = _check_xml_well_formed_safe(
-                    rewritten_xml, allow_fragment_wrap=True
-                )
-                if frag_ok:
-                    wf_ok, wf_err = True, ""
             health_sum["well_formed"] = bool(wf_ok)
             health_sum["well_formed_error"] = "" if wf_ok else wf_err
 

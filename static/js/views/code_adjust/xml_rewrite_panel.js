@@ -180,6 +180,65 @@ export class XmlRewritePanel {
     return set;
   }
 
+  _evaluateLiveWellFormed(liveXml, fileRes) {
+    const health = fileRes?.health_summary || {};
+    const backendHasFlag = typeof health.well_formed === "boolean";
+    const backendResult = backendHasFlag
+      ? { ok: health.well_formed, error: health.well_formed_error || "", source: "expat" }
+      : null;
+
+    // When output equals backend-analyzed XML (or running headless without DOMParser), trust authoritative expat result
+    if (liveXml === fileRes?.rewritten_xml || typeof DOMParser === "undefined") {
+      return backendResult;
+    }
+
+    const src = String(liveXml || "");
+    const clean = src.replace(/^\uFEFF/, "");
+    if (!clean.trim()) {
+      return { ok: false, error: "XML 内容为空", source: "domparser" };
+    }
+    if (/<!\s*ENTITY\b/i.test(clean) || /<!\s*DOCTYPE\b(?:"[^"]*"|'[^']*'|[^>"'])*\[/i.test(clean)) {
+      return { ok: false, error: "禁止包含 <!ENTITY 或 DTD 内部子集（XXE 安全防线）", source: "domparser" };
+    }
+
+    try {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(clean, "application/xml");
+      const errNode = doc.getElementsByTagName("parsererror")?.[0];
+      if (!errNode) {
+        return { ok: true, error: "", source: "domparser" };
+      }
+
+      // Strict multi-element fragment fallback (only when NO <?xml / <!DOCTYPE prolog)
+      if (!/^\s*(?:<\?xml\b|<!\s*DOCTYPE\b)/i.test(clean)) {
+        const fragDoc = parser.parseFromString(`<__dataog_frag__>${clean}</__dataog_frag__>`, "application/xml");
+        const fragErr = fragDoc.getElementsByTagName("parsererror")?.[0];
+        if (!fragErr && fragDoc.documentElement) {
+          let elemCount = 0;
+          let hasStrayText = false;
+          for (const node of Array.from(fragDoc.documentElement.childNodes || [])) {
+            if (node.nodeType === 1) {
+              elemCount += 1;
+            } else if ((node.nodeType === 3 || node.nodeType === 4) && String(node.nodeValue || "").trim()) {
+              hasStrayText = true;
+              break;
+            }
+          }
+          if (!hasStrayText && elemCount >= 1) {
+            return { ok: true, error: "", source: "domparser" };
+          }
+          if (hasStrayText) {
+            return { ok: false, error: "多节点片段顶层存在非 XML 杂散文本", source: "domparser" };
+          }
+        }
+      }
+      const errMsg = String(errNode.textContent || "").trim().slice(0, 180) || "XML 语法解析失败";
+      return { ok: false, error: errMsg, source: "domparser" };
+    } catch (_e) {
+      return backendResult;
+    }
+  }
+
   _computeLiveOutput(fileRes) {
     if (!fileRes) {
       return {
@@ -803,14 +862,17 @@ export class XmlRewritePanel {
     const health = fileRes.health_summary || {};
     const profLabel = PROFILE_LABELS[fileRes.profile] || fileRes.profile || "XML";
     let wellFormedBadge = null;
-    if (typeof health.well_formed === "boolean") {
+    const wfState = this._evaluateLiveWellFormed(live.rewrittenXml, fileRes);
+    if (wfState && typeof wfState.ok === "boolean") {
       wellFormedBadge = badge(
-        health.well_formed ? "XML 良构 ✓" : "XML 语法异常",
-        health.well_formed ? "success" : "danger"
+        wfState.ok ? "XML 良构 ✓" : "XML 语法异常",
+        wfState.ok ? "success" : "danger"
       );
-      wellFormedBadge.title = health.well_formed
-        ? "已通过标准 expat 安全 XML 良构校验（含防 XXE/内部 DTD 检查）"
-        : `XML 良构校验未通过：${health.well_formed_error || "存在未闭合标签、非法属性或禁用 DTD/ENTITY 声明"}`;
+      wellFormedBadge.title = wfState.ok
+        ? wfState.source === "domparser"
+          ? "当前勾选组合已通过实时 XML 良构校验（含防 XXE/内部 DTD 与片段杂散文本检查）"
+          : "已通过标准 expat 安全 XML 良构校验（含防 XXE/内部 DTD 检查）"
+        : `XML 良构校验未通过：${wfState.error || "存在未闭合标签、非法属性或禁用 DTD/ENTITY 声明"}`;
     }
 
     const summaryBar = el(

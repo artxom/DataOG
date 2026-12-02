@@ -896,21 +896,31 @@ class TestXmlScriptRewriter(unittest.TestCase):
                 self.assertTrue(f0["health_summary"]["well_formed"])
                 self.assertEqual(f0["health_summary"]["well_formed_error"], "")
 
-                # 2b. Verify health_summary.well_formed for multi-root fragment, malformed XML, plain SQL, and trailing junk
-                frag_resp = client.post(
-                    "/api/modules/standard_migrator/xml-rewrite/analyze",
-                    json={
-                        "xml_text": '<class name="A"><attributes><attribute name="X" type="STRING"/></attributes></class>\n<class name="B"><attributes><attribute name="Y" type="STRING"/></attributes></class>',
-                        "filename": "multi_frag.xml",
-                    },
-                )
-                self.assertEqual(frag_resp.status_code, 200)
-                self.assertTrue(frag_resp.json()["files"][0]["health_summary"]["well_formed"])
+                # 2b. Verify health_summary.well_formed for multi-root fragment (incl. BOM), malformed XML, plain SQL, inter-element garbage, and DTD bypass
+                for good_name, good_payload in [
+                    (
+                        "multi_frag.xml",
+                        '<class name="A"><attributes><attribute name="X" type="STRING"/></attributes></class>\n<class name="B"><attributes><attribute name="Y" type="STRING"/></attributes></class>',
+                    ),
+                    (
+                        "bom_multi_frag.xml",
+                        '\ufeff<class name="A"/><class name="B"/>',
+                    ),
+                ]:
+                    frag_resp = client.post(
+                        "/api/modules/standard_migrator/xml-rewrite/analyze",
+                        json={"xml_text": good_payload, "filename": good_name},
+                    )
+                    self.assertEqual(frag_resp.status_code, 200, good_name)
+                    self.assertTrue(frag_resp.json()["files"][0]["health_summary"]["well_formed"], good_name)
 
                 for bad_name, bad_payload in [
                     ("truncated.xml", '<jbo><package name="p"><class name="T"><attributes><attribute name="A" type="STRING'),
                     ("plain_sql.xml", "SELECT * FROM dwd.t_api_xml"),
                     ("trailing_junk.xml", '<?xml version="1.0" encoding="UTF-8"?><jbo/> TRAILING_JUNK'),
+                    ("inter_elem_garbage.xml", '<class name="A"/> GARBAGE_TEXT <class name="B"/>'),
+                    ("bom_xml_decl_multi_root.xml", '\ufeff<?xml version="1.0" encoding="UTF-8"?><a/><b/>'),
+                    ("dtd_quoted_gt_bypass.xml", '<!DOCTYPE root SYSTEM "a>b" [ <!ELEMENT root ANY> ]><root/>'),
                 ]:
                     bad_resp = client.post(
                         "/api/modules/standard_migrator/xml-rewrite/analyze",
@@ -1250,6 +1260,68 @@ if (!badWf || !badWf.title.includes("unclosed token")) {
   throw new Error(`Expected XML 语法异常 danger badge with error title, got: ${JSON.stringify(badBadges)}`);
 }
 
+// 10. Live DOMParser re-validation when user toggles checkboxes in browser (deviating from backend rewritten_xml)
+const prevDOMParser = globalThis.DOMParser;
+globalThis.DOMParser = class MockDOMParser {
+  parseFromString(str) {
+    const s = String(str || "");
+    const isBroken = s.includes("<broken") && !s.includes("</broken>");
+    const isFrag = s.startsWith("<__dataog_frag__>");
+    if (isBroken) {
+      return {
+        getElementsByTagName: (t) => (t === "parsererror" ? [{ textContent: "Opening and ending tag mismatch" }] : []),
+      };
+    }
+    if (!isFrag && s.includes("<class") && s.indexOf("<class") !== s.lastIndexOf("<class")) {
+      return {
+        getElementsByTagName: (t) => (t === "parsererror" ? [{ textContent: "Extra content at the end of the document" }] : []),
+      };
+    }
+    if (isFrag) {
+      const inner = s.slice("<__dataog_frag__>".length, -"</__dataog_frag__>".length);
+      const hasGarbage = inner.includes("GARBAGE");
+      return {
+        getElementsByTagName: () => [],
+        documentElement: {
+          childNodes: hasGarbage
+            ? [{ nodeType: 1 }, { nodeType: 3, nodeValue: "GARBAGE" }, { nodeType: 1 }]
+            : [{ nodeType: 1 }, { nodeType: 3, nodeValue: "\n" }, { nodeType: 1 }],
+        },
+      };
+    }
+    return { getElementsByTagName: () => [] };
+  }
+};
+try {
+  xp.result.files[0] = {
+    filename: "wf.xml",
+    original_filename: "wf.xml",
+    profile: "jbo",
+    original_xml: "<broken>",
+    rewritten_xml: "<broken></broken>",
+    patches: [{ patch_id: "p1", phase: 1, start: 8, end: 8, line: 1, original_text: "", replacement_text: "</broken>", selected: true, source: "DETERMINISTIC", confidence: "HIGH" }],
+    advisories: [],
+    llm_meta: {},
+    health_summary: { well_formed: true, well_formed_error: "" },
+  };
+  // Uncheck p1 -> liveXml becomes "<broken>" (!== rewritten_xml) -> DOMParser flags XML 语法异常!
+  xp.selectedPatchesByFile.set("wf.xml", new Set());
+  const toggledBad = collectTextAndBadges(xp._renderRightResultPane());
+  if (!toggledBad.some((b) => b.text === "XML 语法异常" && b.className.includes("badge-danger"))) {
+    throw new Error(`Expected live DOMParser XML 语法异常 after unchecking fix patch, got: ${JSON.stringify(toggledBad)}`);
+  }
+  // Check inter-element stray text & internal DTD rejection in live evaluator
+  const strayRes = xp._evaluateLiveWellFormed('<class a="1"/> GARBAGE <class b="2"/>', xp.result.files[0]);
+  if (strayRes.ok !== false) throw new Error("Expected live DOMParser evaluator to reject stray inter-element text");
+  const dtdRes = xp._evaluateLiveWellFormed('<!DOCTYPE x SYSTEM "a>b" [ <!ELEMENT x ANY> ]><x/>', xp.result.files[0]);
+  if (dtdRes.ok !== false) throw new Error("Expected live DOMParser evaluator to reject internal DTD subset");
+  const cleanFragRes = xp._evaluateLiveWellFormed('<class a="1"/>\n<class b="2"/>', xp.result.files[0]);
+  if (cleanFragRes.ok !== true) throw new Error("Expected live DOMParser evaluator to accept clean multi-element fragment");
+} finally {
+  if (prevDOMParser === undefined) delete globalThis.DOMParser;
+  else globalThis.DOMParser = prevDOMParser;
+}
+
 sv.destroy();
 cv.destroy();
 console.log("XML_CODE_ADJUST_FRONTEND_OK");
@@ -1529,6 +1601,111 @@ console.log("XML_CODE_ADJUST_FRONTEND_OK");
                 self.assertIn('length="64"', r_prod.json()["files"][0]["rewritten_xml"])
             finally:
                 ctx.close()
+
+        # 8. Intervening attributes between type & length/scale must NEVER clobber XML_ATTR_RENAME or XML_LABEL_SYNC
+        reg_inter = ChangeRegistry.from_effective_mappings(
+            [
+                {
+                    "schema_name": "dwd",
+                    "table_name": "t_acct_demo",
+                    "original_col_name": "legacy_cust",
+                    "current_col_name": "cust_no",
+                    "original_col_type": "varchar(16)",
+                    "current_col_type": "varchar(64)",
+                    "original_col_comment": "旧客户",
+                    "current_col_comment": "标准客户号",
+                    "name_changed": True,
+                    "type_changed": True,
+                    "comment_changed": True,
+                    "highest_risk_level": "L1",
+                },
+                {
+                    "schema_name": "dwd",
+                    "table_name": "t_acct_demo",
+                    "original_col_name": "amt_str",
+                    "current_col_name": "tx_amt",
+                    "original_col_type": "varchar(50)",
+                    "current_col_type": "numeric(18,2)",
+                    "name_changed": True,
+                    "type_changed": True,
+                    "highest_risk_level": "L1",
+                },
+                {
+                    "schema_name": "dwd",
+                    "table_name": "t_acct_demo",
+                    "original_col_name": "ratio_dec",
+                    "current_col_name": "ratio_dbl",
+                    "original_col_type": "numeric(18,2)",
+                    "current_col_type": "double precision",
+                    "name_changed": True,
+                    "type_changed": True,
+                    "highest_risk_level": "L2",
+                },
+            ]
+        )
+        inter_xml = (
+            '<jbo><package name="p"><class name="T_ACCT_DEMO" keyAttributes="LEGACY_CUST">\n'
+            '  <attributes>\n'
+            '    <attribute type="STRING" name="LEGACY_CUST" label="旧客户" length="16"/>\n'
+            '    <attribute type="STRING" name="AMT_STR" length="50"/>\n'
+            '    <attribute type="DECIMAL" name="RATIO_DEC" length="18" scale="2"/>\n'
+            '  </attributes>\n'
+            '</class></package></jbo>'
+        )
+        res_inter = rewrite_xml_deterministic(
+            inter_xml, reg_inter, XmlRewriteOptions(rewrite_types=True, rewrite_comments=True)
+        )
+        out_inter = res_inter["rewritten_xml"]
+        self.assertIn('keyAttributes="CUST_NO"', out_inter)
+        self.assertIn('<attribute type="STRING" name="CUST_NO" label="标准客户号" length="64"/>', out_inter)
+        self.assertIn('<attribute type="DECIMAL" name="TX_AMT" length="18" scale="2"/>', out_inter)
+        self.assertIn('<attribute type="DOUBLE" name="RATIO_DBL"/>', out_inter)
+        self.assertTrue(_check_xml_well_formed_safe(out_inter)[0])
+        # Second pass must be 100% idempotent
+        res_inter_2 = rewrite_xml_deterministic(
+            out_inter, reg_inter, XmlRewriteOptions(rewrite_types=True, rewrite_comments=True)
+        )
+        self.assertEqual(res_inter_2["rewritten_xml"], out_inter)
+        self.assertEqual(len(res_inter_2["patches"]), 0)
+
+        # 9. MyBatis <foreach> with SQL predicates + quoted table host alias for <include> + JBO <property name="from" value="O ..."/>
+        mb_fe_quoted = (
+            '<mapper namespace="demo.fe">\n'
+            '  <sql id="QuotedWhere">AND a.legacy_cust = #{cid}</sql>\n'
+            '  <select id="qBatch">\n'
+            '    SELECT a.legacy_cust FROM "dwd"."t_acct_demo" a\n'
+            '    <where>\n'
+            '      <include refid="QuotedWhere"/>\n'
+            '      AND a.legacy_cust IN <foreach collection="ids" item="id" open="(" close=")" separator=",">#{id}</foreach>\n'
+            '      AND <foreach collection="items" item="it" open="(" close=")" separator=" OR ">'
+            '(a.legacy_cust = #{it.c} AND a.amt_str = \'100\')</foreach>\n'
+            '    </where>\n'
+            '  </select>\n'
+            '</mapper>'
+        )
+        res_fe = rewrite_xml_deterministic(mb_fe_quoted, reg, XmlRewriteOptions(profile="mybatis"))
+        self.assertIn('<sql id="QuotedWhere">AND a.cust_no = #{cid}</sql>', res_fe["rewritten_xml"])
+        self.assertIn('(a.cust_no = #{it.c} AND a.tx_amt = 100)', res_fe["rewritten_xml"])
+        self.assertIn('>#{id}</foreach>', res_fe["rewritten_xml"])
+
+        jbo_from_o = (
+            '<jbo><package name="p"><class name="T_ACCT_DEMO" keyAttributes="LEGACY_CUST">\n'
+            '  <manager><managerProperties>\n'
+            '    <property name="table" value="t_acct_demo"/>\n'
+            '    <property name="from" value="O LEFT JOIN other_t b ON O.legacy_cust = b.id"/>\n'
+            '  </managerProperties></manager>\n'
+            '  <attributes><attribute name="LEGACY_CUST" label="客户" type="STRING" length="16"/></attributes>\n'
+            '</class></package></jbo>'
+        )
+        res_from_o = rewrite_xml_deterministic(jbo_from_o, reg, XmlRewriteOptions())
+        self.assertIn('value="O LEFT JOIN other_t b ON O.cust_no = b.id"', res_from_o["rewritten_xml"])
+
+        # 10. Expat security & strict fragment guards (DTD quoted > bypass, inter-element stray text, benign comment, BOM fragment)
+        self.assertFalse(_check_xml_well_formed_safe('<!DOCTYPE root SYSTEM "a>b" [ <!ELEMENT root ANY> ]><root/>', allow_fragment_wrap=True)[0])
+        self.assertFalse(_check_xml_well_formed_safe('<class name="A"/> GARBAGE <class name="B"/>', allow_fragment_wrap=True)[0])
+        self.assertTrue(_check_xml_well_formed_safe('<!-- <!DOCTYPE foo [ ]> --><root/>', allow_fragment_wrap=True)[0])
+        self.assertTrue(_check_xml_well_formed_safe('\ufeff<class name="A"/>\n<class name="B"/>', allow_fragment_wrap=True)[0])
+        self.assertFalse(_check_xml_well_formed_safe('\ufeff<?xml version="1.0"?><a/><b/>', allow_fragment_wrap=True)[0])
 
 
 if __name__ == "__main__":
