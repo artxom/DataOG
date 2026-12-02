@@ -9,6 +9,11 @@ export class SqlCodeBox {
   constructor(opts = {}) {
     this.title = opts.title || "SQL";
     this.filename = opts.filename || "script.sql";
+    const extMatch = String(this.filename).match(/(\.[a-z0-9]+)$/i);
+    this.downloadLabel = opts.downloadLabel || (extMatch ? extMatch[1].toLowerCase() : ".sql");
+    this.mimeType =
+      opts.mimeType ||
+      (this.downloadLabel === ".xml" ? "application/xml;charset=utf-8" : "text/plain;charset=utf-8");
     this.onRun = opts.onRun || null;
     this.frameless = Boolean(opts.frameless);
 
@@ -57,14 +62,14 @@ export class SqlCodeBox {
       el("button", {
         type: "button",
         className: "btn btn-xs btn-ghost",
-        text: ".sql",
+        text: this.downloadLabel,
         onClick: () => {
           const text = this.getValue();
           if (!text.trim()) {
             Toast.warn("内容为空");
             return;
           }
-          const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+          const blob = new Blob([text], { type: this.mimeType });
           downloadBlob(blob, this.filename);
         },
       })

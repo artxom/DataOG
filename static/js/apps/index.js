@@ -51,13 +51,16 @@ function registerBuiltinDesktopApps() {
   registerDesktopApp({
     id: "standard",
     title: "数据标准",
-    defaultSummary: "字典 · 落标 · 比对",
+    defaultSummary: "字典 · 落标 · 比对 · 调码",
     iconName: "standard",
     order: 30,
     resetOnWorkspaceSwitch: true,
     legacyRoutes: {
       standard_migrator: { mode: "migrator" },
       cross_comparator: { mode: "comparator" },
+      code_adjust: { mode: "code_adjust" },
+      sql_rewrite: { mode: "code_adjust", tab: "sql" },
+      xml_rewrite: { mode: "code_adjust", tab: "xml" },
     },
     loader: async () => {
       const mod = await import("../views/standard_view.js");

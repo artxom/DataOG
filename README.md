@@ -1,4 +1,4 @@
-# Data.O.G v4.2.1 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v4.3.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -42,10 +42,11 @@
    - **`SQL 查询`**：双击表快速抽样预览 + 沉浸式自由 SQL 编辑器（`⌘+Enter` 执行）+ `结果` / `结构` / `DDL` 三合一面板，支持一键导出 CSV / Excel `.xlsx` 或送入「多邻国」。
    - **`AI 探查`**：在左侧数据库清单直接勾选焦点表（支持 Schema 级全选/半选），结合 `MetadataHub` 与 `LLMHub` 自动规划执行多步只读采样查询（覆盖分布画像、空值/重复/脏数据诊断、主外键与跨表关联推断、业务指标核对），透明展开每一步采样 SQL 与行集依据，支持会话历史持久化与一键将探查 SQL 填入主编辑器；底层由**双模态词法白名单 + 数据库会话硬件只读事务 + 退出无条件回滚 + 行数/超时/步数熔断**四道硬防线 100% 阻断任何写操作。
 3. **数据标准 (`standard`)**
-   - 顶栏分段切换三步递进工作流：**`1. 标准字典` | `2. 落标绑定与贯标` | `3. 跨环境比对`**：
+   - 顶栏分段切换四步递进工作流：**`1. 标准字典` | `2. 落标绑定与贯标` | `3. 跨环境比对` | `4. 贯标后代码调整`**：
      - **1. 标准字典**：以「数据项编号」为主键统一维护全行最新数据标准，完整支持 46 列多库物理格式数据字典（含 `仓库DWS数据格式`、`数据仓库 集市`、`ArgoDB`、`MySQL`、`Oracle`、`OceanBase`、`达梦` 等），支持先下载系统模板后按编号增量合并导入或在线增删改查。
-     - **2. 落标绑定与贯标**：左侧常驻完整数据库目录树（实时呈现各表绑标/达标状态徽标，彻底释放左上角空间），顶部标签栏右侧提供可折叠的 **「对标设置」** 抽屉（默认收起、模块化可扩展：支持按数据库粒度设定并持久化各自的落标标准格式，配备「忽略部分落标」「忽略未绑标字段」统计口径双开关，以及一键 **「全 Schema 刷新并比对落标」** 同步最新目录结构、表列缓存并重算全量落标结果），右侧读取库表字段绑定标准，支持按当前表、当前选中 Schema（`scope=schema`）或全库（`scope=all`）导出预填字段对照模板批量上传及智能预匹配，一键执行三维分级“检查是否落标”（字段名 + 归一化类型 + 中文注释），支持免勾表直接导出**库级离线交互网页报告 (`.html`)** 与**单 Sheet 库级 Excel (`.xlsx`)**（空目录先自动采集再生成，离线网页支持全库/单表交互筛选与一键导出单 Sheet Excel），并可通过统一「纳入贯标」按钮将未达标字段累积纳入**全局持久化贯标队列**（跨表、跨库不覆盖，支持按单字段预览准确的多方言/仅注释 DDL）执行原地 `ALTER` 或 DWS 物理列保序重建（执行完毕自动核验并 3 秒渐隐清出已达标任务）。
+     - **2. 落标绑定与贯标**：左侧常驻完整数据库目录树（实时呈现各表绑标/达标状态徽标，彻底释放左上角空间），顶部标签栏右侧提供可折叠的 **「对标设置」** 抽屉（默认收起、模块化可扩展：支持按数据库粒度设定并持久化各自的落标标准格式，配备「忽略部分落标」「忽略未绑标字段」统计口径双开关，以及一键 **「全 Schema 刷新并比对落标」** 同步最新目录结构、表列缓存并重算全量落标结果），右侧读取库表字段绑定标准，支持按当前表、当前选中 Schema（`scope=schema`）或全库（`scope=all`）导出预填字段对照模板批量上传及智能预匹配，一键执行三维分级“检查是否落标”（字段名 + 归一化类型 + 中文注释），支持免勾表直接导出**库级离线交互网页报告 (`.html`)** 与**单 Sheet 库级 Excel (`.xlsx`)**（空目录先自动采集再生成，离线网页支持全库/单表交互筛选与一键导出单 Sheet Excel），并可通过统一「纳入贯标」按钮将未达标字段累积纳入**全局持久化贯标队列**（跨表、跨库不覆盖，支持按单字段预览准确的多方言/仅注释 DDL）执行原地 `ALTER` 或 DWS 物理列保序重建（执行完毕自动核验并 3 秒渐隐清出已达标任务），同时提供工作区结构化「变更日志与回滚」时间线、Checkpoint 打点与「代码调整 →」一键直达。
      - **3. 跨环境比对**：采用 macOS Sequoia 桌面级**五虚拟列防重叠图形化工作台**（`来源表待选字段` | `来源表已绑定数标字段` | `数据标准` | `目标表已绑定数标字段` | `目标表待选字段`），自动沿用第 2 步按库设定的标准格式与两侧字段绑定；顶部配备原生感 `NSPopUpButton` 双端配置甲板与支持关键字检索/输入法保护/矮窗自适应翻转的缓存表浮层，中栏内置吸顶毛玻璃三列表头、平静分段状态筛选栏（`全部`/`一致`/`差异`/`单侧`/`待贯标`/`位长/精度不足`/`类型转换`）与实时搜索；支持拖拽或点选待选字段至中栏标准卡片完成绑标配对，中性卡片与桥接线清晰呈现一致（`UNIFIED`）/ 异标对比（`SPLIT_DIFF`）/ 单侧绑定（`SPLIT_PARTIAL`），按需紧凑展示**目标长度/精度包络**与**是否涉及类型转换**（如 `VARCHAR -> DATE`）；左上角 `.mac-subbar` 集成支持按**来源/目标表名及字段名**秒级检索的 `.cross-pair-picker` 映射表对选择器；支持一键导出含 24 列明细及包络/转换诊断的跨环境**库级离线交互网页报告 (`.html`)** 与**单 Sheet 库级 Excel (`.xlsx`)**（空目录先自动采集，同时输出已保存映射表对五栏看板与「推荐同名未配对表」清单，严格仅推荐不自动触发预比对）。
+     - **4. 贯标后代码调整**：全宽无侧栏双子工作台，整合 **「SQL 脚本改写」**（基于变更台账与通用 ANSI 标准 SQL 类型转换确定性改写 + 轻量 AI 5 道门禁）与 **「XML 映射/脚本改写」**（纯标准库 Exact-Span 引擎 100% 保留原始 CRLF/折行/注释，深度覆盖 Amarsoft JBO 实体及内嵌 SQL、MyBatis Mapper `<resultMap>` + SQL 桥接、Hibernate `.hbm.xml` 与通用 XML，支持可选「库表元数据漂移比对」、8 类结构体检、`expat` XML 良构校验与 `<class>` 级分批 AI 6 道反幻觉安全门禁），双页签共享数据源/Checkpoint/离线 JSON 台账/AI 模型底座，支持大文件 Myers Diff 逐条勾选与 `.sql`/`.xml`/`.zip` 审计包导出。
    - **全流程模板先导与智能公式解析**：全系统所有表格导入均采用统一的「先获取系统模板（含按已选库表导出预填模板）→ 再上传解析」两步导入向导，内置双阶段实时进度条（字节上传进度 + 服务端行级/表级解析核验进度与计时），自动提取 Excel 公式最终计算结果（支持跨表 `VLOOKUP` / `XLOOKUP` / `INDEX+MATCH` / 共享公式 / 超级表引用）并将 `#N/A` 等公式错误标记识别为空值。
 4. **多邻国 (`polyglot`)**
    - **智能命名**：输入中文表名或字段名清单，结合系统配置中的大模型 API（未配密钥时自动回退内置 147 条金融与通用数仓标准词根引擎），按命名规范（`snake_case` / `UPPER_SNAKE` / `camelCase`、数仓分层前缀 `ods_/dwd_/dws_/ads_/dim_`、标准词根缩写）生成标准英文名、推荐 SQL 类型与建表草稿。
@@ -63,9 +64,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.2.1，引导增量加载并重导出内核公开入口）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.3.0，引导增量加载并重导出内核公开入口）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 4.2.1 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
+│   ├── app_kernel.py             # FastAPI 4.3.0 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -97,7 +98,7 @@ DataOG/
 │   ├── excel_formula.py          # Excel 公式最终结果兜底求值（VLOOKUP/XLOOKUP/INDEX+MATCH）与 #N/A 错误值置空引擎
 │   └── excel_handler.py          # Excel 安全解析（防 XXE / Zip-Slip）、模板生成与结果导出
 ├── modules/                      # 相互独立的插件化业务模块（导出 MODULE_SPEC 自动发现挂载，严格零跨模块私有导入）
-│   ├── standard_migrator/        # /api/modules/standard_migrator 落标绑定核验、单库批量贯标与库级离线报告（按 Mixin 拆分）
+│   ├── standard_migrator/        # /api/modules/standard_migrator 落标绑定核验、单库批量贯标、库级离线报告及贯标后 SQL/XML 智能改写引擎（按 Mixin 拆分）
 │   ├── cross_comparator/         # /api/modules/cross_comparator  跨环境五虚拟列图形化比对、检索与库级报告（按 Mixin 拆分）
 │   ├── ddl_translator/           # /api/modules/ddl_translator    多邻国（智能命名 + 跨方言翻译）
 │   ├── data_explorer/            # /api/modules/data_explorer     AI 只读智能数据探查多轮会话引擎
@@ -109,7 +110,7 @@ DataOG/
 ├── knowledge_packs/              # 离线初始化知识库下载中心（DWS 9.1 / Inceptor 9.x / PGSQL 19 的 .md 源码与 .json.gz 包；绝不打入 .exe）
 ├── tools/                        # 独立本地管理员可视化总控台 (`admin_console/`)、4.0 独立插件 Init SDK 一键导出器 (`export_plugin_sdk.py`) 与零依赖 C 激活码生成器构建器 (`build_keygen.py`)
 ├── demo_sandbox/                 # 独立「启明商业银行」信创数仓治理演示沙箱（Docker 三引擎同源矩阵 + 164 条标准 + 156×162 表工作区 + 演示剧本；绝不打入 .exe）
-├── tests/                        # 136 项全量自动化测试（4.0 操作系统化插件平台与 Antigravity Init SDK 闭环、基于变更历史的 SQL 脚本确定性改写与轻量 AI 五道反幻觉门禁、四级危险分级标色拦截与共享工作区变更日志/Checkpoint 一键回滚、DGP2 加密混淆增量包与银行邮件网关零明文防线/防降级/信封防篡改、标准字典性能优化与AN-AS栏位对齐、落标绑定侧栏缩放/统计口径双开关/原位防跳顶/跳已落标/执行核验3秒渐隐/Schema模板、确定性 SQL 静态血缘/隐患剖析与语义压缩、四级动态模型能力探查与超时重试减载续写、ExecutionPlanner 与持久化 🎯 /goal 硬验收补救断点续跑闭环、AI 助手长上下文重构/Thinking 深度思考与 SSE 实时流式输出、Ed25519 签名同系列累积增量升级与崩溃自愈回退、部分落标跨标准核验与离线报告展示、全链路性能诊断与全栈 Benchmark、SQLite 长连接复用/Gate1 快速通道/大规模绑标统计回归与严格脱敏导出 / 聊天附件与大纲按行探索 / 防缓存响应头与版本同步校验 / 智能数据助手与离线知识库及写确认门禁 / 模块化插件注册与 3.0 零耦合扩展 / 三层分离存储、混淆私有库、零密钥导出与引导式增量合并 / 核心算法与兼容矩阵 / 离线非对称授权与跨平台 C 原生护盾 / 平台底座与任务进度流 / 按库标准与五虚拟列防重叠比对 / 库级离线报告与 Schema 及表级落标范围筛选 / 只读红队矩阵 / 演示沙箱资产闭环 / 管理员总控台安全与功能回归 / 极速 --smoke-test 冒烟与纯净无测试客户包防线）
+├── tests/                        # 153 项全量自动化测试（多方言 XML 映射/脚本 Exact-Span 改写、库表元数据漂移比对、6 道安全反幻觉门禁与 Step 4「4. 贯标后代码调整」工作台、数据探查在线数据编辑与全平台统一侧栏缩放/忽略其他、4.0 操作系统化插件平台与 Antigravity Init SDK 闭环、基于变更历史的 SQL 脚本确定性改写与通用 ANSI 类型转换及轻量 AI 门禁、四级危险分级标色拦截与共享工作区变更日志/Checkpoint 一键回滚、DGP2 加密混淆增量包与银行邮件网关零明文防线/防降级/信封防篡改、标准字典性能优化与AN-AS栏位对齐、落标绑定侧栏缩放/统计口径双开关/原位防跳顶/跳已落标/执行核验3秒渐隐/Schema模板、确定性 SQL 静态血缘/隐患剖析与语义压缩、四级动态模型能力探查与超时重试减载续写、ExecutionPlanner 与持久化 🎯 /goal 硬验收补救断点续跑闭环、AI 助手长上下文重构/Thinking 深度思考与 SSE 实时流式输出、Ed25519 签名同系列累积增量升级与崩溃自愈回退、部分落标跨标准核验与离线报告展示、全链路性能诊断与全栈 Benchmark、SQLite 长连接复用/Gate1 快速通道/大规模绑标统计回归与严格脱敏导出 / 聊天附件与大纲按行探索 / 防缓存响应头与版本同步校验 / 智能数据助手与离线知识库及写确认门禁 / 模块化插件注册与 3.0 零耦合扩展 / 三层分离存储、混淆私有库、零密钥导出与引导式增量合并 / 核心算法与兼容矩阵 / 离线非对称授权与跨平台 C 原生护盾 / 平台底座与任务进度流 / 按库标准与五虚拟列防重叠比对 / 库级离线报告与 Schema 及表级落标范围筛选 / 只读红队矩阵 / 演示沙箱资产闭环 / 管理员总控台安全与功能回归 / 极速 --smoke-test 冒烟与纯净无测试客户包防线）
 ├── build_update_pack.py          # 同二级版本累积增量包 (DataOG-Update-vX.Y.Z.zip) DGP2 加密混淆 + Ed25519 签名构建脚本
 ├── build_exe.py                  # Windows DataOG.exe PyInstaller 纯净打包脚本（支持 --skip-tests、内置 static/dataog.ico 图标并严格剔除 tests/）
 ├── AGENTS.md                     # 项目架构铁律、会话交接快照与工程协作规范
@@ -172,7 +173,8 @@ DataOG/
 | **`v4.1.0`** | `feat/sql-type-conversion-rewrite` → `main` | **SQL 脚本改写引擎补齐通用 ANSI 标准 SQL 类型转换自动改写能力**：在既有字段改名引擎上新增双向确定性类型适配与 Phase-1/Phase-2a 组合改写机制，优先输出 `CAST(... AS VARCHAR|INTEGER|BIGINT|DECIMAL(p,s)|DATE|TIMESTAMP|BOOLEAN)`、`IS NULL` / `IS NOT NULL`、`= NULL`、`CAST('...' AS DATE|TIMESTAMP)` 等通用标准 SQL；全面覆盖字面量比较、`IN`/`BETWEEN`/`LIKE`/`||`/字符串与数值函数、`COALESCE`/`NVL`、显式强转简化与精度同步、跨类型 `JOIN`、`INSERT VALUES`、`CREATE TABLE DEFAULT` 及 PL/SQL `DECLARE` 变量类型同步，并保持 100% 幂等与 0-Token LLM 短路（137 项测试全绿） |
 | **`v4.1.1`** | `fix/pg-partitions-ignored-schemas-and-sort` → `main` | **PgSQL 分区子表剔除、可持久化/导出忽略 Schema 清单与「2. 落标绑定与贯标」全筛选排序修复**：PG 原生/JDBC/从库读取自动过滤 `relispartition` 与 `pg_inherits` 分区子表并仅展示声明式分区父表；新增连接级 `ignored_schemas_json`（随 Layer 3 `.dataog.db` 工作区保存/导出/导入/合并）与目录树一键忽略/对标设置抽屉恢复管理；增强 `DataGrid` 与「2. 落标绑定与贯标」分层比较器，彻底修复「未落标 / 仅差注释 / 未绑标」及贯标队列筛选页签下排序不生效问题（140 项测试全绿） |
 | **`v4.2.0`** | `feat/explorer-data-editor` → `main` | **DBeaver 风格数据探查在线编辑工作台、跨库/分布式四级智能行定位、4 位验证码确认与私有回滚日志**：表预览与单表 `SELECT` 支持双击原地编辑、新增/复制/标记删除行、顶部快速 `WHERE`/`ORDER BY` 筛选与跨库服务端分页；扩展 `MetadataHub` 采集跨库唯一索引，建立 `PK → 非空 UK → 物理/分布式行号（DWS xc_node_id+tableoid+ctid / PG tableoid+ctid / Oracle·DM8 ROWID / SQLite rowid）→ 全字段快照` 四级定位与自定义虚拟键，强制单行精确守卫 (`affected_rows == 1`) 与原子回滚、锁定 DWS 分布键原地更新；纯 `UPDATE` 免弹窗直提、含 `INSERT`/`DELETE` 与一键回滚强制 4 位随机数字验证码二次确认；在 Layer 2 本地私有库留存完整快照与「变更日志」一键在线回滚（144 项测试全绿） |
-| **`v4.2.1`**（当前正式版） | `feat/ignore-other-schemas-and-resizable-sidebar` → `main` | **Schema「忽略其他」一键专注与全平台统一可拖拽左侧边栏规范**：在 `DatabaseTree` Schema 行「忽略」按钮旁新增「忽略其他」（支持搜索过滤态一键仅保留当前 Schema），并为「数据探查」同步接入忽略/忽略其他与恢复管理弹窗；抽离公共 `SidebarResizer` 组件统一赋能「数据探查」「数据落标」「系统配置」「AI 助手」全部左侧边栏（支持拖拽调宽、双击复位、键盘无障碍与 `localStorage` 持久化）并固化为所有后续左侧栏界面的统一规范（145 项测试全绿） |
+| **`v4.2.1`** | `feat/ignore-other-schemas-and-resizable-sidebar` → `main` | **Schema「忽略其他」一键专注与全平台统一可拖拽左侧边栏规范**：在 `DatabaseTree` Schema 行「忽略」按钮旁新增「忽略其他」（支持搜索过滤态一键仅保留当前 Schema），并为「数据探查」同步接入忽略/忽略其他与恢复管理弹窗；抽离公共 `SidebarResizer` 组件统一赋能「数据探查」「数据落标」「系统配置」「AI 助手」全部左侧边栏（支持拖拽调宽、双击复位、键盘无障碍与 `localStorage` 持久化）并固化为所有后续左侧栏界面的统一规范（145 项测试全绿） |
+| **`v4.3.0`**（当前正式版） | `feat/xml-rewrite-and-code-adjust` → `main` | **多方言 XML 映射/脚本智能改写引擎、库表元数据漂移比对与独立「4. 贯标后代码调整」工作台**：新增零 `lxml` 依赖的 Exact-Span XML 确定性改写与结构体检引擎（100% 保留原始 CRLF/折行/注释，深度覆盖 Amarsoft JBO 实体及内嵌 SQL、MyBatis Mapper `<resultMap>` + SQL 桥接、Hibernate `.hbm.xml` 与通用 XML），配套可选「库表元数据漂移比对」、8 类体检预警、`expat` 安全 XML 良构校验与 `<class>` 级分批 AI 6 道反幻觉安全门禁；将 SQL 与 XML 改写整合升级为「数据标准」独立第 4 步「4. 贯标后代码调整」全宽双子工作台（共享底座配置、大文件 Myers Diff 引擎与 `.sql`/`.xml`/`.zip` 审计包导出）（153 项测试全绿） |
 
 ---
 
@@ -183,14 +185,14 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（145 项，发布前本地执行）
+# 运行全量自动化单元测试（153 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）
 python3 app.py --smoke-test
 
 # 一键导出 4.0 独立插件开发 Antigravity Init 工作区启动包
-python3 tools/export_plugin_sdk.py --out dist/DataOG-Plugin-Init-v4.2.1 --zip dist/DataOG-Plugin-Init-v4.2.1.zip
+python3 tools/export_plugin_sdk.py --out dist/DataOG-Plugin-Init-v4.3.0 --zip dist/DataOG-Plugin-Init-v4.3.0.zip
 
 # 启动本地 Data.O.G 桌面工作台（严格监听 http://127.0.0.1:18080）
 python3 app.py

@@ -663,6 +663,8 @@ EXECUTE IMMEDIATE 'SELECT old_cust FROM dwd.t_cust WHERE amt_str = 1';
         root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         js_files = [
             os.path.join(root_dir, "static", "js", "api", "migrator_api.js"),
+            os.path.join(root_dir, "static", "js", "views", "code_adjust", "rewrite_utils.js"),
+            os.path.join(root_dir, "static", "js", "views", "code_adjust_view.js"),
             os.path.join(root_dir, "static", "js", "views", "standard_migrator", "sql_rewrite_panel.js"),
             os.path.join(root_dir, "static", "js", "views", "standard_migrator_view.js"),
         ]
@@ -741,7 +743,8 @@ const imp = (rel) => import(pathToFileURL(path.join(root, rel)).href);
 const { applySelectedPatchesClient, applySelectedPatchesDetailed, computeLineDiffRows, decodeFileWithFallback } = await imp(
   "static/js/views/standard_migrator/sql_rewrite_panel.js"
 );
-const { StandardMigratorView } = await imp("static/js/views/standard_migrator_view.js");
+const { CodeAdjustView } = await imp("static/js/views/code_adjust_view.js");
+const { StandardView } = await imp("static/js/views/standard_view.js");
 
 const orig = "SELECT a.old_cust, NVL(a.amt_str, '') FROM dwd.t_cust a;";
 const patches = [
@@ -792,20 +795,20 @@ if (diff.changedLines !== 2 || !diff.unifiedText.includes("+SELECT a.cust_no, NV
   throw new Error(`Unexpected diff result: ${JSON.stringify(diff)}`);
 }
 
-const mv = new StandardMigratorView();
-mv.subMode = "sql_rewrite";
-// Verify raw changes-only offline JSON populates active mappings list
-mv.sqlRewritePanel.externalJsonText = JSON.stringify({
+const cv = new CodeAdjustView();
+cv.activeTab = "sql";
+// Verify raw changes-only offline JSON populates active mappings list (shared with SQL & XML)
+cv.externalJsonText = JSON.stringify({
   changes: [{ event_type: "MIGRATION", status: "APPLIED", schema_name: "dwd", table_name: "t_cust", before_col_name: "old_cust", after_col_name: "cust_no", risk_level: "L1" }]
 });
-if (mv.sqlRewritePanel._getActiveMappingsList().length !== 1) {
+if (cv.sqlPanel._getActiveMappingsList().length !== 1) {
   throw new Error("Expected raw changes-only offline JSON to populate active mappings list");
 }
-mv.sqlRewritePanel.externalJsonText = "";
-mv.render();
-const hdr = mv.renderHeaderActions();
-if (!hdr || mv.gridMount.children.length !== 1) {
-  throw new Error("SqlRewritePanel failed to render inside StandardMigratorView");
+cv.externalJsonText = "";
+cv.render();
+const hdr = cv.renderHeaderActions();
+if (!hdr || cv.contentMount.children.length !== 1) {
+  throw new Error("SqlRewritePanel failed to render inside CodeAdjustView");
 }
 
 // Verify GBK/GB18030 fallback decoding & UTF-8 BOM stripping
@@ -822,7 +825,7 @@ if (!decodedGbk.includes("客户") || !decodedGbk.includes("SELECT 1;")) {
 }
 
 // Verify re-uploading non-first tab preserves active tab on that script & un-analyzed new tab returns null result
-const panel = mv.sqlRewritePanel;
+const panel = cv.sqlPanel;
 panel.scripts = [
   { id: "s1", filename: "a.sql", content: "SELECT 1;" },
   { id: "s2", filename: "b.sql", content: "SELECT 2;" },
@@ -843,7 +846,17 @@ if (panel._getActiveResultFile() !== null) {
   throw new Error("Expected un-analyzed tab s2 NOT to inherit result from a.sql");
 }
 
-mv.destroy();
+// Verify StandardView mounts Step 4 code_adjust cleanly
+const sv = new StandardView();
+sv.mode = "code_adjust";
+sv.render();
+const svHdr = sv.getHeaderParts();
+if (!svHdr.center || svHdr.center.children.length !== 4) {
+  throw new Error(`Expected 4 top step tabs in StandardView, got ${svHdr.center?.children?.length}`);
+}
+
+sv.destroy();
+cv.destroy();
 console.log("SQL_REWRITE_FRONTEND_OK");
 """
         proc = subprocess.run(

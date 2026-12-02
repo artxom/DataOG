@@ -19,7 +19,6 @@ import { TaskActivityBar } from "../ui/task_activity_bar.js";
 import { Toast } from "../ui/toast.js";
 import { ChangelogPanel, createRiskBadge } from "./standard_migrator/changelog_panel.js";
 import { StandardMigratorModalsMixin } from "./standard_migrator/modals.js";
-import { SqlRewritePanel } from "./standard_migrator/sql_rewrite_panel.js";
 
 function makeAbortError() {
   const err = new Error("AbortError");
@@ -135,9 +134,10 @@ const SHORT_FORMAT_LABELS = {
 };
 
 export class StandardMigratorView {
-  constructor({ onStateUpdate = null } = {}) {
+  constructor({ onStateUpdate = null, onGoCodeAdjust = null } = {}) {
     this.onStateUpdate = onStateUpdate;
-    this.subMode = "bindings"; // bindings | queue
+    this.onGoCodeAdjust = onGoCodeAdjust;
+    this.subMode = "bindings"; // bindings | queue | changelog
     this.loadedOnce = false;
 
     // 绑定与落标检查状态
@@ -190,7 +190,6 @@ export class StandardMigratorView {
     this.maxWorkers = 5;
     this.keepBackup = true;
     this.changelogPanel = new ChangelogPanel(this);
-    this.sqlRewritePanel = new SqlRewritePanel(this);
 
     this.root = el("div", {
       className: "mac-split-view",
@@ -398,7 +397,6 @@ export class StandardMigratorView {
     this._unsubStore?.();
     this._unsubStore = null;
     this.changelogPanel?.destroy?.();
-    this.sqlRewritePanel?.destroy?.();
     this.activityBar?.destroy();
     this.tree?.destroy();
   }
@@ -490,12 +488,6 @@ export class StandardMigratorView {
     }
     if (this.subMode === "changelog") {
       await this.changelogPanel.load({ silent: true });
-      this.render();
-      this.onStateUpdate?.();
-      return;
-    }
-    if (this.subMode === "sql_rewrite") {
-      await this.sqlRewritePanel.loadContext({ silent: true });
       this.render();
       this.onStateUpdate?.();
       return;
@@ -1971,13 +1963,10 @@ export class StandardMigratorView {
         el("button", {
           type: "button",
           className: "mac-btn mac-btn-sm",
-          title: "基于生效中的字段变更台账，智能自动改写业务 SQL 脚本",
-          text: "SQL 脚本改写",
+          title: "跳转至「4. 贯标后代码调整」对 SQL / XML 映射脚本执行智能自动改写",
+          text: "代码调整 →",
           onClick: async () => {
-            this.subMode = "sql_rewrite";
-            this.render();
-            this.onStateUpdate?.();
-            await this.sqlRewritePanel.loadContext({ silent: true });
+            await this.onGoCodeAdjust?.({ tab: "sql", connectionId: cidFilter });
           },
         }),
         el("button", {
@@ -1992,11 +1981,6 @@ export class StandardMigratorView {
             ),
         })
       );
-    }
-
-    if (this.subMode === "sql_rewrite") {
-      this._queueExecBatchBtn = null;
-      return this.sqlRewritePanel.renderHeaderActions();
     }
 
     this._queueExecBatchBtn = null;
@@ -2432,10 +2416,6 @@ export class StandardMigratorView {
           id: "changelog",
           label: appliedChangelogCount > 0 ? `变更日志与回滚 (${appliedChangelogCount})` : "变更日志与回滚",
         },
-        {
-          id: "sql_rewrite",
-          label: "SQL 脚本改写",
-        },
       ].map((t) => {
         const btn = el("button", {
           type: "button",
@@ -2459,12 +2439,6 @@ export class StandardMigratorView {
               this.render();
               this.onStateUpdate?.();
               await this.changelogPanel.load({ silent: true });
-              return;
-            }
-            if (t.id === "sql_rewrite") {
-              this.render();
-              this.onStateUpdate?.();
-              await this.sqlRewritePanel.loadContext({ silent: true });
               return;
             }
             this.render();
@@ -2508,10 +2482,6 @@ export class StandardMigratorView {
       this._bindingsGrid = null;
       this._queueGrid = null;
       this.changelogPanel.render();
-    } else if (this.subMode === "sql_rewrite") {
-      this._bindingsGrid = null;
-      this._queueGrid = null;
-      this.sqlRewritePanel.render();
     } else {
       this._renderQueueView();
     }

@@ -31,6 +31,8 @@ from modules.standard_migrator.schemas import (
     SqlRewriteExportZipPayload,
     StageMigrationFromBindingsPayload,
     TableRebuildPayload,
+    XmlRewriteAnalyzePayload,
+    XmlRewriteExportZipPayload,
 )
 from modules.standard_migrator.service import StandardMigratorService
 from modules.standard_migrator.sql_rewrite_mixin import (
@@ -39,6 +41,7 @@ from modules.standard_migrator.sql_rewrite_mixin import (
     _decode_sql_bytes,
     _safe_script_filename,
 )
+from modules.standard_migrator.xml_rewrite_mixin import MAX_XML_SCRIPT_BYTES
 
 router = APIRouter(prefix="/api/modules/standard_migrator", tags=["standard_migrator"])
 
@@ -908,6 +911,159 @@ def api_migrator_sql_rewrite_export_zip(
             "DataOG_落标改写SQL脚本包.zip",
             media_type="application/zip",
             ascii_fallback="rewritten_sql_bundle.zip",
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+# =========================================================================
+# 第 4 步：基于字段变更历史与元数据缓存的 XML 映射/脚本自动调整
+# =========================================================================
+
+
+@router.post("/xml-rewrite/analyze")
+async def api_migrator_xml_rewrite_analyze(
+    payload: XmlRewriteAnalyzePayload,
+    request: Request,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    scripts_in = (
+        [{"filename": s.filename, "content": s.content} for s in payload.scripts]
+        if payload.scripts
+        else (
+            [{"filename": payload.filename or "mapping.xml", "content": payload.xml_text}]
+            if payload.xml_text.strip()
+            else []
+        )
+    )
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title="XML 映射/脚本落标智能改写",
+        start_detail=f"正在分析 {len(scripts_in)} 份 XML 映射/脚本...",
+        fn=StandardMigratorService(ctx).analyze_and_rewrite_xml_scripts,
+        kwargs={
+            "scripts": scripts_in,
+            "connection_id": payload.connection_id,
+            "since_checkpoint_id": payload.since_checkpoint_id,
+            "external_changelog_json": payload.external_changelog_json,
+            "profile": payload.profile,
+            "default_schema": payload.default_schema,
+            "rewrite_types": payload.rewrite_types,
+            "rewrite_comments": payload.rewrite_comments,
+            "sync_with_metadata": payload.sync_with_metadata,
+            "auto_apply_medium": payload.auto_apply_medium,
+            "fix_encoding_declaration": payload.fix_encoding_declaration,
+            "mode": payload.mode,
+            "provider_id": payload.provider_id,
+            "model": payload.model,
+            "llm_audit": payload.llm_audit,
+            "dialect": payload.dialect,
+        },
+        inject_cancel_check=True,
+        default_detail="XML 映射/脚本智能改写分析完成",
+        count_fn=lambda r: (
+            int((r.get("aggregate") or {}).get("total_files", 0) or 0),
+            int((r.get("aggregate") or {}).get("total_files", 0) or 0),
+        ),
+    )
+
+
+@router.post("/xml-rewrite/upload")
+async def api_migrator_xml_rewrite_upload(
+    request: Request,
+    files: List[UploadFile] = File(...),
+    changelog_file: Optional[UploadFile] = File(default=None),
+    connection_id: str = Form(default=""),
+    since_checkpoint_id: str = Form(default=""),
+    profile: str = Form(default="auto"),
+    default_schema: str = Form(default=""),
+    rewrite_types: str = Form(default="true"),
+    rewrite_comments: str = Form(default="false"),
+    sync_with_metadata: str = Form(default="false"),
+    auto_apply_medium: str = Form(default="false"),
+    fix_encoding_declaration: str = Form(default="false"),
+    mode: str = Form(default="deterministic"),
+    provider_id: str = Form(default=""),
+    model: str = Form(default=""),
+    llm_audit: str = Form(default="false"),
+    dialect: str = Form(default=""),
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    if len(files) > MAX_BATCH_SCRIPTS:
+        return json_error(f"单次最多上传 {MAX_BATCH_SCRIPTS} 个 XML 文件", 400)
+    try:
+        scripts_in = []
+        for idx, uf in enumerate(files, start=1):
+            fname = _safe_script_filename(uf.filename or f"mapping_{idx}.xml", fallback=f"mapping_{idx}.xml")
+            raw = await uf.read(MAX_XML_SCRIPT_BYTES + 1)
+            scripts_in.append({"filename": fname, "content": _decode_sql_bytes(raw, fname)})
+
+        ext_json = ""
+        if changelog_file is not None:
+            raw_json = await changelog_file.read(MAX_XML_SCRIPT_BYTES + 1)
+            ext_json = _decode_sql_bytes(raw_json, changelog_file.filename or "changelog.json")
+
+        cp_id: Optional[int] = None
+        if since_checkpoint_id and since_checkpoint_id.strip().isdigit():
+            cp_id = int(since_checkpoint_id.strip())
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+    def _as_bool(v: str) -> bool:
+        return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title="上传并改写 XML 映射/脚本",
+        start_detail=f"正在分析上传的 {len(scripts_in)} 份 XML 文件...",
+        fn=StandardMigratorService(ctx).analyze_and_rewrite_xml_scripts,
+        kwargs={
+            "scripts": scripts_in,
+            "connection_id": connection_id,
+            "since_checkpoint_id": cp_id,
+            "external_changelog_json": ext_json,
+            "profile": profile,
+            "default_schema": default_schema,
+            "rewrite_types": _as_bool(rewrite_types),
+            "rewrite_comments": _as_bool(rewrite_comments),
+            "sync_with_metadata": _as_bool(sync_with_metadata),
+            "auto_apply_medium": _as_bool(auto_apply_medium),
+            "fix_encoding_declaration": _as_bool(fix_encoding_declaration),
+            "mode": mode,
+            "provider_id": provider_id,
+            "model": model,
+            "llm_audit": _as_bool(llm_audit),
+            "dialect": dialect,
+        },
+        inject_cancel_check=True,
+        default_detail="上传 XML 映射/脚本分析改写完成",
+        count_fn=lambda r: (
+            int((r.get("aggregate") or {}).get("total_files", 0) or 0),
+            int((r.get("aggregate") or {}).get("total_files", 0) or 0),
+        ),
+    )
+
+
+@router.post("/xml-rewrite/export-zip")
+def api_migrator_xml_rewrite_export_zip(
+    payload: XmlRewriteExportZipPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        raw_zip = StandardMigratorService(ctx).export_rewritten_xml_zip(
+            [f.model_dump() for f in payload.files]
+        )
+        return file_download_response(
+            raw_zip,
+            "DataOG_落标改写XML文件包.zip",
+            media_type="application/zip",
+            ascii_fallback="rewritten_xml_bundle.zip",
         )
     except Exception as exc:
         return json_error(str(exc), 400)
