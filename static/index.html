@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
-  <meta name="dataog-ui-version" content="4.3.1" />
+  <meta name="dataog-ui-version" content="4.4.0" />
   <title>Data.O.G</title>
   <link id="dynamic-favicon" rel="icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/css/tokens.css" />
@@ -15,10 +15,28 @@
     <!-- 顶部 28px macOS 全局毛玻璃菜单栏 -->
     <header id="os-menubar" class="os-menubar" role="banner">
       <div class="menubar-left">
-        <button id="btn-menubar-home" type="button" class="menubar-brand-btn" title="显示桌面">
-          <span id="menubar-brand-icon" class="menubar-brand-icon" aria-hidden="true"></span>
-          <span class="menubar-brand-name">Data.O.G</span>
-        </button>
+        <div id="menubar-brand-wrap" class="menubar-brand-menu-wrap">
+          <button
+            id="btn-menubar-home"
+            type="button"
+            class="menubar-brand-btn"
+            title="Data.O.G 系统菜单"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="menubar-apple-menu"
+          >
+            <span id="menubar-brand-icon" class="menubar-brand-icon" aria-hidden="true"></span>
+            <span class="menubar-brand-name">Data.O.G</span>
+            <span class="menubar-brand-caret" aria-hidden="true">▾</span>
+          </button>
+          <div
+            id="menubar-apple-menu"
+            class="menubar-dropdown"
+            role="menu"
+            aria-label="Data.O.G 系统菜单"
+            hidden
+          ></div>
+        </div>
         <span id="menubar-active-app" class="menubar-active-app">桌面</span>
       </div>
 

@@ -84,6 +84,14 @@ export const platformApi = {
       `/api/platform/plugins/${encodeURIComponent(pluginId)}?purge_data=${purgeData ? "true" : "false"}`,
       { method: "DELETE" }
     ),
+  getPluginSdkMeta: () =>
+    requestJson("/api/platform/plugins/sdk/meta", { cache: "no-store" }),
+  exportPluginSdkZip: (payload, fallbackName = "DataOG-Plugin-Init.zip") =>
+    downloadApiFile("/api/platform/plugins/sdk/export", {
+      method: "POST",
+      body: payload,
+      fallbackName,
+    }),
 
   // 外观壁纸与软件/模块图标本地持久化 (AssetStore)
   getAppearance: () => requestJson("/api/platform/appearance"),

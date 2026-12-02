@@ -6,8 +6,13 @@ from fastapi import APIRouter, Depends, File, Query, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from core.platform.context import PlatformContext, get_platform_context
-from core.platform.http_utils import json_error as _err
+from core.platform.http_utils import file_download_response, json_error as _err
 from core.platform.plugin_package import MAX_PLUGIN_PACKAGE_BYTES, PluginVerificationError
+from core.platform.plugin_sdk_exporter import (
+    export_plugin_sdk_zip_bytes,
+    get_plugin_sdk_meta,
+)
+from core.platform.schemas import PluginSdkExportPayload
 
 router = APIRouter()
 
@@ -24,6 +29,50 @@ async def _read_plugin_upload_bounded(file: UploadFile) -> bytes:
 @router.get("/plugins/status")
 def api_plugins_status(ctx: PlatformContext = Depends(get_platform_context)):
     return {"ok": True, "plugin_hub": ctx.plugin_hub.get_status()}
+
+
+@router.get("/plugins/sdk/meta")
+def api_plugins_sdk_meta(ctx: PlatformContext = Depends(get_platform_context)):
+    return get_plugin_sdk_meta(ctx.app_version)
+
+
+@router.post("/plugins/sdk/export")
+async def api_plugins_sdk_export(
+    payload: PluginSdkExportPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        zip_bytes, filename, meta = await run_in_threadpool(
+            export_plugin_sdk_zip_bytes,
+            plugin_id=payload.plugin_id,
+            name=payload.name,
+            summary=payload.summary,
+            version=payload.version,
+            author=payload.author,
+            icon_preset=payload.icon_preset,
+            icon_gradient=payload.icon_gradient,
+            order=payload.order,
+            reset_on_workspace_switch=payload.reset_on_workspace_switch,
+            include_workspace_table=payload.include_workspace_table,
+            workspace_table_name=payload.workspace_table_name,
+            include_private_table=payload.include_private_table,
+            private_table_name=payload.private_table_name,
+            goal_brief=payload.goal_brief,
+            wrap_root_dir=True,
+        )
+        ctx.store.add_log(
+            "INFO",
+            "plugin_sdk",
+            f"导出新工具 Init 开发包: {meta['plugin_id']} v{meta['version']}",
+        )
+        return file_download_response(
+            zip_bytes,
+            filename,
+            media_type="application/zip",
+            ascii_fallback=filename,
+        )
+    except Exception as exc:
+        return _err(str(exc), 400)
 
 
 @router.post("/plugins/inspect")

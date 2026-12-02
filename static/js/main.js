@@ -29,6 +29,7 @@ import {
 import { store } from "./core/state.js";
 import { AuthGateController } from "./ui/auth_gate.js";
 import { bindDialogLightDismissFallback } from "./ui/modal.js";
+import { SystemMenuController } from "./ui/system_menu.js";
 import { Toast } from "./ui/toast.js";
 
 const THEME_MODES = [
@@ -45,6 +46,7 @@ let activeWindowAppId = null;
 let windowMountSeq = 0;
 let isAuthorized = false;
 let authGateController = null;
+let systemMenuController = null;
 
 function getAppTitle(appId) {
   return getDesktopApp(appId)?.title || "桌面";
@@ -316,7 +318,7 @@ function syncMenubarIndicators() {
   const ver = String(store.state.version || "").trim();
   if (ver) {
     const homeBtn = document.getElementById("btn-menubar-home");
-    if (homeBtn) homeBtn.title = `显示桌面 (Data.O.G v${ver})`;
+    if (homeBtn) homeBtn.title = `Data.O.G 系统菜单 (v${ver})`;
     const reloadBtn = document.getElementById("btn-menubar-reload");
     if (reloadBtn) reloadBtn.title = `当前版本 v${ver} · 点击一键无缓存重载最新界面`;
   }
@@ -795,6 +797,7 @@ export async function bootstrapWorkbench() {
 
   const enterLoginGate = async (statusPayload = null) => {
     isAuthorized = false;
+    systemMenuController?.close();
     windowMountSeq += 1;
     store.state.activeApp = null;
     if (winHostEl) {
@@ -853,9 +856,10 @@ export async function bootstrapWorkbench() {
     }
   });
 
-  document.getElementById("btn-menubar-home")?.addEventListener("click", () => {
-    if (!isAuthorized) return;
-    store.showDesktop();
+  systemMenuController = new SystemMenuController({
+    buttonEl: document.getElementById("btn-menubar-home"),
+    menuEl: document.getElementById("menubar-apple-menu"),
+    isAuthorizedFn: () => isAuthorized,
   });
   document.getElementById("btn-menubar-workspace")?.addEventListener("click", () => {
     if (!isAuthorized) return;
