@@ -222,6 +222,24 @@ class DiagnosticsConfigPayload(BaseModel):
     slow_threshold_ms: float = Field(default=300.0, ge=50.0, le=10000.0)
 
 
+class PluginSdkExportPayload(BaseModel):
+    plugin_id: str = Field(..., min_length=2, max_length=48)
+    name: str = Field(..., min_length=1, max_length=40)
+    summary: str = Field(default="", max_length=120)
+    version: str = Field(default="1.0.0", max_length=32)
+    author: str = Field(default="artxom", max_length=80)
+    icon_preset: str = Field(default="cube", max_length=32)
+    icon_gradient: str = Field(default="", max_length=120)
+    order: int = Field(default=70, ge=1, le=999)
+    reset_on_workspace_switch: bool = True
+    include_workspace_table: bool = True
+    workspace_table_name: str = Field(default="", max_length=64)
+    include_private_table: bool = False
+    private_table_name: str = Field(default="", max_length=64)
+    goal_brief: str = Field(default="", max_length=2000)
+
+
+
 
 
 

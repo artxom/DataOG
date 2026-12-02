@@ -7652,3 +7652,265 @@ dialog::backdrop {
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .de-td.is-modified-cell { background: rgba(255, 159, 10, 0.22) !important; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .de-row.is-inserted { background: rgba(40, 205, 65, 0.13) !important; }
 :root:has(> head > meta[name="color-scheme"][content="dark"]) .de-row.is-deleted { background: rgba(255, 59, 48, 0.14) !important; }
+
+/* =========================================================================
+   苹果风左上角系统菜单、关于弹窗与「开发新工具」向导弹窗 (v4.4.0)
+   ========================================================================= */
+
+.menubar-brand-menu-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.menubar-brand-btn.is-open {
+  background: var(--os-select);
+  color: var(--os-accent);
+}
+
+.menubar-brand-caret {
+  font-size: 9px;
+  opacity: 0.7;
+  margin-left: -2px;
+}
+
+.menubar-dropdown {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  min-width: 220px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--os-drawer-bg);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 0.5px solid var(--os-border-strong);
+  box-shadow: var(--os-win-shadow);
+  z-index: 60;
+  display: grid;
+  gap: 2px;
+}
+
+.menubar-dropdown-item {
+  width: 100%;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--os-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  padding: 6px 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.menubar-dropdown-item:hover,
+.menubar-dropdown-item:focus-visible {
+  background: var(--os-accent);
+  color: #ffffff;
+  outline: none;
+}
+
+.menubar-dropdown-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.menubar-dropdown-hint {
+  font-size: 11px;
+  opacity: 0.7;
+  font-family: var(--font-mono);
+}
+
+.menubar-dropdown-sep {
+  height: 0.5px;
+  margin: 4px 6px;
+  background: var(--os-border);
+}
+
+.about-dialog-body,
+.sdk-wizard-body {
+  display: grid;
+  gap: 12px;
+}
+
+.about-dialog-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.about-dialog-title-wrap {
+  display: grid;
+  gap: 4px;
+}
+
+.about-dialog-name {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.about-dialog-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.about-dialog-info-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+}
+
+.about-dialog-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+.about-dialog-lbl {
+  width: 72px;
+  flex-shrink: 0;
+  color: var(--os-text-secondary);
+}
+
+.about-dialog-val {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--os-text);
+  word-break: break-all;
+}
+
+.sdk-wizard-preview {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+}
+
+.sdk-wizard-preview > .badge {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.sdk-wizard-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sdk-field {
+  display: grid;
+  gap: 4px;
+}
+
+.sdk-field-span2 {
+  grid-column: span 2;
+}
+
+.sdk-field-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+}
+
+.sdk-check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sdk-wizard-appear,
+.sdk-wizard-storage {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+}
+
+.sdk-swatch-row,
+.sdk-icon-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sdk-swatch-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+
+.sdk-swatch-btn.is-active {
+  border-color: var(--os-text);
+  box-shadow: 0 0 0 2px var(--os-win-bg) inset;
+}
+
+.sdk-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  color: var(--os-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.sdk-icon-btn.is-active {
+  border-color: var(--os-accent);
+  background: var(--os-select);
+  color: var(--os-accent);
+}
+
+.sdk-storage-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  align-items: center;
+}
+
+.sdk-wizard-error {
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--status-danger);
+  background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+}
+
+.sdk-wizard-tip {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--os-text-secondary);
+  background: color-mix(in srgb, var(--os-accent) 8%, var(--os-subtle-bg));
+  border: 0.5px solid color-mix(in srgb, var(--os-accent) 25%, var(--os-border));
+}

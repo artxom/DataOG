@@ -17,6 +17,7 @@ import {
 import { platformApi } from "../core/platform_api.js";
 import { store } from "../core/state.js";
 import { Modal } from "../ui/modal.js";
+import { openNewToolWizardDialog } from "../ui/system_menu.js";
 import { Toast } from "../ui/toast.js";
 
 export class PluginsView {
@@ -472,6 +473,17 @@ export class PluginsView {
         },
         svgIcon("search", 14),
         el("span", { text: this.busyAction === "scan" ? "扫描中..." : "扫描安装目录 plugins/" })
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mac-btn",
+          disabled: busy,
+          onClick: () => openNewToolWizardDialog(),
+        },
+        svgIcon("sparkles", 14),
+        el("span", { text: "开发新工具 (导出 Init 包)" })
       )
     );
 

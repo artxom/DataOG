@@ -1,0 +1,743 @@
+/**
+ * Data.O.G macOS 左上角苹果风系统下拉菜单控制器 (system_menu.js)
+ *
+ * 功能：
+ * 1. 关于 Data.O.G（About Data.O.G）：展示品牌版本、ABI 与作者联系方式 (131-6111-4561 / artxom@outlook.com)；
+ * 2. 开发新工具…：弹出参数化配置弹窗并触发浏览器下载开箱即用的 Antigravity Init .zip 工作区；
+ * 3. 分隔线后提供「显示桌面」与「管理应用插件」。
+ *
+ * 架构红线：
+ * - 位于 static/js/ui/，严禁依赖 views/、api/、apps/；
+ * - 100% 使用安全 DOM 工厂 (el / clearEl)，零 innerHTML，零阻塞弹窗。
+ */
+
+import {
+  badge,
+  clearEl,
+  copyText,
+  el,
+  renderBrandMark,
+  svgIcon,
+} from "../core/dom.js";
+import { platformApi } from "../core/platform_api.js";
+import { store } from "../core/state.js";
+import { Modal } from "./modal.js";
+import { Toast } from "./toast.js";
+
+const FALLBACK_ICON_PRESETS = [
+  {
+    id: "cube",
+    label: "积木方块",
+    path: "M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zm0 2.3L6.2 8.5 12 11.7l5.8-3.2L12 5.3zm-6 5.2v5l5 2.8v-5l-5-2.8zm12 0l-5 2.8v5l5-2.8v-5z",
+  },
+  {
+    id: "sparkles",
+    label: "智能星标",
+    path: "M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4L12 3zm6.5 11l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z",
+  },
+  {
+    id: "shield",
+    label: "安全护盾",
+    path: "M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-3zm-2 9l2 2 4-4",
+  },
+  {
+    id: "chart",
+    label: "分析看板",
+    path: "M4 19h16M7 16V9m5 7V5m5 11v-4",
+  },
+  {
+    id: "database",
+    label: "数据仓库",
+    path: "M12 4c4.4 0 8 1.3 8 3s-3.6 3-8 3-8-1.3-8-3 3.6-3 8-3zm-8 5v5c0 1.7 3.6 3 8 3s8-1.3 8-3V9m-16 5v4c0 1.7 3.6 3 8 3s8-1.3 8-3v-4",
+  },
+  {
+    id: "bolt",
+    label: "极速引擎",
+    path: "M13 2L4 14h7l-1 8 9-12h-7l1-8z",
+  },
+  {
+    id: "code",
+    label: "代码工程",
+    path: "M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16",
+  },
+  {
+    id: "layers",
+    label: "分层治理",
+    path: "M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5",
+  },
+];
+
+const FALLBACK_GRADIENT_PRESETS = [
+  { id: "sky_indigo", label: "晴空靛蓝", value: "linear-gradient(145deg, #0ea5e9, #6366f1)" },
+  { id: "emerald_teal", label: "翡翠青绿", value: "linear-gradient(145deg, #10b981, #0d9488)" },
+  { id: "amber_orange", label: "琥珀暖橙", value: "linear-gradient(145deg, #f59e0b, #ea580c)" },
+  { id: "rose_pink", label: "玫瑰洋红", value: "linear-gradient(145deg, #f43f5e, #db2777)" },
+  { id: "violet_purple", label: "星云紫罗", value: "linear-gradient(145deg, #8b5cf6, #7c3aed)" },
+  { id: "cobalt_blue", label: "深海钴蓝", value: "linear-gradient(145deg, #2563eb, #1d4ed8)" },
+  { id: "slate_graphite", label: "石墨深灰", value: "linear-gradient(145deg, #475569, #1e293b)" },
+  { id: "cyan_mint", label: "青翠薄荷", value: "linear-gradient(145deg, #06b6d4, #22c55e)" },
+];
+
+const DEFAULT_RESERVED_IDS = new Set([
+  "standard_migrator",
+  "cross_comparator",
+  "ddl_translator",
+  "data_explorer",
+  "ai_assistant",
+  "settings",
+  "explorer",
+  "standard",
+  "polyglot",
+  "platform",
+  "core",
+  "modules",
+  "plugins",
+]);
+
+const SAFE_PLUGIN_ID_RE = /^[a-z][a-z0-9_]{1,47}$/;
+const SAFE_SEMVER_RE = /^\d+\.\d+\.\d+$/;
+const SAFE_SQL_IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/;
+
+function drawCustomSvg(pathD, size = 20) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.8");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  p.setAttribute("d", String(pathD || ""));
+  svg.appendChild(p);
+  return svg;
+}
+
+export function openAboutDialog() {
+  const ver = String(store.state.version || "4.4.0");
+  const abi = String(store.state.platformAbi || "4.0");
+  const about = store.state.about || {};
+  const author = String(about.author || "artxom");
+  const phone = String(about.phone || "131-6111-4561");
+  const email = String(about.email || "artxom@outlook.com");
+  const lic = store.state.license || {};
+  const licSummary = lic.authorized
+    ? `已激活 · 有效期至 ${lic.expires_date || "长期"}`
+    : "未激活";
+
+  const makeContactRow = (label, value, copyLabel) =>
+    el(
+      "div",
+      { className: "about-dialog-row" },
+      el("span", { className: "about-dialog-lbl", text: label }),
+      el("span", { className: "about-dialog-val mono", text: value }),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "btn btn-xs",
+          onClick: async () => {
+            try {
+              await copyText(value);
+              Toast.success(`已复制${copyLabel}`);
+            } catch (_err) {
+              Toast.warn(`请手动复制: ${value}`);
+            }
+          },
+        },
+        svgIcon("copy", 12),
+        el("span", { text: "复制" })
+      )
+    );
+
+  const body = el(
+    "div",
+    { className: "about-dialog-body" },
+    el(
+      "div",
+      { className: "about-dialog-hero" },
+      renderBrandMark(store.state.appearance || {}, "lg"),
+      el(
+        "div",
+        { className: "about-dialog-title-wrap" },
+        el("div", { className: "about-dialog-name", text: "Data.O.G" }),
+        el(
+          "div",
+          { className: "about-dialog-badges" },
+          badge(`v${ver}`, "info"),
+          badge(`插件契约 ABI v${abi}`, "neutral")
+        ),
+        el("div", {
+          className: "muted",
+          style: { fontSize: "12px" },
+          text: "macOS 桌面级多功能数据工程与治理一体化系统",
+        })
+      )
+    ),
+    el(
+      "div",
+      { className: "about-dialog-info-card" },
+      el(
+        "div",
+        { className: "about-dialog-row" },
+        el("span", { className: "about-dialog-lbl", text: "作者" }),
+        el("span", { className: "about-dialog-val", text: author })
+      ),
+      makeContactRow("联系电话", phone, "联系电话"),
+      makeContactRow("电子邮箱", email, "邮箱地址"),
+      el(
+        "div",
+        { className: "about-dialog-row" },
+        el("span", { className: "about-dialog-lbl", text: "授权状态" }),
+        el("span", { className: "about-dialog-val", text: licSummary })
+      )
+    ),
+    el("div", {
+      className: "muted",
+      style: { fontSize: "11.5px", lineHeight: "1.5" },
+      text: "Data.O.G 采用「无状态程序包 × 本地私有保险箱 × 团队共享工作区」三层分离架构，支持通过 Antigravity Init SDK 开发并无缝拼插独立工具插件。",
+    })
+  );
+
+  const closeBtn = el("button", {
+    type: "button",
+    className: "mac-btn mac-btn-primary",
+    autofocus: true,
+    text: "关闭",
+    onClick: () => Modal.close("ok"),
+  });
+
+  Modal.open({
+    title: "关于 Data.O.G",
+    body,
+    footer: [closeBtn],
+    width: "480px",
+  });
+}
+
+export async function openNewToolWizardDialog() {
+  let meta = null;
+  try {
+    meta = await platformApi.getPluginSdkMeta();
+  } catch (_err) {
+    meta = null;
+  }
+
+  const iconPresets =
+    Array.isArray(meta?.icon_presets) && meta.icon_presets.length
+      ? meta.icon_presets
+      : FALLBACK_ICON_PRESETS;
+  const gradientPresets =
+    Array.isArray(meta?.gradient_presets) && meta.gradient_presets.length
+      ? meta.gradient_presets
+      : FALLBACK_GRADIENT_PRESETS;
+  const reservedSet = new Set(
+    Array.isArray(meta?.reserved_ids) && meta.reserved_ids.length
+      ? meta.reserved_ids
+      : DEFAULT_RESERVED_IDS
+  );
+
+  const draft = {
+    name: "",
+    plugin_id: "",
+    summary: "",
+    version: "1.0.0",
+    author: String(meta?.default_author || store.state.about?.author || "artxom"),
+    icon_preset: iconPresets[0].id,
+    icon_gradient: gradientPresets[0].value,
+    order: 70,
+    reset_on_workspace_switch: true,
+    include_workspace_table: true,
+    workspace_table_name: "",
+    include_private_table: false,
+    private_table_name: "",
+    goal_brief: "",
+  };
+
+  let submitting = false;
+
+  const previewSquircle = el("span", {
+    className: "squircle-icon",
+    style: { background: draft.icon_gradient, width: "48px", height: "48px", borderRadius: "12px" },
+  });
+  const previewTitleEl = el("strong", { style: { fontSize: "13.5px" }, text: "我的新工具" });
+  const previewMetaEl = el("div", {
+    className: "mono muted",
+    style: { fontSize: "11.5px" },
+    text: "id: my_new_tool · /api/modules/my_new_tool",
+  });
+  const previewSummaryEl = el("div", {
+    className: "muted",
+    style: { fontSize: "11.5px" },
+    text: "基于 Data.O.G 4.0 SDK 构建的独立可拼插应用",
+  });
+  const validationEl = el("div", { className: "sdk-wizard-error", hidden: true });
+
+  const submitBtn = el("button", {
+    type: "button",
+    className: "mac-btn mac-btn-primary",
+    text: "生成并下载开发包 (.zip)",
+  });
+  const cancelBtn = el("button", {
+    type: "button",
+    className: "mac-btn",
+    text: "取消",
+    onClick: () => Modal.close("cancel"),
+  });
+
+  const validateDraft = () => {
+    const pid = draft.plugin_id.trim();
+    const nm = draft.name.trim();
+    if (!nm) return "请填写工具中文名称";
+    if (!pid) return "请填写工具英文标识 (plugin_id)";
+    if (!SAFE_PLUGIN_ID_RE.test(pid)) {
+      return "工具标识需以小写字母开头，仅含小写字母、数字和下划线（2~48 位）";
+    }
+    if (reservedSet.has(pid)) {
+      return `标识 "${pid}" 为系统保留名，请更换其他标识`;
+    }
+    if (!SAFE_SEMVER_RE.test(draft.version.trim())) {
+      return "初始版本号必须为 X.Y.Z 格式（如 1.0.0）";
+    }
+    if (draft.include_workspace_table && draft.workspace_table_name.trim()) {
+      const t = draft.workspace_table_name.trim();
+      if (!SAFE_SQL_IDENT_RE.test(t) || t.toLowerCase().startsWith("sqlite_")) {
+        return "工作区业务表名必须为合法 SQL 标识符";
+      }
+    }
+    if (draft.include_private_table && draft.private_table_name.trim()) {
+      const t = draft.private_table_name.trim();
+      if (!SAFE_SQL_IDENT_RE.test(t) || t.toLowerCase().startsWith("sqlite_")) {
+        return "本机私有表名必须为合法 SQL 标识符";
+      }
+    }
+    return "";
+  };
+
+  const syncPreview = () => {
+    const curIcon = iconPresets.find((i) => i.id === draft.icon_preset) || iconPresets[0];
+    previewSquircle.style.background = draft.icon_gradient;
+    clearEl(previewSquircle, drawCustomSvg(curIcon.path, 24));
+    const showPid = draft.plugin_id.trim() || "my_new_tool";
+    previewTitleEl.textContent = draft.name.trim() || "我的新工具";
+    previewMetaEl.textContent = `id: ${showPid} · /api/modules/${showPid} · v${draft.version.trim() || "1.0.0"}`;
+    previewSummaryEl.textContent =
+      draft.summary.trim() || "基于 Data.O.G 4.0 SDK 构建的独立可拼插应用";
+
+    const errMsg = validateDraft();
+    if (errMsg && (draft.name.trim() || draft.plugin_id.trim())) {
+      validationEl.hidden = false;
+      validationEl.textContent = errMsg;
+    } else {
+      validationEl.hidden = true;
+      validationEl.textContent = "";
+    }
+    submitBtn.disabled = submitting || Boolean(errMsg);
+  };
+
+  const nameInput = el("input", {
+    className: "mac-input",
+    placeholder: "例如：数据质量检核",
+    maxlength: "40",
+    onInput: (e) => {
+      draft.name = e.target.value;
+      syncPreview();
+    },
+  });
+  const pidInput = el("input", {
+    className: "mac-input mono",
+    placeholder: "例如：data_quality（小写字母+下划线）",
+    maxlength: "48",
+    onInput: (e) => {
+      draft.plugin_id = e.target.value.toLowerCase();
+      e.target.value = draft.plugin_id;
+      syncPreview();
+    },
+  });
+  const summaryInput = el("input", {
+    className: "mac-input",
+    placeholder: "一句话介绍工具定位（展示在 Dock 与插件列表）",
+    maxlength: "120",
+    onInput: (e) => {
+      draft.summary = e.target.value;
+      syncPreview();
+    },
+  });
+  const versionInput = el("input", {
+    className: "mac-input mono",
+    value: draft.version,
+    placeholder: "1.0.0",
+    maxlength: "32",
+    onInput: (e) => {
+      draft.version = e.target.value;
+      syncPreview();
+    },
+  });
+  const authorInput = el("input", {
+    className: "mac-input",
+    value: draft.author,
+    maxlength: "80",
+    onInput: (e) => {
+      draft.author = e.target.value;
+    },
+  });
+  const orderInput = el("input", {
+    className: "mac-input mono",
+    type: "number",
+    min: "1",
+    max: "999",
+    value: String(draft.order),
+    onInput: (e) => {
+      const n = Number.parseInt(e.target.value, 10);
+      draft.order = Number.isFinite(n) && n >= 1 && n <= 999 ? n : 70;
+    },
+  });
+
+  const swatchButtons = [];
+  const swatchRow = el(
+    "div",
+    { className: "sdk-swatch-row" },
+    gradientPresets.map((g) => {
+      const btn = el("button", {
+        type: "button",
+        className: `sdk-swatch-btn ${draft.icon_gradient === g.value ? "is-active" : ""}`,
+        style: { background: g.value },
+        title: g.label,
+        "aria-label": g.label,
+        onClick: () => {
+          draft.icon_gradient = g.value;
+          swatchButtons.forEach((b, idx) =>
+            b.classList.toggle("is-active", gradientPresets[idx].value === g.value)
+          );
+          syncPreview();
+        },
+      });
+      swatchButtons.push(btn);
+      return btn;
+    })
+  );
+
+  const iconButtons = [];
+  const iconRow = el(
+    "div",
+    { className: "sdk-icon-row" },
+    iconPresets.map((ic) => {
+      const btn = el(
+        "button",
+        {
+          type: "button",
+          className: `sdk-icon-btn ${draft.icon_preset === ic.id ? "is-active" : ""}`,
+          title: ic.label,
+          "aria-label": ic.label,
+          onClick: () => {
+            draft.icon_preset = ic.id;
+            iconButtons.forEach((b, idx) =>
+              b.classList.toggle("is-active", iconPresets[idx].id === ic.id)
+            );
+            syncPreview();
+          },
+        },
+        drawCustomSvg(ic.path, 16)
+      );
+      iconButtons.push(btn);
+      return btn;
+    })
+  );
+
+  const wsTableInput = el("input", {
+    className: "mac-input mono",
+    placeholder: "留空默认 plg_<plugin_id>_notes",
+    maxlength: "64",
+    onInput: (e) => {
+      draft.workspace_table_name = e.target.value;
+      syncPreview();
+    },
+  });
+  const privTableInput = el("input", {
+    className: "mac-input mono",
+    placeholder: "留空默认 plg_<plugin_id>_local_prefs",
+    maxlength: "64",
+    disabled: true,
+    onInput: (e) => {
+      draft.private_table_name = e.target.value;
+      syncPreview();
+    },
+  });
+
+  const wsTableChk = el("input", {
+    type: "checkbox",
+    checked: draft.include_workspace_table,
+    onChange: (e) => {
+      draft.include_workspace_table = Boolean(e.target.checked);
+      wsTableInput.disabled = !draft.include_workspace_table;
+      syncPreview();
+    },
+  });
+  const privTableChk = el("input", {
+    type: "checkbox",
+    checked: draft.include_private_table,
+    onChange: (e) => {
+      draft.include_private_table = Boolean(e.target.checked);
+      privTableInput.disabled = !draft.include_private_table;
+      syncPreview();
+    },
+  });
+  const resetOnSwitchChk = el("input", {
+    type: "checkbox",
+    checked: draft.reset_on_workspace_switch,
+    onChange: (e) => {
+      draft.reset_on_workspace_switch = Boolean(e.target.checked);
+    },
+  });
+
+  const goalInput = el("textarea", {
+    className: "mac-input",
+    rows: "3",
+    maxlength: "2000",
+    placeholder: "选填：写下你想让这个新工具解决的业务问题，会自动写入 AGENTS.md 与 README.md 让 Antigravity 开箱理解目标。",
+    onInput: (e) => {
+      draft.goal_brief = e.target.value;
+    },
+  });
+
+  submitBtn.addEventListener("click", async () => {
+    if (submitting) return;
+    const errMsg = validateDraft();
+    if (errMsg) {
+      validationEl.hidden = false;
+      validationEl.textContent = errMsg;
+      return;
+    }
+    submitting = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "正在生成开发包...";
+    try {
+      const pid = draft.plugin_id.trim();
+      const ver = draft.version.trim();
+      await platformApi.exportPluginSdkZip(
+        {
+          plugin_id: pid,
+          name: draft.name.trim(),
+          summary: draft.summary.trim(),
+          version: ver,
+          author: draft.author.trim() || "artxom",
+          icon_preset: draft.icon_preset,
+          icon_gradient: draft.icon_gradient,
+          order: draft.order,
+          reset_on_workspace_switch: draft.reset_on_workspace_switch,
+          include_workspace_table: draft.include_workspace_table,
+          workspace_table_name: draft.workspace_table_name.trim(),
+          include_private_table: draft.include_private_table,
+          private_table_name: draft.private_table_name.trim(),
+          goal_brief: draft.goal_brief.trim(),
+        },
+        `DataOG-Plugin-Init-${pid}-v${ver}.zip`
+      );
+      Modal.close("exported");
+      Toast.success(`已导出 ${pid} 开发初始化包，解压后即可用 Antigravity 打开开发`);
+    } catch (err) {
+      validationEl.hidden = false;
+      validationEl.textContent = err?.message || "导出开发包失败";
+      Toast.error(err?.message || "导出开发包失败");
+    } finally {
+      submitting = false;
+      submitBtn.textContent = "生成并下载开发包 (.zip)";
+      syncPreview();
+    }
+  });
+
+  const body = el(
+    "div",
+    { className: "sdk-wizard-body" },
+    el(
+      "div",
+      { className: "sdk-wizard-preview" },
+      previewSquircle,
+      el(
+        "div",
+        { style: { minWidth: "0", display: "grid", gap: "2px" } },
+        previewTitleEl,
+        previewMetaEl,
+        previewSummaryEl
+      ),
+      badge(`ABI v${store.state.platformAbi || "4.0"}`, "info")
+    ),
+    el(
+      "div",
+      { className: "sdk-wizard-grid" },
+      el("label", { className: "sdk-field" }, el("span", { className: "sdk-field-lbl", text: "工具中文名称 *" }), nameInput),
+      el("label", { className: "sdk-field" }, el("span", { className: "sdk-field-lbl", text: "工具英文标识 (plugin_id) *" }), pidInput),
+      el("label", { className: "sdk-field sdk-field-span2" }, el("span", { className: "sdk-field-lbl", text: "功能简介" }), summaryInput),
+      el("label", { className: "sdk-field" }, el("span", { className: "sdk-field-lbl", text: "初始版本" }), versionInput),
+      el("label", { className: "sdk-field" }, el("span", { className: "sdk-field-lbl", text: "作者署名" }), authorInput),
+      el("label", { className: "sdk-field" }, el("span", { className: "sdk-field-lbl", text: "Dock 排序权重 (1-999)" }), orderInput),
+      el(
+        "label",
+        { className: "sdk-field sdk-check-inline" },
+        resetOnSwitchChk,
+        el("span", { text: "切换共享工作区时自动重置本工具状态" })
+      )
+    ),
+    el(
+      "div",
+      { className: "sdk-wizard-appear" },
+      el("div", { className: "sdk-field" }, el("span", { className: "sdk-field-lbl", text: "Dock 图标背景渐变" }), swatchRow),
+      el("div", { className: "sdk-field" }, el("span", { className: "sdk-field-lbl", text: "矢量图标" }), iconRow)
+    ),
+    el(
+      "div",
+      { className: "sdk-wizard-storage" },
+      el(
+        "div",
+        { className: "sdk-storage-row" },
+        el("label", { className: "sdk-check-inline" }, wsTableChk, el("span", { text: "预置团队工作区业务表 (随 .dataog.db 共享)" })),
+        wsTableInput
+      ),
+      el(
+        "div",
+        { className: "sdk-storage-row" },
+        el("label", { className: "sdk-check-inline" }, privTableChk, el("span", { text: "预置本机私有表 (仅存本机保险箱)" })),
+        privTableInput
+      )
+    ),
+    el("label", { className: "sdk-field" }, el("span", { className: "sdk-field-lbl", text: "给 Antigravity 的需求简述（选填）" }), goalInput),
+    validationEl,
+    el(
+      "div",
+      { className: "sdk-wizard-tip" },
+      svgIcon("sparkles", 14),
+      el("span", {
+        text: "下载 .zip 解压后，直接用 Gemini Antigravity 打开解压出的文件夹即可；包内已附带完整底座契约、离线沙箱与自动校验/打包脚本说明，Antigravity 会主动调用，无需你手动输入命令。",
+      })
+    )
+  );
+
+  syncPreview();
+  Modal.open({
+    title: "开发新工具 — 导出 Antigravity Init 包",
+    body,
+    footer: [cancelBtn, submitBtn],
+    width: "640px",
+  });
+}
+
+export class SystemMenuController {
+  constructor({ buttonEl, menuEl, isAuthorizedFn = () => true } = {}) {
+    this.buttonEl = buttonEl;
+    this.menuEl = menuEl;
+    this.isAuthorizedFn = isAuthorizedFn;
+    this.isOpen = false;
+
+    this._onDocPointerDown = (e) => {
+      if (!this.isOpen) return;
+      const t = e.target;
+      if (this.buttonEl?.contains?.(t) || this.menuEl?.contains?.(t)) return;
+      this.close();
+    };
+    this._onKeyDown = (e) => {
+      if (e.key === "Escape" && this.isOpen) {
+        this.close();
+      }
+    };
+
+    this._renderMenuItems();
+    this.buttonEl?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.toggle();
+    });
+    document.addEventListener("pointerdown", this._onDocPointerDown);
+    document.addEventListener("keydown", this._onKeyDown);
+  }
+
+  destroy() {
+    document.removeEventListener("pointerdown", this._onDocPointerDown);
+    document.removeEventListener("keydown", this._onKeyDown);
+  }
+
+  _makeItem({ label, hint = "", icon = "", requiresAuth = false, onSelect }) {
+    return el(
+      "button",
+      {
+        type: "button",
+        role: "menuitem",
+        className: "menubar-dropdown-item",
+        onClick: () => {
+          this.close();
+          if (requiresAuth && !this.isAuthorizedFn()) {
+            Toast.info("请先完成激活授权后使用该功能");
+            return;
+          }
+          onSelect?.();
+        },
+      },
+      el(
+        "span",
+        { className: "menubar-dropdown-left" },
+        icon ? svgIcon(icon, 13) : null,
+        el("span", { text: label })
+      ),
+      hint ? el("span", { className: "menubar-dropdown-hint", text: hint }) : null
+    );
+  }
+
+  _renderMenuItems() {
+    if (!this.menuEl) return;
+    clearEl(
+      this.menuEl,
+      this._makeItem({
+        label: "关于 Data.O.G",
+        hint: "About",
+        icon: "shield",
+        requiresAuth: false,
+        onSelect: () => openAboutDialog(),
+      }),
+      this._makeItem({
+        label: "开发新工具…",
+        hint: "Init .zip",
+        icon: "sparkles",
+        requiresAuth: true,
+        onSelect: () => openNewToolWizardDialog(),
+      }),
+      el("div", { className: "menubar-dropdown-sep", role: "separator" }),
+      this._makeItem({
+        label: "显示桌面",
+        icon: "layers",
+        requiresAuth: true,
+        onSelect: () => store.showDesktop(),
+      }),
+      this._makeItem({
+        label: "管理应用插件",
+        icon: "plug",
+        requiresAuth: true,
+        onSelect: () => store.openApp("settings", { section: "plugins" }),
+      })
+    );
+  }
+
+  open() {
+    if (!this.menuEl || !this.buttonEl) return;
+    this._renderMenuItems();
+    this.isOpen = true;
+    this.menuEl.hidden = false;
+    this.buttonEl.classList.add("is-open");
+    this.buttonEl.setAttribute("aria-expanded", "true");
+  }
+
+  close() {
+    if (!this.menuEl || !this.buttonEl) return;
+    this.isOpen = false;
+    this.menuEl.hidden = true;
+    this.buttonEl.classList.remove("is-open");
+    this.buttonEl.setAttribute("aria-expanded", "false");
+  }
+
+  toggle() {
+    if (this.isOpen) {
+      this.close();
+    } else {
+      this.open();
+    }
+  }
+}

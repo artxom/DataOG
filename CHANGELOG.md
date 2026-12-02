@@ -8,6 +8,27 @@
 
 ---
 
+## [4.4.0] - 2026-12-02
+
+> **桌面左上角 Apple 风格系统菜单 + 客户端内置一键式 4.0 Antigravity Plugin Init SDK 生成向导**：将平台 Init SDK 导出内核正式内置入 `core/platform/`（兼容源码 AST 与 PyInstaller 冻结态 `DataOG.exe` 运行时反射 `.pyi` 回退），在桌面左上角 `Data.O.G` 菜单接入 macOS 苹果风下拉菜单，支持「关于 Data.O.G」联系方式展示与「开发新工具…」可视化向导直接由浏览器下载开箱即用的 Antigravity 插件开发工作区 `.zip`；同步在生成工作区固化 Antigravity 自动执行铁律，让大模型主动包揽校验、单测、预览与打包闭环。
+
+### Added
+- **平台内置零漂移 Init SDK 导出引擎 (`core/platform/plugin_sdk_templates.py`, `core/platform/plugin_sdk_exporter.py`, `core/platform/routes/plugins.py`, `core/platform/schemas.py`)**：
+  - 将 `tools/export_plugin_sdk.py` 与 `tools/sdk_templates.py` 核心逻辑收敛至 `core/platform/`（`tools/` 保留向后兼容薄包装），新增内存流封装 `export_plugin_sdk_zip_bytes(..., wrap_root_dir=True)`，并在 `sys.frozen=True` 下自动回退 `importlib` + `inspect.signature` 实时生成 `.dataog_sdk/stubs/core/platform/*.pyi` 类型桩，使 Windows 独立版 `DataOG.exe` 同样支持一键导出最新精确 SDK；
+  - 新增 `GET /api/platform/plugins/sdk/meta`（返回预设 Dock 矢量图标、8 组线性渐变预设、默认作者署名与系统保留标识清单）与 `POST /api/platform/plugins/sdk/export`（支持 `PluginSdkExportPayload` 参数化校验并直返 `DataOG-Plugin-Init-<plugin_id>-v<version>.zip` 附件流）；
+  - 参数化动态生成 `plugin.json`、`backend/`（支持可选工作区共享表 / 本机私有表及其自定义表名）、`frontend/`（支持预设图标/渐变、`order` 排序权重与 `reset_on_workspace_switch`）及对应 `tests/test_plugin.py`；并在生成包的 `AGENTS.md` 与 `SKILL.md` 固化「**开发者不会手动敲命令，Antigravity 须主动自动执行 `validate_plugin.py`、`unittest`、`dev_host.py` 与 `pack_plugin.py`**」铁律，支持注入用户初始业务目标 (`goal_brief`)。
+- **macOS 桌面左上角 Apple 风格系统下拉菜单与交互向导 (`static/index.html`, `static/js/ui/system_menu.js`, `static/js/main.js`, `static/js/views/plugins_view.js`, `static/js/core/platform_api.js`, `static/js/core/state.js`, `static/css/workbench.css`)**：
+  - 将左上角 `Data.O.G` 品牌按钮升级为 `SystemMenuController` 控制的 macOS 系统下拉菜单，未激活门禁下同样可用，提供：
+    1. **关于 Data.O.G (`About Data.O.G`)**：展示版本、插件契约 ABI v4.0、授权摘要及作者信息（作者 `artxom`、联系电话 `131-6111-4561`、邮箱 `artxom@outlook.com`，均支持一键复制）；
+    2. **开发新工具…**：弹出可视化配置弹窗（实时 Dock Squircle 图标预览、中文名、`plugin_id` 合法性与保留名实时校验、工作区/私有表按需勾选、需求摘要注入），提交后浏览器直接触发 `.zip` 下载，同时在「系统配置 → 应用插件」提供快捷入口；
+    3. 分隔线后提供 **「显示桌面」** 与 **「管理应用插件」** 快捷操作。
+
+### Changed
+- **版本号同步发布 (`v4.4.0`)**：
+  - 同步升级 `4.3.1 -> 4.4.0` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；补充 2 组 API/冻结态回退/多组合打包/Node.js 前端菜单向导自动化测试，**155 项**自动化单元测试全绿）。
+
+---
+
 ## [4.3.1] - 2026-12-02
 
 > **XML 改写引擎安全防线、边界投影与交互式良构实时核验加固**：修复非相邻 JBO 属性类型同步误吞 `name`/`label` 补丁、MyBatis `<foreach>` SQL 条件子句漏改、带引号表名 `<include>` 宿主解析失效、JBO `<property name="from" value="O ..."/>` 隐式别名未展开等问题；以原生 `expat` 解析器回调封堵含引号 `>` 的内部 DTD 子集绕过与多根节点片段顶层杂散文本误放行，并为前端 XML 面板补齐勾选补丁后的实时 `DOMParser` 良构核验。

@@ -129,7 +129,7 @@ class PlatformContext:
         self.task_progress = self.import_progress
         self.module_registry = ModuleRegistry()
         self._registered_modules: List[Dict[str, str]] = []
-        self.app_version = "4.3.1"
+        self.app_version = "4.4.0"
         self.update_hub = UpdateHub(
             updates_dir=eff_updates_dir,
             running_version=self.app_version,
@@ -206,8 +206,14 @@ class PlatformContext:
         return {
             "app_name": "Data.O.G",
             "brand_name": "Data.O.G",
-            "version": "4.3.1",
+            "version": "4.4.0",
             "platform_abi": "4.0",
+            "about": {
+                "author": "artxom",
+                "phone": "131-6111-4561",
+                "email": "artxom@outlook.com",
+                "repo_url": "https://github.com/artxom/DataOG",
+            },
             "update_summary": self.update_hub.get_bootstrap_summary(),
             "plugin_summary": self.plugin_hub.get_bootstrap_summary(),
             "plugins": self.plugin_hub.get_active_frontend_plugins(),

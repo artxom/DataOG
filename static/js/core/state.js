@@ -27,6 +27,12 @@ class WorkbenchStore {
     this.state = {
       brandName: "Data.O.G",
       version: "",
+      about: {
+        author: "artxom",
+        phone: "131-6111-4561",
+        email: "artxom@outlook.com",
+        repo_url: "https://github.com/artxom/DataOG",
+      },
       storageMode: "SEPARATED",
       license: null,
       activeWorkspace: null,
@@ -96,6 +102,9 @@ class WorkbenchStore {
     this.state.brandName = data.brand_name || "Data.O.G";
     if (data.version) {
       this.state.version = String(data.version);
+    }
+    if (data.about && typeof data.about === "object") {
+      this.state.about = { ...this.state.about, ...data.about };
     }
     if (data.storage_mode) {
       this.state.storageMode = data.storage_mode;
