@@ -126,3 +126,43 @@ class SqlRewriteExportFileItem(BaseModel):
 
 class SqlRewriteExportZipPayload(BaseModel):
     files: List[SqlRewriteExportFileItem] = Field(default_factory=list)
+
+
+class XmlRewriteScriptItem(BaseModel):
+    filename: str = "mapping.xml"
+    content: str = ""
+
+
+class XmlRewriteAnalyzePayload(BaseModel):
+    xml_text: str = ""
+    filename: str = "mapping.xml"
+    scripts: List[XmlRewriteScriptItem] = Field(default_factory=list)
+    connection_id: str = ""
+    since_checkpoint_id: Optional[int] = None
+    external_changelog_json: str = ""
+    profile: str = "auto"  # auto | jbo | mybatis | generic_xml
+    default_schema: str = ""
+    rewrite_types: bool = True
+    rewrite_comments: bool = False
+    sync_with_metadata: bool = False
+    auto_apply_medium: bool = False
+    fix_encoding_declaration: bool = False
+    mode: str = "deterministic"  # deterministic | hybrid
+    provider_id: str = ""
+    model: str = ""
+    llm_audit: bool = False
+    dialect: str = ""
+
+
+class XmlRewriteExportFileItem(BaseModel):
+    filename: str = "mapping.xml"
+    rewritten_xml: str = ""
+    unified_diff: str = ""
+    profile: str = "jbo"
+    changed: bool = False
+    applied_patch_count: int = 0
+    advisory_count: int = 0
+
+
+class XmlRewriteExportZipPayload(BaseModel):
+    files: List[XmlRewriteExportFileItem] = Field(default_factory=list)

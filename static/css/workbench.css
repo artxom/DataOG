@@ -426,6 +426,16 @@ html, body {
   text-overflow: ellipsis;
 }
 
+/* 数据标准 4-Tab 顶栏非对称网格防裁切（在 1280px–1366px 视口下为右侧留足 ~660px，且保留 .win-titlebar-center z-index:2 与 .win-titlebar-right overflow:hidden） */
+[data-window-app="standard"] .win-titlebar {
+  grid-template-columns: minmax(130px, auto) auto minmax(200px, 1fr);
+  gap: 10px;
+}
+
+[data-window-app="standard"] .win-titlebar-center .seg-btn {
+  padding: 4px 10px;
+}
+
 .win-app-title {
   font-size: 13px;
   font-weight: 600;
@@ -6732,6 +6742,50 @@ dialog::backdrop {
   border-radius: 7px;
   border: 0.5px solid var(--os-border);
   background: var(--os-subtle-bg);
+}
+
+/* 4. 贯标后代码调整全宽双子工作台 (CodeAdjustView + XmlRewritePanel) */
+.code-adjust-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--os-win-bg);
+}
+.xml-profile-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 0.5px solid var(--os-border);
+  background: var(--os-win-bg);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.xml-meta-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 0.5px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  font-size: 11.5px;
+  color: var(--os-text-secondary);
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.xml-meta-toggle.is-active {
+  border-color: var(--os-accent);
+  background: color-mix(in srgb, var(--os-accent) 12%, var(--os-win-bg));
+  color: var(--os-text);
+  font-weight: 600;
+}
+.xml-meta-toggle input[type="checkbox"] {
+  margin: 0;
 }
 
 @media (prefers-color-scheme: dark) {

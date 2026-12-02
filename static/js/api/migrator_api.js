@@ -322,4 +322,19 @@ export const migratorApi = {
       taskId,
       signal,
     }),
+
+  // 第 4 步：基于字段变更历史与元数据缓存的 XML 映射/脚本自动改写
+  analyzeXmlRewrite: (payload, opts = {}) =>
+    requestJson(
+      "/api/modules/standard_migrator/xml-rewrite/analyze",
+      withRequestOpts({ method: "POST", body: payload }, opts)
+    ),
+  exportXmlRewriteZip: (files, { taskId = "", signal = undefined } = {}) =>
+    downloadApiFile("/api/modules/standard_migrator/xml-rewrite/export-zip", {
+      method: "POST",
+      body: { files },
+      fallbackName: "DataOG_落标改写XML文件包.zip",
+      taskId,
+      signal,
+    }),
 };

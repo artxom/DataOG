@@ -5605,9 +5605,9 @@ def apply_patches(
         elif p.selected:
             active.append(p)
 
-    # Phase 1: exact spans on original_sql (applied in descending start order)
+    # Phase 1: exact spans on original_sql (applied in descending (start, end) order for zero-width safety)
     p1 = [p for p in active if p.phase == 1]
-    p1.sort(key=lambda x: x.start, reverse=True)
+    p1.sort(key=lambda x: (x.start, x.end), reverse=True)
     result = original_sql
     last_start = len(original_sql) + 1
     for p in p1:

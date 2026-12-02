@@ -8,6 +8,33 @@
 
 ---
 
+## [4.3.0] - 2026-12-02
+
+> **多方言 XML 映射/脚本智能改写引擎、库表元数据漂移比对与独立「4. 贯标后代码调整」工作台**：将 SQL 脚本改写从「2. 落标绑定与贯标」抽离并与全新 XML 映射/脚本改写合并升级为数据标准独立第 4 步「4. 贯标后代码调整」全宽双子工作台；新增纯标准库零 `lxml` 依赖的 Exact-Span 确定性 XML 改写与结构体检引擎（深度覆盖 Amarsoft JBO 实体及内嵌 SQL、MyBatis Mapper `<resultMap>` + SQL 桥接、Hibernate `.hbm.xml` 与通用 XML 兜底），配套可选「库表元数据漂移比对」与 `<class>` 级分批 AI 手术刀 6 道安全反幻觉门禁。
+
+### Added
+- **多方言 XML 精确 Span 确定性改写与结构体检引擎 (`modules/standard_migrator/xml_rewriter.py`)**：
+  - 支持 `auto | jbo | mybatis | generic_xml` 四类 Profile 自动探测与手工指定，严禁使用破坏排版的 `ET.tostring()`，100% 保留原始 Windows `CRLF`、无尾随换行、多行折行、Tab 缩进、注释与自闭合风格；
+  - **Amarsoft JBO 深度支持**：兼容双历史模板混排，按字段原风格同步 `attribute@name`、大小写不敏感同步 `keyAttributes`/`briefAttributes`（保留 `,` / `, ` 分隔且绝不剥离新标准名下划线）、以单条原子补丁 `XML_TYPE_SPEC_SYNC` 同步类型/长度/小数位（采用保守无扰动策略：`DECIMAL` 仅 `S > 0` 或原带 `scale` 才输出，`DATE` 保留原非空长度风格）、免疫列互换 (`a↔b`) 与多数据源冲突改名、支持多 Schema 同名表重合度消歧，并桥接改写 `<property name="query|where|from|groupby|select">` 内嵌 SQL（兼容实体转义与 `<![CDATA[...]]>`）；
+  - **MyBatis Mapper 与通用 XML 扩展**：放行标准外部 `<!DOCTYPE mapper PUBLIC ...>`，确定性改写 `<resultMap>` / `<constructor>` 内的 `column` 与 `jdbcType`，通过虚拟 SQL ↔ 原始 XML 偏移投影表、CDATA 感知转义与 `<include refid>` 宿主表作用域关联复用 SQL 改写引擎；同步支持 Hibernate `.hbm.xml` 映射与通用 XML 最小封闭子树定位交由 AI 兜底；
+  - **可选「库表元数据漂移比对 (`sync_with_metadata`)」模式与 8 类结构体检**：支持直接比对工作区 `meta_columns`/`meta_tables` 缓存自动发现并同步 DBA 线下贯标产生的类型/长度/主键漂移与失踪列（内置多连接缓存冲突防线）；内置陈旧孤儿 `keyAttributes`（大小写不敏感免误报）、重复 `<class>`/`<attribute>`（全部同步改写并标 `WARN` 仅提示不删）、表达式列名、属性格式瑕疵、非 UTF-8 声明告警/修正与 Java/显示模板联动提醒。
+- **XML Stage 2 `<class>` 级分批 AI 手术刀、6 道门禁与服务端接口 (`modules/standard_migrator/xml_rewrite_llm.py`, `xml_rewrite_mixin.py`, `router.py`, `schemas.py`, `service.py`, `sql_rewrite_mixin.py`, `sql_rewriter.py`)**：
+  - 常规贯标无热点 0 Token 短路；遇陈旧主键、表达式列、多 Schema 歧义、模糊失踪列或通用 XML 子树时，按完整 `<class>` / 语句块语义切片分批送审（≤5 块 / ≤180 行，带取消检测与进度回调）；
+  - 建立逐条增量 6 道反幻觉与安全 XML 门禁（非空差异、长度膨胀防线、CRLF 精确锚定、纯标准库 `expat` 安全良构 XML 试应用并硬拦截 `<!ENTITY` 与内部 DTD 子集防 XXE、全 `<class>` 作用域白名单 + 反回退 + `keyAttributes` 存在性硬校验、结构节点与 CDATA 边界守卫），单条坏补丁精准拦截不连坐整批；
+  - 新增 `POST /api/modules/standard_migrator/xml-rewrite/analyze`、`/upload`（GB18030/GBK 自适应解码）与 `/export-zip`（打包 `rewritten/`、`diffs/`、`XML_REWRITE_REPORT.md` 与 `XML_REWRITE_AUDIT.json`），在 `health_summary` 暴露基于 `_check_xml_well_formed_safe` 的 `well_formed` / `well_formed_error` 良构核验态；`/sql-rewrite/context` 同步返回 `metadata_cached_tables` 缓存表数。
+- **独立第 4 步「4. 贯标后代码调整」全宽双子工作台 (`static/js/views/code_adjust_view.js`, `code_adjust/xml_rewrite_panel.js`, `code_adjust/rewrite_utils.js`, `standard_view.js`, `standard_migrator_view.js`, `sql_rewrite_panel.js`, `sql_code_box.js`, `migrator_api.js`, `apps/index.js`, `workbench.css`)**：
+  - 「数据标准」顶栏升级为四步闭环：`1. 标准字典 → 2. 落标绑定与贯标 → 3. 跨环境比对 → 4. 贯标后代码调整`，采用 `[data-window-app="standard"] .win-titlebar` 非对称网格防止 1280px 视口顶栏按钮裁切；Step 2 剥离内嵌 SQL 改写并在「变更日志与回滚」提供「代码调整 →」快捷入口；
+  - 「4. 贯标后代码调整」采用全宽无侧栏布局，在「SQL 脚本改写」与「XML 映射/脚本改写」间共享数据源、Checkpoint、离线 JSON 底座、引擎模式与 AI 模型配置；XML 面板支持 Profile 切换、「元数据漂移比对」开关、`XML 良构 ✓ / XML 语法异常` 徽章与 0ms 交互式补丁勾选重算；
+  - 抽离公共 `rewrite_utils.js` 并将 Diff 算法升级为公共前后缀裁剪 + Myers Diff，彻底修复 700+ 行大文件 Diff 退化问题；参数化 `SqlCodeBox` 支持 `.xml` 下载；`apps/index.js` 更新 `standard` 摘要为 `字典 · 落标 · 比对 · 调码` 并注册 `code_adjust` / `sql_rewrite` / `xml_rewrite` 快捷路由（`StandardView.mount` 同时兼容 `tab` 与 `subMode`）。
+- **自动化测试 (`tests/test_xml_script_rewriter.py`, `tests/test_sql_script_rewriter.py`)**：
+  - 新增 8 组脱敏合成夹具与深度对抗回归测试，覆盖 JBO 双模板/CRLF/列互换/多库冲突/多 Schema 消歧、结构体检与内嵌 SQL、库表元数据漂移比对、MyBatis Mapper 与 Hibernate/通用 XML、Stage 2 `<class>` 分批 AI 与 6 道门禁、端到端 API/GBK 上传/良构核验/ZIP 导出、Phase-2 长位移前后端一致投影，以及 Step 4 前端零 XSS/大文件 Diff/路由与良构徽章 Node.js 运行时验证，总自动化测试增至 **153 项**。
+
+### Changed
+- **版本号同步发布 (`v4.3.0`)**：
+  - 同步升级 `4.2.1 -> 4.3.0` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（严格维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；**153 项**自动化单元测试全绿）。
+
+---
+
 ## [4.2.1] - 2026-12-01
 
 > **目录树 Schema「忽略其他」快捷操作与全平台统一可拖拽左侧边栏规范**：在目录树 Schema 行「忽略」按钮旁新增「忽略其他」（一键仅保留当前 Schema，隐藏其余全部可见 Schema，支持在搜索过滤状态下使用）；抽离公共组件 `SidebarResizer` 并统一落地至「数据探查」「数据落标」「系统配置」「AI 助手」全部左侧边栏，且写入项目工程规范确保后续所有左侧栏界面保持一致体验。

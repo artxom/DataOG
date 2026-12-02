@@ -250,6 +250,7 @@ class _StandardSqlRewriteMixin:
                 "rename_count": rename_count,
                 "type_change_count": type_change_count,
                 "risk_counts": risk_counts,
+                "metadata_cached_tables": len(reg.metadata_cols),
             },
             "tables": sorted(tables_summary.values(), key=lambda x: (x["highest_risk_rank"], x["fqn"])),
             "effective_mappings": [m.to_dict() for m in reg.mappings],
