@@ -119,6 +119,10 @@ function syncDesktopAppearance() {
       osRoot.style.backgroundImage = `url("${app.custom_wallpaper_url}")`;
       osRoot.style.backgroundSize = app.wallpaper_fit === "contain" ? "contain" : "cover";
       osRoot.classList.add("has-photo-wallpaper");
+    } else if (wpId === "default") {
+      osRoot.style.backgroundImage = "";
+      osRoot.style.backgroundSize = app.wallpaper_fit === "contain" ? "contain" : "cover";
+      osRoot.classList.add("has-photo-wallpaper");
     } else {
       osRoot.style.backgroundImage = "";
       osRoot.style.backgroundSize = "";

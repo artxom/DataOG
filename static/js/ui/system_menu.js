@@ -116,7 +116,11 @@ function drawCustomSvg(pathD, size = 20) {
 }
 
 export function openAboutDialog() {
-  const ver = String(store.state.version || "4.4.0");
+  const metaVer =
+    typeof document !== "undefined"
+      ? document.querySelector?.('meta[name="dataog-ui-version"]')?.getAttribute?.("content")
+      : "";
+  const ver = String(store.state.version || metaVer || "4.4.1");
   const abi = String(store.state.platformAbi || "4.0");
   const about = store.state.about || {};
   const author = String(about.author || "artxom");

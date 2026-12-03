@@ -71,6 +71,7 @@ html, body {
   width: 100vw;
   height: 100vh;
   overflow: hidden;
+  background-color: #141b26;
   background-image: var(--wp-default);
   background-position: center center;
   background-repeat: no-repeat;
@@ -329,7 +330,7 @@ html, body {
 .squircle-explorer { background: linear-gradient(145deg, #32ade6 0%, #0071e3 100%); }
 .squircle-standard { background: linear-gradient(145deg, #5e5ce6 0%, #3634a3 100%); }
 .squircle-polyglot { background: linear-gradient(145deg, #34c759 0%, #1d9bf0 100%); }
-.squircle-brand { background: linear-gradient(145deg, #0071e3 0%, #00c6ff 100%); }
+.squircle-brand { background: #141d2e; }
 
 .squircle-custom-img {
   width: 100%;
@@ -1162,6 +1163,9 @@ body.is-col-resizing,
   cursor: pointer;
   position: relative;
   overflow: hidden;
+  background-position: center center;
+  background-repeat: no-repeat;
+  background-size: cover;
   display: flex;
   align-items: flex-end;
   justify-content: flex-start;
