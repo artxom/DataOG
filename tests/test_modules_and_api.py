@@ -829,7 +829,28 @@ class TestModulesAndFastApiWorkbench(unittest.TestCase):
             self.assertIn("llm_providers", boot)
             self.assertIn("llm_models", boot)
 
-            # 2. 外观壁纸与软件/模块图标上传、安全响应头与 /favicon.ico 动态覆盖
+            # 2. 外观默认壁纸/系统 Logo、上传校验、安全响应头与 /favicon.ico 动态覆盖
+            r_def_wp = client.get("/assets/default_wallpaper.jpg")
+            self.assertEqual(r_def_wp.status_code, 200)
+            self.assertTrue(r_def_wp.content.startswith(b"\xff\xd8\xff"))
+            r_def_logo = client.get("/assets/default_logo.jpg")
+            self.assertEqual(r_def_logo.status_code, 200)
+            self.assertTrue(r_def_logo.content.startswith(b"\xff\xd8\xff"))
+            r_fav_default = client.get("/favicon.ico")
+            self.assertEqual(r_fav_default.status_code, 200)
+            self.assertEqual(r_fav_default.headers.get("content-type"), "image/jpeg")
+            self.assertEqual(r_fav_default.content, r_def_logo.content)
+
+            r_tokens_css = client.get("/css/tokens.css")
+            self.assertEqual(r_tokens_css.status_code, 200)
+            self.assertGreaterEqual(
+                r_tokens_css.text.count('--wp-default: url("/assets/default_wallpaper.jpg");'),
+                4,
+            )
+            r_dom_js = client.get("/js/core/dom.js")
+            self.assertEqual(r_dom_js.status_code, 200)
+            self.assertIn('DEFAULT_BRAND_LOGO_URL = "/assets/default_logo.jpg"', r_dom_js.text)
+
             r_bad_svg = client.post(
                 "/api/platform/appearance/upload",
                 files={"file": ("evil.svg", b"<svg onload=alert(1)>", "image/svg+xml")},
@@ -854,12 +875,13 @@ class TestModulesAndFastApiWorkbench(unittest.TestCase):
             # 路径穿越资产请求必须返回 404
             self.assertEqual(client.get("/api/platform/assets/not_valid_name.png").status_code, 404)
 
-            # /favicon.ico 应动态返回刚上传的 PNG 品牌图标，重置后恢复默认 SVG
+            # /favicon.ico 应动态返回刚上传的 PNG 品牌图标，重置后恢复内置默认系统 Logo (JPEG)
             r_fav_png = client.get("/favicon.ico")
             self.assertEqual(r_fav_png.headers.get("content-type"), "image/png")
             client.post("/api/platform/appearance/reset", json={"slot": "brand"})
-            r_fav_svg = client.get("/favicon.ico")
-            self.assertIn("image/svg+xml", r_fav_svg.headers.get("content-type", ""))
+            r_fav_restored = client.get("/favicon.ico")
+            self.assertEqual(r_fav_restored.headers.get("content-type"), "image/jpeg")
+            self.assertEqual(r_fav_restored.content, r_def_logo.content)
 
             # 3. 多邻国智能命名：未配密钥时自动回退本地 170+ 数仓标准词根并输出建表草稿
             r_local_naming = client.post(

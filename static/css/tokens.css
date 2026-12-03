@@ -101,7 +101,7 @@
   --bg-elevated: var(--os-subtle-bg);
 
   /* 内置壁纸预设 (Light) */
-  --wp-default: radial-gradient(120% 100% at 15% 10%, #dceaff 0%, #edf1f7 46%, #e2e8f3 100%);
+  --wp-default: url("/assets/default_wallpaper.jpg");
   --wp-sonoma: linear-gradient(135deg, #c2e9fb 0%, #a1c4fd 48%, #d4fc79 100%);
   --wp-sequoia: linear-gradient(135deg, #f6d365 0%, #fda085 50%, #a18cd1 100%);
   --wp-aurora: linear-gradient(135deg, #0f2027 0%, #203a43 50%, #2c5364 100%);
@@ -135,7 +135,7 @@
     --os-icon-label: #f5f5f7;
     --os-icon-label-shadow: 0 1px 4px rgba(0, 0, 0, 0.78);
     --status-info: #0a84ff;
-    --wp-default: radial-gradient(120% 100% at 20% 0%, #1c2536 0%, #11131a 52%, #0b0c10 100%);
+    --wp-default: url("/assets/default_wallpaper.jpg");
     --wp-sonoma: linear-gradient(135deg, #0f2027 0%, #1b3b4b 48%, #243b55 100%);
     --wp-sequoia: linear-gradient(135deg, #2b1b2f 0%, #3b2439 50%, #191a2e 100%);
     --scrollbar-thumb: rgba(160, 160, 172, 0.34);
@@ -178,7 +178,7 @@
   --os-icon-label: #f5f5f7;
   --os-icon-label-shadow: 0 1px 4px rgba(0, 0, 0, 0.78);
   --status-info: #0a84ff;
-  --wp-default: radial-gradient(120% 100% at 20% 0%, #1c2536 0%, #11131a 52%, #0b0c10 100%);
+  --wp-default: url("/assets/default_wallpaper.jpg");
   --wp-sonoma: linear-gradient(135deg, #0f2027 0%, #1b3b4b 48%, #243b55 100%);
   --wp-sequoia: linear-gradient(135deg, #2b1b2f 0%, #3b2439 50%, #191a2e 100%);
   --dock-bg: rgba(28, 28, 34, 0.64);
@@ -234,7 +234,7 @@
   --scrollbar-thumb: rgba(120, 120, 128, 0.36);
   --scrollbar-track: transparent;
   --mac-select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%236e6e73' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.75 4.5L6 2.25l2.25 2.25M3.75 7.5L6 9.75l2.25-2.25'/%3E%3C/svg%3E");
-  --wp-default: radial-gradient(120% 100% at 15% 10%, #dceaff 0%, #edf1f7 46%, #e2e8f3 100%);
+  --wp-default: url("/assets/default_wallpaper.jpg");
   --wp-sonoma: linear-gradient(135deg, #c2e9fb 0%, #a1c4fd 48%, #d4fc79 100%);
   --wp-sequoia: linear-gradient(135deg, #f6d365 0%, #fda085 50%, #a18cd1 100%);
 }

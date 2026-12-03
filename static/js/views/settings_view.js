@@ -28,7 +28,7 @@ import { UpdatesView } from "./updates_view.js";
 import { WorkspaceView } from "./workspace_view.js";
 
 const WALLPAPER_PRESETS = [
-  { id: "default", label: "银昼 / 星夜", bg: "var(--wp-default)" },
+  { id: "default", label: "默认壁纸", bg: "var(--wp-default)" },
   { id: "sonoma", label: "Sonoma", bg: "var(--wp-sonoma)" },
   { id: "sequoia", label: "Sequoia", bg: "var(--wp-sequoia)" },
   { id: "aurora", label: "极光深海", bg: "var(--wp-aurora)" },

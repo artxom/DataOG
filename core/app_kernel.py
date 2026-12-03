@@ -48,7 +48,7 @@ from core.platform.module_registry import mount_discovered_modules
 from core.platform.router import router as platform_router
 from core.platform.storage_paths import redact_private_storage_paths
 
-APP_VERSION = "4.4.0"
+APP_VERSION = "4.4.1"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
@@ -539,6 +539,23 @@ def create_app(
         data = await anyio.to_thread.run_sync(_build_full_state_dict)
         return JSONResponse(data)
 
+    static_dir = resolve_static_dir()
+    if not os.path.isdir(static_dir):
+        raise RuntimeError(
+            f"未找到前端静态资源目录 static ({static_dir})，请确保使用 python build_exe.py 完整打包！"
+        )
+
+    default_brand_logo_path = os.path.join(static_dir, "assets", "default_logo.jpg")
+
+    def _read_default_brand_favicon() -> Optional[bytes]:
+        if not os.path.isfile(default_brand_logo_path):
+            return None
+        try:
+            with open(default_brand_logo_path, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
     @app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
     async def route_favicon() -> Response:
         custom_fav = await anyio.to_thread.run_sync(ctx.asset_store.read_brand_favicon)
@@ -547,7 +564,14 @@ def create_app(
             return Response(
                 content=raw_bytes,
                 media_type=mime,
-                headers={"X-Content-Type-Options": "nosniff"},
+                headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"},
+            )
+        default_logo = await anyio.to_thread.run_sync(_read_default_brand_favicon)
+        if default_logo:
+            return Response(
+                content=default_logo,
+                media_type="image/jpeg",
+                headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"},
             )
         return Response(content=FAVICON_SVG, media_type="image/svg+xml")
 
@@ -596,12 +620,6 @@ def create_app(
         with open(real_target, "rb") as fh:
             raw = fh.read()
         return Response(content=raw, status_code=200, media_type=media_type, headers=headers)
-
-    static_dir = resolve_static_dir()
-    if not os.path.isdir(static_dir):
-        raise RuntimeError(
-            f"未找到前端静态资源目录 static ({static_dir})，请确保使用 python build_exe.py 完整打包！"
-        )
 
     app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
     return app
@@ -690,6 +708,8 @@ def run_smoke_test(require_native_shield: Optional[bool] = None) -> Dict[str, An
         os.path.join("js", "main.js"),
         os.path.join("css", "workbench.css"),
         "dataog.ico",
+        os.path.join("assets", "default_wallpaper.jpg"),
+        os.path.join("assets", "default_logo.jpg"),
     ):
         asset_path = os.path.join(static_dir, rel_asset)
         if not os.path.isfile(asset_path):

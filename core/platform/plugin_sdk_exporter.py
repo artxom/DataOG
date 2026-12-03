@@ -135,7 +135,7 @@ def _detect_platform_version() -> str:
             return ver
     except Exception:
         pass
-    return "4.4.0"
+    return "4.4.1"
 
 
 def get_plugin_sdk_meta(platform_version: str = "") -> Dict[str, Any]:
@@ -487,8 +487,10 @@ def _copy_ui_shell(static_src: str, ui_shell_dir: str, platform_version: str) ->
     if os.path.isfile(ico_src):
         shutil.copy2(ico_src, os.path.join(ui_shell_dir, "dataog.ico"))
 
-    for rel_dir in ("css", os.path.join("js", "core"), os.path.join("js", "ui")):
+    for rel_dir in ("assets", "css", os.path.join("js", "core"), os.path.join("js", "ui")):
         src_d = os.path.join(static_src, rel_dir)
+        if not os.path.isdir(src_d):
+            continue
         dst_d = os.path.join(ui_shell_dir, rel_dir)
         if os.path.isdir(dst_d):
             shutil.rmtree(dst_d)

@@ -201,11 +201,13 @@ export function statusDot(text, tone = "muted") {
   );
 }
 
+export const DEFAULT_BRAND_LOGO_URL = "/assets/default_logo.jpg";
+
 /**
- * 渲染软件品牌主图标（支持本地自定义上传图片覆盖）
+ * 渲染软件品牌主图标（默认内置系统 Logo，支持本地自定义上传图片覆盖）
  */
 export function renderBrandMark(appearance, size = "lg") {
-  const customUrl = appearance?.brand_icon_url || "";
+  const logoUrl = appearance?.brand_icon_url || DEFAULT_BRAND_LOGO_URL;
   const isSmall = size === "sm";
   const isMed = size === "md";
   const box = el("span", {
@@ -217,23 +219,13 @@ export function renderBrandMark(appearance, size = "lg") {
       : { width: "54px", height: "54px", borderRadius: "14px" },
   });
 
-  if (customUrl) {
-    box.appendChild(
-      el("img", {
-        className: "squircle-custom-img",
-        src: customUrl,
-        alt: "Data.O.G",
-      })
-    );
-  } else {
-    box.appendChild(
-      el("span", {
-        className: "brand-monogram",
-        style: { fontSize: isSmall ? "8.5px" : isMed ? "15px" : "20px" },
-        text: "OG",
-      })
-    );
-  }
+  box.appendChild(
+    el("img", {
+      className: "squircle-custom-img",
+      src: logoUrl,
+      alt: "Data.O.G",
+    })
+  );
   return box;
 }
 

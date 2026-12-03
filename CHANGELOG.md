@@ -8,6 +8,22 @@
 
 ---
 
+## [4.4.1] - 2026-12-03
+
+> **内置默认桌面壁纸与系统 Logo 全面固化**：将指定风景画内置固化为全主题（自动/浅色/深色）与重置后的默认桌面壁纸，将指定 OG 盾徽图标内置固化为全系统默认 Logo（覆盖左上角菜单栏、离线授权门禁卡、关于弹窗、外观设置、默认 `/favicon.ico`、Windows `DataOG.exe` 7 尺寸 `.ico` 可执行图标及 4.0 插件 SDK 精简 UI 壳）。
+
+### Changed
+- **内置默认桌面壁纸 (`static/assets/default_wallpaper.jpg`, `static/css/tokens.css`, `static/css/workbench.css`, `static/index.html`, `static/js/main.js`, `static/js/views/settings_view.js`)**：
+  - 内置 `static/assets/default_wallpaper.jpg` 并将 `tokens.css` 全部 4 处 `--wp-default`（浅色/深色/手动锁定）统一指向 `url("/assets/default_wallpaper.jpg")`；
+  - 默认壁纸支持 `铺满`/`适应` 切换与 `has-photo-wallpaper` 高对比度桌面文字样式，外观预设名更新为「默认壁纸」。
+- **内置默认系统 Logo 与多尺寸 Windows 图标 (`static/assets/default_logo.jpg`, `static/dataog.ico`, `static/js/core/dom.js`, `core/app_kernel.py`, `core/platform/plugin_sdk_exporter.py`)**：
+  - 内置 `static/assets/default_logo.jpg` 并由 `static/assets/default_logo.jpg` 重新生成 7 尺寸（256/128/64/48/32/24/16 px，兼容 PNG+BMP DIB）`static/dataog.ico`；
+  - `renderBrandMark()` 默认直接渲染 `DEFAULT_BRAND_LOGO_URL`（`/assets/default_logo.jpg`），`/favicon.ico` 在未自定义上传品牌图标时直接返回该默认 Logo 并附带 `Cache-Control: no-cache`；`run_smoke_test()` 与 4.0 插件 SDK UI 壳同步校验与携带 `static/assets/` 资源。
+- **版本号同步发布 (`v4.4.1`)**：
+  - 同步升级 `4.4.0 -> 4.4.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；补充默认壁纸/系统 Logo/Favicon 重置断言，**155 项**自动化单元测试全绿）。
+
+---
+
 ## [4.4.0] - 2026-12-02
 
 > **桌面左上角 Apple 风格系统菜单 + 客户端内置一键式 4.0 Antigravity Plugin Init SDK 生成向导**：将平台 Init SDK 导出内核正式内置入 `core/platform/`（兼容源码 AST 与 PyInstaller 冻结态 `DataOG.exe` 运行时反射 `.pyi` 回退），在桌面左上角 `Data.O.G` 菜单接入 macOS 苹果风下拉菜单，支持「关于 Data.O.G」联系方式展示与「开发新工具…」可视化向导直接由浏览器下载开箱即用的 Antigravity 插件开发工作区 `.zip`；同步在生成工作区固化 Antigravity 自动执行铁律，让大模型主动包揽校验、单测、预览与打包闭环。
