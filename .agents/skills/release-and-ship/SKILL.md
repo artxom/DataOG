@@ -31,7 +31,7 @@ description: >-
 3. `static/index.html`：`<meta name="dataog-ui-version" content="X.Y.Z" />`。
 4. `CHANGELOG.md`：将 `## [Unreleased]` 下已完成的变更归并至新建章节 `## [X.Y.Z] - YYYY-MM-DD`（同类型 `### Added` / `### Changed` / `### Fixed` / `### Security` 合并去重），并保留空的 `## [Unreleased]` 标题供下一次迭代使用。
 5. `README.md`：更新顶部一级标题 `Data.O.G vX.Y.Z`、目录速览中的 `app.py` 版本注释、「里程碑版本演进记录」表格（将新版本行标为 `当前正式版` 并移除上一版本的该标记），以及自动化测试总项数。
-6. `AGENTS.md`：更新第 5 节当前主干版本为 `vX.Y.Z` 与测试总数（同步确保 `AGENTS.md` 文件字节数 `< 24,000` 字节，避免截断）。
+6. `AGENTS.md`：更新第 5 节当前主干版本为 `vX.Y.Z` 与测试总数（单文件上限为 `10 MB`，不再设置 `24,000` 字节限制）。
 
 > [!CAUTION]
 > **严禁误改工作区文件格式协议版本号**：`core/platform/workspace_hub.py` 中的 `WORKSPACE_FORMAT_VERSION` 代表 `.dataog.db` 团队共享工作区底层结构兼容协议，**不得**随常规代码发版改动；仅当工作区表结构或导入合并协议发生不兼容演进时才按协议变更规则调整。
