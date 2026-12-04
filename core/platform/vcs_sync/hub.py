@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import json
@@ -9,7 +10,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core.platform.storage import PlatformStateStore
 from core.platform.storage_paths import _apply_hidden_dir_attrs, redact_private_storage_paths
@@ -39,11 +40,23 @@ from core.platform.vcs_sync.backends import (
     validate_repo_url,
     validate_revision,
 )
+from core.platform.vcs_sync.sharded_bundle import (
+    SHARDED_MANIFEST_EXT,
+    BundleDiffResult,
+    derive_svn_branch_name,
+    diff_and_apply_bundle_to_worktree,
+    export_sqlite_conn_to_shards,
+    load_sharded_bundle_from_directory,
+    reconstruct_workspace_bytes_from_shards,
+    resolve_branch_bundle_layout,
+)
 from core.platform.workspace_hub import (
     ALL_MERGE_MODULES,
     DEFAULT_WORKSPACE_ID,
     WORKSPACE_FORMAT_VERSION,
     WorkspaceManager,
+    _checkpoint_sqlite_quietly,
+    _open_readonly_sqlite,
 )
 
 _META_CONFIG_KEY = "vcs_sync_config"
@@ -89,6 +102,9 @@ def _default_state() -> Dict[str, Any]:
         "bound_workspace_name": "",
         "tracked_rel_path": "",
         "effective_branch": "",
+        "bundle_name": "",
+        "bundle_dir": "",
+        "last_diff_summary": {},
         "last_synced_revision": "",
         "last_synced_digest": "",
         "last_remote_revision": "",
@@ -102,6 +118,40 @@ def _default_state() -> Dict[str, Any]:
         "discovered_workspaces": [],
         "force_commit_seq": 0,
     }
+
+
+def _default_progress_steps() -> List[Dict[str, str]]:
+    return [
+        {"id": "remote", "label": "连接远端", "status": "pending"},
+        {"id": "shard", "label": "比对分片", "status": "pending"},
+        {"id": "merge", "label": "增量合并", "status": "pending"},
+        {"id": "commit", "label": "提交变动", "status": "pending"},
+        {"id": "finish", "label": "完成同步", "status": "pending"},
+    ]
+
+
+def _idle_progress() -> Dict[str, Any]:
+    return {
+        "active": False,
+        "op": "",
+        "title": "",
+        "stage": "idle",
+        "percent": 0,
+        "detail": "",
+        "bundle_dir": "",
+        "elapsed_ms": 0,
+        "steps": _default_progress_steps(),
+        "diff_summary": None,
+    }
+
+
+def _format_transfer_bytes(num_bytes: int) -> str:
+    val = max(0, int(num_bytes or 0))
+    if val < 1024:
+        return f"{val} B"
+    if val < 1024 * 1024:
+        return f"{val / 1024:.1f} KB"
+    return f"{val / (1024 * 1024):.2f} MB"
 
 
 def _derive_new_remote_rel_path(remote_path: str, workspace_name: str) -> str:
@@ -155,6 +205,8 @@ class VcsSyncHub:
         self._state_lock = threading.Lock()
         self._busy = False
         self._current_op = ""
+        self._progress: Dict[str, Any] = _idle_progress()
+        self._progress_started_mono: float = 0.0
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
@@ -311,11 +363,8 @@ class VcsSyncHub:
         else:
             merged["repo_url"] = ""
 
-        if provider == "git":
-            raw_br = payload["branch"] if payload.get("branch") is not None else cur.get("branch", "")
-            merged["branch"] = validate_branch(str(raw_br or ""))
-        else:
-            merged["branch"] = ""
+        raw_br = payload["branch"] if payload.get("branch") is not None else cur.get("branch", "")
+        merged["branch"] = validate_branch(str(raw_br or ""))
 
         raw_rpath = (
             payload["remote_path"] if payload.get("remote_path") is not None else cur.get("remote_path", "")
@@ -585,6 +634,8 @@ class VcsSyncHub:
             "current_op": cur_op,
             "repo_url": str(cfg.get("repo_url") or ""),
             "branch": str(st.get("effective_branch") or cfg.get("branch") or ""),
+            "bundle_name": str(st.get("bundle_name") or ""),
+            "bundle_dir": str(st.get("bundle_dir") or ""),
             "tracked_rel_path": str(st.get("tracked_rel_path") or ""),
             "bound_workspace_id": ws_id,
             "bound_workspace_name": ws_name,
@@ -601,6 +652,7 @@ class VcsSyncHub:
             "last_sync_at": str(st.get("last_sync_at") or ""),
             "last_commit_at": str(st.get("last_commit_at") or ""),
             "last_pull_at": str(st.get("last_pull_at") or ""),
+            "last_diff_summary": dict(st.get("last_diff_summary") or {}) if isinstance(st.get("last_diff_summary"), dict) else {},
             "next_auto_sync_at": (
                 next_wall
                 if cfg.get("enabled") and cfg.get("auto_sync_enabled") and not local_rb_rev
@@ -609,6 +661,83 @@ class VcsSyncHub:
             "next_auto_sync_in_sec": next_in,
             "last_error": str(st.get("last_error") or ""),
         }
+
+    def get_progress(self) -> Dict[str, Any]:
+        """获取当前同步 / 提交 / 回退任务的实时进度快照（零写盘、零网络耗时）."""
+        with self._state_lock:
+            snap = dict(self._progress)
+            snap["steps"] = [dict(s) for s in (self._progress.get("steps") or _default_progress_steps())]
+            if isinstance(self._progress.get("diff_summary"), dict):
+                snap["diff_summary"] = dict(self._progress["diff_summary"])
+            if snap.get("active") and self._progress_started_mono > 0:
+                snap["elapsed_ms"] = max(0, int((time.monotonic() - self._progress_started_mono) * 1000))
+            return snap
+
+    def _begin_progress(self, op: str, title: str, *, bundle_dir: str = "") -> None:
+        steps = _default_progress_steps()
+        steps[0]["status"] = "active"
+        with self._state_lock:
+            self._progress_started_mono = time.monotonic()
+            self._progress = {
+                "active": True,
+                "op": op,
+                "title": title,
+                "stage": "remote",
+                "percent": 8,
+                "detail": "正在连接远端仓库...",
+                "bundle_dir": bundle_dir,
+                "elapsed_ms": 0,
+                "steps": steps,
+                "diff_summary": None,
+            }
+
+    def _update_progress(
+        self,
+        *,
+        stage: Optional[str] = None,
+        percent: Optional[int] = None,
+        detail: Optional[str] = None,
+        step_states: Optional[Dict[str, str]] = None,
+        diff_summary: Optional[Dict[str, Any]] = None,
+        bundle_dir: Optional[str] = None,
+    ) -> None:
+        with self._state_lock:
+            if stage is not None:
+                self._progress["stage"] = stage
+            if percent is not None:
+                self._progress["percent"] = max(0, min(100, int(percent)))
+            if detail is not None:
+                self._progress["detail"] = self._redact(detail)
+            if bundle_dir is not None:
+                self._progress["bundle_dir"] = bundle_dir
+            if diff_summary is not None:
+                self._progress["diff_summary"] = dict(diff_summary)
+            if step_states:
+                for step in self._progress.get("steps") or []:
+                    if step["id"] in step_states:
+                        step["status"] = step_states[step["id"]]
+            if self._progress_started_mono > 0:
+                self._progress["elapsed_ms"] = max(0, int((time.monotonic() - self._progress_started_mono) * 1000))
+
+    def _finish_progress(self, *, ok: bool = True, detail: str = "") -> None:
+        with self._state_lock:
+            elapsed = (
+                max(0, int((time.monotonic() - self._progress_started_mono) * 1000))
+                if self._progress_started_mono > 0
+                else 0
+            )
+            steps = self._progress.get("steps") or _default_progress_steps()
+            if ok:
+                for step in steps:
+                    step["status"] = "done"
+                self._progress["stage"] = "finish"
+                self._progress["percent"] = 100
+            else:
+                self._progress["stage"] = "error"
+            self._progress["active"] = False
+            self._progress["elapsed_ms"] = elapsed
+            if detail:
+                self._progress["detail"] = self._redact(detail)
 
     def get_status(self, *, include_dirty_check: bool = True) -> Dict[str, Any]:
         cfg = self._load_config()
@@ -671,6 +800,9 @@ class VcsSyncHub:
                 "active_matches_bound": (ws_id == active_id),
                 "tracked_rel_path": str(st.get("tracked_rel_path") or ""),
                 "effective_branch": str(st.get("effective_branch") or cfg.get("branch") or ""),
+                "bundle_name": str(st.get("bundle_name") or ""),
+                "bundle_dir": str(st.get("bundle_dir") or ""),
+                "last_diff_summary": dict(st.get("last_diff_summary") or {}) if isinstance(st.get("last_diff_summary"), dict) else {},
                 "current_revision": cur_rev,
                 "current_short_revision": format_short_revision(cur_rev, provider),
                 "remote_revision": rem_rev,
@@ -759,10 +891,25 @@ class VcsSyncHub:
                 prev_cfg.get("provider") == new_cfg.get("provider")
                 and prev_cfg.get("repo_url") == new_cfg.get("repo_url")
             )
-            # 对比生效分支：避免「测试连接」自动补全默认分支（"" -> "main"）误判为切换仓库而清空同步状态
-            prev_eff_branch = str(prev_cfg.get("branch") or prev_st.get("effective_branch") or "")
-            new_eff_branch = str(new_cfg.get("branch") or (prev_st.get("effective_branch") if same_repo_endpoint else "") or "")
-            branch_changed = (new_cfg.get("provider") == "git") and (prev_eff_branch != new_eff_branch)
+            # 对比生效分支：兼容 Git 与 SVN（SVN 留空自动由仓库地址推导分支名，避免测试自动回填误判切换）
+            prev_svn_def = (
+                derive_svn_branch_name(str(prev_cfg.get("repo_url") or ""))
+                if prev_cfg.get("provider") == "svn"
+                else ""
+            )
+            new_svn_def = (
+                derive_svn_branch_name(str(new_cfg.get("repo_url") or ""))
+                if new_cfg.get("provider") == "svn"
+                else ""
+            )
+            prev_eff_branch = str(prev_cfg.get("branch") or prev_st.get("effective_branch") or prev_svn_def or "")
+            new_eff_branch = str(
+                new_cfg.get("branch")
+                or (prev_st.get("effective_branch") if same_repo_endpoint else "")
+                or new_svn_def
+                or ""
+            )
+            branch_changed = prev_eff_branch != new_eff_branch
 
             # 对比生效路径：在同一仓库/分支下固定当前已追踪文件（"" -> tracked_rel_path）或切回自动发现，不重置绑定工作区
             prev_rpath = str(prev_cfg.get("remote_path") or "")
@@ -919,6 +1066,106 @@ class VcsSyncHub:
 
         return [clean_rel, manifest_rel], manifest_obj
 
+    def _write_sharded_bundle_to_worktree(
+        self,
+        backend: VcsBackendBase,
+        *,
+        workspace_id: str,
+        bundle_name: str,
+        bundle_dir: str,
+        branch_name: str,
+        include_metadata_cache: bool,
+        content_digest: str,
+        force_seq: int = 0,
+        commit_note: str = "",
+        rolled_back_to: str = "",
+        force_commit: bool = False,
+    ) -> Tuple[BundleDiffResult, Dict[str, Any]]:
+        """将活动/绑定工作区拆分为分支同名目录多小文件，仅写入发生新增/修改/删除的分片."""
+        self.workspace_hub.ensure_default_workspace()
+        rec = self.store.get_workspace_record(workspace_id)
+        if not rec:
+            raise LookupError("未找到要导出的工作区")
+        src_path = self.workspace_hub._get_workspace_file_path_for_record(rec)
+        if os.path.abspath(src_path) == os.path.abspath(self.store.workspace_db_path):
+            self.store.checkpoint_workspace()
+        else:
+            _checkpoint_sqlite_quietly(src_path)
+
+        ws_summary = self.workspace_hub.get_active_workspace_summary()
+        for item in self.workspace_hub.list_workspaces():
+            if item.get("workspace_id") == workspace_id:
+                ws_summary = item
+                break
+        ws_name = str((rec["name"] if rec else ws_summary.get("name")) or "默认工作区")
+        ws_desc = str((rec.get("description") if rec else ws_summary.get("description")) or "")
+        stats = ws_summary.get("stats") or {}
+
+        with contextlib.closing(_open_readonly_sqlite(src_path)) as sconn:
+            all_files, manifest_obj = export_sqlite_conn_to_shards(
+                sconn,
+                bundle_name=bundle_name,
+                branch_name=branch_name,
+                include_metadata_cache=include_metadata_cache,
+                workspace_name=ws_name,
+                workspace_description=ws_desc,
+                content_digest=content_digest,
+                stats=stats,
+                committed_at=_now_iso(),
+                force_seq=force_seq,
+                commit_note=commit_note,
+                rolled_back_to=rolled_back_to,
+                extra_workspace_tables=self.store.get_registered_plugin_workspace_specs(),
+                extra_meta_keys=list(self.store.get_workspace_meta_keys()),
+                extra_private_tables=list(self.store.get_private_table_names()),
+                progress_cb=lambda msg, pct: self._update_progress(
+                    stage="shard",
+                    percent=pct,
+                    detail=msg,
+                    bundle_dir=bundle_dir,
+                    step_states={"remote": "done", "shard": "active"},
+                ),
+            )
+
+        manifest_filename = f"{bundle_name}{SHARDED_MANIFEST_EXT}"
+        manifest_abs = os.path.join(backend.worktree_dir, *bundle_dir.split("/"), manifest_filename)
+        if not force_commit and os.path.isfile(manifest_abs):
+            try:
+                with open(manifest_abs, "rb") as fh:
+                    old_manifest_raw = fh.read()
+                old_manifest = json.loads(old_manifest_raw.decode("utf-8"))
+                if (
+                    isinstance(old_manifest, dict)
+                    and old_manifest.get("shards") == manifest_obj.get("shards")
+                    and bool(old_manifest.get("include_metadata_cache")) == bool(include_metadata_cache)
+                    and str(old_manifest.get("content_digest") or "") == str(content_digest or "")
+                    and str(old_manifest.get("branch_name") or "") == str(branch_name or "")
+                    and str(old_manifest.get("workspace_name") or "") == ws_name
+                    and str(old_manifest.get("workspace_description") or "") == ws_desc
+                ):
+                    all_files[manifest_filename] = old_manifest_raw
+            except Exception:
+                pass
+
+        diff = diff_and_apply_bundle_to_worktree(
+            backend.worktree_dir,
+            bundle_dir,
+            all_files,
+            write_changes=True,
+        )
+        self._update_progress(
+            stage="shard",
+            percent=48,
+            detail=(
+                f"分片比对完成：变动 {len(diff.changed_files) + len(diff.deleted)} / {diff.total_files} 个文件"
+                f"（传输 {_format_transfer_bytes(diff.transfer_bytes)}）"
+            ),
+            bundle_dir=bundle_dir,
+            diff_summary=diff.to_summary_dict(),
+            step_states={"remote": "done", "shard": "done"},
+        )
+        return diff, manifest_obj
+
     def _build_commit_message(
         self,
         *,
@@ -927,6 +1174,8 @@ class VcsSyncHub:
         stats: Dict[str, Any],
         custom_message: str = "",
         merged: bool = False,
+        branch_name: str = "",
+        diff_summary: Optional[Dict[str, Any]] = None,
     ) -> str:
         clean_custom = (custom_message or "").replace("\x00", "").strip()
         if clean_custom:
@@ -936,10 +1185,17 @@ class VcsSyncHub:
             if merged
             else ("[Data.O.G Manual]" if trigger == "manual_commit" else "[Data.O.G Auto]")
         )
+        target_label = f"分支「{branch_name}」" if branch_name else f"工作区「{workspace_name}」"
         brief = _format_stats_brief(stats)
+        if diff_summary and diff_summary.get("total_files"):
+            chg = int(diff_summary.get("changed_count") or 0)
+            tot = int(diff_summary.get("total_files") or 0)
+            shard_part = f"变动 {chg}/{tot} 分片 · {_format_transfer_bytes(int(diff_summary.get('transfer_bytes') or 0))}"
+            inner = f"{shard_part} · {brief}" if brief else shard_part
+            return f"{prefix} 同步{target_label} ({inner})"[:240]
         if brief:
-            return f"{prefix} 保存工作区「{workspace_name}」({brief})"
-        return f"{prefix} 保存工作区「{workspace_name}」"
+            return f"{prefix} 保存{target_label} ({brief})"[:240]
+        return f"{prefix} 保存{target_label}"[:240]
 
     def _set_busy(self, busy: bool, op: str = "") -> None:
         with self._state_lock:
@@ -972,7 +1228,13 @@ class VcsSyncHub:
 
             provider = str(cfg.get("provider") or "git")
             op_label = "正在强制提交..." if force_commit else "正在同步工作区..."
+            prog_title = (
+                "正在强制提交分支分片..."
+                if force_commit
+                else ("正在定时自动保存..." if trigger == "auto" else "正在同步分支工作区...")
+            )
             self._set_busy(True, op_label)
+            self._begin_progress("force_commit" if force_commit else trigger, prog_title)
             try:
                 res = self._perform_sync_with_retry(
                     cfg=cfg,
@@ -982,9 +1244,11 @@ class VcsSyncHub:
                     retries_left=1,
                 )
                 self._schedule_next_auto_sync(cfg)
+                self._finish_progress(ok=True, detail=str(res.get("message") or "同步完成"))
                 return res
             except Exception as exc:
                 safe_err = self._redact(str(exc or "同步失败"))
+                self._finish_progress(ok=False, detail=safe_err)
                 st = self._load_state()
                 st["last_error"] = safe_err
                 st["last_sync_at"] = _now_str()
@@ -1009,21 +1273,45 @@ class VcsSyncHub:
         *,
         include_meta: bool,
     ) -> Tuple[List[Tuple[VcsFileCandidate, bytes, Dict[str, Any]]], List[str]]:
-        """逐一校验发现的 .dataog.db 文件可读性，自动跳过损坏或非 Data.O.G 工作区文件."""
+        """逐一校验发现的分片清单 (*.dataog.json) 或遗留 .dataog.db 可读性，自动跳过损坏文件."""
         valid: List[Tuple[VcsFileCandidate, bytes, Dict[str, Any]]] = []
         skipped: List[str] = []
+        extra_ws_tables = self.store.get_registered_plugin_workspace_specs()
+        extra_meta_keys = list(self.store.get_workspace_meta_keys())
+        extra_private_tables = list(self.store.get_private_table_names())
         for cand in candidates:
             cand_abs = os.path.join(backend.worktree_dir, *cand.rel_path.split("/"))
             if not os.path.isfile(cand_abs):
                 continue
             try:
-                with open(cand_abs, "rb") as fh:
-                    raw_bytes = fh.read()
-                insp = self.workspace_hub.inspect_workspace_bytes(
-                    filename=cand.file_name,
-                    raw_bytes=raw_bytes,
-                    include_metadata_cache=include_meta,
-                )
+                if cand.bundle_format == "sharded":
+                    bundle_abs = (
+                        os.path.join(backend.worktree_dir, *cand.bundle_dir.split("/"))
+                        if cand.bundle_dir
+                        else backend.worktree_dir
+                    )
+                    files_map, manifest = load_sharded_bundle_from_directory(bundle_abs, cand.file_name)
+                    raw_bytes = reconstruct_workspace_bytes_from_shards(
+                        files_map,
+                        manifest,
+                        tmp_dir=self.tmp_dir,
+                        extra_workspace_tables=extra_ws_tables,
+                        extra_meta_keys=extra_meta_keys,
+                        extra_private_tables=extra_private_tables,
+                    )
+                    insp = self.workspace_hub.inspect_workspace_bytes(
+                        filename=f"{cand.bundle_name or 'workspace'}.dataog.db",
+                        raw_bytes=raw_bytes,
+                        include_metadata_cache=include_meta,
+                    )
+                else:
+                    with open(cand_abs, "rb") as fh:
+                        raw_bytes = fh.read()
+                    insp = self.workspace_hub.inspect_workspace_bytes(
+                        filename=cand.file_name,
+                        raw_bytes=raw_bytes,
+                        include_metadata_cache=include_meta,
+                    )
                 valid.append((cand, raw_bytes, insp))
             except Exception:
                 skipped.append(cand.rel_path)
@@ -1065,8 +1353,37 @@ class VcsSyncHub:
                 "message": msg,
             }
 
+        self._update_progress(
+            stage="remote",
+            percent=14,
+            detail="正在更新远端分支工作副本...",
+            step_states={"remote": "active"},
+        )
         backend = self._build_backend(cfg)
         wt_info = backend.ensure_synced_worktree()
+        eff_branch = str(
+            wt_info.get("branch")
+            or cfg.get("branch")
+            or (derive_svn_branch_name(str(cfg.get("repo_url") or "")) if provider == "svn" else "main")
+        )
+        pinned_legacy_file = _is_explicit_workspace_file(str(cfg.get("remote_path") or ""))
+        if not pinned_legacy_file:
+            bundle_name, bundle_dir, canonical_manifest_rel = resolve_branch_bundle_layout(
+                provider=provider,
+                repo_url=str(cfg.get("repo_url") or ""),
+                effective_branch=eff_branch,
+                remote_path=str(cfg.get("remote_path") or ""),
+            )
+        else:
+            bundle_name, bundle_dir, canonical_manifest_rel = "", "", ""
+
+        self._update_progress(
+            stage="remote",
+            percent=22,
+            detail=f"正在扫描分支「{eff_branch}」工作区快照...",
+            bundle_dir=bundle_dir,
+            step_states={"remote": "done", "shard": "active"},
+        )
         raw_candidates = backend.discover_workspaces()
         valid_entries, skipped_corrupt = self._validate_discovered_candidates(
             backend, raw_candidates, include_meta=include_meta
@@ -1083,8 +1400,10 @@ class VcsSyncHub:
         latest_cand: Optional[VcsFileCandidate] = candidates[0] if candidates else None
 
         st["discovered_workspaces"] = discovered_public
-        if wt_info.get("branch"):
-            st["effective_branch"] = str(wt_info["branch"])
+        st["effective_branch"] = eff_branch
+        if not pinned_legacy_file:
+            st["bundle_name"] = bundle_name
+            st["bundle_dir"] = bundle_dir
         remote_head = str(wt_info.get("remote_revision") or "")
         st["last_remote_revision"] = remote_head
 
@@ -1095,48 +1414,98 @@ class VcsSyncHub:
         prev_tracked = str(st.get("tracked_rel_path") or "").strip()
         is_initial_sync = (not prev_rev) or (not prev_bound_exists)
 
-        # 1. 首次与仓库建联：优先自动发现并拉取远端最新工作区；若远端为空则初始化推送当前工作区
+        # 1. 首次与仓库建联：优先匹配同分支分片清单，否则回退仓库最新有效工作区；若远端为空则按分支名分片初始化推送
         if is_initial_sync:
-            if latest_cand is not None:
-                _, latest_bytes, latest_insp = entry_by_path[latest_cand.rel_path]
+            init_cand = (
+                next((c for c in candidates if c.rel_path == canonical_manifest_rel), None)
+                if not pinned_legacy_file
+                else latest_cand
+            ) or latest_cand
+            if init_cand is not None:
+                _, latest_bytes, latest_insp = entry_by_path[init_cand.rel_path]
+                self._update_progress(
+                    stage="merge",
+                    percent=65,
+                    detail=f"已发现工作区「{init_cand.workspace_name or init_cand.file_name}」，正在装载至本地...",
+                    step_states={"remote": "done", "shard": "done", "merge": "active"},
+                )
                 return self._apply_initial_pull(
                     backend=backend,
                     cfg=cfg,
                     st=st,
-                    cand=latest_cand,
+                    cand=init_cand,
                     remote_bytes=latest_bytes,
                     insp=latest_insp,
                     remote_head=remote_head,
                     trigger=trigger,
                 )
 
-            # 远端仓库尚无任何 .dataog.db：将当前活动工作区作为初始版本推送至仓库
+            # 远端仓库尚无任何工作区：按分支名拆分多小文件初始化推送至仓库
             active_ws = self.workspace_hub.get_active_workspace_summary()
             ws_id = str(active_ws.get("workspace_id") or DEFAULT_WORKSPACE_ID)
             ws_name = str(active_ws.get("name") or "默认工作区")
-            tracked_rel = _derive_new_remote_rel_path(str(cfg.get("remote_path") or ""), ws_name)
             cur_digest = self.workspace_hub.compute_workspace_content_digest(
                 ws_id, include_metadata_cache=include_meta
             )
             force_seq = int(st.get("force_commit_seq") or 0) + (1 if force_commit else 0)
-            rel_paths, manifest_obj = self._write_workspace_and_manifest_to_worktree(
-                backend,
-                workspace_id=ws_id,
-                tracked_rel_path=tracked_rel,
-                include_metadata_cache=include_meta,
-                content_digest=cur_digest,
-                force_seq=force_seq,
-                commit_note=commit_message,
-            )
+
+            diff_summary: Optional[Dict[str, Any]] = None
+            if pinned_legacy_file:
+                tracked_rel = _derive_new_remote_rel_path(str(cfg.get("remote_path") or ""), ws_name)
+                rel_paths, manifest_obj = self._write_workspace_and_manifest_to_worktree(
+                    backend,
+                    workspace_id=ws_id,
+                    tracked_rel_path=tracked_rel,
+                    include_metadata_cache=include_meta,
+                    content_digest=cur_digest,
+                    force_seq=force_seq,
+                    commit_note=commit_message,
+                )
+                del_paths: List[str] = []
+            else:
+                tracked_rel = canonical_manifest_rel
+                diff_res, manifest_obj = self._write_sharded_bundle_to_worktree(
+                    backend,
+                    workspace_id=ws_id,
+                    bundle_name=bundle_name,
+                    bundle_dir=bundle_dir,
+                    branch_name=eff_branch,
+                    include_metadata_cache=include_meta,
+                    content_digest=cur_digest,
+                    force_seq=force_seq,
+                    commit_note=commit_message,
+                    force_commit=True,
+                )
+                rel_paths = diff_res.changed_files
+                del_paths = diff_res.deleted
+                diff_summary = diff_res.to_summary_dict()
+
             msg = self._build_commit_message(
                 trigger="manual_commit" if force_commit else trigger,
                 workspace_name=ws_name,
                 stats=manifest_obj.get("stats") or {},
-                custom_message=commit_message or f"[Data.O.G Init] 初始化工作区「{ws_name}」",
+                custom_message=commit_message
+                or (
+                    f"[Data.O.G Init] 初始化分支「{eff_branch}」工作区"
+                    if not pinned_legacy_file
+                    else f"[Data.O.G Init] 初始化工作区「{ws_name}」"
+                ),
+                branch_name="" if pinned_legacy_file else eff_branch,
+                diff_summary=diff_summary,
+            )
+            self._update_progress(
+                stage="commit",
+                percent=78,
+                detail=f"正在向 {provider.upper()} 提交初始化 {len(rel_paths)} 个文件...",
+                step_states={"remote": "done", "shard": "done", "merge": "done", "commit": "active"},
             )
             try:
                 commit_res = backend.commit_and_push(
-                    rel_paths, msg, author_name=author_name, author_email=author_email
+                    rel_paths,
+                    msg,
+                    deleted_paths=del_paths,
+                    author_name=author_name,
+                    author_email=author_email,
                 )
             except VcsPushConflictError:
                 if retries_left > 0:
@@ -1151,11 +1520,21 @@ class VcsSyncHub:
 
             now = _now_str()
             new_rev = str(commit_res.get("revision") or backend.get_head_revision())
+            short_r = format_short_revision(new_rev, provider)
+            shard_note = (
+                f"（{diff_summary['changed_count']} 个分片 · {_format_transfer_bytes(diff_summary['transfer_bytes'])}）"
+                if diff_summary
+                else ""
+            )
+            init_summary = f"已初始化推送至 {tracked_rel} ({short_r}){shard_note}"
             st.update(
                 {
                     "bound_workspace_id": ws_id,
                     "bound_workspace_name": ws_name,
                     "tracked_rel_path": tracked_rel,
+                    "bundle_name": bundle_name,
+                    "bundle_dir": bundle_dir,
+                    "last_diff_summary": diff_summary or {},
                     "last_synced_revision": new_rev,
                     "last_remote_revision": new_rev,
                     "local_rollback_revision": "",
@@ -1163,7 +1542,7 @@ class VcsSyncHub:
                     "last_sync_at": now,
                     "last_commit_at": now,
                     "last_action": "initialized",
-                    "last_message": f"已初始化推送工作区至 {tracked_rel} ({format_short_revision(new_rev, provider)})",
+                    "last_message": init_summary,
                     "last_error": "",
                     "force_commit_seq": force_seq,
                     "discovered_workspaces": [c.to_public_dict() for c in backend.discover_workspaces()[:20]],
@@ -1174,23 +1553,25 @@ class VcsSyncHub:
                 action="init_commit",
                 status="ok",
                 revision=new_rev,
-                message=st["last_message"],
+                message=init_summary,
                 provider=provider,
             )
-            self.store.add_log("INFO", "版本同步", f"[{provider.upper()}] {st['last_message']}")
+            self.store.add_log("INFO", "版本同步", f"[{provider.upper()}] {init_summary}")
             return {
                 "action": "initialized",
                 "changed": True,
                 "workspace_changed": False,
                 "pushed": True,
                 "revision": new_rev,
-                "short_revision": format_short_revision(new_rev, provider),
+                "short_revision": short_r,
                 "tracked_rel_path": tracked_rel,
-                "message": st["last_message"],
+                "diff_summary": diff_summary,
+                "message": init_summary,
                 "receipt": {
                     **commit_res,
                     "workspace_name": ws_name,
                     "tracked_rel_path": tracked_rel,
+                    "diff_summary": diff_summary,
                     "stats": manifest_obj.get("stats") or {},
                 },
             }
@@ -1203,33 +1584,25 @@ class VcsSyncHub:
             self.store.get_meta("active_workspace_id", DEFAULT_WORKSPACE_ID) or DEFAULT_WORKSPACE_ID
         )
 
-        # 若配置为目录自动发现模式，且远端出现了比当前追踪文件更新的工作区，自动切换追踪最新文件
-        pinned_file = _is_explicit_workspace_file(str(cfg.get("remote_path") or ""))
+        # 若非显式锁定旧 .dataog.db 文件，优先严格对齐当前分支同名分片清单
         selected_cand: Optional[VcsFileCandidate] = None
-        if pinned_file:
+        if pinned_legacy_file:
             selected_cand = latest_cand
-        elif latest_cand is not None:
-            if not prev_tracked:
-                selected_cand = latest_cand
-            else:
-                same_cand = next((c for c in candidates if c.rel_path == prev_tracked), None)
-                if same_cand is None:
-                    selected_cand = latest_cand
-                elif (
-                    latest_cand.rel_path != prev_tracked
-                    and latest_cand.commit_revision
-                    and latest_cand.commit_revision != prev_rev
-                    and (latest_cand.commit_order, latest_cand.commit_timestamp)
-                    > (same_cand.commit_order, same_cand.commit_timestamp)
-                ):
-                    selected_cand = latest_cand
-                else:
-                    selected_cand = same_cand
+        else:
+            exact_cand = next((c for c in candidates if c.rel_path == canonical_manifest_rel), None)
+            if exact_cand is not None:
+                selected_cand = exact_cand
+            elif prev_tracked:
+                selected_cand = next((c for c in candidates if c.rel_path == prev_tracked), None)
 
         tracked_rel = (
             selected_cand.rel_path
             if selected_cand is not None
-            else (prev_tracked or _derive_new_remote_rel_path(str(cfg.get("remote_path") or ""), ws_name))
+            else (
+                _derive_new_remote_rel_path(str(cfg.get("remote_path") or ""), ws_name)
+                if pinned_legacy_file
+                else canonical_manifest_rel
+            )
         )
 
         local_digest = self.workspace_hub.compute_workspace_content_digest(
@@ -1259,7 +1632,7 @@ class VcsSyncHub:
                         st["last_synced_revision"] = remote_rev
                         st["last_synced_digest"] = local_digest
         else:
-            # 远端被外部删除了工作区文件：需要重新发布本地工作区，绝不能误判为 noop
+            # 远端被外部删除了工作区文件或首次切换到该分支目录：需要发布本地工作区，绝不能误判为 noop
             remote_missing = True
 
         # 若用户处于「仅本地回退」审阅态且手动点击「立即同步」：拉取远端最新版本以恢复正常同步态
@@ -1311,11 +1684,17 @@ class VcsSyncHub:
                 )
             )
         ):
+            self._update_progress(
+                stage="merge",
+                percent=65,
+                detail=f"正在应用远端分支最新快照 ({format_short_revision(remote_rev, provider)})...",
+                step_states={"remote": "done", "shard": "done", "merge": "active"},
+            )
             # 后台定时自动同步时，若用户正手动切换在其他本地工作区作业，仅静默更新绑定工作区，绝不强行切走用户界面
             should_switch = (trigger != "auto") or (active_id_before == ws_id)
             rep_res = self.workspace_hub.replace_workspace_from_bytes(
                 ws_id,
-                filename=os.path.basename(tracked_rel),
+                filename=f"{bundle_name or 'workspace'}.dataog.db" if selected_cand and selected_cand.bundle_format == "sharded" else os.path.basename(tracked_rel),
                 raw_bytes=remote_bytes,
                 update_meta=True,
                 switch_immediately=should_switch,
@@ -1364,18 +1743,23 @@ class VcsSyncHub:
                 "message": msg,
             }
 
-        # Case C / D: 本地有改动、远端文件缺失或手动强制提交（若远端也同步前进，先做表级智能合并避免二进制冲突）
+        # Case C / D: 本地有改动、远端文件缺失或手动强制提交（若远端也同步前进，先做表级智能合并避免冲突）
         merged_from_remote = False
         merge_summary: Optional[Dict[str, Any]] = None
         if remote_changed and remote_bytes and conflict_strategy == "merge_newer" and not local_rb_rev:
-            # 确保绑定工作区处于活动态再执行增量合并；后台自动同步完成后若原为其他工作区则恢复原工作区
+            self._update_progress(
+                stage="merge",
+                percent=55,
+                detail="检测到远端同步前进，正在执行表级智能合并...",
+                step_states={"remote": "done", "shard": "done", "merge": "active"},
+            )
             switched_temp = False
             if active_id_before != ws_id:
                 self.workspace_hub.switch_workspace(ws_id)
                 switched_temp = (trigger == "auto")
             try:
                 merge_res = self.workspace_hub.merge_workspace_from_bytes(
-                    filename=os.path.basename(tracked_rel),
+                    filename=f"{bundle_name or 'workspace'}.dataog.db" if selected_cand and selected_cand.bundle_format == "sharded" else os.path.basename(tracked_rel),
                     raw_bytes=remote_bytes,
                     strategy="newer",
                     selected_modules=ALL_MERGE_MODULES,
@@ -1393,16 +1777,71 @@ class VcsSyncHub:
                         pass
 
         force_seq = int(st.get("force_commit_seq") or 0) + (1 if force_commit else 0)
-        rel_paths, manifest_obj = self._write_workspace_and_manifest_to_worktree(
-            backend,
-            workspace_id=ws_id,
-            tracked_rel_path=tracked_rel,
-            include_metadata_cache=include_meta,
-            content_digest=local_digest,
-            force_seq=force_seq,
-            commit_note=commit_message,
-            rolled_back_to=local_rb_rev if force_commit and local_rb_rev else "",
-        )
+        diff_summary: Optional[Dict[str, Any]] = None
+        if pinned_legacy_file:
+            target_tracked_rel = tracked_rel
+            rel_paths, manifest_obj = self._write_workspace_and_manifest_to_worktree(
+                backend,
+                workspace_id=ws_id,
+                tracked_rel_path=target_tracked_rel,
+                include_metadata_cache=include_meta,
+                content_digest=local_digest,
+                force_seq=force_seq,
+                commit_note=commit_message,
+                rolled_back_to=local_rb_rev if force_commit and local_rb_rev else "",
+            )
+            del_paths = []
+        else:
+            target_tracked_rel = canonical_manifest_rel
+            diff_res, manifest_obj = self._write_sharded_bundle_to_worktree(
+                backend,
+                workspace_id=ws_id,
+                bundle_name=bundle_name,
+                bundle_dir=bundle_dir,
+                branch_name=eff_branch,
+                include_metadata_cache=include_meta,
+                content_digest=local_digest,
+                force_seq=force_seq,
+                commit_note=commit_message,
+                rolled_back_to=local_rb_rev if force_commit and local_rb_rev else "",
+                force_commit=force_commit,
+            )
+            rel_paths = diff_res.changed_files
+            del_paths = diff_res.deleted
+            diff_summary = diff_res.to_summary_dict()
+
+            if not rel_paths and not del_paths and not force_commit:
+                now = _now_str()
+                st.update(
+                    {
+                        "bound_workspace_id": ws_id,
+                        "bound_workspace_name": ws_name,
+                        "tracked_rel_path": target_tracked_rel,
+                        "bundle_name": bundle_name,
+                        "bundle_dir": bundle_dir,
+                        "last_diff_summary": diff_summary,
+                        "last_synced_digest": local_digest,
+                        "last_sync_at": now,
+                        "last_action": "noop",
+                        "last_message": "工作区分片无实质变化，已跳过提交",
+                        "last_error": "",
+                    }
+                )
+                self._save_state_raw(st)
+                return {
+                    "action": "noop",
+                    "changed": False,
+                    "workspace_changed": False,
+                    "pushed": False,
+                    "revision": str(st.get("last_synced_revision") or remote_rev),
+                    "short_revision": format_short_revision(
+                        str(st.get("last_synced_revision") or remote_rev), provider
+                    ),
+                    "tracked_rel_path": target_tracked_rel,
+                    "diff_summary": diff_summary,
+                    "message": st["last_message"],
+                }
+
         ws_name = str(manifest_obj.get("workspace_name") or ws_name)
         eff_msg = self._build_commit_message(
             trigger=trigger,
@@ -1410,12 +1849,28 @@ class VcsSyncHub:
             stats=manifest_obj.get("stats") or {},
             custom_message=commit_message,
             merged=merged_from_remote,
+            branch_name="" if pinned_legacy_file else eff_branch,
+            diff_summary=diff_summary,
+        )
+
+        total_tx = len(rel_paths) + len(del_paths)
+        tx_bytes_str = _format_transfer_bytes(int(diff_summary["transfer_bytes"])) if diff_summary else ""
+        self._update_progress(
+            stage="commit",
+            percent=78,
+            detail=(
+                f"正在推送 {total_tx} 个变动分片至 {provider.upper()}（{tx_bytes_str}）..."
+                if diff_summary
+                else f"正在推送至 {provider.upper()}..."
+            ),
+            step_states={"remote": "done", "shard": "done", "merge": "done", "commit": "active"},
         )
 
         try:
             commit_res = backend.commit_and_push(
                 rel_paths,
                 eff_msg,
+                deleted_paths=del_paths,
                 author_name=author_name,
                 author_email=author_email,
             )
@@ -1433,21 +1888,27 @@ class VcsSyncHub:
         now = _now_str()
         new_rev = str(commit_res.get("revision") or backend.get_head_revision())
         short_r = format_short_revision(new_rev, provider)
+        shard_suffix = (
+            f" · 仅提交 {diff_summary['changed_count']}/{diff_summary['total_files']} 分片"
+            f" ({_format_transfer_bytes(diff_summary['transfer_bytes'])})"
+            if diff_summary
+            else ""
+        )
         action_name = (
             "merged_and_committed"
             if merged_from_remote
             else ("force_committed" if force_commit else ("restored_remote" if remote_missing else "auto_committed"))
         )
         summary_msg = (
-            f"已合并远端更新并提交至 {provider.upper()}（{short_r}）"
+            f"已合并远端更新并提交至 {provider.upper()}（{short_r}{shard_suffix}）"
             if merged_from_remote
             else (
-                f"已强制提交工作区至 {provider.upper()}（{short_r}）"
+                f"已强制提交至 {provider.upper()}（{short_r}{shard_suffix}）"
                 if force_commit
                 else (
-                    f"远端工作区缺失，已重新提交本地工作区至 {provider.upper()}（{short_r}）"
+                    f"远端文件缺失，已重新提交至 {provider.upper()}（{short_r}{shard_suffix}）"
                     if remote_missing
-                    else f"已自动保存并提交至 {provider.upper()}（{short_r}）"
+                    else f"已自动保存并提交至 {provider.upper()}（{short_r}{shard_suffix}）"
                 )
             )
         )
@@ -1455,7 +1916,10 @@ class VcsSyncHub:
             {
                 "bound_workspace_id": ws_id,
                 "bound_workspace_name": ws_name,
-                "tracked_rel_path": tracked_rel,
+                "tracked_rel_path": target_tracked_rel,
+                "bundle_name": bundle_name,
+                "bundle_dir": bundle_dir,
+                "last_diff_summary": diff_summary or {},
                 "last_synced_revision": new_rev,
                 "last_remote_revision": new_rev,
                 "local_rollback_revision": "",
@@ -1486,13 +1950,15 @@ class VcsSyncHub:
             "pushed": bool(commit_res.get("committed")),
             "revision": new_rev,
             "short_revision": short_r,
-            "tracked_rel_path": tracked_rel,
+            "tracked_rel_path": target_tracked_rel,
+            "diff_summary": diff_summary,
             "merge_summary": merge_summary,
             "message": summary_msg,
             "receipt": {
                 **commit_res,
                 "workspace_name": ws_name,
-                "tracked_rel_path": tracked_rel,
+                "tracked_rel_path": target_tracked_rel,
+                "diff_summary": diff_summary,
                 "stats": manifest_obj.get("stats") or {},
             },
         }
@@ -1522,7 +1988,7 @@ class VcsSyncHub:
         if active_empty:
             rep = self.workspace_hub.replace_workspace_from_bytes(
                 active_id,
-                filename=cand.file_name,
+                filename=f"{cand.bundle_name or 'workspace'}.dataog.db" if cand.bundle_format == "sharded" else cand.file_name,
                 raw_bytes=remote_bytes,
                 update_meta=True,
                 switch_immediately=True,
@@ -1538,7 +2004,7 @@ class VcsSyncHub:
         else:
             # 本机已有非空且不同的工作区：导入为独立新工作区并切换，确保绝不误覆盖本机原有进度
             imp = self.workspace_hub.import_workspace_as_new(
-                filename=cand.file_name,
+                filename=f"{cand.bundle_name or 'workspace'}.dataog.db" if cand.bundle_format == "sharded" else cand.file_name,
                 raw_bytes=remote_bytes,
                 name=insp.get("workspace_name") or cand.workspace_name or "",
                 description=insp.get("workspace_description") or cand.workspace_description or "",
@@ -1560,6 +2026,8 @@ class VcsSyncHub:
                 "bound_workspace_id": bound_id,
                 "bound_workspace_name": bound_name,
                 "tracked_rel_path": cand.rel_path,
+                "bundle_name": cand.bundle_name or st.get("bundle_name") or "",
+                "bundle_dir": cand.bundle_dir or st.get("bundle_dir") or "",
                 "last_synced_revision": synced_rev,
                 "last_remote_revision": synced_rev,
                 "local_rollback_revision": "",
@@ -1684,11 +2152,19 @@ class VcsSyncHub:
             author_email = str(cfg.get("author_email") or "dataog@local")
 
             self._set_busy(True, f"正在回退至 {short_target}...")
+            self._begin_progress("rollback", f"正在回退至版本 {short_target}...")
             local_replaced = False
             try:
                 backend = self._build_backend(cfg)
-                backend.ensure_synced_worktree()
+                wt_info = backend.ensure_synced_worktree()
                 st = self._load_state()
+                eff_branch = str(
+                    wt_info.get("branch")
+                    or st.get("effective_branch")
+                    or cfg.get("branch")
+                    or (derive_svn_branch_name(str(cfg.get("repo_url") or "")) if provider == "svn" else "main")
+                )
+                pinned_legacy_file = _is_explicit_workspace_file(str(cfg.get("remote_path") or ""))
                 tracked_rel = str(st.get("tracked_rel_path") or "").strip()
                 if not tracked_rel:
                     cands = backend.discover_workspaces()
@@ -1696,21 +2172,46 @@ class VcsSyncHub:
                         raise LookupError("仓库中未找到可回退的工作区文件")
                     tracked_rel = cands[0].rel_path
 
-                hist_bytes = backend.read_file_at_revision(tracked_rel, clean_rev)
+                self._update_progress(
+                    stage="remote",
+                    percent=28,
+                    detail=f"正在读取历史快照 {short_target}...",
+                    step_states={"remote": "done", "shard": "active"},
+                )
+                if tracked_rel.lower().endswith(SHARDED_MANIFEST_EXT):
+                    files_map, _hist_manifest = backend.read_sharded_bundle_at_revision(tracked_rel, clean_rev)
+                    hist_bytes = reconstruct_workspace_bytes_from_shards(
+                        files_map,
+                        _hist_manifest,
+                        tmp_dir=self.tmp_dir,
+                        extra_workspace_tables=self.store.get_registered_plugin_workspace_specs(),
+                        extra_meta_keys=list(self.store.get_workspace_meta_keys()),
+                        extra_private_tables=list(self.store.get_private_table_names()),
+                    )
+                    inspect_fname = f"{st.get('bundle_name') or 'workspace'}.dataog.db"
+                else:
+                    hist_bytes = backend.read_file_at_revision(tracked_rel, clean_rev)
+                    inspect_fname = os.path.basename(tracked_rel)
                 if not hist_bytes:
                     raise ValueError(f"历史版本 {short_target} 中未读取到有效工作区文件")
 
                 # 校验历史文件合法性（同时确认零损坏）
                 self.workspace_hub.inspect_workspace_bytes(
-                    filename=os.path.basename(tracked_rel),
+                    filename=inspect_fname,
                     raw_bytes=hist_bytes,
                     include_metadata_cache=include_meta,
                 )
 
+                self._update_progress(
+                    stage="merge",
+                    percent=52,
+                    detail=f"正在恢复历史工作区至本地...",
+                    step_states={"remote": "done", "shard": "done", "merge": "active"},
+                )
                 ws_id, ws_name = self._resolve_target_workspace_id(st)
                 rep_res = self.workspace_hub.replace_workspace_from_bytes(
                     ws_id,
-                    filename=os.path.basename(tracked_rel),
+                    filename=inspect_fname,
                     raw_bytes=hist_bytes,
                     update_meta=True,
                     switch_immediately=True,
@@ -1726,6 +2227,7 @@ class VcsSyncHub:
                 now = _now_str()
                 new_head_rev = clean_rev
                 pushed = False
+                diff_summary: Optional[Dict[str, Any]] = None
                 receipt: Dict[str, Any] = {
                     "target_revision": clean_rev,
                     "target_short_revision": short_target,
@@ -1738,28 +2240,66 @@ class VcsSyncHub:
                     force_seq = int(st.get("force_commit_seq") or 0) + 1
                     commit_msg = (
                         (message or "").replace("\x00", "").strip()[:240]
-                        or f"[Data.O.G Rollback] 回退工作区「{eff_ws_name}」至版本 {short_target}"
+                        or f"[Data.O.G Rollback] 回退分支「{eff_branch}」至版本 {short_target}"
                     )
                     commit_res: Dict[str, Any] = {}
                     manifest_obj: Dict[str, Any] = {}
+                    if not pinned_legacy_file:
+                        bundle_name, bundle_dir, tracked_rel = resolve_branch_bundle_layout(
+                            provider=provider,
+                            repo_url=str(cfg.get("repo_url") or ""),
+                            effective_branch=eff_branch,
+                            remote_path=str(cfg.get("remote_path") or ""),
+                        )
+                    else:
+                        bundle_name = str(st.get("bundle_name") or "")
+                        bundle_dir = str(st.get("bundle_dir") or "")
+
                     # 若提交回退时远端恰好出现并发推送，自动拉取最新基准并重新提交目标回退快照（最多重试 2 次）
                     for attempt in range(3):
                         if attempt > 0:
                             backend.ensure_synced_worktree()
-                        rel_paths, manifest_obj = self._write_workspace_and_manifest_to_worktree(
-                            backend,
-                            workspace_id=ws_id,
-                            tracked_rel_path=tracked_rel,
-                            include_metadata_cache=include_meta,
-                            content_digest=restored_digest,
-                            force_seq=force_seq,
-                            commit_note=commit_msg,
-                            rolled_back_to=clean_rev,
+                        if pinned_legacy_file:
+                            rel_paths, manifest_obj = self._write_workspace_and_manifest_to_worktree(
+                                backend,
+                                workspace_id=ws_id,
+                                tracked_rel_path=tracked_rel,
+                                include_metadata_cache=include_meta,
+                                content_digest=restored_digest,
+                                force_seq=force_seq,
+                                commit_note=commit_msg,
+                                rolled_back_to=clean_rev,
+                            )
+                            del_paths: List[str] = []
+                        else:
+                            diff_res, manifest_obj = self._write_sharded_bundle_to_worktree(
+                                backend,
+                                workspace_id=ws_id,
+                                bundle_name=bundle_name,
+                                bundle_dir=bundle_dir,
+                                branch_name=eff_branch,
+                                include_metadata_cache=include_meta,
+                                content_digest=restored_digest,
+                                force_seq=force_seq,
+                                commit_note=commit_msg,
+                                rolled_back_to=clean_rev,
+                                force_commit=True,
+                            )
+                            rel_paths = diff_res.changed_files
+                            del_paths = diff_res.deleted
+                            diff_summary = diff_res.to_summary_dict()
+
+                        self._update_progress(
+                            stage="commit",
+                            percent=82,
+                            detail=f"正在向 {provider.upper()} 提交回退快照...",
+                            step_states={"remote": "done", "shard": "done", "merge": "done", "commit": "active"},
                         )
                         try:
                             commit_res = backend.commit_and_push(
                                 rel_paths,
                                 commit_msg,
+                                deleted_paths=del_paths,
                                 author_name=author_name,
                                 author_email=author_email,
                             )
@@ -1775,12 +2315,17 @@ class VcsSyncHub:
                     st["last_synced_digest"] = restored_digest
                     st["last_commit_at"] = now
                     st["force_commit_seq"] = force_seq
+                    st["bundle_name"] = bundle_name
+                    st["bundle_dir"] = bundle_dir
+                    if diff_summary:
+                        st["last_diff_summary"] = diff_summary
                     receipt.update(
                         {
                             "revision": new_head_rev,
                             "short_revision": format_short_revision(new_head_rev, provider),
                             "message": commit_msg,
                             "committed_at": now,
+                            "diff_summary": diff_summary,
                             "stats": manifest_obj.get("stats") or {},
                         }
                     )
@@ -1822,6 +2367,7 @@ class VcsSyncHub:
                     provider=provider,
                 )
                 self.store.add_log("INFO", "版本回退", f"[{provider.upper()}] {summary_msg}")
+                self._finish_progress(ok=True, detail=summary_msg)
                 return {
                     "action": "rollback",
                     "workspace_changed": True,
@@ -1830,11 +2376,13 @@ class VcsSyncHub:
                     "target_short_revision": short_target,
                     "revision": new_head_rev,
                     "short_revision": format_short_revision(new_head_rev, provider),
+                    "diff_summary": diff_summary,
                     "receipt": receipt,
                     "message": summary_msg,
                 }
             except Exception as exc:
                 safe_err = self._redact(str(exc or "版本回退失败"))
+                self._finish_progress(ok=False, detail=safe_err)
                 st = self._load_state()
                 if local_replaced and push_as_new_commit:
                     # 本地已完成回退但推送失败：挂起自动同步避免下次定时同步冲掉已回退的本地工作区

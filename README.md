@@ -1,4 +1,4 @@
-# Data.O.G v4.5.2 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v4.6.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -65,9 +65,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.5.2，引导增量加载并重导出内核公开入口）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.6.0，引导增量加载并重导出内核公开入口）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 4.5.2 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
+│   ├── app_kernel.py             # FastAPI 4.6.0 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -79,7 +79,7 @@ DataOG/
 │   │   ├── storage/              # 双库分离 WAL 引擎包（schema / base / legacy_migration / platform_repos / governance_repos，支持 3.0 插件表自动随工作区流转）
 │   │   ├── storage_paths.py      # 三层分离混淆私有路径解析器（OS 用户隐藏目录、时钟锚点混淆编码与 DATAOG_HOME 隔离）
 │   │   ├── workspace_hub.py      # 团队共享工作区生命周期管理、零密钥 .dataog.db 导出与三步引导式增量合并引擎
-│   │   ├── vcs_sync/             # Git / SVN 团队工作区自动发现、15 分钟定时自动保存提交、并发合并与版本回退引擎 (backends.py / hub.py)
+│   │   ├── vcs_sync/             # Git / SVN 分支同名分片增量同步（`sharded_bundle.py`/`backends.py`/`hub.py`）：15 分钟自动保存、并发合并、实时进度与版本回退
 │   │   ├── license_hub.py        # RFC 8032 Ed25519 离线激活码中枢、Gate 2 能力校验、双位置时钟防回拨与 C 原生护盾桥接
 │   │   ├── _license_native_src/  # 纯标准 C 密码学核心与 _license_shield 原生动态库源码（64 位挑战-应答防补丁）
 │   │   ├── asset_store.py        # 本地桌面壁纸与软件/模块自定义图标安全持久化中心（支持动态注册 3.0 应用图标槽位）
@@ -182,7 +182,8 @@ DataOG/
 | **`v4.4.1`** | `feat/default-wallpaper-and-logo` → `main` | **内置默认桌面壁纸与系统 Logo 全面固化**：内置 `static/assets/default_wallpaper.jpg` 作为全主题及重置后的默认桌面壁纸（支持 `铺满`/`适应` 与高对比度桌面标签）；内置 `static/assets/default_logo.jpg` 并重制 7 尺寸 `static/dataog.ico`，统一覆盖菜单栏、授权门禁、关于弹窗、设置卡片、默认 `/favicon.ico`、Windows `DataOG.exe` 图标及 4.0 插件 SDK 精简 UI 壳（155 项测试全绿） |
 | **`v4.5.0`** | `feat/vcs-workspace-sync` → `main` | **Git / SVN 团队工作区自动发现、15 分钟自动保存提交与版本回退中心 (`VcsSyncHub`)**：新增纯标准库 Git/SVN 双引擎同步中枢与 8 组 `/api/platform/vcs/*` 接口及「系统配置 → 版本同步」Apple HIG 极简配置界面；支持跨客户端启动自动寻找并拉取仓库最新零密钥 `.dataog.db` 工作区（自动匹配本机个人凭据）、默认每 15 分钟自动检测保存提交、双客户端并发修改表级智能合并、一键手动强制提交与完整历史手动版本回退（支持提交为新版本或本地回退暂停自动同步），配套凭据零落盘隔离、参数防注入、Git 过期锁自愈与 SVN UTF-8 临时文件提交（167 项测试全绿） |
 | **`v4.5.1`** | `fix/vcs-sync-security-and-ux-hardening` → `main` | **Git / SVN 版本同步凭据作用域隔离、全链路脱敏与交互细节安全加固**：引入 `repo_credential_origin` 严防跨主机/跨协议或切换 Git/SVN 隐式误发旧密码，统一内嵌 URL/URL 编码/草稿密码脱敏防线；修复 Git 提交说明 NUL 字节异常、保存即同步与启动补拉竞态、SVN 无关改动误判以及前端修改连接参数/保存失败后残留过期绿色连通提示（168 项测试全绿） |
-| **`v4.5.2`**（当前正式版） | `fix/vcs-cli-path-resolution` → `main` | **Git / SVN 自定义命令路径兼容 `bin` 目录与 TortoiseSVN 缺组件精准诊断**：升级 CLI 路径解析兼容 `svn.exe`/`git.exe` 完整路径、所在 `bin` 目录、安装根目录及 Windows 带引号复制路径，自动纠正误选 `TortoiseProc.exe` 并在缺少 `svn.exe` 时精准提示勾选 `command line client tools`；新增 `POST /api/platform/vcs/detect-tool` 接口与前端路径一键「检测」按钮及扩展常见安装目录自动探测（169 项测试全绿） |
+| **`v4.5.2`** | `fix/vcs-cli-path-resolution` → `main` | **Git / SVN 自定义命令路径兼容 `bin` 目录与 TortoiseSVN 缺组件精准诊断**：升级 CLI 路径解析兼容 `svn.exe`/`git.exe` 完整路径、所在 `bin` 目录、安装根目录及 Windows 带引号复制路径，自动纠正误选 `TortoiseProc.exe` 并在缺少 `svn.exe` 时精准提示勾选 `command line client tools`；新增 `POST /api/platform/vcs/detect-tool` 接口与前端路径一键「检测」按钮及扩展常见安装目录自动探测（169 项测试全绿） |
+| **`v4.6.0`**（当前正式版） | `feat/vcs-sharded-branch-sync` → `main` | **Git / SVN 分支同名多小文件增量分片同步与实时同步进度显示**：在线同步文件名强制与分支名一致（`<branch>/<branch>.dataog.json`，彻底消除本地工作区命名冲突）；将单体 `.dataog.db` 按业务域及「连接 × Schema」拆分为确定性纯文本 JSON/JSONL 小分片，仅写入/提交发生新增/修改/删除的文件并在关闭元数据缓存时自动 `git rm`/`svn delete` 清理废弃分片；新增 `GET /api/platform/vcs/progress` 与苹果风 SVG 环形实时进度卡片、分支目标预览及传输分片/字节摘要（172 项测试全绿） |
 
 ---
 
@@ -193,14 +194,14 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（169 项，发布前本地执行）
+# 运行全量自动化单元测试（172 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）
 python3 app.py --smoke-test
 
 # 一键导出 4.0 独立插件开发 Antigravity Init 工作区启动包（或直接在界面左上角菜单「开发新工具…」一键下载）
-python3 tools/export_plugin_sdk.py --out dist/DataOG-Plugin-Init-v4.5.2 --zip dist/DataOG-Plugin-Init-v4.5.2.zip
+python3 tools/export_plugin_sdk.py --out dist/DataOG-Plugin-Init-v4.6.0 --zip dist/DataOG-Plugin-Init-v4.6.0.zip
 
 # 启动本地 Data.O.G 桌面工作台（严格监听 http://127.0.0.1:18080）
 python3 app.py

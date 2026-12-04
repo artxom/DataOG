@@ -49,6 +49,13 @@ async def api_vcs_status(
         return _safe_vcs_err(ctx, exc, 400)
 
 
+@router.get("/vcs/progress")
+async def api_vcs_progress(
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    return {"ok": True, **ctx.vcs_sync_hub.get_progress()}
+
+
 @router.put("/vcs/config")
 async def api_vcs_save_config(
     payload: VcsSyncConfigPayload,

@@ -8,6 +8,27 @@
 
 ---
 
+## [4.6.0] - 2026-12-04
+
+> **Git / SVN 分支同名多小文件增量分片同步与实时进度显示**：彻底解耦远端在线文件名与本机工作区命名冲突（强制按 Git/SVN 分支名命名 `<branch>/<branch>.dataog.json` 及分片目录），将原本 40+ MB 的单体 `.dataog.db` 拆分为按业务域与「连接 × Schema」精细切分的确定性纯文本 JSON/JSONL 小文件，仅写入并提交实际新增/修改/删除的分片；同步期间在「版本同步」界面实时呈现苹果风环形 SVG 进度指示、阶段轨道与增量传输体积。
+
+### Added
+- **分支同名分片引擎 (`core/platform/vcs_sync/sharded_bundle.py`, `core/platform/vcs_sync/__init__.py`)**：
+  - 实现 `dataog-vcs-sharded/v2` 清单格式 (`<branch>/<branch>.dataog.json`) 与确定性纯文本分片拆分：元信息、无密码连接拓扑、`standard_dictionary`（按 `std_code` 哈希分为 16 桶）、`field_standard_bindings` / `meta_tables` / `meta_columns`（按「连接 × Schema」切分）、跨环境映射、贯标队列/变更台账及 3.0/4.0 插件工作区共享表，维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与零密钥安全白名单；
+  - 新增 `resolve_branch_bundle_layout()`、`derive_svn_branch_name()`、`diff_and_apply_bundle_to_worktree()`（基于逐文件字节与 SHA-256 增量比对，未改动分片零写入，禁用元数据缓存时清理陈旧分片）及 `reconstruct_workspace_bytes_from_shards()` 无损重建引擎。
+- **Git / SVN 分片发现、目录历史与批量增删驱动 (`core/platform/vcs_sync/backends.py`)**：
+  - 统一放开 Git 与 SVN 分支配置 (`validate_branch`)，支持直接配置或从 SVN `/trunk`/`/branches/<name>` URL 自动推导分支名，保留对显式固定单文件 `.dataog.db` (`remote_path`) 的向后兼容；
+  - 新增 `discover_workspaces()` 对 `*.dataog.json` 分片目录的发现排序、`list_history()` 目录级历史追溯、`read_sharded_bundle_at_revision()`（Git `git archive` / SVN `svn export -r`）历史还原以及分批 `git add`/`git rm` 与 `svn add`/`svn delete --targets` 提交支持。
+- **实时同步进度接口与前端分支预览/环形进度卡片 (`core/platform/vcs_sync/hub.py`, `core/platform/routes/vcs_sync.py`, `core/app_kernel.py`, `static/js/core/platform_api.js`, `static/js/views/vcs_sync_view.js`, `static/css/workbench.css`)**：
+  - 新增 `GET /api/platform/vcs/progress` 实时返回当前同步阶段、百分比、步骤轨道、`elapsed_ms` 与增量分片统计（并纳入访问日志静默过滤）；
+  - 前端「版本同步」支持 Git / SVN 分支名配置与即时不丢焦点 `.vcs-branch-preview` 路径预览，执行保存并同步 / 立即同步 / 强制提交 / 版本回退时以 `350ms` 安全令牌轮询渲染苹果风 SVG 环形总进度与跳过未改动分片徽标，Hero 卡片摘要同步展示「仅传 X/Y 分片 · 传输体积」。
+
+### Changed
+- **版本号同步发布 (`v4.6.0`)**：
+  - 同步升级 `4.5.2 -> 4.6.0` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（在 `tests/test_vcs_sync.py` 增补 Git 分支分片增量与 `git rm` 清理回退、SVN 分支推导与 `svn delete`/`svn export -r` 回退、`/vcs/progress` 与前端环形进度 DOM 测试至 17 组，全量 **172 项**自动化单元测试全绿）。
+
+---
+
 ## [4.5.2] - 2026-12-04
 
 > **Git / SVN 自定义命令路径兼容 `bin` 目录与 TortoiseSVN 缺组件精准诊断**：修复在「版本同步 → 高级选项」中填写本机 SVN/Git 的 `bin` 目录、安装根目录或 Windows「复制文件地址」自带双引号路径时仍误报未检测到命令行工具的问题；补充 Windows TortoiseSVN 默认未勾选 `command line client tools` 导致缺少 `svn.exe` 或误选 `TortoiseProc.exe` 时的精准引导提示，并新增 `POST /api/platform/vcs/detect-tool` 一键路径检测接口与输入框旁「检测」按钮。

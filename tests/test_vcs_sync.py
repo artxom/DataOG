@@ -92,6 +92,7 @@ def parse_args(argv):
         "rev": None,
         "message": "",
         "msg_file": "",
+        "targets_file": "",
         "encoding": "",
         "xml": False,
         "limit": 50,
@@ -126,7 +127,7 @@ def parse_args(argv):
             opts["stdin_pwd"] = True
             opts["auth_opts_seen"].append(a)
             i += 1
-        elif a in ("--username", "--password", "-r", "-m", "-F", "--file", "--encoding", "-l", "--accept"):
+        elif a in ("--username", "--password", "-r", "-m", "-F", "--file", "--targets", "--encoding", "-l", "--accept"):
             val = argv[i + 1] if i + 1 < len(argv) else ""
             if a == "--username":
                 opts["username"] = val
@@ -137,6 +138,7 @@ def parse_args(argv):
             elif a == "-r": opts["rev"] = int(val)
             elif a == "-m": opts["message"] = val
             elif a in ("-F", "--file"): opts["msg_file"] = val
+            elif a == "--targets": opts["targets_file"] = val
             elif a == "--encoding": opts["encoding"] = val
             elif a == "-l": opts["limit"] = int(val)
             i += 2
@@ -179,8 +181,8 @@ sub = pos[0]
 rest = [p[:-1] if (p.endswith("@") and "://" not in p) else p for p in pos[1:]]
 st = load_state()
 
-# 严格还原真实 Subversion CLI 行为：add / revert / cleanup 严禁接收任何认证或 --non-interactive 选项
-if sub in ("add", "revert", "cleanup") and opts["auth_opts_seen"]:
+# 严格还原真实 Subversion CLI 行为：add / delete / revert / cleanup 严禁接收任何认证或 --non-interactive 选项
+if sub in ("add", "delete", "revert", "cleanup") and opts["auth_opts_seen"]:
     sys.stderr.write(f"Subcommand '{{sub}}' doesn't accept option '{{opts['auth_opts_seen'][0]}}'\\n")
     sys.exit(1)
 
@@ -259,18 +261,24 @@ if sub == "info":
     else:
         matched = None
         for r in reversed(st["revisions"]):
-            if r["rev"] <= meta["rev"] and rel in r.get("files", []):
+            if r["rev"] <= meta["rev"] and (
+                rel in r.get("files", [])
+                or any(f.startswith(rel + "/") for f in r.get("files", []))
+            ):
                 matched = r
                 break
-        if matched is None and rel not in meta.get("added", []):
+        if matched is None and rel not in meta.get("added", []) and not any(
+            a.startswith(rel + "/") for a in meta.get("added", [])
+        ):
             sys.stderr.write("svn: E155010: node not found (unversioned)\\n")
             sys.exit(1)
         c_rev = matched["rev"] if matched else meta["rev"]
         date_s = matched["date"] if matched else "2026-01-01T00:00:00.000000Z"
         author = matched["author"] if matched else "system"
         url = meta["url"].rstrip("/") + "/" + rel
+    kind_attr = "dir" if os.path.isdir(target) else "file"
     print(f"""<?xml version="1.0" encoding="UTF-8"?>
-<info><entry kind="file" path="{{sx.escape(rel)}}" revision="{{meta['rev']}}"><url>{{sx.escape(url)}}</url><repository><root>{{sx.escape(meta['url'])}}</root></repository><commit revision="{{c_rev}}"><author>{{sx.escape(author)}}</author><date>{{date_s}}</date></commit></entry></info>""")
+<info><entry kind="{{kind_attr}}" path="{{sx.escape(rel)}}" revision="{{meta['rev']}}"><url>{{sx.escape(url)}}</url><repository><root>{{sx.escape(meta['url'])}}</root></repository><commit revision="{{c_rev}}"><author>{{sx.escape(author)}}</author><date>{{date_s}}</date></commit></entry></info>""")
     sys.exit(0)
 
 if sub == "cleanup":
@@ -294,8 +302,32 @@ if sub == "checkout":
     url, dst = rest[0], rest[1]
     head = st["head"]
     sync_tree(rev_dir(head) if head > 0 else "", dst)
-    save_wc_meta(dst, {{"url": url, "rev": head, "added": []}})
+    save_wc_meta(dst, {{"url": url, "rev": head, "added": [], "deleted": []}})
     print(f"Checked out revision {{head}}.")
+    sys.exit(0)
+
+if sub == "export":
+    src_arg, dst = rest[0], rest[1]
+    rev_num = opts["rev"] or st["head"]
+    if "@" in src_arg and "://" in src_arg:
+        url_part, peg = src_arg.rsplit("@", 1)
+        if peg.isdigit():
+            rev_num = int(peg)
+    else:
+        url_part = src_arg
+    base_url = st["revisions"][0].get("_repo_url", "") if st["revisions"] else ""
+    rel_sub = ""
+    if "://" in url_part:
+        if base_url and url_part.startswith(base_url.rstrip("/") + "/"):
+            rel_sub = url_part[len(base_url.rstrip("/")) + 1:]
+        else:
+            rel_sub = "/".join(url_part.split("://", 1)[1].split("/")[3:]) if len(url_part.split("://", 1)[1].split("/")) > 3 else ""
+    rbase = rev_dir(rev_num)
+    src_dir = os.path.join(rbase, *rel_sub.split("/")) if rel_sub else rbase
+    if not os.path.isdir(src_dir):
+        sys.stderr.write(f"svn: E170000: URL not found at r{{rev_num}}\\n")
+        sys.exit(1)
+    sync_tree(src_dir, dst)
     sys.exit(0)
 
 if sub == "revert":
@@ -305,6 +337,7 @@ if sub == "revert":
         meta = load_wc_meta(wc_root)
         sync_tree(rev_dir(meta["rev"]) if meta["rev"] > 0 else "", wc_root)
         meta["added"] = []
+        meta["deleted"] = []
         save_wc_meta(wc_root, meta)
     sys.exit(0)
 
@@ -319,6 +352,7 @@ if sub == "update":
     sync_tree(rev_dir(head) if head > 0 else "", wc_root)
     meta["rev"] = head
     meta["added"] = []
+    meta["deleted"] = []
     save_wc_meta(wc_root, meta)
     print(f"Updated to revision {{head}}.")
     sys.exit(0)
@@ -333,6 +367,27 @@ if sub == "add":
         rel = os.path.relpath(os.path.abspath(t), wc_root).replace("\\\\", "/")
         if rel not in meta["added"]:
             meta["added"].append(rel)
+        if rel in meta.get("deleted", []):
+            meta["deleted"].remove(rel)
+        save_wc_meta(wc_root, meta)
+    sys.exit(0)
+
+if sub == "delete":
+    for t in rest:
+        wc_root = find_wc_root(t)
+        if not wc_root:
+            sys.stderr.write("not a working copy\\n")
+            sys.exit(1)
+        meta = load_wc_meta(wc_root)
+        rel = os.path.relpath(os.path.abspath(t), wc_root).replace("\\\\", "/")
+        dels = meta.setdefault("deleted", [])
+        if rel not in dels:
+            dels.append(rel)
+        if rel in meta.get("added", []):
+            meta["added"].remove(rel)
+        abs_t = os.path.abspath(t)
+        if os.path.isfile(abs_t):
+            os.remove(abs_t)
         save_wc_meta(wc_root, meta)
     sys.exit(0)
 
@@ -371,6 +426,9 @@ if sub == "status":
         else:
             item = "added" if rel in meta.get("added", []) else "unversioned"
             entries.append(f'<entry path="{{sx.escape(fp)}}"><wc-status item="{{item}}"/></entry>')
+    for drel in sorted(meta.get("deleted", [])):
+        dfp = os.path.join(wc_root, *drel.split("/"))
+        entries.append(f'<entry path="{{sx.escape(dfp)}}"><wc-status item="deleted"/></entry>')
     print('<?xml version="1.0" encoding="UTF-8"?><status><target path=".">' + "".join(entries) + "</target></status>")
     sys.exit(0)
 
@@ -386,10 +444,17 @@ if sub == "commit":
         sys.exit(1)
     with open(opts["msg_file"], "rb") as mfh:
         opts["message"] = mfh.read().decode("utf-8")
+    commit_paths = list(rest)
+    if opts["targets_file"]:
+        with open(opts["targets_file"], "r", encoding="utf-8") as tfh:
+            for line in tfh:
+                s = line.strip()
+                if s:
+                    commit_paths.append(s[:-1] if (s.endswith("@") and "://" not in s) else s)
     st["last_msg_file"] = opts["msg_file"]
     st["last_encoding"] = opts["encoding"]
     save_state(st)
-    wc_root = find_wc_root(rest[0] if rest else os.getcwd())
+    wc_root = find_wc_root(commit_paths[0] if commit_paths else os.getcwd())
     if not wc_root:
         sys.stderr.write("not a working copy\\n")
         sys.exit(1)
@@ -404,10 +469,16 @@ if sub == "commit":
     else:
         os.makedirs(dst_r, exist_ok=True)
     changed_rels = []
-    for t in rest:
+    deleted_set = set(meta.get("deleted", []))
+    for t in commit_paths:
         abs_t = os.path.abspath(t)
-        if os.path.isfile(abs_t):
-            rel = os.path.relpath(abs_t, wc_root).replace("\\\\", "/")
+        rel = os.path.relpath(abs_t, wc_root).replace("\\\\", "/")
+        if rel in deleted_set:
+            dp = os.path.join(dst_r, *rel.split("/"))
+            if os.path.isfile(dp):
+                os.remove(dp)
+            changed_rels.append(rel)
+        elif os.path.isfile(abs_t):
             dp = os.path.join(dst_r, *rel.split("/"))
             os.makedirs(os.path.dirname(dp), exist_ok=True)
             shutil.copy2(abs_t, dp)
@@ -420,10 +491,12 @@ if sub == "commit":
         "date": ts_iso,
         "msg": opts["message"],
         "files": changed_rels,
+        "_repo_url": meta["url"],
     }})
     save_state(st)
     meta["rev"] = new_rev
     meta["added"] = []
+    meta["deleted"] = []
     save_wc_meta(wc_root, meta)
     print(f"Committed revision {{new_rev}}.")
     sys.exit(0)
@@ -435,9 +508,14 @@ if sub == "log":
     if wc_root and os.path.exists(target):
         r = os.path.relpath(os.path.abspath(target), wc_root).replace("\\\\", "/")
         rel = "" if r == "." else r
+    elif "://" in target:
+        base_url = st["revisions"][0].get("_repo_url", "") if st["revisions"] else ""
+        if base_url and target.startswith(base_url.rstrip("/") + "/"):
+            rel = target[len(base_url.rstrip("/")) + 1:]
     matched = []
     for entry in reversed(st["revisions"]):
-        if not rel or rel in entry.get("files", []):
+        efiles = entry.get("files", [])
+        if not rel or rel in efiles or any(f.startswith(rel + "/") for f in efiles):
             matched.append(entry)
     matched = matched[: opts["limit"]]
     xml_items = [
@@ -454,7 +532,12 @@ if sub == "cat":
     if wc_root:
         rel = os.path.relpath(os.path.abspath(target), wc_root).replace("\\\\", "/")
     else:
-        rel = target.split("@")[0].rsplit("/", 1)[-1]
+        url_part = target.split("@")[0]
+        base_url = st["revisions"][0].get("_repo_url", "") if st["revisions"] else ""
+        if base_url and url_part.startswith(base_url.rstrip("/") + "/"):
+            rel = url_part[len(base_url.rstrip("/")) + 1:]
+        else:
+            rel = url_part.rsplit("/", 1)[-1]
     fp = os.path.join(rev_dir(rev_num), *rel.split("/"))
     if not os.path.isfile(fp):
         sys.stderr.write(f"svn: E160013: File not found at r{{rev_num}}\\n")
@@ -563,24 +646,26 @@ class TestVcsSyncGitAndSvn(unittest.TestCase):
                 rev1 = save_body["state"]["current_revision"]
                 self.assertTrue(len(rev1) >= 7)
                 tracked_rel = save_body["state"]["tracked_rel_path"]
-                self.assertTrue(tracked_rel.endswith(".dataog.db"))
+                self.assertEqual(tracked_rel, "main/main.dataog.json")
 
-                # 3. 物理校验远端裸仓中的 .dataog.db 绝对零密码/零密钥/零私有路径
-                blob_proc = subprocess.run(
-                    ["git", "show", f"main:{tracked_rel}"],
-                    cwd=bare_repo,
-                    capture_output=True,
-                    check=True,
-                )
-                raw_blob = blob_proc.stdout
-                self.assertTrue(raw_blob.startswith(b"SQLite format 3\x00"))
-                for secret in (
-                    b"sk-client-a-ultra-secret-88888",
-                    b"AliceSecretDbPassword!2026",
-                    b"alice_user",
-                    b"DOG1-",
-                ):
-                    self.assertNotIn(secret, raw_blob)
+                # 3. 物理校验远端裸仓中的分支分片绝对零密码/零密钥/零私有路径
+                tree_files = _git_cmd(["ls-tree", "-r", "--name-only", "main"], cwd=bare_repo).stdout.splitlines()
+                self.assertIn("main/main.dataog.json", tree_files)
+                for tf_rel in tree_files:
+                    blob_proc = subprocess.run(
+                        ["git", "show", f"main:{tf_rel}"],
+                        cwd=bare_repo,
+                        capture_output=True,
+                        check=True,
+                    )
+                    raw_blob = blob_proc.stdout
+                    for secret in (
+                        b"sk-client-a-ultra-secret-88888",
+                        b"AliceSecretDbPassword!2026",
+                        b"alice_user",
+                        b"DOG1-",
+                    ):
+                        self.assertNotIn(secret, raw_blob)
 
                 # 状态响应中严禁泄露私有保险箱路径或 rt_vcs
                 st_text = cli_a.get("/api/platform/vcs/status").text
@@ -728,6 +813,7 @@ class TestVcsSyncGitAndSvn(unittest.TestCase):
                         "enabled": True,
                         "provider": "git",
                         "repo_url": master_bare,
+                        "remote_path": "custom/retail.dataog.db",
                         "conflict_strategy": "remote_wins",
                         "sync_immediately": True,
                     },
@@ -1677,11 +1763,14 @@ class TestVcsSyncGitAndSvn(unittest.TestCase):
                 self.assertEqual(res_skew["status"]["state"]["tracked_rel_path"], "new.dataog.db")
                 self.assertIsNotNone(ctx_skew.standard_catalog.get_item("S_NEW"))
 
-                # 6. rollback_to_revision(push_as_new_commit=True) 遇并发推送冲突时自动重试成功
+                # 6. rollback_to_revision(push_as_new_commit=True) 遇并发推送冲突时自动重试成功（先从旧单文件升级至分支分片基准）
+                c_v1 = ctx_skew.vcs_sync_hub.force_commit(message="v1 sharded baseline", force=True)
+                self.assertEqual(c_v1["tracked_rel_path"], "main/main.dataog.json")
                 ctx_skew.standard_catalog.upsert_item({"std_code": "S_V2", "cn_name": "二版", "en_abbr": "sv2"})
                 c_v2 = ctx_skew.vcs_sync_hub.force_commit(message="v2", force=True)
                 hist_skew = ctx_skew.vcs_sync_hub.list_history(limit=10)
                 target_rev = hist_skew["revisions"][-1]["revision"]
+                self.assertEqual(target_rev, c_v1["revision"])
                 self.assertNotEqual(target_rev, c_v2["revision"])
 
                 orig_build = ctx_skew.vcs_sync_hub._build_backend
@@ -2778,6 +2867,519 @@ process.exit(0);
                 self.assertTrue(r_save.json()["tools"]["svn"]["available"])
             finally:
                 ctx.close()
+
+    def test_branch_named_sharded_git_incremental_commit_and_rollback(self) -> None:
+        """Git 分支同名多小文件分片同步：消除本地工作区命名冲突、仅提交变动分片、关闭元数据缓存删除陈旧分片及版本回退."""
+        if not shutil.which("git"):
+            self.skipTest("git CLI 不可用")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bare_repo = _init_bare_git_repo(os.path.join(tmp, "sharded_git.git"))
+            app_a = create_app(private_root=os.path.join(tmp, "sg_va"))
+            app_b = create_app(private_root=os.path.join(tmp, "sg_vb"))
+            ctx_a: PlatformContext = app_a.state.platform_ctx
+            ctx_b: PlatformContext = app_b.state.platform_ctx
+            _activate_ctx(ctx_a)
+            _activate_ctx(ctx_b)
+            cli_a, cli_b = TestClient(app_a), TestClient(app_b)
+
+            try:
+                # 1. 本地工作区故意使用易冲突的中文个人名，同时写入多标准分桶、多 Schema 绑标、元信息缓存与个人密钥
+                ctx_a.workspace_hub.update_workspace("ws-default", name="张三的冲突工作区")
+                ctx_a.llm_hub.save_provider(
+                    {
+                        "provider_id": "deepseek",
+                        "enabled": True,
+                        "api_key": "sk-git-sharded-top-secret-555",
+                        "default_model": "deepseek-chat",
+                    }
+                )
+                ctx_a.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-prod-dws",
+                        "name": "生产DWS",
+                        "db_type": "DWS",
+                        "host": "10.10.8.8",
+                        "port": 8000,
+                        "dbname": "dw",
+                        "user": "zhangsan_u",
+                        "password": "ZhangSanDbPassword!99",
+                    }
+                )
+                for idx in range(1, 18):
+                    ctx_a.standard_catalog.upsert_item(
+                        {
+                            "std_code": f"STD_SHARD_{idx:02d}",
+                            "cn_name": f"初始标准{idx:02d}",
+                            "en_abbr": f"shard_{idx:02d}",
+                            "type_dws": "VARCHAR(64)",
+                        }
+                    )
+                ctx_a.standard_catalog.upsert_field_bindings(
+                    "conn-prod-dws",
+                    [
+                        {"schema_name": "dwd", "table_name": "t_ord", "column_name": "c1", "std_code": "STD_SHARD_01"},
+                        {"schema_name": "ads", "table_name": "t_kpi", "column_name": "c2", "std_code": "STD_SHARD_02"},
+                    ],
+                )
+                with ctx_a.store.module_db("workspace") as wconn:
+                    wconn.execute(
+                        "INSERT OR REPLACE INTO meta_schemas (connection_id, schema_name, table_count, view_count, refreshed_at) VALUES (?, ?, 1, 0, '2026-12-04 10:00:00')",
+                        ("conn-prod-dws", "dwd"),
+                    )
+                    wconn.execute(
+                        "INSERT OR REPLACE INTO meta_tables (connection_id, schema_name, table_name, object_type, table_comment, columns_cached, refreshed_at) VALUES (?, ?, ?, 'TABLE', '订单表', 1, '2026-12-04 10:00:00')",
+                        ("conn-prod-dws", "dwd", "t_ord"),
+                    )
+                    wconn.execute(
+                        "INSERT OR REPLACE INTO meta_columns (connection_id, schema_name, table_name, ordinal_position, column_name, data_type, column_comment, refreshed_at) VALUES (?, ?, ?, 1, 'c1', 'VARCHAR(64)', '初始注释', '2026-12-04 10:00:00')",
+                        ("conn-prod-dws", "dwd", "t_ord"),
+                    )
+
+                # 2. 在 release/q4 分支首次同步：在线路径强制命名为 release_q4/release_q4.dataog.json
+                r1 = cli_a.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "git",
+                        "repo_url": bare_repo,
+                        "branch": "release/q4",
+                        "include_metadata_cache": True,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(r1.status_code, 200, r1.text)
+                b1 = r1.json()
+                self.assertEqual(b1["state"]["tracked_rel_path"], "release_q4/release_q4.dataog.json")
+                self.assertEqual(b1["state"]["bundle_dir"], "release_q4")
+                self.assertEqual(b1["state"]["bundle_name"], "release_q4")
+                rev1 = b1["state"]["current_revision"]
+                self.assertGreater(b1["sync_result"]["diff_summary"]["total_files"], 6)
+
+                ls_proc = _git_cmd(["ls-tree", "-r", "--name-only", rev1], cwd=bare_repo)
+                tree_files_1 = [ln.strip() for ln in (ls_proc.stdout or "").splitlines() if ln.strip()]
+                self.assertIn("release_q4/release_q4.dataog.json", tree_files_1)
+                self.assertTrue(any(p.startswith("release_q4/standards/") for p in tree_files_1))
+                self.assertTrue(any(p.startswith("release_q4/bindings/") for p in tree_files_1))
+                self.assertTrue(any(p.startswith("release_q4/metadata/") for p in tree_files_1))
+                self.assertFalse(any("张三" in p or p.endswith(".dataog.db") for p in tree_files_1))
+
+                # 验证仓库树零密钥泄漏
+                for tf in tree_files_1:
+                    blob = _git_cmd(["show", f"{rev1}:{tf}"], cwd=bare_repo).stdout or ""
+                    self.assertNotIn("sk-git-sharded-top-secret-555", blob)
+                    self.assertNotIn("ZhangSanDbPassword!99", blob)
+
+                # 3. 仅修改 1 条标准并提交 -> 仅改动对应的 1 个 std_*.jsonl 与清单（共 2 个文件）
+                ctx_a.standard_catalog.upsert_item(
+                    {
+                        "std_code": "STD_SHARD_01",
+                        "cn_name": "增量修改后的标准01",
+                        "en_abbr": "shard_01",
+                        "type_dws": "VARCHAR(128)",
+                    }
+                )
+                r2 = cli_a.post("/api/platform/vcs/sync", json={})
+                self.assertEqual(r2.status_code, 200, r2.text)
+                b2 = r2.json()
+                sr2 = b2["sync_result"]
+                rev2 = sr2["revision"]
+                self.assertEqual(sr2["diff_summary"]["changed_count"], 2)
+                self.assertGreater(sr2["diff_summary"]["unchanged_count"], 4)
+                self.assertLess(sr2["diff_summary"]["transfer_bytes"], sr2["diff_summary"]["total_bytes"])
+
+                touched_proc = _git_cmd(["show", "--name-only", "--format=", rev2], cwd=bare_repo)
+                touched_files = sorted(ln.strip() for ln in (touched_proc.stdout or "").splitlines() if ln.strip())
+                self.assertEqual(len(touched_files), 2)
+                self.assertIn("release_q4/release_q4.dataog.json", touched_files)
+                self.assertTrue(any(p.startswith("release_q4/standards/std_") and p.endswith(".jsonl") for p in touched_files))
+
+                # 4. 关闭 include_metadata_cache -> git rm 清理陈旧 metadata/ 分片
+                r3 = cli_a.put(
+                    "/api/platform/vcs/config",
+                    json={"include_metadata_cache": False, "sync_immediately": True},
+                )
+                self.assertEqual(r3.status_code, 200, r3.text)
+                b3 = r3.json()
+                rev3 = b3["state"]["current_revision"]
+                self.assertGreaterEqual(b3["sync_result"]["diff_summary"]["deleted_count"], 2)
+                tree_files_3 = [
+                    ln.strip()
+                    for ln in (_git_cmd(["ls-tree", "-r", "--name-only", rev3], cwd=bare_repo).stdout or "").splitlines()
+                    if ln.strip()
+                ]
+                self.assertFalse(any(p.startswith("release_q4/metadata/") for p in tree_files_3))
+
+                # 5. Client B 使用完全不同的本地工作区名拉取同一分支 -> 无损一致
+                ctx_b.workspace_hub.update_workspace("ws-default", name="李四的工作区")
+                ctx_b.standard_catalog.upsert_item({"std_code": "STD_LOCAL_B", "cn_name": "本地B", "en_abbr": "sb"})
+                rb = cli_b.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "git",
+                        "repo_url": bare_repo,
+                        "branch": "release/q4",
+                        "include_metadata_cache": False,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(rb.status_code, 200, rb.text)
+                self.assertEqual(rb.json()["state"]["tracked_rel_path"], "release_q4/release_q4.dataog.json")
+                self.assertEqual(ctx_b.standard_catalog.get_item("STD_SHARD_01")["cn_name"], "增量修改后的标准01")
+                dwd_b = ctx_b.standard_catalog.get_table_field_bindings("conn-prod-dws", "dwd", "t_ord")
+                ads_b = ctx_b.standard_catalog.get_table_field_bindings("conn-prod-dws", "ads", "t_kpi")
+                self.assertEqual(dwd_b.get("c1", {}).get("std_code"), "STD_SHARD_01")
+                self.assertEqual(ads_b.get("c2", {}).get("std_code"), "STD_SHARD_02")
+
+                # 6. 回退至 rev1 -> 恢复初始标准值与当时提交的元数据缓存分片
+                hist = cli_a.get("/api/platform/vcs/history?limit=10").json()
+                self.assertGreaterEqual(len(hist["revisions"]), 3)
+                rb_res = cli_a.post(
+                    "/api/platform/vcs/rollback",
+                    json={"revision": rev1, "push_as_new_commit": True, "message": "回退到初始分片版"},
+                )
+                self.assertEqual(rb_res.status_code, 200, rb_res.text)
+                self.assertEqual(ctx_a.standard_catalog.get_item("STD_SHARD_01")["cn_name"], "初始标准01")
+                cached_tbl = ctx_a.store.get_cached_table_meta("conn-prod-dws", "dwd", "t_ord")
+                self.assertIsNotNone(cached_tbl)
+                self.assertEqual(cached_tbl.table_comment, "订单表")
+            finally:
+                ctx_a.close()
+                ctx_b.close()
+
+    def test_branch_named_sharded_svn_incremental_delete_and_rollback(self) -> None:
+        """SVN 分支同名分片增量同步：分支名推导、单绑标增量提交、svn delete 清理废弃分片及 svn export -r 回退."""
+        with tempfile.TemporaryDirectory() as tmp:
+            svn_store = os.path.join(tmp, "svn_sharded_store")
+            os.makedirs(svn_store, exist_ok=True)
+            svn_shim = _create_svn_shim_executable(tmp, svn_store)
+            svn_url = "https://svn.company.local/svn/dataog/branches/std-2026"
+
+            app_a = create_app(private_root=os.path.join(tmp, "svns_va"))
+            ctx_a: PlatformContext = app_a.state.platform_ctx
+            _activate_ctx(ctx_a)
+            cli_a = TestClient(app_a)
+
+            try:
+                ctx_a.workspace_hub.update_workspace("ws-default", name="冲突本地名")
+                ctx_a.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-svn-dw",
+                        "name": "数仓SVN",
+                        "db_type": "DWS",
+                        "host": "10.2.3.4",
+                        "port": 8000,
+                        "dbname": "dw",
+                        "user": "u1",
+                        "password": "SvnSecretShardPass!22",
+                    }
+                )
+                ctx_a.standard_catalog.upsert_item({"std_code": "STD_S1", "cn_name": "标准A", "en_abbr": "sa"})
+                ctx_a.standard_catalog.upsert_item({"std_code": "STD_S2", "cn_name": "标准B", "en_abbr": "sb"})
+                ctx_a.standard_catalog.upsert_field_bindings(
+                    "conn-svn-dw",
+                    [
+                        {"schema_name": "ods", "table_name": "t1", "column_name": "c1", "std_code": "STD_S1"},
+                        {"schema_name": "dwd", "table_name": "t2", "column_name": "c2", "std_code": "STD_S2"},
+                    ],
+                )
+                with ctx_a.store.module_db("workspace") as wconn:
+                    wconn.execute(
+                        "INSERT OR REPLACE INTO meta_schemas (connection_id, schema_name, table_count, view_count, refreshed_at) VALUES (?, ?, 1, 0, '2026-12-04 10:00:00')",
+                        ("conn-svn-dw", "ods"),
+                    )
+                    wconn.execute(
+                        "INSERT OR REPLACE INTO meta_tables (connection_id, schema_name, table_name, object_type, table_comment, columns_cached, refreshed_at) VALUES (?, ?, ?, 'TABLE', 'ODS表', 1, '2026-12-04 10:00:00')",
+                        ("conn-svn-dw", "ods", "t1"),
+                    )
+                    wconn.execute(
+                        "INSERT OR REPLACE INTO meta_columns (connection_id, schema_name, table_name, ordinal_position, column_name, data_type, column_comment, refreshed_at) VALUES (?, ?, ?, 1, 'c1', 'VARCHAR(32)', '主列', '2026-12-04 10:00:00')",
+                        ("conn-svn-dw", "ods", "t1"),
+                    )
+
+                # 1. 初始化推送 r1：自动从 branches/std-2026 推导 std-2026/std-2026.dataog.json
+                r1 = cli_a.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "svn",
+                        "repo_url": svn_url,
+                        "auth_mode": "password",
+                        "username": "alice_svn",
+                        "password": "AliceSvnPassword!88",
+                        "cli_path": svn_shim,
+                        "include_metadata_cache": True,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(r1.status_code, 200, r1.text)
+                b1 = r1.json()
+                self.assertEqual(b1["state"]["effective_branch"], "std-2026")
+                self.assertEqual(b1["state"]["tracked_rel_path"], "std-2026/std-2026.dataog.json")
+                self.assertEqual(b1["state"]["current_revision"], "1")
+
+                # 2. 仅修改 ods schema 下绑标 -> r2 仅改动 1 个 bindings/ 分片 + 清单（共 2 个文件，dwd 分片零改动）
+                ctx_a.standard_catalog.upsert_field_bindings(
+                    "conn-svn-dw",
+                    [
+                        {"schema_name": "ods", "table_name": "t1", "column_name": "c1", "std_code": "STD_S2"},
+                    ],
+                )
+                r2 = cli_a.post("/api/platform/vcs/sync", json={})
+                self.assertEqual(r2.status_code, 200, r2.text)
+                b2 = r2.json()
+                sr2 = b2["sync_result"]
+                self.assertEqual(sr2["revision"], "2")
+                self.assertEqual(sr2["diff_summary"]["changed_count"], 2)
+                self.assertGreater(sr2["diff_summary"]["unchanged_count"], 0)
+
+                # 3. 关闭元数据缓存 -> r3 使用 svn delete 清理 metadata/ 分片
+                r3 = cli_a.put(
+                    "/api/platform/vcs/config",
+                    json={"include_metadata_cache": False, "sync_immediately": True},
+                )
+                self.assertEqual(r3.status_code, 200, r3.text)
+                b3 = r3.json()
+                self.assertEqual(b3["state"]["current_revision"], "3")
+                self.assertGreaterEqual(b3["sync_result"]["diff_summary"]["deleted_count"], 2)
+
+                # 验证 svn_store/revs/r3 中确实不存在 metadata 下的 jsonl 文件与本地中文工作区名
+                r3_dir = os.path.join(svn_store, "revs", "r3", "std-2026")
+                self.assertTrue(os.path.isfile(os.path.join(r3_dir, "std-2026.dataog.json")))
+                meta_dir_r3 = os.path.join(r3_dir, "metadata")
+                meta_files_r3 = (
+                    [f for _, _, fns in os.walk(meta_dir_r3) for f in fns]
+                    if os.path.isdir(meta_dir_r3)
+                    else []
+                )
+                self.assertEqual(meta_files_r3, [])
+
+                # 4. 回退到 r1 -> 通过 svn export -r 1 无损恢复初始绑标与元数据缓存
+                rb = cli_a.post(
+                    "/api/platform/vcs/rollback",
+                    json={"revision": "1", "push_as_new_commit": True},
+                )
+                self.assertEqual(rb.status_code, 200, rb.text)
+                ods_bindings = ctx_a.standard_catalog.get_table_field_bindings("conn-svn-dw", "ods", "t1")
+                self.assertEqual(ods_bindings.get("c1", {}).get("std_code"), "STD_S1")
+                cached_svn_tbl = ctx_a.store.get_cached_table_meta("conn-svn-dw", "ods", "t1")
+                self.assertIsNotNone(cached_svn_tbl)
+                self.assertEqual(cached_svn_tbl.table_comment, "ODS表")
+            finally:
+                ctx_a.close()
+
+    def test_live_progress_endpoint_and_frontend_progress_card_via_node(self) -> None:
+        """验证 /api/platform/vcs/progress 接口结构与前端 VcsSyncView 分支预览、实时环形进度卡片渲染与零 XSS."""
+        if getattr(sys, "frozen", False) or not shutil.which("node"):
+            self.skipTest("Node.js 不可用或处于冻结态")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(private_root=os.path.join(tmp, "prog_v"))
+            ctx: PlatformContext = app.state.platform_ctx
+            _activate_ctx(ctx)
+            cli = TestClient(app)
+            try:
+                p_resp = cli.get("/api/platform/vcs/progress")
+                self.assertEqual(p_resp.status_code, 200, p_resp.text)
+                p_body = p_resp.json()
+                self.assertTrue(p_body["ok"])
+                self.assertFalse(p_body["active"])
+                self.assertEqual(p_body["stage"], "idle")
+                self.assertIsInstance(p_body["steps"], list)
+                self.assertEqual(len(p_body["steps"]), 5)
+            finally:
+                ctx.close()
+
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class MockNode {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.dataset = {};
+    this.style = {};
+    this.className = "";
+    this.id = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.open = false;
+    this._text = "";
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map((c) => c.textContent || "").join("");
+  }
+  set textContent(v) { this._text = String(v ?? ""); this.children = []; }
+  appendChild(c) { this.children.push(c); return c; }
+  replaceChildren(...ns) { this.children = []; this._text = ""; for (const n of ns) if (n) this.children.push(n); }
+  contains(t) { return this === t || this.children.some((c) => typeof c.contains === "function" && c.contains(t)); }
+  setAttribute(k, v) {
+    this.attributes.set(k, String(v));
+    if (k === "id") this.id = String(v);
+    if (k === "class") this.className = String(v);
+  }
+  getAttribute(k) {
+    if (k === "class") return this.className || this.attributes.get("class") || null;
+    return this.attributes.get(k) ?? null;
+  }
+  addEventListener(ev, fn) { if (!this.listeners.has(ev)) this.listeners.set(ev, []); this.listeners.get(ev).push(fn); }
+  removeEventListener() {}
+  dispatch(ev, extra = {}) {
+    for (const fn of (this.listeners.get(ev) || [])) fn({ target: this, currentTarget: this, preventDefault() {}, ...extra });
+  }
+  focus() {}
+  click() { if (!this.disabled) this.dispatch("click"); }
+}
+
+const byId = new Map();
+for (const id of ["global-modal", "global-modal-title", "global-modal-body", "global-modal-footer", "global-modal-close", "toast-root"]) {
+  const n = new MockNode(id === "global-modal" ? "dialog" : "div");
+  n.id = id;
+  byId.set(id, n);
+}
+
+globalThis.Node = MockNode;
+globalThis.HTMLDialogElement = class HTMLDialogElement {};
+globalThis.window = { dispatchEvent() {}, addEventListener() {}, removeEventListener() {} };
+globalThis.CustomEvent = class CustomEvent { constructor(t, d) { this.type = t; this.detail = d?.detail; } };
+globalThis.document = {
+  body: new MockNode("body"),
+  createElement: (t) => new MockNode(t),
+  createElementNS: (_ns, t) => new MockNode(t),
+  createTextNode: (t) => Object.assign(new MockNode("#text"), { _text: String(t) }),
+  getElementById: (id) => byId.get(id) || null,
+  activeElement: null,
+};
+
+let progressPayload = {
+  ok: true,
+  active: true,
+  op: "sync",
+  title: "正在同步分支分片...",
+  stage: "shard",
+  percent: 62,
+  detail: "仅写入 2/19 个变动分片...",
+  bundle_dir: "release_q4",
+  elapsed_ms: 820,
+  steps: [
+    { id: "remote", label: "连接远端", status: "done" },
+    { id: "shard", label: "比对分片", status: "active" },
+    { id: "merge", label: "增量合并", status: "pending" },
+    { id: "commit", label: "提交变动", status: "pending" },
+    { id: "finish", label: "完成同步", status: "pending" },
+  ],
+  diff_summary: {
+    added_count: 0, modified_count: 2, deleted_count: 0,
+    unchanged_count: 17, changed_count: 2, total_files: 19,
+    transfer_bytes: 2048, total_bytes: 51200,
+  },
+};
+
+globalThis.fetch = async (url) => {
+  if (url === "/api/platform/vcs/progress") {
+    return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => progressPayload };
+  }
+  return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ok: true }) };
+};
+
+function findNodes(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  if (Array.isArray(node.children)) for (const c of node.children) findNodes(c, pred, out);
+  return out;
+}
+
+const root = process.argv[1];
+const { VcsSyncView } = await import(pathToFileURL(path.join(root, "static/js/views/vcs_sync_view.js")).href);
+
+const view = new VcsSyncView();
+view.statusData = {
+  config: {
+    enabled: false, provider: "git", repo_url: "https://git.corp/team/dw.git",
+    branch: "release/q4", remote_path: "", auth_mode: "none",
+    auto_sync_enabled: true, auto_commit_interval_minutes: 15, auto_pull_on_startup: true,
+    include_metadata_cache: true, conflict_strategy: "merge_newer", ssl_verify: true,
+  },
+  state: {
+    status: "disabled", busy: false, tracked_rel_path: "", effective_branch: "release/q4",
+    discovered_workspaces: [],
+  },
+  tools: { git: { available: true, version: "git 2.50" }, svn: { available: true, version: "svn 1.14" } },
+  recent_events: [],
+};
+view._syncDraftFromStatus(view.statusData, { force: true });
+view.render();
+
+const previewEl = findNodes(view.root, (n) => (n.className || "").includes("vcs-branch-preview"))[0];
+if (!previewEl || !previewEl.textContent.includes("release_q4/release_q4.dataog.json")) {
+  throw new Error("Expected Git branch preview release_q4/release_q4.dataog.json, got: " + previewEl?.textContent);
+}
+
+// 切换至 SVN 并验证分支推导与输入不丢焦点
+const branchInputs = findNodes(view.root, (n) => n.tagName === "INPUT" && String(n.getAttribute("placeholder") || "").includes("默认分支"));
+if (branchInputs.length < 1) {
+  throw new Error("Expected branch input in overview form");
+}
+view.draft.provider = "svn";
+view.draft.repo_url = "https://svn.corp/repo/branches/feat-x";
+view.draft.branch = "";
+view.render();
+const svnPreview = findNodes(view.root, (n) => (n.className || "").includes("vcs-branch-preview"))[0];
+if (!svnPreview || !svnPreview.textContent.includes("feat-x/feat-x.dataog.json")) {
+  throw new Error("Expected SVN derived branch preview feat-x/feat-x.dataog.json, got: " + svnPreview?.textContent);
+}
+
+const bInp = findNodes(view.root, (n) => n.tagName === "INPUT" && String(n.getAttribute("placeholder") || "").includes("trunk"))[0];
+globalThis.document.activeElement = bInp;
+bInp.value = "team-2026";
+bInp.dispatch("input");
+if (!svnPreview.textContent.includes("team-2026/team-2026.dataog.json") || globalThis.document.activeElement !== bInp) {
+  throw new Error("Branch input did not update preview in-place cleanly");
+}
+// 兼容旧单文件模式预览文案
+view.draft.remote_path = "legacy/custom.dataog.db";
+view._updateBranchPreviewInPlace();
+if (!svnPreview.textContent.includes("legacy/custom.dataog.db")) {
+  throw new Error("Expected legacy pinned file preview, got: " + svnPreview.textContent);
+}
+view.draft.remote_path = "";
+globalThis.document.activeElement = null;
+
+// 验证进度轮询与 SVG 环形进度卡片渲染及停止清理（含 stale token 防复现）
+view._startProgressPoller("同步测试");
+await new Promise((r) => setTimeout(r, 420));
+const cards = findNodes(view.root, (n) => (n.className || "").includes("vcs-progress-card"));
+const svgs = findNodes(view.root, (n) => n.tagName === "SVG" && (n.getAttribute("class") || "").includes("vcs-progress-svg"));
+if (cards.length !== 1 || svgs.length !== 1) {
+  throw new Error(`Expected 1 progress card and 1 SVG ring, got cards=${cards.length}, svgs=${svgs.length}`);
+}
+if (!cards[0].textContent.includes("62%") || !cards[0].textContent.includes("2/19") || !cards[0].textContent.includes("跳过 17 未改动")) {
+  throw new Error("Unexpected progress card content: " + cards[0].textContent);
+}
+view._stopProgressPoller();
+await new Promise((r) => setTimeout(r, 420));
+if (view.liveProgress !== null || findNodes(view.root, (n) => (n.className || "").includes("vcs-progress-card")).length !== 0) {
+  throw new Error("Progress card was not cleared cleanly on stop");
+}
+
+view.destroy();
+console.log("NODE_PROGRESS_CARD_OK");
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script, project_root],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node UI check failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        self.assertIn("NODE_PROGRESS_CARD_OK", proc.stdout)
 
 
 if __name__ == "__main__":

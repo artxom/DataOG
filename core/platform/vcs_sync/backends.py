@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import datetime
+import io
 import json
 import locale
 import os
@@ -13,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -21,6 +23,11 @@ from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 from core.platform.storage_paths import _apply_hidden_dir_attrs, redact_private_storage_paths
+from core.platform.vcs_sync.sharded_bundle import (
+    SHARDED_MANIFEST_EXT,
+    derive_svn_branch_name,
+    load_sharded_bundle_from_directory,
+)
 
 DEFAULT_AUTO_COMMIT_INTERVAL_MINUTES = 15
 MIN_AUTO_COMMIT_INTERVAL_MINUTES = 1
@@ -42,7 +49,7 @@ _WIN_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 _URL_EMBEDDED_CRED_RE = re.compile(r"(?i)((?:https?|ssh|git|svn|svn\+ssh)://[^/\s:@]+:)([^/\s@]+)(@)")
 
 # 严格纯本地 SVN 子命令：真实 Subversion CLI 拒绝在此类子命令上传递 --non-interactive / --username / --password* / --trust-server-cert*
-_SVN_LOCAL_ONLY_SUBCOMMANDS = frozenset({"add", "revert", "cleanup", "resolve", "resolved", "upgrade"})
+_SVN_LOCAL_ONLY_SUBCOMMANDS = frozenset({"add", "delete", "revert", "cleanup", "resolve", "resolved", "upgrade"})
 _SVN_TRUST_ALL_FAILURES = "unknown-ca,cn-mismatch,expired,not-yet-valid,other"
 
 _TOOLS_CACHE_TTL_SEC = 60.0
@@ -76,6 +83,10 @@ class VcsFileCandidate:
     workspace_description: str = ""
     stats: Dict[str, Any] = field(default_factory=dict)
     content_digest: str = ""
+    bundle_format: str = "legacy_db"
+    bundle_dir: str = ""
+    bundle_name: str = ""
+    total_shards: int = 0
 
     def to_public_dict(self) -> Dict[str, Any]:
         return {
@@ -90,6 +101,10 @@ class VcsFileCandidate:
             "workspace_name": self.workspace_name,
             "workspace_description": self.workspace_description,
             "stats": dict(self.stats or {}),
+            "bundle_format": self.bundle_format,
+            "bundle_dir": self.bundle_dir,
+            "bundle_name": self.bundle_name,
+            "total_shards": self.total_shards,
         }
 
 
@@ -685,6 +700,54 @@ def _is_explicit_workspace_file(remote_path: str) -> bool:
     return low.endswith(".dataog.db") or low.endswith(".db")
 
 
+def _read_sharded_manifest_file(file_path: str) -> Dict[str, Any]:
+    try:
+        with open(file_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and str(data.get("schema") or "").startswith("dataog-vcs-sharded/"):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _scan_local_sharded_manifests(worktree_dir: str, remote_path: str) -> List[str]:
+    """扫描本地工作副本中的分支命名分片清单 (*.dataog.json)."""
+    norm_remote = validate_remote_path(remote_path)
+    real_root = os.path.realpath(worktree_dir)
+
+    if _is_explicit_workspace_file(norm_remote):
+        return []
+
+    if norm_remote.lower().endswith(SHARDED_MANIFEST_EXT):
+        target = os.path.realpath(os.path.join(real_root, *norm_remote.split("/")))
+        if target.startswith(real_root + os.sep) and _read_sharded_manifest_file(target):
+            return [norm_remote]
+        return []
+
+    search_root = (
+        os.path.realpath(os.path.join(real_root, *norm_remote.split("/")))
+        if norm_remote
+        else real_root
+    )
+    if search_root != real_root and not search_root.startswith(real_root + os.sep):
+        return []
+    if not os.path.isdir(search_root):
+        return []
+
+    found: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(search_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".svn"))
+        for fname in sorted(filenames):
+            if not fname.lower().endswith(SHARDED_MANIFEST_EXT):
+                continue
+            full = os.path.join(dirpath, fname)
+            if _read_sharded_manifest_file(full):
+                rel = os.path.relpath(full, real_root).replace("\\", "/")
+                found.append(rel)
+    return found
+
+
 def _scan_local_workspace_files(worktree_dir: str, remote_path: str) -> List[str]:
     """在本地工作副本中安全扫描目标范围内的所有合法 .dataog.db 文件（返回 POSIX 相对路径）."""
     norm_remote = validate_remote_path(remote_path)
@@ -741,7 +804,7 @@ class VcsBackendBase:
     ) -> None:
         self.repo_url = validate_repo_url(repo_url, self.provider)
         self.worktree_dir = os.path.abspath(worktree_dir)
-        self.branch = validate_branch(branch) if self.provider == "git" else ""
+        self.branch = validate_branch(branch)
         self.remote_path = validate_remote_path(remote_path)
         self.auth_mode = normalize_auth_mode(auth_mode, self.provider)
         self.username = _validate_single_line_text(str(username or "").strip(), "用户名")
@@ -795,6 +858,9 @@ class VcsBackendBase:
     def read_file_at_revision(self, rel_path: str, revision: str) -> bytes:
         raise NotImplementedError
 
+    def read_sharded_bundle_at_revision(self, manifest_rel_path: str, revision: str) -> Tuple[Dict[str, bytes], Dict[str, Any]]:
+        raise NotImplementedError
+
     def list_history(self, rel_path: str, limit: int = 30) -> List[VcsRevision]:
         raise NotImplementedError
 
@@ -803,6 +869,7 @@ class VcsBackendBase:
         rel_paths: Sequence[str],
         message: str,
         *,
+        deleted_paths: Sequence[str] = (),
         author_name: str = "Data.O.G",
         author_email: str = "dataog@local",
     ) -> Dict[str, Any]:
@@ -1127,8 +1194,83 @@ class GitBackend(VcsBackendBase):
         return (proc.stdout or "").strip()
 
     def discover_workspaces(self) -> List[VcsFileCandidate]:
-        rel_files = _scan_local_workspace_files(self.worktree_dir, self.remote_path)
         candidates: List[VcsFileCandidate] = []
+
+        # 1. 优先扫描分支命名分片工作区 (*.dataog.json)
+        sharded_manifests = _scan_local_sharded_manifests(self.worktree_dir, self.remote_path)
+        for mrel in sharded_manifests:
+            mfull = os.path.join(self.worktree_dir, *mrel.split("/"))
+            manifest = _read_sharded_manifest_file(mfull)
+            if not manifest:
+                continue
+            bundle_dir = posix_parent = "/".join(mrel.split("/")[:-1])
+            log_target = posix_parent or mrel
+
+            commit_rev = ""
+            commit_ts = 0.0
+            commit_order = 0
+            committed_at = ""
+            author = ""
+            commit_msg = ""
+
+            proc = self._run_git(
+                ["log", "-1", "--format=%H\x1f%ct\x1f%aI\x1f%an\x1f%s", "--", log_target],
+                cwd=self.worktree_dir,
+                timeout=20,
+                check=False,
+            )
+            if proc.returncode == 0 and (proc.stdout or "").strip():
+                parts = proc.stdout.strip().split("\x1f")
+                if len(parts) >= 5:
+                    commit_rev = parts[0].strip()
+                    try:
+                        commit_ts = float(parts[1].strip())
+                    except ValueError:
+                        commit_ts = 0.0
+                    _, committed_at = _parse_iso_to_ts(parts[2].strip())
+                    author = parts[3].strip()
+                    commit_msg = parts[4].strip()
+                    if commit_rev:
+                        ord_proc = self._run_git(
+                            ["rev-list", "--count", commit_rev],
+                            cwd=self.worktree_dir,
+                            timeout=10,
+                            check=False,
+                        )
+                        if ord_proc.returncode == 0 and (ord_proc.stdout or "").strip().isdigit():
+                            commit_order = int(ord_proc.stdout.strip())
+
+            if not commit_ts and manifest.get("committed_at"):
+                commit_ts, committed_at = _parse_iso_to_ts(str(manifest.get("committed_at") or ""))
+            if not commit_ts and os.path.isfile(mfull):
+                commit_ts = os.path.getmtime(mfull)
+                committed_at = datetime.datetime.fromtimestamp(commit_ts).strftime("%Y-%m-%d %H:%M:%S")
+
+            candidates.append(
+                VcsFileCandidate(
+                    rel_path=mrel,
+                    file_name=os.path.basename(mrel),
+                    size_bytes=int(manifest.get("total_size_bytes") or 0),
+                    commit_revision=commit_rev,
+                    commit_short_revision=format_short_revision(commit_rev, "git"),
+                    commit_timestamp=commit_ts,
+                    commit_order=commit_order,
+                    committed_at=committed_at,
+                    author=author,
+                    commit_message=commit_msg,
+                    workspace_name=str(manifest.get("workspace_name") or manifest.get("branch_name") or "").strip(),
+                    workspace_description=str(manifest.get("workspace_description") or "").strip(),
+                    stats=manifest.get("stats") if isinstance(manifest.get("stats"), dict) else {},
+                    content_digest=str(manifest.get("content_digest") or "").strip(),
+                    bundle_format="sharded",
+                    bundle_dir=bundle_dir,
+                    bundle_name=str(manifest.get("bundle_name") or "").strip(),
+                    total_shards=int(manifest.get("total_shards") or 0),
+                )
+            )
+
+        # 2. 兼容扫描遗留单体 .dataog.db 文件
+        rel_files = _scan_local_workspace_files(self.worktree_dir, self.remote_path)
         for rel in rel_files:
             full = os.path.join(self.worktree_dir, *rel.split("/"))
             size_bytes = os.path.getsize(full) if os.path.isfile(full) else 0
@@ -1194,11 +1336,18 @@ class GitBackend(VcsBackendBase):
                     workspace_description=str(manifest.get("workspace_description") or "").strip(),
                     stats=manifest.get("stats") if isinstance(manifest.get("stats"), dict) else {},
                     content_digest=str(manifest.get("content_digest") or "").strip(),
+                    bundle_format="legacy_db",
                 )
             )
 
         candidates.sort(
-            key=lambda c: (c.commit_order, c.commit_timestamp, c.committed_at, c.rel_path),
+            key=lambda c: (
+                c.commit_order,
+                c.commit_timestamp,
+                c.committed_at,
+                1 if c.bundle_format == "sharded" else 0,
+                c.rel_path,
+            ),
             reverse=True,
         )
         return candidates
@@ -1217,12 +1366,54 @@ class GitBackend(VcsBackendBase):
         )
         return bytes(proc.stdout or b"")
 
+    def read_sharded_bundle_at_revision(
+        self,
+        manifest_rel_path: str,
+        revision: str,
+    ) -> Tuple[Dict[str, bytes], Dict[str, Any]]:
+        clean_rev = validate_revision(revision, "git")
+        clean_manifest = validate_remote_path(manifest_rel_path)
+        if not clean_manifest:
+            raise ValueError("分片清单路径不能为空")
+        bundle_dir = "/".join(clean_manifest.split("/")[:-1])
+        manifest_name = os.path.basename(clean_manifest)
+        archive_targets = [bundle_dir] if bundle_dir else [clean_manifest]
+        proc = self._run_git(
+            ["archive", "--format=tar", clean_rev, "--", *archive_targets],
+            cwd=self.worktree_dir,
+            timeout=120,
+            binary=True,
+            check=True,
+        )
+        files_map: Dict[str, bytes] = {}
+        prefix = f"{bundle_dir}/" if bundle_dir else ""
+        with tarfile.open(fileobj=io.BytesIO(bytes(proc.stdout or b"")), mode="r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                mname = member.name.replace("\\", "/").lstrip("./")
+                if prefix and mname.startswith(prefix):
+                    inner = mname[len(prefix) :]
+                else:
+                    inner = mname
+                fobj = tf.extractfile(member)
+                if fobj is not None:
+                    files_map[inner] = fobj.read()
+        if manifest_name not in files_map:
+            raise ValueError(f"历史版本 {format_short_revision(clean_rev, 'git')} 中未找到分片清单 {manifest_name}")
+        manifest = json.loads(files_map[manifest_name].decode("utf-8"))
+        return files_map, manifest
+
     def list_history(self, rel_path: str, limit: int = 30) -> List[VcsRevision]:
         clean_rel = validate_remote_path(rel_path)
         eff_limit = max(1, min(int(limit or 30), 200))
         args = ["log", f"-n{eff_limit}", "--format=%H\x1f%an\x1f%aI\x1f%s"]
         if clean_rel:
-            args.extend(["--", clean_rel, manifest_rel_path_for(clean_rel)])
+            if clean_rel.lower().endswith(SHARDED_MANIFEST_EXT):
+                bundle_dir = "/".join(clean_rel.split("/")[:-1])
+                args.extend(["--", bundle_dir or clean_rel])
+            else:
+                args.extend(["--", clean_rel, manifest_rel_path_for(clean_rel)])
         proc = self._run_git(
             args,
             cwd=self.worktree_dir,
@@ -1256,26 +1447,46 @@ class GitBackend(VcsBackendBase):
         rel_paths: Sequence[str],
         message: str,
         *,
+        deleted_paths: Sequence[str] = (),
         author_name: str = "Data.O.G",
         author_email: str = "dataog@local",
     ) -> Dict[str, Any]:
         clean_paths = [validate_remote_path(p) for p in rel_paths if str(p or "").strip()]
-        if not clean_paths:
+        clean_deleted = [validate_remote_path(p) for p in deleted_paths if str(p or "").strip()]
+        all_paths = [*clean_paths, *clean_deleted]
+        if not all_paths:
             raise ValueError("缺少要提交的工作区文件")
 
         eff_author = _validate_single_line_text((author_name or "").strip() or self.username or "Data.O.G", "提交署名")
         eff_email = _validate_single_line_text((author_email or "").strip() or "dataog@local", "提交邮箱")
         eff_msg = ((message or "").replace("\x00", "").strip()) or "[Data.O.G] 自动保存工作区"
 
-        self._run_git(["add", "--", *clean_paths], cwd=self.worktree_dir, timeout=60, check=True)
+        # 分批暂存新增/修改与删除路径，避免 Windows 命令行长度上限
+        for idx in range(0, len(clean_paths), 60):
+            batch = clean_paths[idx : idx + 60]
+            self._run_git(["add", "--", *batch], cwd=self.worktree_dir, timeout=60, check=True)
+        for idx in range(0, len(clean_deleted), 60):
+            batch = clean_deleted[idx : idx + 60]
+            self._run_git(
+                ["rm", "-f", "--ignore-unmatch", "--", *batch],
+                cwd=self.worktree_dir,
+                timeout=60,
+                check=False,
+            )
 
-        st = self._run_git(
-            ["status", "--porcelain", "--", *clean_paths],
-            cwd=self.worktree_dir,
-            timeout=20,
-            check=True,
-        )
-        if not (st.stdout or "").strip():
+        st_out_lines: List[str] = []
+        for idx in range(0, len(all_paths), 60):
+            batch = all_paths[idx : idx + 60]
+            st = self._run_git(
+                ["status", "--porcelain", "--", *batch],
+                cwd=self.worktree_dir,
+                timeout=20,
+                check=True,
+            )
+            if (st.stdout or "").strip():
+                st_out_lines.append((st.stdout or "").strip())
+
+        if not st_out_lines:
             cur_rev = self.get_head_revision()
             return {
                 "committed": False,
@@ -1286,22 +1497,18 @@ class GitBackend(VcsBackendBase):
                 "message": eff_msg,
             }
 
-        self._run_git(
-            [
-                "-c",
-                f"user.name={eff_author}",
-                "-c",
-                f"user.email={eff_email}",
-                "commit",
-                "-m",
-                eff_msg,
-                "--",
-                *clean_paths,
-            ],
-            cwd=self.worktree_dir,
-            timeout=60,
-            check=True,
-        )
+        commit_cmd = [
+            "-c",
+            f"user.name={eff_author}",
+            "-c",
+            f"user.email={eff_email}",
+            "commit",
+            "-m",
+            eff_msg,
+        ]
+        if len(all_paths) <= 40:
+            commit_cmd.extend(["--", *all_paths])
+        self._run_git(commit_cmd, cwd=self.worktree_dir, timeout=90, check=True)
 
         # 获取当前分支名并推送至远端
         br_proc = self._run_git(
@@ -1545,8 +1752,10 @@ class SvnBackend(VcsBackendBase):
         proc = self._run_svn(["info", "--xml", eff_url], timeout=30, check=True, network=True)
         info = self._parse_svn_info_xml(proc.stdout or "")
         rev = info.get("revision") or info.get("commit_revision") or ""
+        default_br = derive_svn_branch_name(eff_url)
+        eff_br = self.branch or default_br
 
-        # 尽量只读预览远端已存在的工作区文件
+        # 尽量只读预览远端已存在的工作区文件（同时兼容分支分片 .dataog.json 与遗留 .dataog.db）
         preview_files: List[Dict[str, Any]] = []
         list_target = self._remote_sub_url(
             "" if _is_explicit_workspace_file(self.remote_path) else self.remote_path
@@ -1560,7 +1769,8 @@ class SvnBackend(VcsBackendBase):
                         continue
                     name_el = entry.find("name")
                     rel_name = (name_el.text or "").strip() if name_el is not None else ""
-                    if not rel_name.lower().endswith(".dataog.db"):
+                    low_name = rel_name.lower()
+                    if not (low_name.endswith(".dataog.db") or low_name.endswith(SHARDED_MANIFEST_EXT)):
                         continue
                     commit_el = entry.find("commit")
                     crev = commit_el.attrib.get("revision", "") if commit_el is not None else ""
@@ -1575,6 +1785,7 @@ class SvnBackend(VcsBackendBase):
                         {
                             "rel_path": full_rel,
                             "file_name": os.path.basename(rel_name),
+                            "bundle_format": "sharded" if low_name.endswith(SHARDED_MANIFEST_EXT) else "legacy_db",
                             "commit_revision": crev,
                             "commit_short_revision": format_short_revision(crev, "svn"),
                             "committed_at": fmt,
@@ -1594,11 +1805,13 @@ class SvnBackend(VcsBackendBase):
             "provider": "svn",
             "reachable": True,
             "empty_repo": rev in ("", "0"),
+            "default_branch": default_br,
+            "effective_branch": eff_br,
             "remote_revision": rev,
             "remote_short_revision": format_short_revision(rev, "svn"),
             "discovered_workspaces": preview_files[:20],
             "message": (
-                f"SVN 仓库连通正常（最新版本 {format_short_revision(rev, 'svn') or 'r0'}"
+                f"SVN 仓库连通正常（分支 {eff_br} · 最新版本 {format_short_revision(rev, 'svn') or 'r0'}"
                 + (f"，发现 {len(preview_files)} 个工作区" if preview_files else "）")
                 + ("）" if preview_files else "")
             ),
@@ -1641,8 +1854,9 @@ class SvnBackend(VcsBackendBase):
             )
 
         head_rev = self.get_head_revision()
+        eff_branch = self.branch or derive_svn_branch_name(eff_url)
         return {
-            "branch": "",
+            "branch": eff_branch,
             "empty_repo": head_rev in ("", "0"),
             "remote_revision": head_rev,
         }
@@ -1662,8 +1876,74 @@ class SvnBackend(VcsBackendBase):
         return str(info.get("revision") or info.get("commit_revision") or "")
 
     def discover_workspaces(self) -> List[VcsFileCandidate]:
-        rel_files = _scan_local_workspace_files(self.worktree_dir, self.remote_path)
         candidates: List[VcsFileCandidate] = []
+
+        # 1. 优先扫描分支命名分片清单 (*.dataog.json)
+        sharded_manifests = _scan_local_sharded_manifests(self.worktree_dir, self.remote_path)
+        for mrel in sharded_manifests:
+            mfull = os.path.join(self.worktree_dir, *mrel.split("/"))
+            manifest = _read_sharded_manifest_file(mfull)
+            if not manifest:
+                continue
+            bundle_dir = "/".join(mrel.split("/")[:-1])
+            bundle_abs = os.path.join(self.worktree_dir, *bundle_dir.split("/")) if bundle_dir else mfull
+            mproc = self._run_svn(
+                ["info", "--xml", _escape_svn_peg_path(mfull)],
+                timeout=20,
+                check=False,
+                network=False,
+            )
+            info = self._parse_svn_info_xml(mproc.stdout or "") if mproc.returncode == 0 else {}
+            if bundle_dir and os.path.isdir(bundle_abs):
+                dproc = self._run_svn(
+                    ["info", "--xml", _escape_svn_peg_path(bundle_abs)],
+                    timeout=20,
+                    check=False,
+                    network=False,
+                )
+                dinfo = self._parse_svn_info_xml(dproc.stdout or "") if dproc.returncode == 0 else {}
+                d_rev = str(dinfo.get("commit_revision") or dinfo.get("revision") or "")
+                m_rev = str(info.get("commit_revision") or info.get("revision") or "")
+                if (d_rev.isdigit() and (not m_rev.isdigit() or int(d_rev) > int(m_rev))) or (
+                    float(dinfo.get("commit_timestamp") or 0.0) > float(info.get("commit_timestamp") or 0.0)
+                ):
+                    info = dinfo
+
+            commit_rev = str(info.get("commit_revision") or info.get("revision") or "")
+            commit_ts = float(info.get("commit_timestamp") or 0.0)
+            committed_at = str(info.get("committed_at") or "")
+            author = str(info.get("author") or "")
+            if not commit_ts and manifest.get("committed_at"):
+                commit_ts, committed_at = _parse_iso_to_ts(str(manifest.get("committed_at") or ""))
+            if not commit_ts and os.path.isfile(mfull):
+                commit_ts = os.path.getmtime(mfull)
+                committed_at = datetime.datetime.fromtimestamp(commit_ts).strftime("%Y-%m-%d %H:%M:%S")
+
+            candidates.append(
+                VcsFileCandidate(
+                    rel_path=mrel,
+                    file_name=os.path.basename(mrel),
+                    size_bytes=int(manifest.get("total_size_bytes") or 0),
+                    commit_revision=commit_rev,
+                    commit_short_revision=format_short_revision(commit_rev, "svn"),
+                    commit_timestamp=commit_ts,
+                    commit_order=int(commit_rev) if commit_rev.isdigit() else 0,
+                    committed_at=committed_at,
+                    author=author,
+                    commit_message="",
+                    workspace_name=str(manifest.get("workspace_name") or manifest.get("branch_name") or "").strip(),
+                    workspace_description=str(manifest.get("workspace_description") or "").strip(),
+                    stats=manifest.get("stats") if isinstance(manifest.get("stats"), dict) else {},
+                    content_digest=str(manifest.get("content_digest") or "").strip(),
+                    bundle_format="sharded",
+                    bundle_dir=bundle_dir,
+                    bundle_name=str(manifest.get("bundle_name") or "").strip(),
+                    total_shards=int(manifest.get("total_shards") or 0),
+                )
+            )
+
+        # 2. 兼容扫描遗留单体 .dataog.db 文件
+        rel_files = _scan_local_workspace_files(self.worktree_dir, self.remote_path)
         for rel in rel_files:
             full = os.path.join(self.worktree_dir, *rel.split("/"))
             size_bytes = os.path.getsize(full) if os.path.isfile(full) else 0
@@ -1718,6 +1998,7 @@ class SvnBackend(VcsBackendBase):
                     workspace_description=str(manifest.get("workspace_description") or "").strip(),
                     stats=manifest.get("stats") if isinstance(manifest.get("stats"), dict) else {},
                     content_digest=str(manifest.get("content_digest") or "").strip(),
+                    bundle_format="legacy_db",
                 )
             )
 
@@ -1725,6 +2006,7 @@ class SvnBackend(VcsBackendBase):
             key=lambda c: (
                 c.commit_order,
                 c.commit_timestamp,
+                1 if c.bundle_format == "sharded" else 0,
                 c.rel_path,
             ),
             reverse=True,
@@ -1759,14 +2041,58 @@ class SvnBackend(VcsBackendBase):
         )
         return bytes(proc.stdout or b"")
 
+    def read_sharded_bundle_at_revision(
+        self,
+        manifest_rel_path: str,
+        revision: str,
+    ) -> Tuple[Dict[str, bytes], Dict[str, Any]]:
+        clean_rev = validate_revision(revision, "svn")
+        clean_manifest = validate_remote_path(manifest_rel_path)
+        if not clean_manifest:
+            raise ValueError("分片清单路径不能为空")
+        bundle_dir = "/".join(clean_manifest.split("/")[:-1])
+        manifest_name = os.path.basename(clean_manifest)
+
+        # 优先使用 svn export --force -r <rev> 一次性导出整套历史分片目录
+        if bundle_dir:
+            tmp_export = tempfile.mkdtemp(prefix="dataog_svn_exp_")
+            try:
+                target_dir = os.path.join(tmp_export, "bundle")
+                remote_dir_url = f"{self._remote_sub_url(bundle_dir)}@{clean_rev}"
+                exp_proc = self._run_svn(
+                    ["export", "--force", "-r", clean_rev, remote_dir_url, target_dir],
+                    timeout=180,
+                    check=False,
+                    network=True,
+                )
+                if exp_proc.returncode == 0 and os.path.isfile(os.path.join(target_dir, manifest_name)):
+                    return load_sharded_bundle_from_directory(target_dir, manifest_name)
+            finally:
+                _rmtree_force(tmp_export)
+
+        # 回退逐分片 svn cat -r <rev> 读取
+        m_bytes = self.read_file_at_revision(clean_manifest, clean_rev)
+        manifest = json.loads(m_bytes.decode("utf-8"))
+        files_map: Dict[str, bytes] = {manifest_name: m_bytes}
+        shards_meta = manifest.get("shards") if isinstance(manifest, dict) else {}
+        if isinstance(shards_meta, dict):
+            for rel_shard in shards_meta.keys():
+                full_rel = f"{bundle_dir}/{rel_shard}" if bundle_dir else rel_shard
+                files_map[rel_shard] = self.read_file_at_revision(full_rel, clean_rev)
+        return files_map, manifest
+
     def list_history(self, rel_path: str, limit: int = 30) -> List[VcsRevision]:
         clean_rel = validate_remote_path(rel_path)
         eff_limit = max(1, min(int(limit or 30), 200))
-        query_rels = [clean_rel] if clean_rel else [""]
-        if clean_rel:
-            mrel = manifest_rel_path_for(clean_rel)
-            if os.path.isfile(os.path.join(self.worktree_dir, *mrel.split("/"))):
-                query_rels.append(mrel)
+        if clean_rel and clean_rel.lower().endswith(SHARDED_MANIFEST_EXT):
+            bundle_dir = "/".join(clean_rel.split("/")[:-1])
+            query_rels = [bundle_dir] if bundle_dir else [clean_rel]
+        else:
+            query_rels = [clean_rel] if clean_rel else [""]
+            if clean_rel:
+                mrel = manifest_rel_path_for(clean_rel)
+                if os.path.isfile(os.path.join(self.worktree_dir, *mrel.split("/"))):
+                    query_rels.append(mrel)
 
         by_rev: Dict[str, VcsRevision] = {}
         for qrel in query_rels:
@@ -1856,21 +2182,33 @@ class SvnBackend(VcsBackendBase):
         rel_paths: Sequence[str],
         message: str,
         *,
+        deleted_paths: Sequence[str] = (),
         author_name: str = "Data.O.G",
         author_email: str = "dataog@local",
     ) -> Dict[str, Any]:
         _ = author_email
         clean_paths = [validate_remote_path(p) for p in rel_paths if str(p or "").strip()]
-        if not clean_paths:
+        clean_deleted = [validate_remote_path(p) for p in deleted_paths if str(p or "").strip()]
+        if not clean_paths and not clean_deleted:
             raise ValueError("缺少要提交的工作区文件")
 
         abs_targets = [os.path.join(self.worktree_dir, *p.split("/")) for p in clean_paths]
-        self._ensure_svn_added(abs_targets)
+        abs_deleted = [os.path.join(self.worktree_dir, *p.split("/")) for p in clean_deleted]
+        if abs_targets:
+            self._ensure_svn_added(abs_targets)
+        for del_p in abs_deleted:
+            self._run_svn(
+                ["delete", "--force", _escape_svn_peg_path(del_p)],
+                cwd=self.worktree_dir,
+                timeout=30,
+                check=False,
+                network=False,
+            )
 
-        # 如果新增了子目录，仅把目标文件及其新增父目录加入提交列表，严禁误提交仓库中其他无关文件或因无关文件误判变更
+        # 如果新增了子目录，仅把目标文件（含已删除路径）及其新增父目录加入提交列表，严禁误提交仓库中其他无关文件或因无关文件误判变更
         allowed_commit_set = set()
         real_wt = os.path.realpath(self.worktree_dir)
-        for abs_p in abs_targets:
+        for abs_p in [*abs_targets, *abs_deleted]:
             cur = os.path.realpath(abs_p)
             allowed_commit_set.add(cur)
             parent = os.path.dirname(cur)
@@ -1901,7 +2239,7 @@ class SvnBackend(VcsBackendBase):
                         if real_ep in allowed_commit_set and real_ep not in commit_targets:
                             commit_targets.append(real_ep)
             except ET.ParseError:
-                commit_targets = list(abs_targets)
+                commit_targets = [*abs_targets, *abs_deleted]
 
         eff_msg = ((message or "").replace("\x00", "").strip()) or "[Data.O.G] 自动保存工作区"
         if not commit_targets:
@@ -1915,8 +2253,9 @@ class SvnBackend(VcsBackendBase):
                 "message": eff_msg,
             }
 
-        # 使用 UTF-8 临时文件 (-F <file> --encoding UTF-8) 传递提交说明，确保 POSIX 与 Windows GBK 控制台均可安全提交中文说明
+        # 使用 UTF-8 临时文件 (-F <file> --encoding UTF-8) 传递提交说明，并在目标较多时使用 --targets 防止命令行长度溢出
         msg_file_path = ""
+        targets_file_path = ""
         try:
             with tempfile.NamedTemporaryFile(
                 mode="wb",
@@ -1926,26 +2265,34 @@ class SvnBackend(VcsBackendBase):
             ) as msg_fh:
                 msg_fh.write(eff_msg.encode("utf-8"))
                 msg_file_path = msg_fh.name
+            commit_cmd = ["commit", "-F", msg_file_path, "--encoding", "UTF-8"]
+            if len(commit_targets) > 20:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    prefix="dataog_svn_targets_",
+                    suffix=".txt",
+                    delete=False,
+                ) as tfh:
+                    tfh.write("\n".join(_escape_svn_peg_path(t) for t in commit_targets).encode("utf-8"))
+                    targets_file_path = tfh.name
+                commit_cmd.extend(["--targets", targets_file_path])
+            else:
+                commit_cmd.extend(_escape_svn_peg_path(t) for t in commit_targets)
+
             proc = self._run_svn(
-                [
-                    "commit",
-                    "-F",
-                    msg_file_path,
-                    "--encoding",
-                    "UTF-8",
-                    *(_escape_svn_peg_path(t) for t in commit_targets),
-                ],
+                commit_cmd,
                 cwd=self.worktree_dir,
                 timeout=180,
                 check=False,
                 network=True,
             )
         finally:
-            if msg_file_path:
-                try:
-                    os.unlink(msg_file_path)
-                except OSError:
-                    pass
+            for tmp_p in (msg_file_path, targets_file_path):
+                if tmp_p:
+                    try:
+                        os.unlink(tmp_p)
+                    except OSError:
+                        pass
         if proc.returncode != 0:
             raw_err = proc.stderr or proc.stdout or ""
             cleaned = self._redact(raw_err)

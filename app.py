@@ -14,7 +14,7 @@ import sys
 import time
 import traceback
 
-BASE_APP_VERSION = "4.5.2"
+BASE_APP_VERSION = "4.6.0"
 
 
 def disable_windows_console_quick_edit() -> None:
