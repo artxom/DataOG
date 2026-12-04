@@ -514,6 +514,20 @@ export class WorkspaceView {
           },
           svgIcon("plus", 14),
           el("span", { text: "新建工作区" })
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "mac-btn",
+            onClick: () => store.openApp("settings", { section: "vcs_sync" }),
+          },
+          svgIcon("gitBranch", 14),
+          el("span", {
+            text: store.state.vcsSync?.enabled
+              ? `${(store.state.vcsSync.provider || "git").toUpperCase()} 自动同步`
+              : "Git / SVN 自动同步",
+          })
         )
       )
     );

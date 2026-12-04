@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -2600,3 +2601,361 @@ class WorkspaceManager:
                 "INSERT OR REPLACE INTO workspace_meta (key, value) VALUES (?, ?)",
                 (k, json.dumps(val, ensure_ascii=False)),
             )
+
+    # =========================================================================
+    # 版本同步辅助原语：逻辑内容摘要、空区判定、原子替换与一键增量合并
+    # =========================================================================
+
+    def _compute_conn_content_digest(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        include_metadata_cache: bool = True,
+    ) -> str:
+        """计算工作区白名单业务表的确定性逻辑内容 SHA-256 摘要（屏蔽自增 id 与 WAL 物理页差异）."""
+        tables = _get_table_names(conn)
+        h = hashlib.sha256()
+
+        # 1. workspace_meta（排除格式版本等非业务变动键）
+        meta_map = _read_whitelisted_meta(
+            conn,
+            tables,
+            extra_meta_keys=list(self.store.get_workspace_meta_keys()),
+        )
+        meta_map.pop("workspace_format_version", None)
+        h.update(b"META:")
+        h.update(json.dumps(meta_map, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+        h.update(b"\n")
+
+        # 2. connection_topology（严格无密码拓扑）
+        topo_rows = _read_safe_topology_rows(conn, tables)
+        topo_serialized = sorted(
+            json.dumps(
+                [t.get(c, "") for c in _TOPOLOGY_SAFE_COLS if c not in ("created_at", "updated_at")],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            for t in topo_rows
+        )
+        h.update(b"TOPO:")
+        for line in topo_serialized:
+            h.update(line.encode("utf-8"))
+            h.update(b"\n")
+
+        # 3. 业务数据表 + 已注册插件工作区表
+        plugin_specs = self.store.get_registered_plugin_workspace_specs()
+        digest_specs: List[Tuple[str, bool, bool]] = [
+            ("standard_dictionary", True, True),
+            ("field_standard_bindings", True, True),
+            ("cross_table_bindings", True, True),
+            ("cross_column_bindings", True, True),
+            ("migration_items", True, True),
+            ("migration_change_logs", True, True),
+            ("migration_checkpoints", True, True),
+            ("meta_schemas", include_metadata_cache, True),
+            ("meta_tables", include_metadata_cache, True),
+            ("meta_columns", include_metadata_cache, True),
+            *((tbl, True, False) for tbl, _, _ in plugin_specs),
+        ]
+        for tbl, should_include, skip_auto_id in digest_specs:
+            if not should_include or tbl not in tables:
+                continue
+            cols = sorted(
+                c
+                for c in _get_table_columns(conn, tbl)
+                if re.match(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$", c)
+                and (not skip_auto_id or c != "id")
+            )
+            if not cols:
+                continue
+            col_sql = ", ".join(f'"{c}"' for c in cols)
+            h.update(f"TBL:{tbl}:".encode("utf-8"))
+            cur = conn.execute(f'SELECT {col_sql} FROM "{tbl}" ORDER BY {col_sql}')
+            while True:
+                batch = cur.fetchmany(1000)
+                if not batch:
+                    break
+                for r in batch:
+                    line = json.dumps(
+                        tuple(r),
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        default=str,
+                    )
+                    h.update(line.encode("utf-8"))
+                    h.update(b"\n")
+
+        return h.hexdigest()
+
+    def compute_workspace_content_digest(
+        self,
+        workspace_id: Optional[str] = None,
+        *,
+        include_metadata_cache: bool = True,
+    ) -> str:
+        """计算指定（或当前活动）工作区的逻辑内容摘要."""
+        with self._lock:
+            self.ensure_default_workspace()
+            active_id = str(self.store.get_meta("active_workspace_id", DEFAULT_WORKSPACE_ID) or DEFAULT_WORKSPACE_ID)
+            target_id = (workspace_id or "").strip() or active_id
+            if target_id == active_id:
+                with self.store.module_db("workspace") as wconn:
+                    return self._compute_conn_content_digest(
+                        wconn, include_metadata_cache=bool(include_metadata_cache)
+                    )
+            rec = self.store.get_workspace_record(target_id)
+            if not rec:
+                raise LookupError("未找到指定的工作区")
+            src_path = self._get_workspace_file_path_for_record(rec)
+            _checkpoint_sqlite_quietly(src_path)
+            with contextlib.closing(_open_readonly_sqlite(src_path)) as sconn:
+                return self._compute_conn_content_digest(
+                    sconn, include_metadata_cache=bool(include_metadata_cache)
+                )
+
+    def inspect_workspace_bytes(
+        self,
+        *,
+        filename: str,
+        raw_bytes: bytes,
+        include_metadata_cache: bool = True,
+    ) -> Dict[str, Any]:
+        """只读探查 `.dataog.db` 字节流的元信息、记录统计与逻辑摘要（不落盘至工作区）."""
+        _validate_sqlite_upload(filename, raw_bytes)
+        fd, tmp_path = tempfile.mkstemp(prefix="ws_insp_", suffix=".bin", dir=self.tmp_dir)
+        os.close(fd)
+        try:
+            with open(tmp_path, "wb") as fh:
+                fh.write(raw_bytes)
+            with contextlib.closing(_open_readonly_sqlite(tmp_path, immutable=True)) as sconn:
+                src_tables = _get_table_names(sconn)
+                meta = _read_whitelisted_meta(
+                    sconn,
+                    src_tables,
+                    extra_meta_keys=list(self.store.get_workspace_meta_keys()),
+                )
+                digest = self._compute_conn_content_digest(
+                    sconn, include_metadata_cache=bool(include_metadata_cache)
+                )
+            metric = self._collect_db_stats(tmp_path)
+            return {
+                "workspace_name": str(meta.get("workspace_name") or "").strip(),
+                "workspace_description": str(meta.get("workspace_description") or "").strip(),
+                "stats": metric["stats"],
+                "size_bytes": len(raw_bytes),
+                "content_digest": digest,
+            }
+        finally:
+            if os.path.isfile(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def is_workspace_effectively_empty(self, workspace_id: Optional[str] = None) -> bool:
+        """判断指定（或当前活动）工作区是否尚未录入任何业务数据."""
+        with self._lock:
+            self.ensure_default_workspace()
+            active_id = str(self.store.get_meta("active_workspace_id", DEFAULT_WORKSPACE_ID) or DEFAULT_WORKSPACE_ID)
+            target_id = (workspace_id or "").strip() or active_id
+            check_tables = (
+                "standard_dictionary",
+                "field_standard_bindings",
+                "cross_table_bindings",
+                "cross_column_bindings",
+                "migration_items",
+                "migration_change_logs",
+                "migration_checkpoints",
+                "connection_topology",
+                "meta_tables",
+                *(tbl for tbl, _, _ in self.store.get_registered_plugin_workspace_specs()),
+            )
+
+            def _is_empty(conn: sqlite3.Connection) -> bool:
+                tbls = _get_table_names(conn)
+                for tbl in check_tables:
+                    if tbl in tbls:
+                        row = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
+                        if row and int(row[0] or 0) > 0:
+                            return False
+                return True
+
+            if target_id == active_id:
+                with self.store.module_db("workspace") as wconn:
+                    return _is_empty(wconn)
+            rec = self.store.get_workspace_record(target_id)
+            if not rec:
+                return True
+            src_path = self._get_workspace_file_path_for_record(rec)
+            if not os.path.isfile(src_path):
+                return True
+            with contextlib.closing(_open_readonly_sqlite(src_path)) as sconn:
+                return _is_empty(sconn)
+
+    def replace_workspace_from_bytes(
+        self,
+        workspace_id: Optional[str] = None,
+        *,
+        filename: str,
+        raw_bytes: bytes,
+        update_meta: bool = True,
+        switch_immediately: bool = True,
+        log_action: str = "版本同步",
+    ) -> Dict[str, Any]:
+        """以净化后的 `.dataog.db` 二进制流原子替换指定本地托管工作区（严禁触碰 Layer 2 私有库）."""
+        _validate_sqlite_upload(filename, raw_bytes)
+
+        fd_in, tmp_in_path = tempfile.mkstemp(prefix="ws_rep_in_", suffix=".bin", dir=self.tmp_dir)
+        os.close(fd_in)
+        fd_out, tmp_clean_path = tempfile.mkstemp(prefix="s_rep_", suffix=".tmp", dir=self.workspaces_dir)
+        os.close(fd_out)
+        backup_path = ""
+        try:
+            with open(tmp_in_path, "wb") as fh:
+                fh.write(raw_bytes)
+
+            with self._lock:
+                self.ensure_default_workspace()
+                active_id = str(self.store.get_meta("active_workspace_id", DEFAULT_WORKSPACE_ID) or DEFAULT_WORKSPACE_ID)
+                target_id = (workspace_id or "").strip() or active_id
+                rec = self.store.get_workspace_record(target_id)
+                if not rec:
+                    raise LookupError("未找到要更新的目标工作区")
+
+                with contextlib.closing(_open_readonly_sqlite(tmp_in_path, immutable=True)) as sconn:
+                    src_tables = _get_table_names(sconn)
+                    src_meta = _read_whitelisted_meta(
+                        sconn,
+                        src_tables,
+                        extra_meta_keys=list(self.store.get_workspace_meta_keys()),
+                    )
+                    eff_name = (
+                        str(src_meta.get("workspace_name") or "").strip()[:80]
+                        if update_meta
+                        else ""
+                    ) or rec["name"]
+                    eff_desc = (
+                        str(src_meta.get("workspace_description") or "").strip()[:240]
+                        if update_meta
+                        else rec.get("description") or ""
+                    )
+                    counts = _extract_sanitized_workspace_to_file(
+                        sconn,
+                        tmp_clean_path,
+                        include_metadata_cache=True,
+                        workspace_name=eff_name,
+                        workspace_description=eff_desc,
+                        extra_workspace_tables=self.store.get_registered_plugin_workspace_specs(),
+                        extra_meta_keys=list(self.store.get_workspace_meta_keys()),
+                        extra_private_tables=list(self.store.get_private_table_names()),
+                    )
+
+                dst_path = self._resolve_safe_workspace_path(rec["file_name"])
+                is_live_workspace = (
+                    self.store.is_split_storage
+                    and os.path.abspath(dst_path) == os.path.abspath(self.store.workspace_db_path)
+                )
+
+                with self.store._lock:
+                    if is_live_workspace:
+                        self.store._drop_persistent_conn("workspace", checkpoint=True)
+
+                    if os.path.isfile(dst_path):
+                        fd_bk, backup_path = tempfile.mkstemp(
+                            prefix="ws_rep_bk_", suffix=".bin", dir=self.tmp_dir
+                        )
+                        os.close(fd_bk)
+                        shutil.copy2(dst_path, backup_path)
+
+                    for side in (dst_path + "-wal", dst_path + "-shm"):
+                        if os.path.isfile(side):
+                            try:
+                                os.remove(side)
+                            except OSError:
+                                pass
+
+                    try:
+                        last_err: Optional[OSError] = None
+                        for attempt in range(5):
+                            try:
+                                os.replace(tmp_clean_path, dst_path)
+                                last_err = None
+                                break
+                            except PermissionError as exc:
+                                last_err = exc
+                                time.sleep(0.08 * (attempt + 1))
+                        if last_err is not None:
+                            raise last_err
+
+                        if is_live_workspace or switch_immediately:
+                            self.store.switch_workspace_db(dst_path)
+                            self.store.save_meta("active_workspace_id", target_id)
+                        else:
+                            with contextlib.closing(sqlite3.connect(dst_path, timeout=15.0)) as wconn:
+                                wconn.execute("PRAGMA journal_mode = WAL;")
+                                init_workspace_schema_on_conn(wconn)
+                                wconn.commit()
+                    except Exception:
+                        if backup_path and os.path.isfile(backup_path):
+                            try:
+                                shutil.copy2(backup_path, dst_path)
+                                if is_live_workspace:
+                                    self.store.switch_workspace_db(dst_path)
+                            except Exception:
+                                pass
+                        raise
+
+                self.store.upsert_workspace_record(
+                    workspace_id=target_id,
+                    name=eff_name,
+                    description=eff_desc,
+                    file_name=rec["file_name"],
+                    is_default=bool(rec.get("is_default")),
+                    created_at=rec.get("created_at") or "",
+                )
+                if is_live_workspace or switch_immediately:
+                    self.connection_hub.close_warm_connections()
+                    self.metadata_hub.invalidate_negative_cache()
+
+                self.store.add_log(
+                    "INFO",
+                    log_action,
+                    f"已更新工作区 [{eff_name}]（标准 {counts.get('standard_dictionary', 0)} 条，"
+                    f"绑标 {counts.get('field_standard_bindings', 0)} 条，跨环境表对 {counts.get('cross_table_bindings', 0)} 个）",
+                )
+                new_active_id = str(self.store.get_meta("active_workspace_id", DEFAULT_WORKSPACE_ID) or DEFAULT_WORKSPACE_ID)
+                updated_rec = self.store.get_workspace_record(target_id)
+                return {
+                    "workspace": self._format_public_workspace(updated_rec, new_active_id) if updated_rec else {},
+                    "counts": counts,
+                }
+        finally:
+            for p in (tmp_in_path, tmp_clean_path, backup_path):
+                if p and os.path.isfile(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+
+    def merge_workspace_from_bytes(
+        self,
+        *,
+        filename: str,
+        raw_bytes: bytes,
+        strategy: str = "newer",
+        selected_modules: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """在单次调用内将远端 `.dataog.db` 增量合并至当前活动工作区，并自动清理暂存文件."""
+        preview = self.inspect_merge_source(filename=filename, raw_bytes=raw_bytes)
+        token = str(preview.get("merge_token") or "")
+        mods = list(selected_modules) if selected_modules else list(ALL_MERGE_MODULES)
+        try:
+            return self.execute_merge(
+                merge_token=token,
+                selected_modules=mods,
+                strategy=strategy,
+            )
+        finally:
+            if token:
+                with self._lock:
+                    self._remove_staged_token(token)

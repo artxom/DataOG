@@ -1,10 +1,16 @@
 /**
  * Data.O.G 桌面模块 1：系统配置 (SettingsView)
- * 包含八大配置分区：
- * 1. 外观与图标 — 内置壁纸预设、上传本地桌面壁纸、上传 Data.O.G 软件主图标与五大模块图标（本地持久化）
- * 2. 数据库连接 — 全局共享数据源连接管理
- * 3. JDBC 驱动 — 上传与管理自定义 .jar 驱动包
- * 4. AI 模型 — Cherry Studio 风格多服务商接入（DeepSeek / Google Gemini / OpenAI 兼容网关）
+ * 包含十大配置分区：
+ * 1. 外观与图标 — 内置壁纸预设、上传本地桌面壁纸、上传 Data.O.G 软件主图标与模块图标（本地持久化）
+ * 2. 工作区协作 — 团队共享工作区 (.dataog.db) 新建、切换、导出、导入与增量合并
+ * 3. 版本同步 — Git / SVN 团队工作区自动发现、定时自动保存提交、强制提交与版本回退
+ * 4. 数据库连接 — 全局共享数据源连接管理
+ * 5. JDBC 驱动 — 上传与管理自定义 .jar 驱动包
+ * 6. 参考知识库 — 本地离线参考文档与方言知识库管理
+ * 7. AI 模型 — 多服务商接入（DeepSeek / Google Gemini / OpenAI 兼容网关）与能力探查
+ * 8. 应用插件 — 4.0 外置 .dogapp 插件包管理与 SDK 导出
+ * 9. 版本与升级 — 离线增量补丁包升级与回退管理
+ * 10. 性能诊断 — 本地运行状态监控与脱敏诊断日志包导出
  */
 
 import { platformApi } from "../core/platform_api.js";
@@ -25,6 +31,7 @@ import { DiagnosticsView } from "./diagnostics_view.js";
 import { KnowledgeSettingsView } from "./knowledge_view.js";
 import { PluginsView } from "./plugins_view.js";
 import { UpdatesView } from "./updates_view.js";
+import { VcsSyncView } from "./vcs_sync_view.js";
 import { WorkspaceView } from "./workspace_view.js";
 
 const WALLPAPER_PRESETS = [
@@ -37,6 +44,7 @@ const WALLPAPER_PRESETS = [
 const SECTIONS = [
   { id: "appearance", label: "外观与图标" },
   { id: "workspaces", label: "工作区协作" },
+  { id: "vcs_sync", label: "版本同步" },
   { id: "connections", label: "数据库连接" },
   { id: "drivers", label: "JDBC 驱动" },
   { id: "knowledge", label: "参考知识库" },
@@ -51,6 +59,7 @@ export class SettingsView {
     this.activeSection = "appearance";
     this.connectionsPane = new ConnectionsView({ onChange: () => this.render() });
     this.workspacePane = new WorkspaceView({ onChange: () => this.render() });
+    this.vcsSyncPane = new VcsSyncView({ onChange: () => this._updateVcsSidebarBadgeOnly() });
     this.knowledgePane = new KnowledgeSettingsView({ onChange: () => this.render() });
     this.pluginsPane = new PluginsView({ onChange: () => this.render() });
     this.updatesPane = new UpdatesView({ onChange: () => this.render() });
@@ -75,14 +84,47 @@ export class SettingsView {
       if (reason === "workspace_switched") {
         this.connectionsPane.resetToNew();
       }
+      if (reason === "vcs_sync") {
+        // 仅原地更新侧栏状态徽章并按需通知当前子面板，绝不重绘整棵配置树破坏其他分区的焦点或滚动位置
+        this._updateVcsSidebarBadgeOnly();
+        if (this.activeSection === "vcs_sync") {
+          this.vcsSyncPane.onExternalStatusUpdate(_state.vcsSync);
+        } else if (this.activeSection === "workspaces") {
+          const active = typeof document !== "undefined" ? document.activeElement : null;
+          const editingInside =
+            Boolean(active) &&
+            typeof this.root?.contains === "function" &&
+            this.root.contains(active) &&
+            ["INPUT", "TEXTAREA", "SELECT"].includes(String(active.tagName || "").toUpperCase());
+          if (!editingInside) {
+            this.workspacePane.render();
+          }
+        }
+        return;
+      }
       if (["appearance", "apps_changed", "llm", "connections", "drivers", "workspace_switched", "workspace_meta", "bootstrap"].includes(reason)) {
         this.render();
       }
     });
   }
 
+  _buildVcsSidebarBadge() {
+    const vcs = store.state.vcsSync;
+    if (!vcs?.enabled) return null;
+    if (vcs.status === "error") return badge("异常", "danger");
+    if (vcs.local_rollback_revision) return badge("本地回退", "warn");
+    if (vcs.has_local_changes) return badge("待提交", "warn");
+    return badge((vcs.provider || "git").toUpperCase(), "success");
+  }
+
+  _updateVcsSidebarBadgeOnly() {
+    if (!this._vcsBadgeSlot) return;
+    clearEl(this._vcsBadgeSlot, this._buildVcsSidebarBadge());
+  }
+
   destroy() {
     this._sidebarResizerCtrl?.destroy();
+    this.vcsSyncPane?.destroy();
     this.knowledgePane?.destroy();
     this.pluginsPane?.destroy();
     this.updatesPane?.destroy();
@@ -110,8 +152,13 @@ export class SettingsView {
     }
     clearEl(container, this.root);
     this._syncLlmDraftFromStore();
+    if (this.activeSection !== "vcs_sync") {
+      this.vcsSyncPane.deactivate();
+    }
     if (this.activeSection === "workspaces") {
       this.workspacePane.refreshFromServer();
+    } else if (this.activeSection === "vcs_sync") {
+      this.vcsSyncPane.refreshFromServer();
     } else if (this.activeSection === "knowledge") {
       this.knowledgePane.refreshFromServer();
     } else if (this.activeSection === "plugins") {
@@ -861,9 +908,15 @@ export class SettingsView {
             type: "button",
             className: `mac-nav-item ${this.activeSection === s.id ? "is-active" : ""}`,
             onClick: () => {
+              const prevSection = this.activeSection;
               this.activeSection = s.id;
+              if (prevSection === "vcs_sync" && s.id !== "vcs_sync") {
+                this.vcsSyncPane.deactivate();
+              }
               if (s.id === "workspaces") {
                 this.workspacePane.refreshFromServer();
+              } else if (s.id === "vcs_sync") {
+                this.vcsSyncPane.refreshFromServer();
               } else if (s.id === "knowledge") {
                 this.knowledgePane.refreshFromServer();
               } else if (s.id === "plugins") {
@@ -882,6 +935,12 @@ export class SettingsView {
             ? badge(store.state.connections.length, "neutral")
             : s.id === "workspaces" && store.state.workspaces.length > 1
             ? badge(store.state.workspaces.length, "neutral")
+            : s.id === "vcs_sync"
+            ? (() => {
+                const slot = el("span", { style: { display: "inline-flex", alignItems: "center" } }, this._buildVcsSidebarBadge());
+                this._vcsBadgeSlot = slot;
+                return slot;
+              })()
             : s.id === "plugins" && (this.pluginsPane?.status?.quarantined_count || store.state.pluginSummary?.quarantined_count) > 0
             ? badge(this.pluginsPane?.status?.quarantined_count || store.state.pluginSummary?.quarantined_count, "danger")
             : s.id === "plugins" && (this.pluginsPane?.status?.restart_required || store.state.pluginSummary?.restart_required)
@@ -901,6 +960,9 @@ export class SettingsView {
     } else if (this.activeSection === "workspaces") {
       this.workspacePane.render();
       paneBody = this.workspacePane.root;
+    } else if (this.activeSection === "vcs_sync") {
+      this.vcsSyncPane.render();
+      paneBody = this.vcsSyncPane.root;
     } else if (this.activeSection === "connections") {
       this.connectionsPane.render();
       paneBody = this.connectionsPane.root;

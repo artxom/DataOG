@@ -8,6 +8,32 @@
 
 ---
 
+## [4.5.0] - 2026-12-04
+
+> **Git / SVN 团队工作区自动发现、15 分钟自动保存提交与版本回退中心 (`VcsSyncHub`)**：在三层分离存储架构之上新增零额外依赖的 Git / SVN 团队工作区版本同步中枢。任意客户端在「系统配置 → 版本同步」配置公司 Git 或 SVN 仓库后，启动时自动探测并拉取仓库内最新 `.dataog.db` 工作区（严格保持零密钥、个人凭据本机隔离并按端点指纹自动匹配），所有业务操作默认每 **15 分钟**（可按需自定义 `1–1440` 分钟或仅手动提交）自动零噪声检测并后台保存提交，同时支持双客户端并发修改表级智能合并、一键手动强制提交与完整历史版本回退（支持「回退后提交为新版本」与「仅回退本地并暂停自动同步」双模式）。
+
+### Added
+- **Git / SVN 双引擎自动同步与回退底座 (`core/platform/vcs_sync/backends.py`, `core/platform/vcs_sync/hub.py`, `core/platform/workspace_hub.py`, `core/platform/storage_paths.py`, `core/platform/context.py`)**：
+  - 纯标准库子进程驱动 `GitBackend` 与 `SvnBackend`，兼容 HTTP/HTTPS 账号密码 / PAT、Git SSH 私钥（支持 `~` 展开）与系统默认凭据；支持分支自动探测、仓库内多 `.dataog.db` 按提交时间自动锁定最新工作区（跳过损坏库并保护仓库无关文件与客户端已有非空工作区）或手动固定 `remote_path`；
+  - 新增私有隐藏工作副本目录 `<private_root>/rt_vcs/`（`0o700` 权限，纳入全链路私有路径脱敏防线）、SVN UTF-8 `-F <tmpfile> --encoding UTF-8` 提交与 `LC_MESSAGES=C` locale 保护、Git 异常退出遗留 `.git/*.lock` 过期锁自愈；
+  - 后台守护调度器默认每 15 分钟自动检测工作区内容指纹（无改动零噪声跳过），并发推送冲突时按策略（`merge_newer` 智能表级合并 / `remote_wins` / `local_wins`）在 `WorkspaceManager` 原子执行零二进制冲突表级合并并重试推送；
+  - 支持手动强制提交 (`force_commit`)、历史版本查询 (`list_history`) 与任意历史版本回退 (`rollback_to_revision`，含「提交为新版本团队同步」与「仅本地回退并暂停自动同步防覆盖」双模式，并发冲突自动重试)。
+- **平台版本同步 REST API (`core/platform/routes/vcs_sync.py`, `core/platform/router.py`, `core/platform/schemas.py`, `core/app_kernel.py`)**：
+  - 新增 8 组平台接口：`GET /api/platform/vcs/status`、`PUT /api/platform/vcs/config`、`POST /api/platform/vcs/test`、`POST /api/platform/vcs/sync`、`POST /api/platform/vcs/commit`、`GET /api/platform/vcs/history`、`POST /api/platform/vcs/rollback`、`POST /api/platform/vcs/disconnect`，并在 `uvicorn.access` 静默高频 `200` `/api/platform/vcs/status` 轮询日志。
+- **「系统配置 → 版本同步」Apple HIG 极简配置与回退界面 (`static/js/views/vcs_sync_view.js`, `static/js/views/settings_view.js`, `static/js/views/workspace_view.js`, `static/js/main.js`, `static/js/core/platform_api.js`, `static/js/core/state.js`, `static/js/core/dom.js`, `static/css/workbench.css`)**：
+  - 在「系统配置」新增「版本同步」独立分区与实时侧栏状态徽标，提供「同步与配置」/「版本历史」分段视图、「本地工作区 ⇄ 远端仓库」桥接状态卡片、4 格 `tabular-nums` KPI 与实时自动保存倒计时、快捷保存周期胶囊 (`5/15/30/60` 分) + 自定义分钟实时同步、带折叠指示箭头的可展开「高级选项」、测试连接即时反馈（保存/停用后自动清理）、`<dialog>` 强制提交与版本回退确认弹窗及历史时间线；
+  - `main.js` 新增启动自动拉取短周期补拉机制（`2s` 追赶直至拉取完成后自动刷新桌面工作区与菜单栏标签，无破坏性刷新且保护用户当前输入焦点），「工作区协作」同步提供快捷跳转入口。
+
+### Security
+- **凭据零落盘进仓库与严防参数注入/路径泄露 (`core/platform/vcs_sync/`, `core/platform/routes/vcs_sync.py`)**：
+  - 仓库认证密码/Token 严格隔离保存在 Layer 2 私有保险箱且通过临时 `GIT_ASKPASS` / `svn --password-from-stdin` 传递，绝不写入 URL、命令行参数或 `.dataog.db`；严格校验仓库 URL、分支、相对路径与修订号防命令行参数注入，全部异常输出经凭据与私有路径双重脱敏。
+
+### Changed
+- **版本号同步发布 (`v4.5.0`)**：
+  - 同步升级 `4.4.1 -> 4.5.0` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；新增 `tests/test_vcs_sync.py` 12 组 Git/SVN 真实子进程、HTTP Basic Auth、并发合并、回退、安全校验与 Node.js 前端端到端回归测试，全量 **167 项**自动化单元测试全绿）。
+
+---
+
 ## [4.4.1] - 2026-12-03
 
 > **内置默认桌面壁纸与系统 Logo 全面固化**：将指定风景画内置固化为全主题（自动/浅色/深色）与重置后的默认桌面壁纸，将指定 OG 盾徽图标内置固化为全系统默认 Logo（覆盖左上角菜单栏、离线授权门禁卡、关于弹窗、外观设置、默认 `/favicon.ico`、Windows `DataOG.exe` 7 尺寸 `.ico` 可执行图标及 4.0 插件 SDK 精简 UI 壳）。

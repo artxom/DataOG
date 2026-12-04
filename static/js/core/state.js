@@ -37,6 +37,7 @@ class WorkbenchStore {
       license: null,
       activeWorkspace: null,
       workspaces: [],
+      vcsSync: null,
       connections: [],
       catalogTrees: {},
       drivers: [],
@@ -118,6 +119,9 @@ class WorkbenchStore {
     if (Array.isArray(data.workspaces)) {
       this.state.workspaces = data.workspaces;
     }
+    if (data.vcs_sync && typeof data.vcs_sync === "object") {
+      this.state.vcsSync = data.vcs_sync;
+    }
     this.state.connections = data.connections || [];
     this.state.catalogTrees = data.catalog_trees || {};
     this.state.drivers = data.drivers || [];
@@ -172,6 +176,43 @@ class WorkbenchStore {
       if (activeWorkspace) this.state.activeWorkspace = activeWorkspace;
       if (Array.isArray(workspaces)) this.state.workspaces = workspaces;
       this.emit("workspace_meta");
+    }
+  }
+
+  updateVcsSync(vcsSyncSummary, { ackDesktopSync = false } = {}) {
+    if (!vcsSyncSummary || typeof vcsSyncSummary !== "object") return;
+    const prev = this.state.vcsSync || {};
+    const watchedKeys = [
+      "enabled",
+      "provider",
+      "status",
+      "busy",
+      "startup_sync_pending",
+      "repo_url",
+      "branch",
+      "tracked_rel_path",
+      "bound_workspace_id",
+      "bound_workspace_name",
+      "current_revision",
+      "local_rollback_revision",
+      "has_local_changes",
+      "auto_sync_enabled",
+      "auto_pull_on_startup",
+      "auto_commit_interval_minutes",
+      "last_sync_at",
+      "last_commit_at",
+      "last_pull_at",
+      "last_error",
+    ];
+    const changed =
+      !this.state.vcsSync ||
+      watchedKeys.some((k) => prev[k] !== vcsSyncSummary[k]);
+    this.state.vcsSync = vcsSyncSummary;
+    if (ackDesktopSync) {
+      this.emit("vcs_sync_ack");
+    }
+    if (changed) {
+      this.emit("vcs_sync");
     }
   }
 
