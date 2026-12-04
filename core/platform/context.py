@@ -23,6 +23,7 @@ from core.platform.standard_catalog import StandardCatalog
 from core.platform.storage import PlatformStateStore
 from core.platform.storage_paths import resolve_private_storage_layout
 from core.platform.update_hub import UpdateHub
+from core.platform.vcs_sync import VcsSyncHub
 from core.platform.workspace_hub import WorkspaceManager
 
 
@@ -54,6 +55,7 @@ class PlatformContext:
             eff_tmp_dir = layout.tmp_dir
             eff_updates_dir = layout.updates_dir
             eff_plugins_dir = layout.plugins_dir
+            eff_vcs_dir = layout.vcs_dir
             eff_clock_anchor = layout.clock_anchor_path
             eff_ws_db = (
                 os.path.abspath(workspace_db_path)
@@ -93,6 +95,7 @@ class PlatformContext:
             eff_tmp_dir = os.path.join(self.data_dir, "tmp")
             eff_updates_dir = os.path.join(self.data_dir, "rt_upd")
             eff_plugins_dir = os.path.join(self.data_dir, "rt_plg")
+            eff_vcs_dir = os.path.join(self.data_dir, "rt_vcs")
             eff_clock_anchor = os.path.join(self.data_dir, ".chk", "m_anchor.bin")
             os.makedirs(eff_drivers_dir, exist_ok=True)
             os.makedirs(eff_assets_dir, exist_ok=True)
@@ -125,11 +128,17 @@ class PlatformContext:
             workspaces_dir=eff_workspaces_dir,
             tmp_dir=eff_tmp_dir,
         )
+        self.vcs_sync_hub = VcsSyncHub(
+            self.store,
+            self.workspace_hub,
+            vcs_dir=eff_vcs_dir,
+            tmp_dir=eff_tmp_dir,
+        )
         self.import_progress = ImportProgressHub()
         self.task_progress = self.import_progress
         self.module_registry = ModuleRegistry()
         self._registered_modules: List[Dict[str, str]] = []
-        self.app_version = "4.4.1"
+        self.app_version = "4.5.0"
         self.update_hub = UpdateHub(
             updates_dir=eff_updates_dir,
             running_version=self.app_version,
@@ -206,7 +215,7 @@ class PlatformContext:
         return {
             "app_name": "Data.O.G",
             "brand_name": "Data.O.G",
-            "version": "4.4.1",
+            "version": "4.5.0",
             "platform_abi": "4.0",
             "about": {
                 "author": "artxom",
@@ -221,6 +230,7 @@ class PlatformContext:
             "license": license_info,
             "active_workspace": active_ws,
             "workspaces": workspaces,
+            "vcs_sync": self.vcs_sync_hub.get_bootstrap_summary(),
             "appearance": appearance,
             "connections": connections,
             "catalog_trees": trees_summary,
@@ -237,6 +247,10 @@ class PlatformContext:
 
     def close(self) -> None:
         """优雅释放后台任务、连接池与底层 SQLite 持久连接句柄."""
+        try:
+            self.vcs_sync_hub.close()
+        except Exception:
+            pass
         try:
             run_hub = getattr(self, "_ai_assistant_run_hub", None)
             if run_hub is not None and hasattr(run_hub, "cancel_all"):

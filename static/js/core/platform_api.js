@@ -274,6 +274,33 @@ export const workspaceApi = {
     }),
 };
 
+export const vcsApi = {
+  status: (includeDirtyCheck = true) =>
+    requestJson(
+      `/api/platform/vcs/status?include_dirty_check=${includeDirtyCheck ? "true" : "false"}`,
+      { cache: "no-store" }
+    ),
+  saveConfig: (payload) =>
+    requestJson("/api/platform/vcs/config", { method: "PUT", body: payload }),
+  testConnection: (payload) =>
+    requestJson("/api/platform/vcs/test", { method: "POST", body: payload }),
+  syncNow: () =>
+    requestJson("/api/platform/vcs/sync", { method: "POST" }),
+  forceCommit: (payload = {}) =>
+    requestJson("/api/platform/vcs/commit", { method: "POST", body: payload }),
+  history: ({ limit = 30, refresh = true } = {}) => {
+    const qs = new URLSearchParams({
+      limit: String(limit || 30),
+      refresh: refresh ? "true" : "false",
+    });
+    return requestJson(`/api/platform/vcs/history?${qs.toString()}`, { cache: "no-store" });
+  },
+  rollback: (payload) =>
+    requestJson("/api/platform/vcs/rollback", { method: "POST", body: payload }),
+  disconnect: (payload = {}) =>
+    requestJson("/api/platform/vcs/disconnect", { method: "POST", body: payload }),
+};
+
 export const standardsApi = {
   list: ({
     keyword = "",

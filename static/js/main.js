@@ -9,7 +9,7 @@
  *    - 绿色最大化 (+): 在留白桌面窗口与全屏沉浸画布间平滑切换
  */
 
-import { authApi, diagnosticsApi, platformApi } from "./core/platform_api.js";
+import { authApi, diagnosticsApi, platformApi, vcsApi } from "./core/platform_api.js";
 import { perfMonitor } from "./core/perf_monitor.js";
 import {
   getDefaultAppSummary,
@@ -39,6 +39,11 @@ const THEME_MODES = [
 ];
 
 const THEME_STORAGE_KEY = "dataog_color_scheme";
+const VCS_WATCH_NORMAL_MS = 30000;
+const VCS_WATCH_CATCHUP_MS = 2000;
+const VCS_STARTUP_CATCHUP_MAX_POLLS = 2;
+const VCS_BUSY_CATCHUP_MAX_POLLS = 30;
+const VCS_BOOTSTRAP_RETRY_MAX = 5;
 
 const appInstances = new Map();
 let activeWindowDom = null;
@@ -47,6 +52,14 @@ let windowMountSeq = 0;
 let isAuthorized = false;
 let authGateController = null;
 let systemMenuController = null;
+let vcsWatchTimer = null;
+let vcsWatchMode = "";
+let vcsPollInFlight = false;
+let vcsCatchupRemaining = 0;
+let vcsBusyPollCount = 0;
+let vcsBootstrapRetryCount = 0;
+let vcsLastKnownPullAt = "";
+let vcsLastKnownRev = "";
 
 function getAppTitle(appId) {
   return getDesktopApp(appId)?.title || "桌面";
@@ -268,12 +281,16 @@ function syncMenubarIndicators() {
   const wsBtn = document.getElementById("btn-menubar-workspace");
   const wsLabel = document.getElementById("menubar-workspace-label");
   const activeWs = store.state.activeWorkspace;
+  const vcs = store.state.vcsSync;
   if (wsBtn && wsLabel) {
     if (isAuthorized && activeWs) {
       const wsName = activeWs.name || "默认工作区";
       wsBtn.hidden = false;
       wsLabel.textContent = wsName;
-      wsBtn.title = `当前工作区：${wsName}（点击切换、导出或合并）`;
+      const vcsNote = vcs?.enabled
+        ? ` · ${(vcs.provider || "git").toUpperCase()} ${vcs.current_short_revision || (vcs.has_local_changes ? "待提交" : "已启用")}`
+        : "";
+      wsBtn.title = `当前工作区：${wsName}${vcsNote}（点击切换、导出或合并）`;
     } else {
       wsBtn.hidden = true;
     }
@@ -799,8 +816,174 @@ export async function bootstrapWorkbench() {
   const winHostEl = document.getElementById("window-host");
   const loginGateEl = document.getElementById("os-login-gate");
 
+  const stopVcsWatcher = () => {
+    if (vcsWatchTimer) {
+      clearTimeout(vcsWatchTimer);
+      vcsWatchTimer = null;
+    }
+    vcsWatchMode = "";
+    vcsCatchupRemaining = 0;
+    vcsBusyPollCount = 0;
+    vcsBootstrapRetryCount = 0;
+  };
+
+  const scheduleVcsWatch = (delayMs, mode = "normal") => {
+    if (vcsWatchTimer) {
+      clearTimeout(vcsWatchTimer);
+      vcsWatchTimer = null;
+    }
+    if (!isAuthorized || !store.state.vcsSync?.enabled) {
+      vcsWatchMode = "";
+      return;
+    }
+    vcsWatchMode = mode;
+    vcsWatchTimer = setTimeout(runVcsWatchPoll, delayMs);
+    vcsWatchTimer?.unref?.();
+  };
+
+  const runVcsWatchPoll = async () => {
+    vcsWatchTimer = null;
+    vcsWatchMode = "";
+    if (!isAuthorized || !store.state.vcsSync?.enabled) {
+      stopVcsWatcher();
+      return;
+    }
+    if (vcsPollInFlight) {
+      scheduleVcsWatch(VCS_WATCH_CATCHUP_MS, "catchup");
+      return;
+    }
+    vcsPollInFlight = true;
+    let nextDelay = VCS_WATCH_NORMAL_MS;
+    let nextMode = "normal";
+    let needsBootstrapRetry = false;
+    try {
+      const res = await vcsApi.status(true);
+      const st = res?.state;
+      const cfg = res?.config;
+      if (st && cfg) {
+        const prevRev = vcsLastKnownRev;
+        const prevPull = vcsLastKnownPullAt;
+        const nextPull = String(st.last_pull_at || "");
+        const nextRev = String(st.current_revision || "");
+        store.updateVcsSync({
+          enabled: Boolean(cfg.enabled),
+          provider: cfg.provider || "git",
+          status: st.status || "idle",
+          busy: Boolean(st.busy),
+          startup_sync_pending: Boolean(st.startup_sync_pending),
+          repo_url: cfg.repo_url || "",
+          branch: st.effective_branch || cfg.branch || "",
+          tracked_rel_path: st.tracked_rel_path || "",
+          bound_workspace_id: st.bound_workspace_id || "",
+          bound_workspace_name: st.bound_workspace_name || "",
+          current_revision: nextRev,
+          current_short_revision: st.current_short_revision || "",
+          local_rollback_revision: st.local_rollback_revision || "",
+          local_rollback_short_revision: st.local_rollback_short_revision || "",
+          has_local_changes: Boolean(st.has_local_changes),
+          auto_sync_enabled: Boolean(cfg.auto_sync_enabled),
+          auto_pull_on_startup: cfg.auto_pull_on_startup !== false,
+          auto_commit_interval_minutes: Number(cfg.auto_commit_interval_minutes || 15),
+          last_sync_at: st.last_sync_at || "",
+          last_commit_at: st.last_commit_at || "",
+          last_pull_at: nextPull,
+          next_auto_sync_at: st.next_auto_sync_at || "",
+          next_auto_sync_in_sec: st.next_auto_sync_in_sec ?? null,
+          last_error: st.last_error || "",
+        });
+        const pullTimestampAdvanced = Boolean(nextPull && nextPull !== prevPull);
+        const pulledNewRev =
+          Boolean(nextPull && nextRev && (nextRev !== prevRev || pullTimestampAdvanced)) &&
+          (st.last_action === "pulled" || st.last_action === "merged_and_committed" || pullTimestampAdvanced);
+        if (pulledNewRev) {
+          needsBootstrapRetry = true;
+          const freshBoot = await platformApi.bootstrap();
+          needsBootstrapRetry = false;
+          vcsBootstrapRetryCount = 0;
+          vcsCatchupRemaining = 0;
+          vcsLastKnownPullAt = nextPull;
+          vcsLastKnownRev = nextRev;
+          if (st.active_matches_bound === false) {
+            store.applyBootstrap(freshBoot);
+          } else {
+            store.updateWorkspaces(
+              freshBoot.active_workspace,
+              freshBoot.workspaces,
+              freshBoot
+            );
+          }
+          Toast.info(`已自动同步团队最新工作区 (${st.current_short_revision || nextRev.slice(0, 7)})`);
+        } else {
+          vcsBootstrapRetryCount = 0;
+          vcsLastKnownPullAt = nextPull;
+          vcsLastKnownRev = nextRev;
+        }
+
+        if (st.busy || st.startup_sync_pending) {
+          vcsBusyPollCount += 1;
+          if (vcsBusyPollCount <= VCS_BUSY_CATCHUP_MAX_POLLS) {
+            nextMode = "catchup";
+            nextDelay = VCS_WATCH_CATCHUP_MS;
+          }
+        } else {
+          vcsBusyPollCount = 0;
+          if (vcsCatchupRemaining > 0) {
+            vcsCatchupRemaining -= 1;
+            if (vcsCatchupRemaining > 0) {
+              nextMode = "catchup";
+              nextDelay = VCS_WATCH_CATCHUP_MS;
+            }
+          }
+        }
+      }
+    } catch (_e) {
+      // 忽略静默轮询异常；若刚拉取新版本但刷新桌面 bootstrap 瞬时失败，保留短周期重试避免丢失桌面同步
+      if (needsBootstrapRetry && vcsBootstrapRetryCount < VCS_BOOTSTRAP_RETRY_MAX) {
+        vcsBootstrapRetryCount += 1;
+        nextMode = "catchup";
+        nextDelay = VCS_WATCH_CATCHUP_MS;
+      } else if (vcsCatchupRemaining > 0) {
+        vcsCatchupRemaining -= 1;
+        if (vcsCatchupRemaining > 0) {
+          nextMode = "catchup";
+          nextDelay = VCS_WATCH_CATCHUP_MS;
+        }
+      }
+    } finally {
+      vcsPollInFlight = false;
+      if (isAuthorized && store.state.vcsSync?.enabled) {
+        scheduleVcsWatch(nextDelay, nextMode);
+      }
+    }
+  };
+
+  const syncVcsWatcher = ({ startup = false, fromBootstrap = false } = {}) => {
+    const vcs = store.state.vcsSync;
+    if (!isAuthorized || !vcs?.enabled) {
+      stopVcsWatcher();
+      return;
+    }
+    if (fromBootstrap || startup) {
+      vcsLastKnownRev = String(vcs.current_revision || "");
+      vcsLastKnownPullAt = String(vcs.last_pull_at || "");
+    }
+    if (startup && vcs.auto_pull_on_startup !== false) {
+      vcsCatchupRemaining = VCS_STARTUP_CATCHUP_MAX_POLLS;
+    }
+    if (vcsPollInFlight) return;
+    const needsCatchup = Boolean(vcs.busy || vcs.startup_sync_pending || vcsCatchupRemaining > 0);
+    if (needsCatchup) {
+      if (!vcsWatchTimer || vcsWatchMode !== "catchup") {
+        scheduleVcsWatch(VCS_WATCH_CATCHUP_MS, "catchup");
+      }
+    } else if (!vcsWatchTimer) {
+      scheduleVcsWatch(VCS_WATCH_NORMAL_MS, "normal");
+    }
+  };
+
   const enterLoginGate = async (statusPayload = null) => {
     isAuthorized = false;
+    stopVcsWatcher();
     systemMenuController?.close();
     windowMountSeq += 1;
     store.state.activeApp = null;
@@ -836,12 +1019,15 @@ export async function bootstrapWorkbench() {
       store.updateLicense(licInfo);
     }
     const boot = await platformApi.bootstrap();
+    vcsLastKnownRev = String(boot?.vcs_sync?.current_revision || "");
+    vcsLastKnownPullAt = String(boot?.vcs_sync?.last_pull_at || "");
     store.applyBootstrap(boot);
     const plugRes = await loadExternalPluginApps(boot.plugins || []);
     if (plugRes.failed?.length) {
       Toast.warn(`部分外置插件前端加载失败 (${plugRes.failed.map((f) => f.plugin_id).join(", ")})`);
     }
     syncMenubarIndicators();
+    syncVcsWatcher({ startup: true });
   };
 
   authGateController = new AuthGateController({
@@ -932,8 +1118,19 @@ export async function bootstrapWorkbench() {
       }
       renderMacDock();
       syncMenubarIndicators();
-    } else if (reason === "workspace_meta" || reason === "llm" || reason === "logs" || reason === "bootstrap" || reason === "license") {
+    } else if (reason === "vcs_sync_ack") {
+      const vcs = store.state.vcsSync;
+      if (vcs) {
+        vcsLastKnownRev = String(vcs.current_revision || "");
+        vcsLastKnownPullAt = String(vcs.last_pull_at || "");
+      }
+    } else if (reason === "workspace_meta" || reason === "vcs_sync" || reason === "llm" || reason === "logs" || reason === "bootstrap" || reason === "license") {
       syncMenubarIndicators();
+      if (reason === "bootstrap") {
+        syncVcsWatcher({ fromBootstrap: true });
+      } else if (reason === "vcs_sync") {
+        syncVcsWatcher();
+      }
     }
   });
 

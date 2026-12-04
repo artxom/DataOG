@@ -239,6 +239,60 @@ class PluginSdkExportPayload(BaseModel):
     goal_brief: str = Field(default="", max_length=2000)
 
 
+class VcsSyncConfigPayload(BaseModel):
+    enabled: Optional[bool] = None
+    provider: Optional[str] = None
+    repo_url: Optional[str] = None
+    branch: Optional[str] = None
+    remote_path: Optional[str] = None
+    auth_mode: Optional[str] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    clear_password: bool = False
+    ssh_key_path: Optional[str] = None
+    author_name: Optional[str] = None
+    author_email: Optional[str] = None
+    auto_sync_enabled: Optional[bool] = None
+    auto_commit_interval_minutes: Optional[int] = Field(default=None, ge=1, le=1440)
+    auto_pull_on_startup: Optional[bool] = None
+    include_metadata_cache: Optional[bool] = None
+    conflict_strategy: Optional[str] = None
+    ssl_verify: Optional[bool] = None
+    cli_path: Optional[str] = None
+    sync_immediately: bool = False
+
+
+class VcsSyncTestPayload(BaseModel):
+    provider: Optional[str] = None
+    repo_url: Optional[str] = None
+    branch: Optional[str] = None
+    remote_path: Optional[str] = None
+    auth_mode: Optional[str] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    clear_password: bool = False
+    ssh_key_path: Optional[str] = None
+    ssl_verify: Optional[bool] = None
+    cli_path: Optional[str] = None
+
+
+class VcsSyncCommitPayload(BaseModel):
+    message: str = Field(default="", max_length=240)
+    force: bool = True
+
+
+class VcsSyncRollbackPayload(BaseModel):
+    revision: str = Field(..., min_length=1, max_length=64)
+    push_as_new_commit: bool = True
+    message: str = Field(default="", max_length=240)
+
+
+class VcsSyncDisconnectPayload(BaseModel):
+    clear_credentials: bool = False
+    clear_cache: bool = False
+
+
+
 
 
 

@@ -1,4 +1,4 @@
-# Data.O.G v4.4.1 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v4.5.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -28,9 +28,10 @@
 - 🟢 **最大化 (`+`)**（或双击窗口标题栏）：在常规留白桌面窗口与全屏沉浸工作区之间平滑切换。
 
 ### 2. 桌面五大独立功能模块
-1. **系统配置 (`settings`)**（含八大独立侧栏分区）
+1. **系统配置 (`settings`)**（含十大独立侧栏分区）
    - **外观与图标**：内置多款亮暗自适应壁纸预设，支持上传本地自定义桌面壁纸（支持 `铺满` / `适应`）、上传自定义 `Data.O.G` 软件主图标（同步更新浏览器 Favicon）以及五大模块自定义图标，全部安全持久化于本地私有存储。
    - **工作区协作**：支持多工作区新建（空白/克隆）、重命名、热切换、删除与业务统计看板；一键导出零密钥、自包含的 `.dataog.db` 团队共享工作区（可选是否携带元数据缓存），一键导入同事分享的工作区为独立工作区，或启动 **三步引导式「合并同事进度」向导**（同时兼容 `.dataog.db` 与旧版 `dataog_state.db`，严格白名单只读过滤私密表、按端点指纹自动对齐数据源、支持勾选模块与 `仅补充缺失/未绑定` / `按更新时间保留较新` / `覆盖冲突项` 三大策略，并在落盘前提供跨环境映射表对差异预览）。
+   - **版本同步 (`VcsSyncHub`)**：支持配置团队 **Git** 或 **SVN** 仓库（兼容账号密码 / Access Token / Git SSH 密钥 / 系统默认凭据，凭据严格保存在本机私有保险箱、同步工作区保持零密钥）；任意客户端启动自动探测并拉取仓库内最新 `.dataog.db` 工作区，业务操作默认每 **15 分钟**（可自定义周期）自动增量保存提交，双客户端并发修改自动表级合并消除二进制冲突，并支持一键**手动强制提交**与完整历史**手动版本回退**（提交为新版本或仅本地回退暂停自动同步）。
    - **数据库连接**：双轨驱动连接管理——无密码连接拓扑随工作区协同共享，个人账号与密码严格落盘于本机私有凭据库并支持按 `(db_type, host, port, dbname)` / `jdbc_url` 端点指纹跨工作区自动匹配；免 Java 原生支持 **华为云 GaussDB(`DWS`)**、**PostgreSQL**、**星环 `Inceptor`/Hive**、**MySQL / StarRocks / Doris / OceanBase / TiDB**、**SQLite**，并支持通过已挂载 JDBC 驱动建立连接。
    - **JDBC 驱动**：独立驱动管理分区，支持上传 `.jar` 驱动包并通过按需懒加载 JVM 连接达梦 `DM8`、人大金仓 `KingbaseES`、`Oracle`、`DB2`、`GBase` 等任意 JDBC 数据源（无 JRE 时绝不影响原生驱动运行）。
    - **参考知识库 (`KnowledgeHub`)**：零新增依赖离线知识库管理中心，内置 11 篇主流数据库方言速查卡并支持上传 `.md` / `.txt` / `.sql` / `.html` / `.json` / `.csv` / `.docx` / `.xlsx` 参考资料，借助 SQLite FTS5 + BM25 实现中英文与报错码毫秒级离线检索，支持按方言导出/导入轻量 `.json.gz` 知识包与团队分享，并可选接入 OpenAI 兼容 `/embeddings` 接口做混合排序（离线自动退回纯 FTS5）。
@@ -64,9 +65,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.4.1，引导增量加载并重导出内核公开入口）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.5.0，引导增量加载并重导出内核公开入口）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 4.4.1 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
+│   ├── app_kernel.py             # FastAPI 4.5.0 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -74,10 +75,11 @@ DataOG/
 │   │   ├── http_utils.py         # 平台与插件共享 HTTP / 文件下载 / task_progress & import_progress 任务追踪 SDK
 │   │   ├── diagnostics_hub.py    # 全内存零写盘链路追踪、全栈环境 Benchmark、自动瓶颈研判与严格脱敏诊断日志导出中枢
 │   │   ├── update_hub.py         # Layer 2 增量补丁版本管理、兼容检查、双渠道安装与回退中枢（零物理路径泄露）
-│   │   ├── routes/               # 平台领域子路由包（含 plugins / updates / auth_and_system / data_sources / appearance_and_llm / knowledge / standards / workspaces / diagnostics）
+│   │   ├── routes/               # 平台领域子路由包（含 vcs_sync / plugins / updates / auth_and_system / data_sources / appearance_and_llm / knowledge / standards / workspaces / diagnostics）
 │   │   ├── storage/              # 双库分离 WAL 引擎包（schema / base / legacy_migration / platform_repos / governance_repos，支持 3.0 插件表自动随工作区流转）
 │   │   ├── storage_paths.py      # 三层分离混淆私有路径解析器（OS 用户隐藏目录、时钟锚点混淆编码与 DATAOG_HOME 隔离）
 │   │   ├── workspace_hub.py      # 团队共享工作区生命周期管理、零密钥 .dataog.db 导出与三步引导式增量合并引擎
+│   │   ├── vcs_sync/             # Git / SVN 团队工作区自动发现、15 分钟定时自动保存提交、并发合并与版本回退引擎 (backends.py / hub.py)
 │   │   ├── license_hub.py        # RFC 8032 Ed25519 离线激活码中枢、Gate 2 能力校验、双位置时钟防回拨与 C 原生护盾桥接
 │   │   ├── _license_native_src/  # 纯标准 C 密码学核心与 _license_shield 原生动态库源码（64 位挑战-应答防补丁）
 │   │   ├── asset_store.py        # 本地桌面壁纸与软件/模块自定义图标安全持久化中心（支持动态注册 3.0 应用图标槽位）
@@ -105,12 +107,12 @@ DataOG/
 │   └── ai_assistant/             # /api/modules/ai_assistant      Data.O.G 3.0 旗舰多轮渐进式数据库智能助手（含写确认门禁）
 ├── static/                       # 零 Node 构建链原生 ES Modules macOS 桌面工作台
 │   ├── css/                      # tokens.css（明暗双主题与壁纸令牌）与 workbench.css（macOS 桌面与工作台全局样式表）
-│   └── js/                       # main.js（零业务视图静态依赖）、core/（http / perf_monitor / platform_api / app_registry / dom / state / type_compat）、apps/（3.0 独立懒加载应用含 ai_assistant/）、api/（模块独立 API 客户端）、ui/（底座共享组件）、views/（拆解后的高内聚业务视图含 knowledge_view.js、updates_view.js 与 diagnostics_view.js）
+│   └── js/                       # main.js（零业务视图静态依赖）、core/（http / perf_monitor / platform_api / app_registry / dom / state / type_compat）、apps/（3.0 独立懒加载应用含 ai_assistant/）、api/（模块独立 API 客户端）、ui/（底座共享组件）、views/（拆解后的高内聚业务视图含 vcs_sync_view.js、knowledge_view.js、updates_view.js 与 diagnostics_view.js）
 ├── docs/                         # 架构与演进文档 (PLUGIN_SDK_4_0.md / MODULE_SDK_3_0.md / archive/AI_ASSISTANT_LONG_SQL_GOAL_PLAN.md [已归档])
 ├── knowledge_packs/              # 离线初始化知识库下载中心（DWS 9.1 / Inceptor 9.x / PGSQL 19 的 .md 源码与 .json.gz 包；绝不打入 .exe）
 ├── tools/                        # 独立本地管理员可视化总控台 (`admin_console/`)、4.0 独立插件 Init SDK 一键导出器 (`export_plugin_sdk.py`) 与零依赖 C 激活码生成器构建器 (`build_keygen.py`)
 ├── demo_sandbox/                 # 独立「启明商业银行」信创数仓治理演示沙箱（Docker 三引擎同源矩阵 + 164 条标准 + 156×162 表工作区 + 演示剧本；绝不打入 .exe）
-├── tests/                        # 153 项全量自动化测试（多方言 XML 映射/脚本 Exact-Span 改写、库表元数据漂移比对、6 道安全反幻觉门禁与 Step 4「4. 贯标后代码调整」工作台、数据探查在线数据编辑与全平台统一侧栏缩放/忽略其他、4.0 操作系统化插件平台与 Antigravity Init SDK 闭环、基于变更历史的 SQL 脚本确定性改写与通用 ANSI 类型转换及轻量 AI 门禁、四级危险分级标色拦截与共享工作区变更日志/Checkpoint 一键回滚、DGP2 加密混淆增量包与银行邮件网关零明文防线/防降级/信封防篡改、标准字典性能优化与AN-AS栏位对齐、落标绑定侧栏缩放/统计口径双开关/原位防跳顶/跳已落标/执行核验3秒渐隐/Schema模板、确定性 SQL 静态血缘/隐患剖析与语义压缩、四级动态模型能力探查与超时重试减载续写、ExecutionPlanner 与持久化 🎯 /goal 硬验收补救断点续跑闭环、AI 助手长上下文重构/Thinking 深度思考与 SSE 实时流式输出、Ed25519 签名同系列累积增量升级与崩溃自愈回退、部分落标跨标准核验与离线报告展示、全链路性能诊断与全栈 Benchmark、SQLite 长连接复用/Gate1 快速通道/大规模绑标统计回归与严格脱敏导出 / 聊天附件与大纲按行探索 / 防缓存响应头与版本同步校验 / 智能数据助手与离线知识库及写确认门禁 / 模块化插件注册与 3.0 零耦合扩展 / 三层分离存储、混淆私有库、零密钥导出与引导式增量合并 / 核心算法与兼容矩阵 / 离线非对称授权与跨平台 C 原生护盾 / 平台底座与任务进度流 / 按库标准与五虚拟列防重叠比对 / 库级离线报告与 Schema 及表级落标范围筛选 / 只读红队矩阵 / 演示沙箱资产闭环 / 管理员总控台安全与功能回归 / 极速 --smoke-test 冒烟与纯净无测试客户包防线）
+├── tests/                        # 167 项全量自动化测试（Git/SVN 团队工作区自动发现/15 分钟自动保存/并发合并/强制提交/版本回退与前端交互回归、多方言 XML 映射/脚本 Exact-Span 改写、库表元数据漂移比对、6 道安全反幻觉门禁与 Step 4「4. 贯标后代码调整」工作台、数据探查在线数据编辑与全平台统一侧栏缩放/忽略其他、4.0 操作系统化插件平台与 Antigravity Init SDK 闭环、基于变更历史的 SQL 脚本确定性改写与通用 ANSI 类型转换及轻量 AI 门禁、四级危险分级标色拦截与共享工作区变更日志/Checkpoint 一键回滚、DGP2 加密混淆增量包与银行邮件网关零明文防线/防降级/信封防篡改、标准字典性能优化与AN-AS栏位对齐、落标绑定侧栏缩放/统计口径双开关/原位防跳顶/跳已落标/执行核验3秒渐隐/Schema模板、确定性 SQL 静态血缘/隐患剖析与语义压缩、四级动态模型能力探查与超时重试减载续写、ExecutionPlanner 与持久化 🎯 /goal 硬验收补救断点续跑闭环、AI 助手长上下文重构/Thinking 深度思考与 SSE 实时流式输出、Ed25519 签名同系列累积增量升级与崩溃自愈回退、部分落标跨标准核验与离线报告展示、全链路性能诊断与全栈 Benchmark、SQLite 长连接复用/Gate1 快速通道/大规模绑标统计回归与严格脱敏导出 / 聊天附件与大纲按行探索 / 防缓存响应头与版本同步校验 / 智能数据助手与离线知识库及写确认门禁 / 模块化插件注册与 3.0 零耦合扩展 / 三层分离存储、混淆私有库、零密钥导出与引导式增量合并 / 核心算法与兼容矩阵 / 离线非对称授权与跨平台 C 原生护盾 / 平台底座与任务进度流 / 按库标准与五虚拟列防重叠比对 / 库级离线报告与 Schema 及表级落标范围筛选 / 只读红队矩阵 / 演示沙箱资产闭环 / 管理员总控台安全与功能回归 / 极速 --smoke-test 冒烟与纯净无测试客户包防线）
 ├── build_update_pack.py          # 同二级版本累积增量包 (DataOG-Update-vX.Y.Z.zip) DGP2 加密混淆 + Ed25519 签名构建脚本
 ├── build_exe.py                  # Windows DataOG.exe PyInstaller 纯净打包脚本（支持 --skip-tests、内置 static/dataog.ico 图标并严格剔除 tests/）
 ├── AGENTS.md                     # 项目架构铁律、会话交接快照与工程协作规范
@@ -177,7 +179,8 @@ DataOG/
 | **`v4.3.0`** | `feat/xml-rewrite-and-code-adjust` → `main` | **多方言 XML 映射/脚本智能改写引擎、库表元数据漂移比对与独立「4. 贯标后代码调整」工作台**：新增零 `lxml` 依赖的 Exact-Span XML 确定性改写与结构体检引擎（100% 保留原始 CRLF/折行/注释，深度覆盖 Amarsoft JBO 实体及内嵌 SQL、MyBatis Mapper `<resultMap>` + SQL 桥接、Hibernate `.hbm.xml` 与通用 XML），配套可选「库表元数据漂移比对」、8 类体检预警、`expat` 安全 XML 良构校验与 `<class>` 级分批 AI 6 道反幻觉安全门禁；将 SQL 与 XML 改写整合升级为「数据标准」独立第 4 步「4. 贯标后代码调整」全宽双子工作台（共享底座配置、大文件 Myers Diff 引擎与 `.sql`/`.xml`/`.zip` 审计包导出）（153 项测试全绿） |
 | **`v4.3.1`** | `fix/xml-rewrite-edge-cases-and-security` → `main` | **XML 改写引擎安全防线、边界投影与交互式良构实时核验加固**：修复 JBO 穿插属性类型补丁误吞 `name`/`label`、JBO `from` 隐式 `O` 别名、MyBatis `<foreach>` SQL 谓词静默漏改与带引号表名 `<include>` 宿主解析问题；以原生 `expat` 回调封堵含引号 `>` 的内部 DTD 绕过与多根节点片段顶层杂散文本/BOM 边界，并补齐前端补丁勾选实时 `DOMParser` 良构核验（153 项测试全绿） |
 | **`v4.4.0`** | `feat/apple-menu-and-builtin-sdk-exporter` → `main` | **左上角 Apple 风格系统菜单 + 冻结态兼容内置一键式 4.0 Antigravity Init SDK 下载向导**：将 Init SDK 导出引擎内置入 `core/platform/` 并支持 `sys.frozen=True` 运行时反射 `.pyi` 回退；左上角 `Data.O.G` 升级为苹果风下拉菜单，支持「关于 Data.O.G」（作者 `artxom`、电话 `131-6111-4561`、邮箱 `artxom@outlook.com`）与「开发新工具…」参数化配置一键由浏览器下载开箱即用的 Antigravity `.zip` 开发工作区，同时在生成包固化 Antigravity 自动执行校验/单测/预览/打包铁律（155 项测试全绿） |
-| **`v4.4.1`**（当前正式版） | `feat/default-wallpaper-and-logo` → `main` | **内置默认桌面壁纸与系统 Logo 全面固化**：内置 `static/assets/default_wallpaper.jpg` 作为全主题及重置后的默认桌面壁纸（支持 `铺满`/`适应` 与高对比度桌面标签）；内置 `static/assets/default_logo.jpg` 并重制 7 尺寸 `static/dataog.ico`，统一覆盖菜单栏、授权门禁、关于弹窗、设置卡片、默认 `/favicon.ico`、Windows `DataOG.exe` 图标及 4.0 插件 SDK 精简 UI 壳（155 项测试全绿） |
+| **`v4.4.1`** | `feat/default-wallpaper-and-logo` → `main` | **内置默认桌面壁纸与系统 Logo 全面固化**：内置 `static/assets/default_wallpaper.jpg` 作为全主题及重置后的默认桌面壁纸（支持 `铺满`/`适应` 与高对比度桌面标签）；内置 `static/assets/default_logo.jpg` 并重制 7 尺寸 `static/dataog.ico`，统一覆盖菜单栏、授权门禁、关于弹窗、设置卡片、默认 `/favicon.ico`、Windows `DataOG.exe` 图标及 4.0 插件 SDK 精简 UI 壳（155 项测试全绿） |
+| **`v4.5.0`**（当前正式版） | `feat/vcs-workspace-sync` → `main` | **Git / SVN 团队工作区自动发现、15 分钟自动保存提交与版本回退中心 (`VcsSyncHub`)**：新增纯标准库 Git/SVN 双引擎同步中枢与 8 组 `/api/platform/vcs/*` 接口及「系统配置 → 版本同步」Apple HIG 极简配置界面；支持跨客户端启动自动寻找并拉取仓库最新零密钥 `.dataog.db` 工作区（自动匹配本机个人凭据）、默认每 15 分钟自动检测保存提交、双客户端并发修改表级智能合并、一键手动强制提交与完整历史手动版本回退（支持提交为新版本或本地回退暂停自动同步），配套凭据零落盘隔离、参数防注入、Git 过期锁自愈与 SVN UTF-8 临时文件提交（167 项测试全绿） |
 
 ---
 
@@ -188,14 +191,14 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（155 项，发布前本地执行）
+# 运行全量自动化单元测试（167 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）
 python3 app.py --smoke-test
 
 # 一键导出 4.0 独立插件开发 Antigravity Init 工作区启动包（或直接在界面左上角菜单「开发新工具…」一键下载）
-python3 tools/export_plugin_sdk.py --out dist/DataOG-Plugin-Init-v4.4.1 --zip dist/DataOG-Plugin-Init-v4.4.1.zip
+python3 tools/export_plugin_sdk.py --out dist/DataOG-Plugin-Init-v4.5.0 --zip dist/DataOG-Plugin-Init-v4.5.0.zip
 
 # 启动本地 Data.O.G 桌面工作台（严格监听 http://127.0.0.1:18080）
 python3 app.py
