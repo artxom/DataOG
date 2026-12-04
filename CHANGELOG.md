@@ -8,6 +8,30 @@
 
 ---
 
+## [4.5.1] - 2026-12-04
+
+> **Git / SVN 版本同步凭据作用域隔离、全链路脱敏与交互细节安全加固**：封堵跨主机/跨协议或切换 Git/SVN 时隐式继承旧仓库已保存密码的安全隐患，统一内嵌 URL 凭据、URL 编码密码与未落盘草稿密码的全链路脱敏防线，修复含 NUL 字节提交说明导致的 Git 子进程异常、SVN 无关工作副本改动误判、保存即同步与启动补拉竞态以及前端修改连接参数/保存失败后残留过期绿色连通提示的问题。
+
+### Security
+- **跨主机 / 跨协议凭据作用域隔离 (`core/platform/vcs_sync/backends.py`, `core/platform/vcs_sync/hub.py`, `static/js/views/vcs_sync_view.js`)**：
+  - 新增 `repo_credential_origin(provider, repo_url)` 提取 `(provider, scheme, host, port / local_path)` 凭据作用域指纹；仅在同协议同主机下复用已保存密码，切换 Git/SVN 或更换目标主机/协议/端口时严禁隐式继承旧仓库密码，避免向非预期服务器误发凭据；前端切换 Git/SVN 时同步联动密码占位状态。
+- **内嵌 URL 凭据、URL 编码密码与草稿密码全链路脱敏 (`core/platform/vcs_sync/hub.py`, `core/platform/routes/vcs_sync.py`)**：
+  - `VcsSyncHub._redact()` 复用 `backends._redact_secrets_and_paths()` 统一脱敏内嵌 `scheme://user:pass@` 与 `urllib.parse.quote` 编码后的特殊字符密码；`/api/platform/vcs/test` 与 `/api/platform/vcs/config` 异常兜底同步传入未落盘草稿 `payload.password` 参与脱敏。
+
+### Fixed
+- **Git 提交说明 NUL 净化、保存即同步原子化与 SVN 目标范围校验 (`core/platform/vcs_sync/backends.py`, `core/platform/vcs_sync/hub.py`)**：
+  - `GitBackend.commit_and_push`、`VcsSyncHub._build_commit_message` 与 `rollback_to_revision` 统一剔除 `\x00` 控制字节，防止触发 `subprocess` `ValueError: embedded null byte`；
+  - `save_config(..., sync_immediately=True)` 在 `_sync_lock` 内清除 `_startup_sync_pending` 并原子完成首次同步，消除启动自动拉取与保存立即同步并发重复执行竞态；
+  - `SvnBackend.commit_and_push` 先按 `allowed_commit_set` 过滤待提交变更再判定 `has_changes`，避免工作副本存在无关修改文件时误报 `committed=True`。
+- **连接测试反馈即时清理 (`static/js/views/vcs_sync_view.js`)**：
+  - 修改仓库地址、分支、认证方式、凭据、SSL 选项或命令路径，以及点击「保存并同步」（无论成功或失败）时，立即清除旧的 `lastTestResult` 反馈横幅，避免失败保存后界面同时出现绿色连通与红色报错的矛盾提示。
+
+### Changed
+- **版本号同步发布 (`v4.5.1`)**：
+  - 同步升级 `4.5.0 -> 4.5.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；在 `tests/test_vcs_sync.py` 增补安全与前端回归测试至 13 组，全量 **168 项**自动化单元测试全绿）。
+
+---
+
 ## [4.5.0] - 2026-12-04
 
 > **Git / SVN 团队工作区自动发现、15 分钟自动保存提交与版本回退中心 (`VcsSyncHub`)**：在三层分离存储架构之上新增零额外依赖的 Git / SVN 团队工作区版本同步中枢。任意客户端在「系统配置 → 版本同步」配置公司 Git 或 SVN 仓库后，启动时自动探测并拉取仓库内最新 `.dataog.db` 工作区（严格保持零密钥、个人凭据本机隔离并按端点指纹自动匹配），所有业务操作默认每 **15 分钟**（可按需自定义 `1–1440` 分钟或仅手动提交）自动零噪声检测并后台保存提交，同时支持双客户端并发修改表级智能合并、一键手动强制提交与完整历史版本回退（支持「回退后提交为新版本」与「仅回退本地并暂停自动同步」双模式）。

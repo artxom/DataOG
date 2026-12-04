@@ -1243,6 +1243,157 @@ class TestVcsSyncGitAndSvn(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_security_credential_origin_isolation_redaction_nul_msg_and_svn_target_scope(self) -> None:
+        """深度安全与边界回归：跨主机/跨协议防密码错发、URL/编码/草稿密码脱敏、NUL 提交消息、保存清启动竞态及 SVN 目标范围判定."""
+        from unittest import mock
+        from core.platform.vcs_sync.backends import SvnBackend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(db_path=os.path.join(tmp, "sec_hardening.db"))
+            ctx: PlatformContext = app.state.platform_ctx
+            try:
+                _activate_ctx(ctx)
+                cli = TestClient(app)
+
+                # 1. 跨主机 / 跨协议 / 切换 Git<->SVN 严禁隐式继承旧仓库已保存密码
+                ctx.vcs_sync_hub.save_config(
+                    {
+                        "enabled": False,
+                        "provider": "git",
+                        "repo_url": "https://git.corp-a.local/team/ws1.git",
+                        "auth_mode": "password",
+                        "username": "alice",
+                        "password": "CorpA_Secret!Token#99",
+                    },
+                    sync_immediately=False,
+                )
+                # 同主机同协议换仓库路径：允许复用已保存密码
+                same_origin = ctx.vcs_sync_hub._merge_config_payload(
+                    {
+                        "provider": "git",
+                        "repo_url": "https://git.corp-a.local/team/ws2.git",
+                        "auth_mode": "password",
+                        "username": "alice",
+                    },
+                    require_repo=True,
+                )
+                self.assertEqual(same_origin["password"], "CorpA_Secret!Token#99")
+
+                # 换主机、换协议、换端口、或切换 Git -> SVN：一律禁止继承旧密码
+                for bad_draft in (
+                    {"provider": "git", "repo_url": "https://git.other.example/team/ws.git", "auth_mode": "password"},
+                    {"provider": "git", "repo_url": "http://git.corp-a.local/team/ws1.git", "auth_mode": "password"},
+                    {"provider": "git", "repo_url": "https://git.corp-a.local:8443/team/ws1.git", "auth_mode": "password"},
+                    {"provider": "svn", "repo_url": "https://git.corp-a.local/svn/ws", "auth_mode": "password"},
+                ):
+                    merged = ctx.vcs_sync_hub._merge_config_payload(bad_draft, require_repo=True)
+                    self.assertEqual(
+                        merged["password"],
+                        "",
+                        f"跨凭据作用域草稿绝不可继承旧密码: {bad_draft}",
+                    )
+
+                # 2. _redact 必须脱敏内嵌 URL 凭据、URL 编码密码以及 /vcs/test 与 /vcs/config 路由层未落盘草稿密码
+                red_inline = ctx.vcs_sync_hub._redact(
+                    "fatal: https://alice:InlineSecret88@git.corp/repo.git authentication failed"
+                )
+                self.assertNotIn("InlineSecret88", red_inline)
+                self.assertIn("******", red_inline)
+
+                red_enc = ctx.vcs_sync_hub._redact(
+                    "encoded leak CorpA_Secret%21Token%2399 inside stderr"
+                )
+                self.assertNotIn("CorpA_Secret%21Token%2399", red_enc)
+                self.assertIn("******", red_enc)
+
+                draft_pwd = "UnsavedDraftP@ss#77"
+                with mock.patch.object(
+                    ctx.vcs_sync_hub,
+                    "test_connection",
+                    side_effect=RuntimeError(f"boom {draft_pwd} encoded UnsavedDraftP%40ss%2377"),
+                ):
+                    r_test = cli.post(
+                        "/api/platform/vcs/test",
+                        json={
+                            "provider": "git",
+                            "repo_url": "https://git.corp-a.local/team/ws1.git",
+                            "auth_mode": "password",
+                            "username": "alice",
+                            "password": draft_pwd,
+                        },
+                    )
+                self.assertEqual(r_test.status_code, 400)
+                self.assertNotIn(draft_pwd, r_test.text)
+                self.assertNotIn("UnsavedDraftP%40ss%2377", r_test.text)
+
+                with mock.patch.object(
+                    ctx.vcs_sync_hub,
+                    "save_config",
+                    side_effect=RuntimeError(f"save boom {draft_pwd}"),
+                ):
+                    r_cfg = cli.put(
+                        "/api/platform/vcs/config",
+                        json={
+                            "enabled": True,
+                            "provider": "git",
+                            "repo_url": "https://git.corp-a.local/team/ws1.git",
+                            "auth_mode": "password",
+                            "username": "alice",
+                            "password": draft_pwd,
+                        },
+                    )
+                self.assertEqual(r_cfg.status_code, 400)
+                self.assertNotIn(draft_pwd, r_cfg.text)
+
+                # 3. Git 提交说明含 NUL 字节安全净化 + save_config(sync_immediately=True) 清除 _startup_sync_pending 避免重复同步
+                if shutil.which("git"):
+                    bare = _init_bare_git_repo(os.path.join(tmp, "nul_and_race.git"))
+                    ctx.vcs_sync_hub._startup_sync_pending = True
+                    save_res = ctx.vcs_sync_hub.save_config(
+                        {
+                            "enabled": True,
+                            "provider": "git",
+                            "repo_url": bare,
+                            "auth_mode": "none",
+                            "auto_pull_on_startup": True,
+                        },
+                        sync_immediately=True,
+                    )
+                    self.assertFalse(save_res["status"]["state"]["startup_sync_pending"])
+                    fc = ctx.vcs_sync_hub.force_commit(message="含空字符\x00测试提交", force=True)
+                    self.assertTrue(fc["pushed"])
+                    self.assertNotIn("\x00", fc["receipt"]["message"])
+
+                # 4. SvnBackend.commit_and_push 忽略目标范围之外的无关修改文件，目标未改动时严格返回 committed=False
+                svn_store = os.path.join(tmp, "svn_scope_store")
+                os.makedirs(svn_store, exist_ok=True)
+                svn_shim = _create_svn_shim_executable(tmp, svn_store)
+                svn_wt = os.path.join(tmp, "svn_scope_wc")
+                svn_be = SvnBackend(
+                    repo_url="https://svn.corp.local/svn/dataog/scope",
+                    worktree_dir=svn_wt,
+                    auth_mode="password",
+                    username="alice",
+                    password="SvnScopePassword!1",
+                    cli_path=svn_shim,
+                )
+                svn_be.ensure_synced_worktree()
+                ws_f = os.path.join(svn_wt, "team.dataog.db")
+                with open(ws_f, "wb") as fh:
+                    fh.write(b"SQLite format 3\x00" + b"\x00" * 128)
+                first_c = svn_be.commit_and_push(["team.dataog.db"], "init target")
+                self.assertTrue(first_c["committed"])
+                # 在工作副本中篡改无关文件，目标文件保持不变
+                unrelated = os.path.join(svn_wt, "README.md")
+                with open(unrelated, "w", encoding="utf-8") as fh:
+                    fh.write("unrelated change\n")
+                svn_be._run_svn(["add", unrelated], cwd=svn_wt, network=False)
+                noop_c = svn_be.commit_and_push(["team.dataog.db"], "should be noop")
+                self.assertFalse(noop_c["committed"])
+                self.assertEqual(noop_c["revision"], first_c["revision"])
+            finally:
+                ctx.close()
+
     def test_git_real_http_basic_auth_special_chars_pat_and_secret_redaction(self) -> None:
         """端到端真实 HTTP Basic Auth（git-http-backend）：特殊字符密码、空用户名 PAT 与失败脱敏."""
         if not shutil.which("git"):
@@ -1652,6 +1803,7 @@ globalThis.document = {
 const calls = [];
 const statusQueue = [];
 let failNextStatus = false;
+let failNextConfig = false;
 const mockStatus = {
   ok: true,
   config: {
@@ -1686,6 +1838,10 @@ globalThis.fetch = async (url, opts = {}) => {
     return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => nextPayload };
   }
   if (url === "/api/platform/vcs/config") {
+    if (failNextConfig) {
+      failNextConfig = false;
+      return { ok: false, status: 400, headers: { get: () => "application/json" }, json: async () => ({ detail: "simulated save error" }) };
+    }
     return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => ({ ...mockStatus, message: "已保存配置" }) };
   }
   if (url === "/api/platform/vcs/test") {
@@ -1792,13 +1948,56 @@ if (!conflictSelect || conflictSelect.className !== "mac-input") {
 }
 advBtnOpen.click();
 
-// 1c. 验证保存并同步成功后自动清空过期的连接测试反馈 (lastTestResult === null)
+// 1c. 验证编辑连接参数或保存并同步（无论成功或失败）均立即清空过期的连接测试反馈 (lastTestResult === null)
+const repoInp = findNodes(sv.vcsSyncPane.root, (n) => n.tagName === "INPUT")[0];
+repoInp.value = "https://git.corp.local/team/dw2.git";
+repoInp.dispatch("input");
+if (sv.vcsSyncPane.lastTestResult !== null) {
+  throw new Error("Expected editing repo_url to clear stale lastTestResult immediately");
+}
+// 再次测试连接后模拟保存失败：同样必须清除旧的绿色连通反馈，避免与失败提示矛盾
+const testBtnFailSave = findNodes(sv.vcsSyncPane.root, (n) => n.tagName === "BUTTON" && n.textContent === "测试连接")[0];
+testBtnFailSave.click();
+await new Promise((r) => setTimeout(r, 20));
+if (!sv.vcsSyncPane.lastTestResult?.ok) {
+  throw new Error("Expected connection test before failed save to populate lastTestResult");
+}
+failNextConfig = true;
+const saveSyncFailBtn = findNodes(sv.vcsSyncPane.root, (n) => n.tagName === "BUTTON" && n.textContent === "保存并同步")[0];
+saveSyncFailBtn.click();
+await new Promise((r) => setTimeout(r, 25));
+if (sv.vcsSyncPane.lastTestResult !== null || findNodes(sv.vcsSyncPane.root, (n) => String(n.className).includes("vcs-inline-feedback")).length !== 0) {
+  throw new Error("Expected failed handleSaveAndSync to clear stale lastTestResult feedback");
+}
+// 再次测试连接后保存成功也清除 lastTestResult
+const testBtnOkSave = findNodes(sv.vcsSyncPane.root, (n) => n.tagName === "BUTTON" && n.textContent === "测试连接")[0];
+testBtnOkSave.click();
+await new Promise((r) => setTimeout(r, 20));
 const saveSyncBtn = findNodes(sv.vcsSyncPane.root, (n) => n.tagName === "BUTTON" && n.textContent === "保存并同步")[0];
 saveSyncBtn.click();
 await new Promise((r) => setTimeout(r, 20));
 if (sv.vcsSyncPane.lastTestResult !== null || findNodes(sv.vcsSyncPane.root, (n) => String(n.className).includes("vcs-inline-feedback")).length !== 0) {
   throw new Error("Expected handleSaveAndSync success to clear stale lastTestResult feedback");
 }
+// 验证切换 Git -> SVN 不沿用 Git 的 has_password 占位提示，切回 Git 时恢复
+sv.vcsSyncPane.statusData.config.has_password = true;
+sv.vcsSyncPane.statusData.config.password_masked = "******";
+sv.vcsSyncPane.draft.has_password = true;
+sv.vcsSyncPane.draft.password_masked = "******";
+const svnSwitchBtn = findNodes(sv.vcsSyncPane.root, (n) => n.tagName === "BUTTON" && n.textContent === "SVN")[0];
+svnSwitchBtn.click();
+if (sv.vcsSyncPane.draft.has_password !== false) {
+  throw new Error("Switching provider Git -> SVN should clear draft.has_password");
+}
+const gitSwitchBtn = findNodes(sv.vcsSyncPane.root, (n) => n.tagName === "BUTTON" && n.textContent === "Git")[0];
+gitSwitchBtn.click();
+if (sv.vcsSyncPane.draft.has_password !== true) {
+  throw new Error("Switching back to saved Git provider should restore draft.has_password");
+}
+sv.vcsSyncPane.statusData.config.has_password = false;
+sv.vcsSyncPane.statusData.config.password_masked = "";
+sv.vcsSyncPane.draft.has_password = false;
+sv.vcsSyncPane.draft.password_masked = "";
 
 // 1d. 验证再次测试连接后执行「停用」确认也清空过期连接测试反馈，随后恢复 mockStatus 继续后续场景
 const testBtn2 = findNodes(sv.vcsSyncPane.root, (n) => n.tagName === "BUTTON" && n.textContent === "测试连接")[0];
@@ -2337,7 +2536,7 @@ let vcsStatusCalls = 0;
 let failSecondBootstrapOnce = true;
 const makeBoot = (wsName, rev, busy) => ({
   brand_name: "Data.O.G",
-  version: "4.5.0",
+  version: "4.5.1",
   storage_mode: "SEPARATED",
   connections: [],
   catalog_trees: {},

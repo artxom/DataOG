@@ -24,6 +24,7 @@ from core.platform.vcs_sync.backends import (
     VcsFileCandidate,
     VcsPushConflictError,
     _is_explicit_workspace_file,
+    _redact_secrets_and_paths,
     _rmtree_force,
     _validate_single_line_text,
     detect_vcs_tools,
@@ -32,6 +33,7 @@ from core.platform.vcs_sync.backends import (
     normalize_auth_mode,
     normalize_conflict_strategy,
     normalize_provider,
+    repo_credential_origin,
     validate_branch,
     validate_remote_path,
     validate_repo_url,
@@ -229,12 +231,13 @@ class VcsSyncHub:
         return list(raw) if isinstance(raw, list) else []
 
     def _redact(self, text: str, extra_secrets: Tuple[str, ...] = ()) -> str:
-        msg = str(text or "")
         cfg = self._load_config()
         secrets = [str(cfg.get("password") or ""), *(str(s or "") for s in extra_secrets)]
-        for sec in secrets:
-            if sec and len(sec) >= 2:
-                msg = msg.replace(sec, "******")
+        msg = _redact_secrets_and_paths(
+            str(text or ""),
+            secrets=secrets,
+            extra_paths=(self.vcs_dir, self.tmp_dir),
+        )
         return redact_private_storage_paths(msg, store=self.store, extra_paths=(self.vcs_dir, self.tmp_dir))
 
     @staticmethod
@@ -330,6 +333,12 @@ class VcsSyncHub:
             merged["password"] = ""
         elif payload.get("password") is not None and str(payload["password"]) != "":
             merged["password"] = _validate_single_line_text(str(payload["password"]), "密码")
+        else:
+            # 严防跨主机、跨协议或切换 Git/SVN 时将旧仓库已保存密码误发至新服务器
+            cur_origin = repo_credential_origin(str(cur.get("provider") or "git"), str(cur.get("repo_url") or ""))
+            new_origin = repo_credential_origin(provider, str(merged.get("repo_url") or ""))
+            if not cur_origin or cur_origin != new_origin:
+                merged["password"] = ""
 
         if payload.get("ssh_key_path") is not None:
             merged["ssh_key_path"] = _validate_single_line_text(
@@ -754,9 +763,10 @@ class VcsSyncHub:
                 self._save_state_raw(st)
 
             if new_cfg.get("enabled") and new_cfg.get("repo_url"):
+                if sync_immediately:
+                    with self._state_lock:
+                        self._startup_sync_pending = False
                 self._schedule_next_auto_sync(new_cfg)
-                self._ensure_worker_started()
-                self._wake_event.set()
             else:
                 with self._state_lock:
                     self._startup_sync_pending = False
@@ -775,9 +785,14 @@ class VcsSyncHub:
                 ),
             )
 
-        sync_result = None
-        if sync_immediately and new_cfg.get("enabled") and new_cfg.get("repo_url"):
-            sync_result = self.sync_now(trigger="config_save")
+            sync_result = None
+            try:
+                if sync_immediately and new_cfg.get("enabled") and new_cfg.get("repo_url"):
+                    sync_result = self.sync_now(trigger="config_save")
+            finally:
+                if new_cfg.get("enabled") and new_cfg.get("repo_url"):
+                    self._ensure_worker_started()
+                    self._wake_event.set()
 
         return {
             "status": self.get_status(),
@@ -865,8 +880,9 @@ class VcsSyncHub:
             "committed_at": _now_iso(),
             "force_commit_seq": int(force_seq),
         }
-        if commit_note:
-            manifest_obj["note"] = commit_note[:240]
+        clean_note = (commit_note or "").replace("\x00", "").strip()
+        if clean_note:
+            manifest_obj["note"] = clean_note[:240]
         if rolled_back_to:
             manifest_obj["rolled_back_to"] = rolled_back_to
 
@@ -885,7 +901,7 @@ class VcsSyncHub:
         custom_message: str = "",
         merged: bool = False,
     ) -> str:
-        clean_custom = (custom_message or "").strip()
+        clean_custom = (custom_message or "").replace("\x00", "").strip()
         if clean_custom:
             return clean_custom[:240]
         prefix = (
@@ -1694,7 +1710,7 @@ class VcsSyncHub:
                 if push_as_new_commit:
                     force_seq = int(st.get("force_commit_seq") or 0) + 1
                     commit_msg = (
-                        (message or "").strip()
+                        (message or "").replace("\x00", "").strip()[:240]
                         or f"[Data.O.G Rollback] 回退工作区「{eff_ws_name}」至版本 {short_target}"
                     )
                     commit_res: Dict[str, Any] = {}
