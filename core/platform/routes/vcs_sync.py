@@ -24,9 +24,11 @@ def _safe_vcs_err(
     ctx: PlatformContext,
     exc: Exception,
     status_code: int = 400,
+    *,
+    extra_secrets: tuple[str, ...] = (),
 ) -> JSONResponse:
     raw = str(exc or "版本同步操作失败")
-    msg = ctx.vcs_sync_hub._redact(raw)
+    msg = ctx.vcs_sync_hub._redact(raw, extra_secrets=extra_secrets)
     msg = redact_private_storage_paths(msg, ctx=ctx)
     return _err(msg, status_code)
 
@@ -74,7 +76,8 @@ async def api_vcs_save_config(
             out["bootstrap"] = await run_in_threadpool(ctx.build_platform_bootstrap)
         return out
     except Exception as exc:
-        return _safe_vcs_err(ctx, exc, 400)
+        extra = (str(payload.password),) if payload.password else ()
+        return _safe_vcs_err(ctx, exc, 400, extra_secrets=extra)
 
 
 @router.post("/vcs/test")
@@ -87,7 +90,8 @@ async def api_vcs_test_connection(
         res = await run_in_threadpool(ctx.vcs_sync_hub.test_connection, raw)
         return res
     except Exception as exc:
-        return _safe_vcs_err(ctx, exc, 400)
+        extra = (str(payload.password),) if payload.password else ()
+        return _safe_vcs_err(ctx, exc, 400, extra_secrets=extra)
 
 
 @router.post("/vcs/sync")

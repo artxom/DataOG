@@ -215,6 +215,38 @@ def _normalize_svn_url_for_compare(url: str) -> str:
     return unquote(raw).rstrip("/")
 
 
+def repo_credential_origin(provider: str, repo_url: str) -> Tuple[str, ...]:
+    """提取仓库的凭据作用域指纹 (provider, scheme, host, port / local_path)，严防跨主机或跨协议误发已保存密码."""
+    prov = str(provider or "").strip().lower()
+    raw = str(repo_url or "").strip()
+    if not prov or not raw:
+        return ()
+    if _SAFE_URL_SCHEME_RE.match(raw):
+        try:
+            sp = urlsplit(raw)
+            scheme = (sp.scheme or "").lower()
+            if scheme == "file":
+                return (prov, "file", (sp.netloc or "").lower(), unquote(sp.path or "").rstrip("/"))
+            default_ports = {
+                "http": 80,
+                "https": 443,
+                "ssh": 22,
+                "svn+ssh": 22,
+                "svn": 3690,
+                "git": 9418,
+            }
+            host = (sp.hostname or "").lower()
+            port = sp.port if sp.port is not None else default_ports.get(scheme, 0)
+            return (prov, scheme, host, str(port))
+        except Exception:
+            pass
+    if prov == "git" and _GIT_SCP_URL_RE.match(raw):
+        host_part = raw.split("@", 1)[1].split(":", 1)[0].strip().lower()
+        return (prov, "ssh", host_part, "22")
+    expanded = os.path.expanduser(raw) if raw.startswith("~") else raw
+    return (prov, "local", os.path.normpath(expanded))
+
+
 def validate_repo_url(repo_url: str, provider: str) -> str:
     """严格校验 Git / SVN 仓库地址，防止命令行选项注入、控制字符与内嵌明文密码泄露."""
     raw = str(repo_url or "").strip()
@@ -1070,7 +1102,7 @@ class GitBackend(VcsBackendBase):
 
         eff_author = _validate_single_line_text((author_name or "").strip() or self.username or "Data.O.G", "提交署名")
         eff_email = _validate_single_line_text((author_email or "").strip() or "dataog@local", "提交邮箱")
-        eff_msg = (message or "").strip() or "[Data.O.G] 自动保存工作区"
+        eff_msg = ((message or "").replace("\x00", "").strip()) or "[Data.O.G] 自动保存工作区"
 
         self._run_git(["add", "--", *clean_paths], cwd=self.worktree_dir, timeout=60, check=True)
 
@@ -1672,40 +1704,7 @@ class SvnBackend(VcsBackendBase):
         abs_targets = [os.path.join(self.worktree_dir, *p.split("/")) for p in clean_paths]
         self._ensure_svn_added(abs_targets)
 
-        # 检查是否有任何变更需要提交（含父目录新增）
-        st_all = self._run_svn(
-            ["status", "--xml", _escape_svn_peg_path(self.worktree_dir)],
-            cwd=self.worktree_dir,
-            timeout=20,
-            check=True,
-            network=False,
-        )
-        has_changes = False
-        if (st_all.stdout or "").strip():
-            try:
-                root = ET.fromstring(st_all.stdout)
-                for entry in root.findall(".//entry"):
-                    wc = entry.find("wc-status")
-                    item = wc.attrib.get("item", "") if wc is not None else ""
-                    if item in ("added", "modified", "deleted", "replaced"):
-                        has_changes = True
-                        break
-            except ET.ParseError:
-                has_changes = True
-
-        eff_msg = ((message or "").replace("\x00", "").strip()) or "[Data.O.G] 自动保存工作区"
-        if not has_changes:
-            cur_rev = self.get_head_revision()
-            return {
-                "committed": False,
-                "revision": cur_rev,
-                "short_revision": format_short_revision(cur_rev, "svn"),
-                "author": self.username or author_name or "Data.O.G",
-                "committed_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "message": eff_msg,
-            }
-
-        # 如果新增了子目录，仅把目标文件及其新增父目录加入提交列表，严禁误提交仓库中其他无关文件
+        # 如果新增了子目录，仅把目标文件及其新增父目录加入提交列表，严禁误提交仓库中其他无关文件或因无关文件误判变更
         allowed_commit_set = set()
         real_wt = os.path.realpath(self.worktree_dir)
         for abs_p in abs_targets:
@@ -1716,6 +1715,14 @@ class SvnBackend(VcsBackendBase):
                 allowed_commit_set.add(parent)
                 parent = os.path.dirname(parent)
 
+        # 检查目标工作区文件及其新增父目录是否存在待提交变更
+        st_all = self._run_svn(
+            ["status", "--xml", _escape_svn_peg_path(self.worktree_dir)],
+            cwd=self.worktree_dir,
+            timeout=20,
+            check=True,
+            network=False,
+        )
         commit_targets: List[str] = []
         if (st_all.stdout or "").strip():
             try:
@@ -1728,12 +1735,22 @@ class SvnBackend(VcsBackendBase):
                         real_ep = os.path.realpath(
                             ep if os.path.isabs(ep) else os.path.join(self.worktree_dir, ep)
                         )
-                        if real_ep in allowed_commit_set:
+                        if real_ep in allowed_commit_set and real_ep not in commit_targets:
                             commit_targets.append(real_ep)
             except ET.ParseError:
                 commit_targets = list(abs_targets)
+
+        eff_msg = ((message or "").replace("\x00", "").strip()) or "[Data.O.G] 自动保存工作区"
         if not commit_targets:
-            commit_targets = list(abs_targets)
+            cur_rev = self.get_head_revision()
+            return {
+                "committed": False,
+                "revision": cur_rev,
+                "short_revision": format_short_revision(cur_rev, "svn"),
+                "author": self.username or author_name or "Data.O.G",
+                "committed_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "message": eff_msg,
+            }
 
         # 使用 UTF-8 临时文件 (-F <file> --encoding UTF-8) 传递提交说明，确保 POSIX 与 Windows GBK 控制台均可安全提交中文说明
         msg_file_path = ""

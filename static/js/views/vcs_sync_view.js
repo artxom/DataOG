@@ -78,6 +78,7 @@ export class VcsSyncView {
     this.showAdvanced = false;
     this.showEvents = false;
     this.lastTestResult = null;
+    this._testFeedbackEl = null;
     this.statusData = null;
     this.historyData = null;
     this.draft = this._defaultDraft();
@@ -578,6 +579,20 @@ export class VcsSyncView {
     }
   }
 
+  _clearStaleTestFeedback() {
+    this.lastTestResult = null;
+    if (this._testFeedbackEl) {
+      if (typeof this._testFeedbackEl.remove === "function") {
+        this._testFeedbackEl.remove();
+      } else if (this._testFeedbackEl.parentNode?.removeChild) {
+        this._testFeedbackEl.parentNode.removeChild(this._testFeedbackEl);
+      } else {
+        this._testFeedbackEl.hidden = true;
+      }
+      this._testFeedbackEl = null;
+    }
+  }
+
   async handleSaveAndSync({ syncImmediately = true, enable = true } = {}) {
     if (this.busyAction) return;
     const repo = String(this.draft.repo_url || "").trim();
@@ -586,6 +601,7 @@ export class VcsSyncView {
       return;
     }
     this.busyAction = syncImmediately ? "save_sync" : "save";
+    this.lastTestResult = null;
     this.render();
     try {
       const payload = this._buildConfigPayload({
@@ -598,6 +614,7 @@ export class VcsSyncView {
       Toast.success(res.message || "版本同步已启用");
       this.onChange?.();
     } catch (err) {
+      this.lastTestResult = null;
       Toast.error(err.message || "保存配置失败");
       await this.refreshFromServer({ forceDraft: false });
     } finally {
@@ -1137,6 +1154,10 @@ export class VcsSyncView {
               if (opt.id === "svn" && d.auth_mode === "ssh") {
                 d.auth_mode = "none";
               }
+              const savedCfg = this.statusData?.config;
+              const matchesSavedProvider = Boolean(savedCfg && (savedCfg.provider || "git") === opt.id);
+              d.has_password = Boolean(matchesSavedProvider && savedCfg.has_password && !d.clear_password);
+              d.password_masked = d.has_password ? savedCfg.password_masked || "******" : "";
               this._draftDirty = true;
               this.lastTestResult = null;
               this.render();
@@ -1170,6 +1191,7 @@ export class VcsSyncView {
           onClick: () => {
             d.auth_mode = opt.id;
             this._draftDirty = true;
+            this.lastTestResult = null;
             this.render();
           },
         })
@@ -1192,6 +1214,7 @@ export class VcsSyncView {
                 onInput: (e) => {
                   d.username = e.target.value;
                   this._draftDirty = true;
+                  this._clearStaleTestFeedback();
                 },
               })
             ),
@@ -1212,6 +1235,7 @@ export class VcsSyncView {
                         d.has_password = false;
                         d.clear_password = true;
                         this._draftDirty = true;
+                        this.lastTestResult = null;
                         this.render();
                       },
                     })
@@ -1227,6 +1251,7 @@ export class VcsSyncView {
                   d.password = e.target.value;
                   d.clear_password = false;
                   this._draftDirty = true;
+                  this._clearStaleTestFeedback();
                 },
               })
             )
@@ -1243,6 +1268,7 @@ export class VcsSyncView {
               onInput: (e) => {
                 d.ssh_key_path = e.target.value;
                 this._draftDirty = true;
+                this._clearStaleTestFeedback();
               },
             })
           )
@@ -1359,6 +1385,7 @@ export class VcsSyncView {
                 onChange: (e) => {
                   d.ssl_verify = e.target.checked;
                   this._draftDirty = true;
+                  this._clearStaleTestFeedback();
                 },
               }),
               el("span", { text: "校验 SSL 证书" })
@@ -1399,6 +1426,7 @@ export class VcsSyncView {
                 onInput: (e) => {
                   d.cli_path = e.target.value;
                   this._draftDirty = true;
+                  this._clearStaleTestFeedback();
                 },
               })
             ),
@@ -1445,6 +1473,7 @@ export class VcsSyncView {
           statusDot(this.lastTestResult.message || (this.lastTestResult.ok ? "连通正常" : "连接失败"), this.lastTestResult.ok ? "success" : "danger")
         )
       : null;
+    this._testFeedbackEl = testFeedback;
 
     const discovered = Array.isArray(st.discovered_workspaces) ? st.discovered_workspaces : [];
     const discoveredSection =
@@ -1525,6 +1554,7 @@ export class VcsSyncView {
             onInput: (e) => {
               d.repo_url = e.target.value;
               this._draftDirty = true;
+              this._clearStaleTestFeedback();
             },
           })
         ),
@@ -1540,6 +1570,7 @@ export class VcsSyncView {
                 onInput: (e) => {
                   d.branch = e.target.value;
                   this._draftDirty = true;
+                  this._clearStaleTestFeedback();
                 },
               })
             )
