@@ -402,37 +402,199 @@ def _redact_secrets_and_paths(
     return out.strip()
 
 
-def _resolve_cli_executable(kind: str, custom_path: str = "") -> Optional[str]:
-    custom = str(custom_path or "").strip()
+def _normalize_cli_path_input(custom_path: str) -> str:
+    """清洗用户输入的 CLI 路径：去除首尾空白与 Windows「复制文件地址」自带引号，并展开 ~ 与环境变量."""
+    raw = str(custom_path or "").strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+        raw = raw[1:-1].strip()
+    if not raw:
+        return ""
+    return os.path.expandvars(os.path.expanduser(raw))
+
+
+def _dir_has_file_ci(dir_path: str, filename_lower: str) -> bool:
+    try:
+        for entry in os.listdir(dir_path):
+            if entry.lower() == filename_lower and os.path.isfile(os.path.join(dir_path, entry)):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _probe_cli_in_directory(kind: str, dir_path: str) -> Optional[str]:
+    """在指定目录（bin 目录或安装根目录）中查找 git / svn 可执行文件."""
+    if os.name == "nt":
+        rel_candidates = (
+            (
+                "git.exe",
+                "git.cmd",
+                "git.bat",
+                os.path.join("cmd", "git.exe"),
+                os.path.join("bin", "git.exe"),
+                os.path.join("mingw64", "bin", "git.exe"),
+                "git",
+                os.path.join("bin", "git"),
+            )
+            if kind == "git"
+            else (
+                "svn.exe",
+                "svn.cmd",
+                "svn.bat",
+                os.path.join("bin", "svn.exe"),
+                "svn",
+                os.path.join("bin", "svn"),
+            )
+        )
+    else:
+        rel_candidates = (
+            (
+                "git",
+                os.path.join("bin", "git"),
+                "git.exe",
+                os.path.join("cmd", "git.exe"),
+                os.path.join("bin", "git.exe"),
+            )
+            if kind == "git"
+            else (
+                "svn",
+                os.path.join("bin", "svn"),
+                "svn.exe",
+                os.path.join("bin", "svn.exe"),
+            )
+        )
+    for rel in rel_candidates:
+        cand = os.path.join(dir_path, rel)
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return None
+
+
+def _resolve_cli_executable_detailed(kind: str, custom_path: str = "") -> Tuple[Optional[str], str]:
+    """解析本机 git / svn 可执行文件路径，兼容完整文件路径、bin 目录、安装根目录及带引号路径，并返回精准诊断信息."""
+    custom = _normalize_cli_path_input(custom_path)
     if custom:
         if os.path.isfile(custom):
-            return os.path.abspath(custom)
+            base_low = os.path.basename(custom).lower()
+            parent_dir = os.path.dirname(os.path.abspath(custom))
+            if kind == "svn" and base_low in ("tortoiseproc.exe", "tortoisemerge.exe", "subwcrev.exe", "tsvncache.exe"):
+                sibling = _probe_cli_in_directory("svn", parent_dir)
+                if sibling:
+                    return sibling, ""
+                return (
+                    None,
+                    "所选文件是 TortoiseSVN 图形程序，且同目录中未找到 svn.exe："
+                    "请重新运行 TortoiseSVN 安装包 → Modify → 勾选「command line client tools」，"
+                    "或安装 SlikSvn / Subversion 命令行工具",
+                )
+            if kind == "git" and base_low in ("git-bash.exe", "git-gui.exe", "gitk.exe"):
+                sibling = _probe_cli_in_directory("git", parent_dir) or _probe_cli_in_directory(
+                    "git", os.path.dirname(parent_dir)
+                )
+                if sibling:
+                    return sibling, ""
+            return os.path.abspath(custom), ""
+
+        if os.path.isdir(custom):
+            found_in_dir = _probe_cli_in_directory(kind, custom)
+            if found_in_dir:
+                return found_in_dir, ""
+            if kind == "svn" and (
+                _dir_has_file_ci(custom, "tortoiseproc.exe")
+                or _dir_has_file_ci(os.path.join(custom, "bin"), "tortoiseproc.exe")
+                or "tortoise" in custom.lower()
+            ):
+                return (
+                    None,
+                    "该目录中未找到 svn.exe（TortoiseSVN 默认安装不含命令行组件："
+                    "请重新运行 TortoiseSVN 安装包 → Modify → 勾选「command line client tools」，"
+                    "或安装 SlikSvn / VisualSVN 等含 svn.exe 的客户端）",
+                )
+            return (
+                None,
+                f"指定目录中未找到 {kind} 命令行程序（需要 {kind}.exe 或 {kind}），"
+                f"请确认该目录是否包含可执行文件或直接填写 {kind}.exe 完整路径",
+            )
+
+        if os.path.isfile(custom + ".exe"):
+            return os.path.abspath(custom + ".exe"), ""
+
         found_custom = shutil.which(custom)
         if found_custom:
-            return found_custom
-        return None
+            return found_custom, ""
+        return (
+            None,
+            f"指定的 {kind.upper()} 路径不存在，请检查路径是否正确（支持填写 {kind}.exe 完整路径或所在 bin 目录）",
+        )
 
     found = shutil.which(kind)
     if found:
-        return found
+        return found, ""
 
     if os.name == "nt":
         program_files = [
-            os.environ.get("ProgramFiles", r"C:\Program Files"),
-            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            p
+            for p in (
+                os.environ.get("ProgramFiles", r"C:\Program Files"),
+                os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs")
+                if os.environ.get("LOCALAPPDATA")
+                else "",
+            )
+            if p
         ]
-        candidates = (
-            [os.path.join(pf, "Git", "cmd", "git.exe") for pf in program_files]
-            + [os.path.join(pf, "Git", "bin", "git.exe") for pf in program_files]
-            if kind == "git"
-            else [os.path.join(pf, "TortoiseSVN", "bin", "svn.exe") for pf in program_files]
-            + [os.path.join(pf, "Subversion", "bin", "svn.exe") for pf in program_files]
-            + [os.path.join(pf, "SlikSvn", "bin", "svn.exe") for pf in program_files]
-        )
+        user_profile = os.environ.get("USERPROFILE", "")
+        prog_data = os.environ.get("ProgramData", r"C:\ProgramData")
+        if kind == "git":
+            candidates = (
+                [os.path.join(pf, "Git", "cmd", "git.exe") for pf in program_files]
+                + [os.path.join(pf, "Git", "bin", "git.exe") for pf in program_files]
+                + ([os.path.join(user_profile, "scoop", "shims", "git.exe")] if user_profile else [])
+                + [os.path.join(prog_data, "chocolatey", "bin", "git.exe")]
+            )
+        else:
+            candidates = (
+                [os.path.join(pf, "TortoiseSVN", "bin", "svn.exe") for pf in program_files]
+                + [os.path.join(pf, "Subversion", "bin", "svn.exe") for pf in program_files]
+                + [os.path.join(pf, "SlikSvn", "bin", "svn.exe") for pf in program_files]
+                + [os.path.join(pf, "VisualSVN", "bin", "svn.exe") for pf in program_files]
+                + [os.path.join(pf, "VisualSVN Server", "bin", "svn.exe") for pf in program_files]
+                + [os.path.join(pf, "CollabNet", "Subversion Client", "svn.exe") for pf in program_files]
+                + [os.path.join(pf, "WANdisco", "Subversion", "svn.exe") for pf in program_files]
+                + ([os.path.join(user_profile, "scoop", "shims", "svn.exe")] if user_profile else [])
+                + [os.path.join(prog_data, "chocolatey", "bin", "svn.exe")]
+            )
         for cand in candidates:
             if cand and os.path.isfile(cand):
-                return cand
-    return None
+                return cand, ""
+        if kind == "svn":
+            for pf in program_files:
+                if os.path.isfile(os.path.join(pf, "TortoiseSVN", "bin", "TortoiseProc.exe")):
+                    return (
+                        None,
+                        "检测到本机已安装 TortoiseSVN，但缺少命令行工具 svn.exe："
+                        "请重新运行 TortoiseSVN 安装包 → Modify → 勾选「command line client tools」，"
+                        "或安装 SlikSvn",
+                    )
+    else:
+        for cand in (
+            f"/opt/homebrew/bin/{kind}",
+            f"/usr/local/bin/{kind}",
+            f"/usr/bin/{kind}",
+            f"/opt/local/bin/{kind}",
+        ):
+            if os.path.isfile(cand):
+                return cand, ""
+
+    return (
+        None,
+        f"未检测到本机 {kind.upper()} 命令行工具，请先安装或在高级选项中填写 {kind}.exe 完整路径或所在 bin 目录",
+    )
+
+
+def _resolve_cli_executable(kind: str, custom_path: str = "") -> Optional[str]:
+    exe, _ = _resolve_cli_executable_detailed(kind, custom_path)
+    return exe
 
 
 def detect_vcs_tools(
@@ -452,12 +614,12 @@ def detect_vcs_tools(
 
     result: Dict[str, Dict[str, Any]] = {}
     for kind, custom in (("git", cache_key[0]), ("svn", cache_key[1])):
-        exe = _resolve_cli_executable(kind, custom)
+        exe, diag_msg = _resolve_cli_executable_detailed(kind, custom)
         if not exe:
             result[kind] = {
                 "available": False,
                 "version": "",
-                "message": f"未检测到本机 {kind.upper()} 命令行工具",
+                "message": diag_msg or f"未检测到本机 {kind.upper()} 命令行工具",
             }
             continue
         try:
@@ -477,13 +639,13 @@ def detect_vcs_tools(
                 result[kind] = {
                     "available": False,
                     "version": "",
-                    "message": f"{kind.upper()} 工具执行异常",
+                    "message": f"指定的 {kind.upper()} 文件无法作为命令行工具运行（请确认指向 {kind}.exe 或所在 bin 目录）",
                 }
         except Exception:
             result[kind] = {
                 "available": False,
                 "version": "",
-                "message": f"{kind.upper()} 工具不可用",
+                "message": f"指定的 {kind.upper()} 文件无法执行（请确认指向 {kind}.exe 或所在 bin 目录）",
             }
 
     with _TOOLS_CACHE_LOCK:
@@ -613,10 +775,11 @@ class VcsBackendBase:
         )
 
     def _require_exe(self) -> str:
-        exe = _resolve_cli_executable(self.provider, self.cli_path)
+        exe, diag_msg = _resolve_cli_executable_detailed(self.provider, self.cli_path)
         if not exe:
             raise VcsBackendError(
-                f"未检测到本机 {self.provider.upper()} 命令行工具，请先安装或在高级选项中指定可执行文件路径"
+                diag_msg
+                or f"未检测到本机 {self.provider.upper()} 命令行工具，请先安装或在高级选项中填写可执行文件或 bin 目录路径"
             )
         return exe
 

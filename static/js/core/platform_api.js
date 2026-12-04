@@ -284,6 +284,8 @@ export const vcsApi = {
     requestJson("/api/platform/vcs/config", { method: "PUT", body: payload }),
   testConnection: (payload) =>
     requestJson("/api/platform/vcs/test", { method: "POST", body: payload }),
+  detectTool: (payload) =>
+    requestJson("/api/platform/vcs/detect-tool", { method: "POST", body: payload }),
   syncNow: () =>
     requestJson("/api/platform/vcs/sync", { method: "POST" }),
   forceCommit: (payload = {}) =>

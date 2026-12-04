@@ -376,7 +376,10 @@ class VcsSyncHub:
         if payload.get("ssl_verify") is not None:
             merged["ssl_verify"] = bool(payload["ssl_verify"])
         if payload.get("cli_path") is not None:
-            cli_clean = str(payload["cli_path"] or "").strip()[:512]
+            cli_clean = str(payload["cli_path"] or "").strip()
+            if len(cli_clean) >= 2 and cli_clean[0] == cli_clean[-1] and cli_clean[0] in ('"', "'"):
+                cli_clean = cli_clean[1:-1].strip()
+            cli_clean = cli_clean[:512]
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in cli_clean):
                 raise ValueError("命令行工具路径包含非法字符")
             merged["cli_path"] = cli_clean
@@ -698,6 +701,30 @@ class VcsSyncHub:
     # =========================================================================
     # 配置保存、连通性检测与断连清理
     # =========================================================================
+
+    def detect_tool(self, *, provider: str = "git", cli_path: str = "") -> Dict[str, Any]:
+        """即时探测指定 Git / SVN 命令行工具路径（兼容可执行文件与 bin 目录）."""
+        prov = normalize_provider(provider)
+        cli_clean = str(cli_path or "").strip()
+        if len(cli_clean) >= 2 and cli_clean[0] == cli_clean[-1] and cli_clean[0] in ('"', "'"):
+            cli_clean = cli_clean[1:-1].strip()
+        cli_clean = cli_clean[:512]
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cli_clean):
+            raise ValueError("命令行工具路径包含非法字符")
+        tools = detect_vcs_tools(
+            custom_git=cli_clean if prov == "git" else "",
+            custom_svn=cli_clean if prov == "svn" else "",
+            force_refresh=True,
+        )
+        for info in tools.values():
+            if isinstance(info, dict) and info.get("message"):
+                info["message"] = self._redact(str(info["message"]))
+        return {
+            "ok": True,
+            "provider": prov,
+            "tool": tools.get(prov) or {"available": False, "version": "", "message": "未检测到工具"},
+            "tools": tools,
+        }
 
     def test_connection(self, draft_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         merged = self._merge_config_payload(draft_payload or {}, require_repo=True)
