@@ -68,6 +68,114 @@ function shortTimeText(tsStr) {
   return s.length >= 16 ? s.slice(5, 16) : s;
 }
 
+function sanitizeBranchBundleName(branchName, fallback = "main") {
+  const raw = String(branchName || "").trim();
+  let cleaned = raw.replace(/[\\/:*?"<>|\s\x00-\x1f]+/g, "_");
+  cleaned = cleaned.replace(/_+/g, "_").replace(/^[._-]+|[._-]+$/g, "");
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned === ".git" || cleaned === ".svn") {
+    return fallback;
+  }
+  return cleaned.slice(0, 64);
+}
+
+function deriveSvnBranchName(repoUrl) {
+  const raw = String(repoUrl || "").trim();
+  if (!raw) return "trunk";
+  let pathPart = raw;
+  try {
+    if (/^[a-zA-Z+]+:\/\//.test(raw)) {
+      const u = new URL(raw);
+      pathPart = u.pathname || raw;
+    }
+  } catch (_e) {
+    // 忽略非标准 URL，回退按分隔符解析
+  }
+  const segs = pathPart
+    .replace(/\\/g, "/")
+    .split("/")
+    .map((s) => {
+      try {
+        return decodeURIComponent(s).trim();
+      } catch (_e) {
+        return s.trim();
+      }
+    })
+    .filter(Boolean);
+  if (!segs.length) return "trunk";
+  const low = segs.map((s) => s.toLowerCase());
+  for (const marker of ["branches", "tags"]) {
+    const idx = low.indexOf(marker);
+    if (idx >= 0 && idx + 1 < segs.length) {
+      return sanitizeBranchBundleName(segs[idx + 1], "trunk");
+    }
+  }
+  if (low.includes("trunk")) return "trunk";
+  return sanitizeBranchBundleName(segs[segs.length - 1], "trunk");
+}
+
+function computePreviewBundlePath(draft) {
+  const prov = draft?.provider || "git";
+  const rawRemote = String(draft?.remote_path || "").trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const lowRemote = rawRemote.toLowerCase();
+  if (lowRemote.endsWith(".dataog.db") || lowRemote.endsWith(".db")) {
+    return { isLegacyPinned: true, path: rawRemote };
+  }
+  const fallback = prov === "svn" ? "trunk" : "main";
+  const rawBranch = String(draft?.branch || "").trim() || (prov === "svn" ? deriveSvnBranchName(draft?.repo_url) : "main");
+  const bundleName = sanitizeBranchBundleName(rawBranch, fallback);
+  const cleanDir = lowRemote.endsWith(".dataog.json")
+    ? rawRemote.split("/").slice(0, -1).join("/")
+    : rawRemote;
+  let bundleDir = bundleName;
+  if (cleanDir) {
+    const parts = cleanDir.split("/").filter(Boolean);
+    if (parts.length && parts[parts.length - 1].toLowerCase() === bundleName.toLowerCase()) {
+      bundleDir = parts.join("/");
+    } else {
+      bundleDir = [...parts, bundleName].join("/");
+    }
+  }
+  return { isLegacyPinned: false, path: `${bundleDir}/${bundleName}.dataog.json` };
+}
+
+function createSvgRing(percent) {
+  const svgNs = "http://www.w3.org/2000/svg";
+  const r = 24;
+  const circ = 2 * Math.PI * r;
+  const pct = Math.max(0, Math.min(100, Number(percent || 0)));
+  const offset = circ * (1 - pct / 100);
+
+  const svg = document.createElementNS(svgNs, "svg");
+  svg.setAttribute("class", "vcs-progress-svg");
+  svg.setAttribute("width", "60");
+  svg.setAttribute("height", "60");
+  svg.setAttribute("viewBox", "0 0 60 60");
+  svg.setAttribute("aria-hidden", "true");
+
+  const track = document.createElementNS(svgNs, "circle");
+  track.setAttribute("class", "vcs-progress-track");
+  track.setAttribute("cx", "30");
+  track.setAttribute("cy", "30");
+  track.setAttribute("r", String(r));
+  track.setAttribute("fill", "none");
+  track.setAttribute("stroke-width", "4.5");
+
+  const bar = document.createElementNS(svgNs, "circle");
+  bar.setAttribute("class", "vcs-progress-arc");
+  bar.setAttribute("cx", "30");
+  bar.setAttribute("cy", "30");
+  bar.setAttribute("r", String(r));
+  bar.setAttribute("fill", "none");
+  bar.setAttribute("stroke-width", "4.5");
+  bar.setAttribute("stroke-linecap", "round");
+  bar.setAttribute("stroke-dasharray", circ.toFixed(2));
+  bar.setAttribute("stroke-dashoffset", offset.toFixed(2));
+
+  svg.appendChild(track);
+  svg.appendChild(bar);
+  return svg;
+}
+
 export class VcsSyncView {
   constructor({ onChange = null } = {}) {
     this.onChange = onChange;
@@ -82,6 +190,12 @@ export class VcsSyncView {
     this.toolCheckFeedback = null;
     this._toolFeedbackEl = null;
     this._localTools = null;
+    this.liveProgress = null;
+    this._progressTimer = null;
+    this._progressPollToken = 0;
+    this._progressFetching = false;
+    this._progressSlot = null;
+    this._branchPreviewEl = null;
     this.statusData = null;
     this.historyData = null;
     this.draft = this._defaultDraft();
@@ -175,6 +289,7 @@ export class VcsSyncView {
   deactivate() {
     this._deactivated = true;
     this._stopCountdownTicker();
+    this._stopProgressPoller();
     if (this._focusoutTimer) {
       clearTimeout(this._focusoutTimer);
       this._focusoutTimer = null;
@@ -402,28 +517,37 @@ export class VcsSyncView {
 
       if (this._deactivated) {
         this._stopCountdownTicker();
+        this._stopProgressPoller();
       } else if (res.config.enabled && isServerBusy) {
         this._stopCountdownTicker();
+        if (!this._progressTimer) {
+          this._startProgressPoller(res.state.current_op || "正在同步分支工作区...");
+        }
         this._zeroPollAttempts = 0;
         this._busyPollAttempts += 1;
         if (this._busyPollAttempts <= 120) {
           this._scheduleFollowupRefresh(this._busyPollAttempts <= 15 ? 2000 : 5000);
         }
-      } else if (hasAutoCountdown && this._countdownSec > 0) {
-        this._zeroPollAttempts = 0;
-        this._busyPollAttempts = 0;
-        this._startCountdownTicker();
-      } else if (hasAutoCountdown && this._countdownSec === 0) {
-        this._stopCountdownTicker();
-        this._busyPollAttempts = 0;
-        if (this._zeroPollAttempts < 6) {
-          this._zeroPollAttempts += 1;
-          this._scheduleFollowupRefresh(this._zeroPollAttempts <= 2 ? 2000 : 3000);
-        }
       } else {
-        this._zeroPollAttempts = 0;
-        this._busyPollAttempts = 0;
-        this._stopCountdownTicker();
+        if (!isServerBusy && !this.busyAction && this._progressTimer) {
+          this._stopProgressPoller();
+        }
+        if (hasAutoCountdown && this._countdownSec > 0) {
+          this._zeroPollAttempts = 0;
+          this._busyPollAttempts = 0;
+          this._startCountdownTicker();
+        } else if (hasAutoCountdown && this._countdownSec === 0) {
+          this._stopCountdownTicker();
+          this._busyPollAttempts = 0;
+          if (this._zeroPollAttempts < 6) {
+            this._zeroPollAttempts += 1;
+            this._scheduleFollowupRefresh(this._zeroPollAttempts <= 2 ? 2000 : 3000);
+          }
+        } else {
+          this._zeroPollAttempts = 0;
+          this._busyPollAttempts = 0;
+          this._stopCountdownTicker();
+        }
       }
 
       if (this._countdownEl) {
@@ -520,7 +644,7 @@ export class VcsSyncView {
       enabled: enabledOverride !== null ? Boolean(enabledOverride) : Boolean(d.enabled),
       provider: d.provider || "git",
       repo_url: String(d.repo_url || "").trim(),
-      branch: d.provider === "git" ? String(d.branch || "").trim() : "",
+      branch: String(d.branch || "").trim(),
       remote_path: String(d.remote_path || "").trim(),
       auth_mode: d.auth_mode || "none",
       username: String(d.username || "").trim(),
@@ -541,6 +665,155 @@ export class VcsSyncView {
       payload.password = d.password;
     }
     return payload;
+  }
+
+  _startProgressPoller(initialTitle = "正在同步分支工作区...") {
+    this._stopProgressPoller();
+    this._progressPollToken += 1;
+    const token = this._progressPollToken;
+    this._progressFetching = false;
+    this.liveProgress = {
+      active: true,
+      title: initialTitle,
+      stage: "remote",
+      percent: 10,
+      detail: "正在连接远端仓库...",
+      bundle_dir: "",
+      elapsed_ms: 0,
+      steps: [
+        { id: "remote", label: "连接远端", status: "active" },
+        { id: "shard", label: "比对分片", status: "pending" },
+        { id: "merge", label: "增量合并", status: "pending" },
+        { id: "commit", label: "提交变动", status: "pending" },
+        { id: "finish", label: "完成同步", status: "pending" },
+      ],
+      diff_summary: null,
+    };
+    this._updateProgressSlotOnly();
+    if (typeof setInterval !== "function") return;
+    this._progressTimer = setInterval(async () => {
+      if (token !== this._progressPollToken || this._destroyed || this._deactivated) {
+        this._stopProgressPoller();
+        return;
+      }
+      if (this._progressFetching) return;
+      this._progressFetching = true;
+      try {
+        const res = await vcsApi.progress();
+        if (token !== this._progressPollToken || this._destroyed || this._deactivated) {
+          return;
+        }
+        if (res && typeof res === "object") {
+          if (res.active) {
+            this.liveProgress = res;
+            this._updateProgressSlotOnly();
+          } else if (this.liveProgress?.active && res.stage === "finish") {
+            this.liveProgress = { ...res, active: true };
+            this._updateProgressSlotOnly();
+          }
+        }
+      } catch (_e) {
+        // 忽略瞬时进度轮询误差
+      } finally {
+        this._progressFetching = false;
+      }
+    }, 350);
+    this._progressTimer?.unref?.();
+  }
+
+  _stopProgressPoller() {
+    this._progressPollToken += 1;
+    this._progressFetching = false;
+    if (this._progressTimer) {
+      clearInterval(this._progressTimer);
+      this._progressTimer = null;
+    }
+    this.liveProgress = null;
+    this._updateProgressSlotOnly();
+  }
+
+  _updateProgressSlotOnly() {
+    if (!this._progressSlot) return;
+    clearEl(
+      this._progressSlot,
+      this.liveProgress ? this._renderProgressCard(this.liveProgress) : null
+    );
+  }
+
+  _updateBranchPreviewInPlace() {
+    if (!this._branchPreviewEl) return;
+    const prev = computePreviewBundlePath(this.draft);
+    this._branchPreviewEl.textContent = prev.isLegacyPinned
+      ? `兼容固定单文件模式：${prev.path}`
+      : `在线同步目标：${prev.path}（按分支命名多小文件分片，仅上传变动部分）`;
+  }
+
+  _renderProgressCard(prog) {
+    const pct = Math.max(0, Math.min(100, Number(prog?.percent || 0)));
+    const elapsedSec = `${((Number(prog?.elapsed_ms || 0)) / 1000).toFixed(1)}s`;
+    const diff = prog?.diff_summary;
+    const steps = Array.isArray(prog?.steps) ? prog.steps : [];
+
+    const ringWrap = el(
+      "div",
+      { className: "vcs-progress-ring" },
+      createSvgRing(pct),
+      el("span", { className: "vcs-progress-pct mono", text: `${Math.round(pct)}%` })
+    );
+
+    const diffPills =
+      diff && Number(diff.total_files || 0) > 0
+        ? el(
+            "div",
+            { className: "vcs-progress-pills" },
+            badge(`变动 ${diff.changed_count}/${diff.total_files} 分片`, "info"),
+            diff.unchanged_count > 0 ? badge(`跳过 ${diff.unchanged_count} 未改动`, "success") : null,
+            badge(`传输 ${formatBytes(diff.transfer_bytes || 0)}`, "neutral")
+          )
+        : null;
+
+    const stepsRow = steps.length
+      ? el(
+          "div",
+          { className: "vcs-progress-steps" },
+          ...steps.map((s) =>
+            el(
+              "span",
+              { className: `vcs-step-chip ${s.status === "done" ? "is-done" : s.status === "active" ? "is-active" : ""}`.trim() },
+              el("span", { className: "vcs-step-dot" }),
+              el("span", { text: s.label })
+            )
+          )
+        )
+      : null;
+
+    return el(
+      "div",
+      { className: "mac-group-box vcs-progress-card" },
+      el(
+        "div",
+        { className: "vcs-progress-main" },
+        ringWrap,
+        el(
+          "div",
+          { className: "vcs-progress-meta" },
+          el(
+            "div",
+            { className: "vcs-progress-head" },
+            el(
+              "div",
+              { className: "vcs-progress-title" },
+              el("span", { className: "vcs-pulse-dot" }),
+              el("span", { text: prog?.title || "正在同步工作区..." })
+            ),
+            el("span", { className: "vcs-progress-elapsed mono", text: elapsedSec })
+          ),
+          el("div", { className: "vcs-progress-detail", text: prog?.detail || "处理中..." }),
+          diffPills,
+          stepsRow
+        )
+      )
+    );
   }
 
   async handleTestConnection() {
@@ -578,8 +851,8 @@ export class VcsSyncView {
           this.toolCheckFeedback = null;
         }
       }
-      if (res.provider === "git" && !this.draft.branch && res.default_branch) {
-        this.draft.branch = res.default_branch;
+      if (!this.draft.branch && (res.default_branch || res.effective_branch)) {
+        this.draft.branch = res.default_branch || res.effective_branch;
       }
       Toast.success(res.message || "仓库连通正常");
     } catch (err) {
@@ -668,6 +941,9 @@ export class VcsSyncView {
     this.busyAction = syncImmediately ? "save_sync" : "save";
     this.lastTestResult = null;
     this.render();
+    if (syncImmediately && enable) {
+      this._startProgressPoller("正在保存并同步分支分片...");
+    }
     try {
       const payload = this._buildConfigPayload({
         enabledOverride: enable,
@@ -683,6 +959,7 @@ export class VcsSyncView {
       Toast.error(err.message || "保存配置失败");
       await this.refreshFromServer({ forceDraft: false });
     } finally {
+      this._stopProgressPoller();
       this.busyAction = "";
       this.render();
     }
@@ -692,6 +969,7 @@ export class VcsSyncView {
     if (this.busyAction) return;
     this.busyAction = "sync";
     this.render();
+    this._startProgressPoller("正在同步分支分片...");
     try {
       const res = await vcsApi.syncNow();
       this._applyStatusResponse(res, { forceDraft: false, ackDesktopSync: true });
@@ -701,6 +979,7 @@ export class VcsSyncView {
       Toast.error(err.message || "同步失败");
       await this.refreshFromServer();
     } finally {
+      this._stopProgressPoller();
       this.busyAction = "";
       this.render();
     }
@@ -771,6 +1050,7 @@ export class VcsSyncView {
         submitBtn.disabled = true;
         submitBtn.textContent = "提交中...";
         Modal.setCloseLocked(true);
+        this._startProgressPoller("正在按变动分片强制提交...");
         try {
           const res = await vcsApi.forceCommit({ message: note.trim(), force: true });
           this._applyStatusResponse(res, { forceDraft: false, ackDesktopSync: true });
@@ -787,6 +1067,8 @@ export class VcsSyncView {
           submitBtn.disabled = false;
           submitBtn.textContent = "强制提交";
           Toast.error(err.message || "强制提交失败");
+        } finally {
+          this._stopProgressPoller();
         }
       },
     });
@@ -881,6 +1163,7 @@ export class VcsSyncView {
         confirmBtn.disabled = true;
         confirmBtn.textContent = "回退中...";
         Modal.setCloseLocked(true);
+        this._startProgressPoller(`正在回退至版本 ${rev.short_revision || rev.revision}...`);
         try {
           const res = await vcsApi.rollback({
             revision: rev.revision,
@@ -899,6 +1182,8 @@ export class VcsSyncView {
           confirmBtn.disabled = false;
           confirmBtn.textContent = "确认回退";
           Toast.error(err.message || "版本回退失败");
+        } finally {
+          this._stopProgressPoller();
         }
       },
     });
@@ -1055,10 +1340,8 @@ export class VcsSyncView {
         ),
         (() => {
           const remoteSub = [
-            cfg.provider === "git" && (st.effective_branch || cfg.branch)
-              ? st.effective_branch || cfg.branch
-              : "",
-            st.tracked_rel_path || "自动发现最新工作区",
+            st.effective_branch || cfg.branch ? st.effective_branch || cfg.branch : "",
+            st.tracked_rel_path || "分支分片同步",
           ]
             .filter(Boolean)
             .join(" · ");
@@ -1070,6 +1353,14 @@ export class VcsSyncView {
         })()
       )
     );
+
+    const diffSummary = st.last_diff_summary;
+    const commitSubText =
+      diffSummary && Number(diffSummary.total_files || 0) > 0
+        ? `仅传 ${diffSummary.changed_count}/${diffSummary.total_files} 分片 · ${formatBytes(diffSummary.transfer_bytes || 0)}`
+        : st.last_pull_at
+        ? `拉取 ${shortTimeText(st.last_pull_at)}`
+        : "零密钥分片同步";
 
     const kpis = el(
       "div",
@@ -1104,7 +1395,7 @@ export class VcsSyncView {
         { className: "vcs-kpi-tile" },
         el("div", { className: "vcs-kpi-lbl", text: "最近提交" }),
         el("div", { className: "vcs-kpi-val mono", text: shortTimeText(st.last_commit_at) }),
-        el("div", { className: "vcs-kpi-sub", text: st.last_pull_at ? `拉取 ${shortTimeText(st.last_pull_at)}` : "零密钥同步" })
+        el("div", { className: "vcs-kpi-sub mono", title: commitSubText, text: commitSubText })
       )
     );
 
@@ -1618,6 +1909,14 @@ export class VcsSyncView {
           )
         : null;
 
+    const previewInfo = computePreviewBundlePath(d);
+    this._branchPreviewEl = el("div", {
+      className: "vcs-branch-preview mono",
+      text: previewInfo.isLegacyPinned
+        ? `兼容固定单文件模式：${previewInfo.path}`
+        : `在线同步目标：${previewInfo.path}（按分支命名多小文件分片，仅上传变动部分）`,
+    });
+
     return el(
       "div",
       { className: "mac-group-box vcs-config-card" },
@@ -1654,44 +1953,56 @@ export class VcsSyncView {
             placeholder:
               d.provider === "git"
                 ? "https://git.company.com/team/dataog-workspace.git"
-                : "https://svn.company.com/svn/dataog/workspaces",
+                : "https://svn.company.com/svn/dataog/trunk",
             onInput: (e) => {
               d.repo_url = e.target.value;
               this._draftDirty = true;
               this._clearStaleTestFeedback();
+              this._updateBranchPreviewInPlace();
             },
           })
         ),
-        d.provider === "git"
-          ? el(
-              "div",
-              { className: "form-field" },
-              el("label", { className: "form-label", text: "分支" }),
-              el("input", {
-                className: "mac-input mono",
-                value: d.branch,
-                placeholder: "留空自动检测默认分支",
-                onInput: (e) => {
-                  d.branch = e.target.value;
-                  this._draftDirty = true;
-                  this._clearStaleTestFeedback();
-                },
-              })
-            )
-          : null,
         el(
           "div",
-          { className: `form-field ${d.provider === "svn" ? "span-2" : ""}`.trim() },
-          el("label", { className: "form-label", text: "工作区路径（目录或 .dataog.db）" }),
+          { className: "form-field" },
+          el("label", {
+            className: "form-label",
+            text: d.provider === "git" ? "分支（决定在线文件名）" : "分支名（决定在线文件名）",
+          }),
+          el("input", {
+            className: "mac-input mono",
+            value: d.branch,
+            placeholder:
+              d.provider === "git"
+                ? "留空自动检测默认分支（如 main）"
+                : "留空自动从仓库地址提取（如 trunk）",
+            onInput: (e) => {
+              d.branch = e.target.value;
+              this._draftDirty = true;
+              this._clearStaleTestFeedback();
+              this._updateBranchPreviewInPlace();
+            },
+          })
+        ),
+        el(
+          "div",
+          { className: "form-field" },
+          el("label", { className: "form-label", text: "存放子目录（可选）" }),
           el("input", {
             className: "mac-input mono",
             value: d.remote_path,
-            placeholder: "留空自动寻找仓库内最新工作区",
+            placeholder: "留空默认置于仓库根/<分支名>/",
             onInput: (e) => {
               d.remote_path = e.target.value;
               this._draftDirty = true;
+              this._updateBranchPreviewInPlace();
             },
           })
+        ),
+        el(
+          "div",
+          { className: "form-field span-2" },
+          this._branchPreviewEl
         ),
         el(
           "div",
@@ -1904,14 +2215,25 @@ export class VcsSyncView {
     const tools = this.statusData?.tools || this._localTools || {};
 
     const topBar = this._renderTopBar(st, cfg);
+    this._progressSlot = el(
+      "div",
+      { className: "vcs-progress-slot" },
+      this.liveProgress ? this._renderProgressCard(this.liveProgress) : null
+    );
 
     let body;
     if (this.activeTab === "history") {
-      body = this._renderHistoryTab(st, cfg);
+      body = el(
+        "div",
+        { className: "mac-section", style: { gap: "14px" } },
+        this._progressSlot,
+        this._renderHistoryTab(st, cfg)
+      );
     } else {
       body = el(
         "div",
         { className: "mac-section", style: { gap: "14px" } },
+        this._progressSlot,
         cfg.enabled && cfg.repo_url ? this._renderHeroCard(st, cfg) : null,
         this._renderConfigCard(st, tools)
       );

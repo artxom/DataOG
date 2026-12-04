@@ -8377,6 +8377,168 @@ dialog::backdrop {
   cursor: pointer;
 }
 
+.vcs-branch-preview {
+  padding: 7px 11px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  color: var(--os-text-secondary);
+  background: color-mix(in srgb, var(--os-accent) 7%, var(--os-subtle-bg));
+  border: 0.5px solid color-mix(in srgb, var(--os-accent) 22%, var(--os-border));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vcs-progress-slot:empty {
+  display: none;
+}
+
+.vcs-progress-card {
+  border-color: color-mix(in srgb, var(--os-accent) 32%, var(--os-border));
+  background: color-mix(in srgb, var(--os-accent) 5%, var(--os-win-bg));
+}
+
+.vcs-progress-main {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.vcs-progress-ring {
+  position: relative;
+  width: 60px;
+  height: 60px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vcs-progress-svg {
+  transform: rotate(-90deg);
+}
+
+.vcs-progress-track {
+  stroke: color-mix(in srgb, var(--os-text) 10%, transparent);
+}
+
+.vcs-progress-arc {
+  stroke: var(--os-accent);
+  transition: stroke-dashoffset 0.25s ease;
+}
+
+.vcs-progress-pct {
+  position: absolute;
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--os-text);
+}
+
+.vcs-progress-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vcs-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.vcs-progress-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.vcs-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--os-accent);
+  animation: vcs-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes vcs-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.82); }
+}
+
+.vcs-progress-elapsed {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.vcs-progress-detail {
+  font-size: 12px;
+  color: var(--os-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vcs-progress-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vcs-progress-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vcs-step-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--os-muted);
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+}
+
+.vcs-step-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.45;
+}
+
+.vcs-step-chip.is-active {
+  color: var(--os-accent);
+  border-color: color-mix(in srgb, var(--os-accent) 38%, var(--os-border));
+  background: color-mix(in srgb, var(--os-accent) 10%, var(--os-subtle-bg));
+}
+
+.vcs-step-chip.is-active .vcs-step-dot {
+  opacity: 1;
+}
+
+.vcs-step-chip.is-done {
+  color: var(--status-success);
+  border-color: color-mix(in srgb, var(--status-success) 32%, var(--os-border));
+}
+
+.vcs-step-chip.is-done .vcs-step-dot {
+  opacity: 1;
+}
+
 @media (max-width: 780px) {
   .vcs-bridge {
     grid-template-columns: 1fr;
@@ -8387,5 +8549,9 @@ dialog::backdrop {
   }
   .vcs-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .vcs-progress-main {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }

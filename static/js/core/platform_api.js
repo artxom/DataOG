@@ -280,6 +280,7 @@ export const vcsApi = {
       `/api/platform/vcs/status?include_dirty_check=${includeDirtyCheck ? "true" : "false"}`,
       { cache: "no-store" }
     ),
+  progress: () => requestJson("/api/platform/vcs/progress", { cache: "no-store" }),
   saveConfig: (payload) =>
     requestJson("/api/platform/vcs/config", { method: "PUT", body: payload }),
   testConnection: (payload) =>
