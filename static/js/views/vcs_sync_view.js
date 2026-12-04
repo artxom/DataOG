@@ -79,6 +79,9 @@ export class VcsSyncView {
     this.showEvents = false;
     this.lastTestResult = null;
     this._testFeedbackEl = null;
+    this.toolCheckFeedback = null;
+    this._toolFeedbackEl = null;
+    this._localTools = null;
     this.statusData = null;
     this.historyData = null;
     this.draft = this._defaultDraft();
@@ -566,6 +569,15 @@ export class VcsSyncView {
         cli_path: payload.cli_path,
       });
       this.lastTestResult = { ok: true, ...res };
+      if (res.tools && typeof res.tools === "object") {
+        if (this.statusData) {
+          this.statusData.tools = { ...(this.statusData.tools || {}), ...res.tools };
+        }
+        const t = res.tools[payload.provider];
+        if (t?.available) {
+          this.toolCheckFeedback = null;
+        }
+      }
       if (res.provider === "git" && !this.draft.branch && res.default_branch) {
         this.draft.branch = res.default_branch;
       }
@@ -576,6 +588,59 @@ export class VcsSyncView {
     } finally {
       this.busyAction = "";
       this.render();
+    }
+  }
+
+  async handleDetectTool() {
+    if (this.busyAction) return;
+    const provider = this.draft.provider || "git";
+    const provLabel = provider.toUpperCase();
+    this.busyAction = "detect_tool";
+    this.toolCheckFeedback = null;
+    this.render();
+    try {
+      const res = await vcsApi.detectTool({
+        provider,
+        cli_path: String(this.draft.cli_path || "").trim(),
+      });
+      if (res?.tools && typeof res.tools === "object") {
+        this._localTools = { ...(this._localTools || {}), ...res.tools };
+        if (this.statusData) {
+          this.statusData.tools = { ...(this.statusData.tools || {}), ...res.tools };
+        }
+      }
+      const tool = res?.tool || res?.tools?.[provider] || {};
+      const ok = Boolean(tool.available);
+      const msg = ok
+        ? `${provLabel} 已就绪${tool.version ? ` (${tool.version})` : ""}`
+        : tool.message || `未检测到 ${provLabel} 命令行工具`;
+      this.toolCheckFeedback = { ok, message: msg };
+      if (ok) {
+        Toast.success(msg);
+      } else {
+        Toast.warn(msg);
+      }
+    } catch (err) {
+      const msg = err.message || `检测 ${provLabel} 路径失败`;
+      this.toolCheckFeedback = { ok: false, message: msg };
+      Toast.error(msg);
+    } finally {
+      this.busyAction = "";
+      this.render();
+    }
+  }
+
+  _clearStaleToolFeedback() {
+    this.toolCheckFeedback = null;
+    if (this._toolFeedbackEl) {
+      if (typeof this._toolFeedbackEl.remove === "function") {
+        this._toolFeedbackEl.remove();
+      } else if (this._toolFeedbackEl.parentNode?.removeChild) {
+        this._toolFeedbackEl.parentNode.removeChild(this._toolFeedbackEl);
+      } else {
+        this._toolFeedbackEl.hidden = true;
+      }
+      this._toolFeedbackEl = null;
     }
   }
 
@@ -1160,6 +1225,7 @@ export class VcsSyncView {
               d.password_masked = d.has_password ? savedCfg.password_masked || "******" : "";
               this._draftDirty = true;
               this.lastTestResult = null;
+              this.toolCheckFeedback = null;
               this.render();
             },
           },
@@ -1418,17 +1484,51 @@ export class VcsSyncView {
             el(
               "div",
               { className: "form-field" },
-              el("label", { className: "form-label", text: `${d.provider.toUpperCase()} 命令路径（可选）` }),
-              el("input", {
-                className: "mac-input mono",
-                value: d.cli_path,
-                placeholder: `留空自动检测系统 ${d.provider}`,
-                onInput: (e) => {
-                  d.cli_path = e.target.value;
-                  this._draftDirty = true;
-                  this._clearStaleTestFeedback();
-                },
-              })
+              el("label", {
+                className: "form-label",
+                text: `${d.provider.toUpperCase()} 命令路径（可执行文件或 bin 目录）`,
+              }),
+              el(
+                "div",
+                { style: { display: "flex", alignItems: "center", gap: "6px" } },
+                el("input", {
+                  className: "mac-input mono",
+                  style: { flex: "1", minWidth: "0" },
+                  value: d.cli_path,
+                  placeholder:
+                    d.provider === "svn"
+                      ? "如 C:\\Program Files\\TortoiseSVN\\bin\\svn.exe 或 bin 目录"
+                      : "如 C:\\Program Files\\Git\\cmd\\git.exe 或 bin 目录",
+                  onInput: (e) => {
+                    d.cli_path = e.target.value;
+                    this._draftDirty = true;
+                    this._clearStaleToolFeedback();
+                    this._clearStaleTestFeedback();
+                  },
+                }),
+                el("button", {
+                  type: "button",
+                  className: "btn btn-xs",
+                  disabled: busy,
+                  text: this.busyAction === "detect_tool" ? "检测中..." : "检测",
+                  onClick: () => this.handleDetectTool(),
+                })
+              ),
+              (() => {
+                const fb = this.toolCheckFeedback
+                  ? el("div", {
+                      style: {
+                        marginTop: "5px",
+                        fontSize: "11.5px",
+                        lineHeight: "1.45",
+                        color: this.toolCheckFeedback.ok ? "var(--status-success)" : "var(--status-warn)",
+                      },
+                      text: this.toolCheckFeedback.message,
+                    })
+                  : null;
+                this._toolFeedbackEl = fb;
+                return fb;
+              })()
             ),
             d.provider === "git"
               ? el(
@@ -1529,9 +1629,13 @@ export class VcsSyncView {
           "div",
           { style: { display: "flex", alignItems: "center", gap: "8px" } },
           curTool
-            ? statusDot(
-                curTool.available ? `${d.provider.toUpperCase()} 已就绪` : `${d.provider.toUpperCase()} 未安装`,
-                curTool.available ? "success" : "warn"
+            ? el(
+                "span",
+                { title: curTool.message || "" },
+                statusDot(
+                  curTool.available ? `${d.provider.toUpperCase()} 已就绪` : `${d.provider.toUpperCase()} 未安装`,
+                  curTool.available ? "success" : "warn"
+                )
               )
             : null,
           providerSeg
@@ -1797,7 +1901,7 @@ export class VcsSyncView {
       last_error: "",
       discovered_workspaces: [],
     };
-    const tools = this.statusData?.tools || {};
+    const tools = this.statusData?.tools || this._localTools || {};
 
     const topBar = this._renderTopBar(st, cfg);
 

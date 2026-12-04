@@ -8,6 +8,27 @@
 
 ---
 
+## [4.5.2] - 2026-12-04
+
+> **Git / SVN 自定义命令路径兼容 `bin` 目录与 TortoiseSVN 缺组件精准诊断**：修复在「版本同步 → 高级选项」中填写本机 SVN/Git 的 `bin` 目录、安装根目录或 Windows「复制文件地址」自带双引号路径时仍误报未检测到命令行工具的问题；补充 Windows TortoiseSVN 默认未勾选 `command line client tools` 导致缺少 `svn.exe` 或误选 `TortoiseProc.exe` 时的精准引导提示，并新增 `POST /api/platform/vcs/detect-tool` 一键路径检测接口与输入框旁「检测」按钮。
+
+### Fixed
+- **Git / SVN 命令路径多形态解析与扩展自动探测 (`core/platform/vcs_sync/backends.py`, `core/platform/vcs_sync/hub.py`)**：
+  - `_resolve_cli_executable_detailed()` 现支持直接填写可执行文件完整路径（`svn.exe` / `git.exe`）、所在 `bin`/`cmd` 目录、安装根目录（如 `C:\Program Files\TortoiseSVN`）以及带双引号/单引号/`~`/环境变量的路径，并自动补全省略的 `.exe` 后缀；
+  - 误选 `TortoiseProc.exe`（或 `git-bash.exe`）时若同目录存在 `svn.exe`（`git.exe`）自动纠正指向命令行程序；若 TortoiseSVN 目录中仅含图形程序而缺少 `svn.exe`，返回精准诊断提示引导在安装包 Modify 中勾选 `command line client tools` 或安装 SlikSvn / Subversion 命令行工具；
+  - 扩展 Windows（`VisualSVN`、`CollabNet`、`WANdisco`、`Scoop`、`Chocolatey`、`LOCALAPPDATA\Programs`）与 macOS/POSIX（`/opt/homebrew/bin`、`/usr/local/bin`）默认工具自动探测路径。
+
+### Added
+- **即时 CLI 工具路径探测接口与前端一键「检测」按钮 (`core/platform/routes/vcs_sync.py`, `core/platform/schemas.py`, `static/js/core/platform_api.js`, `static/js/views/vcs_sync_view.js`)**：
+  - 新增 `POST /api/platform/vcs/detect-tool`，无需先填写仓库地址即可实时核验指定 `git` / `svn` 路径并返回版本号或精准诊断；
+  - 在「系统配置 → 版本同步 → 高级选项」命令路径输入框旁新增「检测」按钮与路径示例占位符，点击「检测」或「测试连接」时即时刷新顶栏工具就绪状态灯。
+
+### Changed
+- **版本号同步发布 (`v4.5.2`)**：
+  - 同步升级 `4.5.1 -> 4.5.2` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；在 `tests/test_vcs_sync.py` 增补 CLI 目录/引号/TortoiseSVN 诊断与 `/vcs/detect-tool` 回归测试至 14 组，全量 **169 项**自动化单元测试全绿）。
+
+---
+
 ## [4.5.1] - 2026-12-04
 
 > **Git / SVN 版本同步凭据作用域隔离、全链路脱敏与交互细节安全加固**：封堵跨主机/跨协议或切换 Git/SVN 时隐式继承旧仓库已保存密码的安全隐患，统一内嵌 URL 凭据、URL 编码密码与未落盘草稿密码的全链路脱敏防线，修复含 NUL 字节提交说明导致的 Git 子进程异常、SVN 无关工作副本改动误判、保存即同步与启动补拉竞态以及前端修改连接参数/保存失败后残留过期绿色连通提示的问题。

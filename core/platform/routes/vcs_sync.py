@@ -11,6 +11,7 @@ from core.platform.http_utils import json_error as _err
 from core.platform.schemas import (
     VcsSyncCommitPayload,
     VcsSyncConfigPayload,
+    VcsSyncDetectToolPayload,
     VcsSyncDisconnectPayload,
     VcsSyncRollbackPayload,
     VcsSyncTestPayload,
@@ -78,6 +79,22 @@ async def api_vcs_save_config(
     except Exception as exc:
         extra = (str(payload.password),) if payload.password else ()
         return _safe_vcs_err(ctx, exc, 400, extra_secrets=extra)
+
+
+@router.post("/vcs/detect-tool")
+async def api_vcs_detect_tool(
+    payload: VcsSyncDetectToolPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        res = await run_in_threadpool(
+            ctx.vcs_sync_hub.detect_tool,
+            provider=payload.provider,
+            cli_path=payload.cli_path,
+        )
+        return res
+    except Exception as exc:
+        return _safe_vcs_err(ctx, exc, 400)
 
 
 @router.post("/vcs/test")

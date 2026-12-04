@@ -2656,6 +2656,129 @@ process.exit(0);
         )
         self.assertIn("NODE_MAIN_STARTUP_CATCHUP_OK", proc.stdout)
 
+    def test_cli_path_directory_quotes_tortoisesvn_and_detect_tool_api(self) -> None:
+        """验证 CLI 路径解析兼容 bin 目录、安装根目录、带引号路径、TortoiseProc 误选诊断及 /vcs/detect-tool 接口."""
+        from core.platform.vcs_sync.backends import _resolve_cli_executable_detailed
+
+        with tempfile.TemporaryDirectory(prefix="dataog_vcs_cli_path_") as td:
+            home = os.path.join(td, "home")
+            svn_store = os.path.join(td, "svn_store")
+            os.makedirs(svn_store, exist_ok=True)
+
+            # 1. 构造含 bin/svn 的模拟安装根目录与 TortoiseProc.exe
+            inst_root = os.path.join(td, "TortoiseSVN")
+            bin_dir = os.path.join(inst_root, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            shim_src = _create_svn_shim_executable(td, svn_store)
+            svn_bin = os.path.join(bin_dir, "svn")
+            shutil.copy2(shim_src, svn_bin)
+            os.chmod(svn_bin, 0o755)
+            tortoise_gui_with_cli = os.path.join(bin_dir, "TortoiseProc.exe")
+            with open(tortoise_gui_with_cli, "wb") as fh:
+                fh.write(b"MZ_FAKE_GUI")
+
+            # 2. 构造仅含 TortoiseProc.exe、缺失 svn.exe 的 TortoiseSVN 默认安装目录
+            gui_only_root = os.path.join(td, "TortoiseSVN_NoCli")
+            gui_only_bin = os.path.join(gui_only_root, "bin")
+            os.makedirs(gui_only_bin, exist_ok=True)
+            tortoise_gui_only = os.path.join(gui_only_bin, "TortoiseProc.exe")
+            with open(tortoise_gui_only, "wb") as fh:
+                fh.write(b"MZ_FAKE_GUI")
+
+            # 3. 构造纯空 bin 目录
+            empty_bin = os.path.join(td, "empty_bin")
+            os.makedirs(empty_bin, exist_ok=True)
+
+            # (a) 直接填 bin 目录 -> 自动定位 bin/svn
+            exe1, err1 = _resolve_cli_executable_detailed("svn", bin_dir)
+            self.assertEqual(exe1, os.path.abspath(svn_bin))
+            self.assertEqual(err1, "")
+
+            # (b) 填安装根目录 -> 自动定位 bin/svn
+            exe2, err2 = _resolve_cli_executable_detailed("svn", inst_root)
+            self.assertEqual(exe2, os.path.abspath(svn_bin))
+            self.assertEqual(err2, "")
+
+            # (c) 带 Windows 复制文件地址的双引号路径 -> 自动去引号定位
+            exe3, err3 = _resolve_cli_executable_detailed("svn", f'"{bin_dir}"')
+            self.assertEqual(exe3, os.path.abspath(svn_bin))
+            self.assertEqual(err3, "")
+
+            # (d) 误选 TortoiseProc.exe 但同目录存在 svn -> 自动定位到同目录 svn
+            exe4, err4 = _resolve_cli_executable_detailed("svn", tortoise_gui_with_cli)
+            self.assertEqual(exe4, os.path.abspath(svn_bin))
+            self.assertEqual(err4, "")
+
+            # (e) 仅含 TortoiseProc.exe 的 bin 目录 -> 给出 TortoiseSVN command line client tools 精准诊断
+            exe5, err5 = _resolve_cli_executable_detailed("svn", gui_only_bin)
+            self.assertIsNone(exe5)
+            self.assertIn("command line client tools", err5)
+            self.assertIn("TortoiseSVN", err5)
+
+            # (f) 直接选缺少同级 svn.exe 的 TortoiseProc.exe -> 给出精准诊断
+            exe6, err6 = _resolve_cli_executable_detailed("svn", tortoise_gui_only)
+            self.assertIsNone(exe6)
+            self.assertIn("command line client tools", err6)
+
+            # (g) 空目录 -> 提示目录中未找到 svn 可执行文件
+            exe7, err7 = _resolve_cli_executable_detailed("svn", empty_bin)
+            self.assertIsNone(exe7)
+            self.assertIn("指定目录中未找到", err7)
+
+            # (h) 端到端 API 验证：/api/platform/vcs/detect-tool 与使用 bin 目录执行 /api/platform/vcs/test
+            ctx = PlatformContext(private_root=home)
+            try:
+                _activate_ctx(ctx)
+                cli = TestClient(create_app(ctx=ctx))
+
+                r_ok = cli.post(
+                    "/api/platform/vcs/detect-tool",
+                    json={"provider": "svn", "cli_path": f'"{bin_dir}"'},
+                )
+                self.assertEqual(r_ok.status_code, 200)
+                body_ok = r_ok.json()
+                self.assertTrue(body_ok["ok"])
+                self.assertTrue(body_ok["tool"]["available"])
+                self.assertIn("1.14", body_ok["tool"]["version"])
+
+                r_miss = cli.post(
+                    "/api/platform/vcs/detect-tool",
+                    json={"provider": "svn", "cli_path": gui_only_bin},
+                )
+                self.assertEqual(r_miss.status_code, 200)
+                body_miss = r_miss.json()
+                self.assertFalse(body_miss["tool"]["available"])
+                self.assertIn("command line client tools", body_miss["tool"]["message"])
+
+                # 用 bin 目录作为 cli_path 直接测试连接与保存（确保全链路生效，且保存自动去引号）
+                r_test = cli.post(
+                    "/api/platform/vcs/test",
+                    json={
+                        "provider": "svn",
+                        "repo_url": "https://svn.company.local/svn/dataog",
+                        "cli_path": f'"{bin_dir}"',
+                    },
+                )
+                self.assertEqual(r_test.status_code, 200, r_test.text)
+                self.assertTrue(r_test.json()["ok"])
+                self.assertTrue(r_test.json()["tools"]["svn"]["available"])
+
+                r_save = cli.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "svn",
+                        "repo_url": "https://svn.company.local/svn/dataog",
+                        "cli_path": f'"{bin_dir}"',
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(r_save.status_code, 200, r_save.text)
+                self.assertEqual(r_save.json()["config"]["cli_path"], bin_dir)
+                self.assertTrue(r_save.json()["tools"]["svn"]["available"])
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

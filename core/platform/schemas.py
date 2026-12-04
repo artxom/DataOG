@@ -287,6 +287,11 @@ class VcsSyncRollbackPayload(BaseModel):
     message: str = Field(default="", max_length=240)
 
 
+class VcsSyncDetectToolPayload(BaseModel):
+    provider: str = Field(default="git", max_length=16)
+    cli_path: str = Field(default="", max_length=512)
+
+
 class VcsSyncDisconnectPayload(BaseModel):
     clear_credentials: bool = False
     clear_cache: bool = False
