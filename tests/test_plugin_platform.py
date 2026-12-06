@@ -472,6 +472,8 @@ console.log("EXTERNAL_PLUGIN_LOADER_OK");
             self.assertTrue(meta["ok"])
             self.assertEqual(meta["platform_abi"], "4.0")
             self.assertEqual(meta["default_author"], "artxom")
+            self.assertTrue(meta["can_create_in_repo"])
+            self.assertEqual(meta["plugins_rel_dir"], "plugins")
             self.assertEqual(len(meta["icon_presets"]), 8)
             self.assertEqual(len(meta["gradient_presets"]), 8)
             self.assertIn("standard_migrator", meta["reserved_ids"])
@@ -736,8 +738,15 @@ globalThis.HTMLDialogElement.prototype.closedBy = "";
 globalThis.Node = MockNode;
 globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 globalThis.window = { addEventListener() {}, removeEventListener() {}, dispatchEvent() {} };
+const copiedTexts = [];
 Object.defineProperty(globalThis, "navigator", {
-  value: { clipboard: { writeText: async () => {} } },
+  value: {
+    clipboard: {
+      writeText: async (txt) => {
+        copiedTexts.push(String(txt));
+      },
+    },
+  },
   configurable: true,
 });
 globalThis.document = {
@@ -756,6 +765,7 @@ globalThis.document = {
 };
 
 const apiCalls = [];
+let mockCanCreateInRepo = true;
 globalThis.URL = {
   createObjectURL: () => "blob:mock-url",
   revokeObjectURL: () => {},
@@ -763,21 +773,51 @@ globalThis.URL = {
 globalThis.fetch = async (url, opts = {}) => {
   apiCalls.push({ url: String(url), method: opts.method || "GET", body: opts.body || null });
   if (String(url).endsWith("/api/platform/plugins/sdk/meta")) {
+    const metaObj = {
+      ok: true,
+      platform_version: "4.6.1",
+      platform_abi: "4.0",
+      default_author: "artxom",
+      can_create_in_repo: mockCanCreateInRepo,
+      plugins_rel_dir: "plugins",
+      existing_repo_plugin_ids: mockCanCreateInRepo ? ["cbhb"] : [],
+      reserved_ids: ["standard_migrator"],
+      icon_presets: [{ id: "cube", label: "积木", path: "M12 3l8 4.5v9L12 21z" }],
+      gradient_presets: [{ id: "sky", label: "晴空", value: "linear-gradient(145deg, #0ea5e9, #6366f1)" }],
+    };
     return {
       ok: true,
       status: 200,
       headers: { get: () => "application/json" },
-      async text() {
-        return JSON.stringify({
-          ok: true,
-          platform_version: "4.4.0",
-          platform_abi: "4.0",
-          default_author: "artxom",
-          reserved_ids: ["standard_migrator"],
-          icon_presets: [{ id: "cube", label: "积木", path: "M12 3l8 4.5v9L12 21z" }],
-          gradient_presets: [{ id: "sky", label: "晴空", value: "linear-gradient(145deg, #0ea5e9, #6366f1)" }],
-        });
+      async json() { return metaObj; },
+      async text() { return JSON.stringify(metaObj); },
+    };
+  }
+  if (String(url).endsWith("/api/platform/plugins/sdk/create-workspace")) {
+    const parsed = JSON.parse(opts.body || "{}");
+    const pid = parsed.plugin_id || "demo_repo_tool";
+    const ver = parsed.version || "1.0.0";
+    const resObj = {
+      ok: true,
+      plugin_id: pid,
+      name: parsed.name || pid,
+      version: ver,
+      platform_abi: "4.0",
+      workspace_rel_path: `plugins/${pid}`,
+      release_tag: `plugin/${pid}/v${ver}`,
+      commands: {
+        dev_mount: `python3 app.py --dev-plugin plugins/${pid}`,
+        verify: `python3 tools/ci_plugin_runner.py verify ${pid}`,
+        sync_sdk: `python3 tools/ci_plugin_runner.py sync-sdk ${pid}`,
+        release_tag: `git tag -a plugin/${pid}/v${ver} -m "Release plugin ${pid} v${ver}" && git push origin plugin/${pid}/v${ver}`,
       },
+    };
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      async json() { return resObj; },
+      async text() { return JSON.stringify(resObj); },
     };
   }
   if (String(url).endsWith("/api/platform/plugins/sdk/export")) {
@@ -847,27 +887,84 @@ if (!aboutText.includes("131-6111-4561") || !aboutText.includes("artxom@outlook.
 }
 byId.get("global-modal").close("ok");
 
-// 打开「开发新工具」向导并提交下载
+// 场景 A：源码态 (can_create_in_repo === true) 直接创建到 plugins/<plugin_id>/ 并展示成功回执卡
+mockCanCreateInRepo = true;
 await openNewToolWizardDialog();
-const wizardBody = byId.get("global-modal-body");
-const inputs = findAll(wizardBody, (n) => n.tagName === "INPUT" && (n.attributes?.type === "text" || !n.attributes?.type));
-// 按渲染顺序: 0=name, 1=plugin_id, 2=summary, 3=version, 4=author ...
-inputs[0].value = "血缘检查器";
-inputs[0].dispatch("input", { target: inputs[0] });
-inputs[1].value = "demo_tool";
-inputs[1].dispatch("input", { target: inputs[1] });
+const wizardBodyA = byId.get("global-modal-body");
+const inputsA = findAll(wizardBodyA, (n) => n.tagName === "INPUT" && (n.attributes?.type === "text" || !n.attributes?.type));
+inputsA[0].value = "血缘检查器";
+inputsA[0].dispatch("input", { target: inputsA[0] });
+inputsA[1].value = "demo_repo_tool";
+inputsA[1].dispatch("input", { target: inputsA[1] });
 
-const footer = byId.get("global-modal-footer");
-const submitBtn = findAll(footer, (n) => n.tagName === "BUTTON" && n.textContent.includes("生成并下载"))[0];
-if (!submitBtn) throw new Error("Submit button not found");
-submitBtn.click();
+const footerA = byId.get("global-modal-footer");
+const createBtnA = findAll(footerA, (n) => n.tagName === "BUTTON" && n.textContent.includes("直接创建到 plugins/"))[0];
+const zipAltBtnA = findAll(footerA, (n) => n.tagName === "BUTTON" && n.textContent.includes("导出为 ZIP"))[0];
+if (!createBtnA || !zipAltBtnA) {
+  throw new Error("Expected primary create-workspace button and secondary ZIP button in source mode");
+}
+createBtnA.click();
 await new Promise((r) => setTimeout(r, 30));
 
-const exportCall = apiCalls.find((c) => c.url.includes("/api/platform/plugins/sdk/export"));
-if (!exportCall) throw new Error("Export API was not called");
-const sent = JSON.parse(exportCall.body);
-if (sent.plugin_id !== "demo_tool" || sent.name !== "血缘检查器" || sent.author !== "artxom") {
-  throw new Error("Unexpected export payload: " + exportCall.body);
+const createCall = apiCalls.find((c) => c.url.includes("/api/platform/plugins/sdk/create-workspace"));
+if (!createCall) throw new Error("Create workspace API was not called");
+const sentCreate = JSON.parse(createCall.body);
+if (sentCreate.plugin_id !== "demo_repo_tool" || sentCreate.name !== "血缘检查器") {
+  throw new Error("Unexpected create-workspace payload: " + createCall.body);
+}
+
+const receiptText = collectText(byId.get("global-modal-body")).join(" ");
+if (
+  !receiptText.includes("plugins/demo_repo_tool") ||
+  !receiptText.includes("可直接用 Antigravity 打开该子目录进行隔离开发") ||
+  !receiptText.includes("python3 app.py --dev-plugin plugins/demo_repo_tool") ||
+  !receiptText.includes("plugin/demo_repo_tool/v1.0.0")
+) {
+  throw new Error("Receipt card missing expected path/commands: " + receiptText);
+}
+const copyBtns = findAll(byId.get("global-modal-body"), (n) => n.tagName === "BUTTON" && collectText(n).join("").includes("复制"));
+if (copyBtns.length < 3) throw new Error("Expected copy buttons on receipt card, got " + copyBtns.length);
+copyBtns[0].click();
+await new Promise((r) => setTimeout(r, 10));
+if (!copiedTexts.includes("plugins/demo_repo_tool")) {
+  throw new Error("Copy button did not copy workspace_rel_path: " + JSON.stringify(copiedTexts));
+}
+byId.get("global-modal").close("created");
+
+// 场景 A2：源码态次要按钮「导出为 ZIP 压缩包」仍可正常导出
+await openNewToolWizardDialog();
+const inputsA2 = findAll(byId.get("global-modal-body"), (n) => n.tagName === "INPUT" && (n.attributes?.type === "text" || !n.attributes?.type));
+inputsA2[0].value = "离线导出测试";
+inputsA2[0].dispatch("input", { target: inputsA2[0] });
+inputsA2[1].value = "demo_zip_alt";
+inputsA2[1].dispatch("input", { target: inputsA2[1] });
+const zipAltBtnA2 = findAll(byId.get("global-modal-footer"), (n) => n.tagName === "BUTTON" && n.textContent.includes("导出为 ZIP"))[0];
+zipAltBtnA2.click();
+await new Promise((r) => setTimeout(r, 30));
+
+// 场景 B：冻结态 (can_create_in_repo === false) 自动回退为「生成并下载开发包 (.zip)」主按钮
+mockCanCreateInRepo = false;
+await openNewToolWizardDialog();
+const wizardBodyB = byId.get("global-modal-body");
+const inputsB = findAll(wizardBodyB, (n) => n.tagName === "INPUT" && (n.attributes?.type === "text" || !n.attributes?.type));
+inputsB[0].value = "血缘检查器";
+inputsB[0].dispatch("input", { target: inputsB[0] });
+inputsB[1].value = "demo_tool";
+inputsB[1].dispatch("input", { target: inputsB[1] });
+
+const footerB = byId.get("global-modal-footer");
+const unexpectedCreateB = findAll(footerB, (n) => n.tagName === "BUTTON" && n.textContent.includes("直接创建到 plugins/"))[0];
+if (unexpectedCreateB) throw new Error("Frozen mode must not show direct repo workspace creation button");
+const submitBtnB = findAll(footerB, (n) => n.tagName === "BUTTON" && n.textContent.includes("生成并下载"))[0];
+if (!submitBtnB) throw new Error("Frozen mode ZIP submit button not found");
+submitBtnB.click();
+await new Promise((r) => setTimeout(r, 30));
+
+const exportCalls = apiCalls.filter((c) => c.url.includes("/api/platform/plugins/sdk/export"));
+if (exportCalls.length < 2) throw new Error("Expected both secondary and frozen ZIP export calls");
+const sentFrozen = JSON.parse(exportCalls[exportCalls.length - 1].body);
+if (sentFrozen.plugin_id !== "demo_tool" || sentFrozen.name !== "血缘检查器" || sentFrozen.author !== "artxom") {
+  throw new Error("Unexpected export payload: " + exportCalls[exportCalls.length - 1].body);
 }
 ctrl.destroy();
 console.log("APPLE_MENU_WIZARD_OK");
@@ -881,6 +978,149 @@ console.log("APPLE_MENU_WIZARD_OK");
         )
         self.assertEqual(proc.returncode, 0, f"Node 验证失败:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("APPLE_MENU_WIZARD_OK", proc.stdout)
+
+    def test_09_create_repo_plugin_workspace_ci_compat_and_boundaries(self) -> None:
+        """验证源码态直接创建 plugins/<plugin_id>/ 工作区、零路径脱敏、DATAOG_SDK_DIR 零漂移测试、409 防覆盖与冻结态 403 边界."""
+        from core.platform import plugin_sdk_exporter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = os.path.join(tmp, "vault")
+            tmp_plugins = os.path.join(tmp, "plugins")
+            os.makedirs(tmp_plugins, exist_ok=True)
+            app = create_app(private_root=vault)
+            _activate_app_ctx(app.state.platform_ctx)
+            client = TestClient(app)
+
+            payload = {
+                "plugin_id": "demo_repo_app",
+                "name": "单仓示范插件",
+                "summary": "用于验证单仓隔离开发与 CI 零漂移测试",
+                "version": "1.2.0",
+                "author": "artxom",
+                "icon_preset": "sparkles",
+                "include_workspace_table": True,
+                "include_private_table": False,
+                "goal_brief": "Align plugin workspace with monorepo CI runner",
+            }
+
+            with mock.patch.object(plugin_sdk_exporter, "_default_plugins_root", return_value=tmp_plugins):
+                # 1. 成功创建到 plugins/demo_repo_app
+                res = client.post("/api/platform/plugins/sdk/create-workspace", json=payload)
+                self.assertEqual(res.status_code, 200, f"创建工作区失败: {res.text}")
+                body = res.json()
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["plugin_id"], "demo_repo_app")
+                self.assertEqual(body["workspace_rel_path"], "plugins/demo_repo_app")
+                self.assertEqual(body["release_tag"], "plugin/demo_repo_app/v1.2.0")
+                self.assertEqual(
+                    body["commands"]["dev_mount"],
+                    "python3 app.py --dev-plugin plugins/demo_repo_app",
+                )
+                self.assertEqual(
+                    body["commands"]["verify"],
+                    "python3 tools/ci_plugin_runner.py verify demo_repo_app",
+                )
+                self.assertEqual(
+                    body["commands"]["sync_sdk"],
+                    "python3 tools/ci_plugin_runner.py sync-sdk demo_repo_app",
+                )
+                self.assertIn("plugin/demo_repo_app/v1.2.0", body["commands"]["release_tag"])
+
+                # 严格脱敏：响应中绝不可泄露任何物理路径或私有库目录
+                raw_json_txt = res.text
+                for forbidden_fragment in (tmp, tmp_plugins, vault, plugin_sdk_exporter._repo_root(), "rt_plg"):
+                    self.assertNotIn(forbidden_fragment, raw_json_txt)
+
+                # 校验目录产物与模板内容
+                created_dir = os.path.join(tmp_plugins, "demo_repo_app")
+                self.assertTrue(os.path.isfile(os.path.join(created_dir, "plugin.json")))
+                self.assertTrue(os.path.isfile(os.path.join(created_dir, ".dataog_sdk", "dev_host.py")))
+                self.assertTrue(os.path.isfile(os.path.join(created_dir, ".agents", "skills", "dataog-plugin-dev", "SKILL.md")))
+
+                with open(os.path.join(created_dir, "tests", "test_plugin.py"), encoding="utf-8") as fh:
+                    test_py = fh.read()
+                self.assertIn(
+                    'os.environ.get("DATAOG_SDK_DIR", "").strip() or os.path.join(_ROOT, ".dataog_sdk")',
+                    test_py,
+                )
+
+                with open(os.path.join(created_dir, "README.md"), encoding="utf-8") as fh:
+                    readme_md = fh.read()
+                self.assertIn("DataOG/plugins/demo_repo_app/", readme_md)
+                self.assertIn("sync-sdk demo_repo_app", readme_md)
+                self.assertIn("verify demo_repo_app", readme_md)
+                self.assertIn("plugin/demo_repo_app/v1.2.0", readme_md)
+
+                with open(os.path.join(created_dir, "AGENTS.md"), encoding="utf-8") as fh:
+                    agents_md = fh.read()
+                self.assertIn("plugins/demo_repo_app/", agents_md)
+                self.assertIn("DATAOG_SDK_DIR", agents_md)
+                self.assertIn("plugin/demo_repo_app/v1.2.0", agents_md)
+
+                with open(os.path.join(created_dir, ".gitignore"), encoding="utf-8") as fh:
+                    gi_txt = fh.read()
+                self.assertIn(".dataog_sdk/", gi_txt)
+
+                # 2. 模拟 CI 零漂移单测：删除插件内 .dataog_sdk/，改由 DATAOG_SDK_DIR 指向外部临时派生 SDK
+                shutil.rmtree(os.path.join(created_dir, ".dataog_sdk"))
+                ext_stage = os.path.join(tmp, "external_sdk_stage")
+                export_plugin_sdk(out_dir=ext_stage, plugin_id="demo_repo_app", plugin_name="单仓示范插件", version="1.2.0")
+                ci_env = dict(os.environ)
+                ci_env.pop("PYTHONPATH", None)
+                ci_env["DATAOG_SDK_DIR"] = os.path.join(ext_stage, ".dataog_sdk")
+                ut_ci = subprocess.run(
+                    [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
+                    cwd=created_dir,
+                    env=ci_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=30,
+                )
+                self.assertEqual(ut_ci.returncode, 0, f"DATAOG_SDK_DIR 零漂移单测失败:\n{ut_ci.stdout}\n{ut_ci.stderr}")
+
+                # 3. 防覆盖保护：重复创建必须返回 409 且不得破坏已有文件
+                sentinel_path = os.path.join(created_dir, "sentinel.txt")
+                with open(sentinel_path, "w", encoding="utf-8") as fh:
+                    fh.write("DO_NOT_OVERWRITE")
+                dup_res = client.post("/api/platform/plugins/sdk/create-workspace", json=payload)
+                self.assertEqual(dup_res.status_code, 409)
+                self.assertTrue(os.path.isfile(sentinel_path))
+                with open(sentinel_path, encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), "DO_NOT_OVERWRITE")
+
+                # meta 同步反映已存在的 repo plugin_id
+                meta_after = client.get("/api/platform/plugins/sdk/meta").json()
+                self.assertIn("demo_repo_app", meta_after.get("existing_repo_plugin_ids", []))
+
+                # 4. 非法 / 保留 ID 返回 400
+                for bad in (
+                    {"plugin_id": "standard_migrator", "name": "保留冲突"},
+                    {"plugin_id": "Bad-Name", "name": "非法命名"},
+                ):
+                    bad_r = client.post("/api/platform/plugins/sdk/create-workspace", json=bad)
+                    self.assertEqual(bad_r.status_code, 400)
+
+                # 5. 冻结态安全边界：meta.can_create_in_repo=False，create-workspace 返回 403 且不写盘，ZIP 导出仍 200
+                with mock.patch.object(sys, "frozen", True, create=True):
+                    f_meta = client.get("/api/platform/plugins/sdk/meta").json()
+                    self.assertFalse(f_meta["can_create_in_repo"])
+                    self.assertEqual(f_meta["existing_repo_plugin_ids"], [])
+
+                    f_create = client.post(
+                        "/api/platform/plugins/sdk/create-workspace",
+                        json={"plugin_id": "frozen_blocked_app", "name": "冻结态拦截"},
+                    )
+                    self.assertEqual(f_create.status_code, 403)
+                    self.assertFalse(os.path.exists(os.path.join(tmp_plugins, "frozen_blocked_app")))
+
+                    f_zip = client.post(
+                        "/api/platform/plugins/sdk/export",
+                        json={"plugin_id": "frozen_zip_ok", "name": "冻结态导出"},
+                    )
+                    self.assertEqual(f_zip.status_code, 200)
+
+            app.state.platform_ctx.close()
 
 
 if __name__ == "__main__":

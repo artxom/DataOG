@@ -86,6 +86,11 @@ export const platformApi = {
     ),
   getPluginSdkMeta: () =>
     requestJson("/api/platform/plugins/sdk/meta", { cache: "no-store" }),
+  createPluginSdkWorkspace: (payload) =>
+    requestJson("/api/platform/plugins/sdk/create-workspace", {
+      method: "POST",
+      body: payload,
+    }),
   exportPluginSdkZip: (payload, fallbackName = "DataOG-Plugin-Init.zip") =>
     downloadApiFile("/api/platform/plugins/sdk/export", {
       method: "POST",

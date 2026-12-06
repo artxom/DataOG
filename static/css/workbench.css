@@ -7931,6 +7931,103 @@ dialog::backdrop {
   border: 0.5px solid color-mix(in srgb, var(--os-accent) 25%, var(--os-border));
 }
 
+.sdk-receipt-body {
+  display: grid;
+  gap: 14px;
+}
+
+.sdk-receipt-hero {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 6px;
+  padding: 6px 0 2px;
+}
+
+.sdk-receipt-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--status-success, #22c55e);
+  background: color-mix(in srgb, var(--status-success, #22c55e) 14%, transparent);
+}
+
+.sdk-receipt-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.sdk-receipt-sub {
+  font-size: 12px;
+  color: var(--os-text-secondary);
+}
+
+.sdk-receipt-card,
+.sdk-receipt-commands {
+  display: grid;
+  border-radius: 12px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+  overflow: hidden;
+}
+
+.sdk-receipt-path-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+}
+
+.sdk-receipt-path-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.sdk-receipt-hint {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 14px;
+  font-size: 12px;
+  color: var(--os-text-secondary);
+  border-top: 0.5px solid var(--os-border);
+}
+
+.sdk-receipt-cmd-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 10px;
+  align-items: center;
+  padding: 10px 14px;
+}
+
+.sdk-receipt-cmd-row + .sdk-receipt-cmd-row {
+  border-top: 0.5px solid var(--os-border);
+}
+
+.sdk-receipt-cmd-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+}
+
+.sdk-receipt-cmd-code {
+  font-size: 11.5px;
+  color: var(--os-text);
+  word-break: break-all;
+  user-select: all;
+}
+
 /* =========================================================================
    Git / SVN 工作区版本同步中心 — Apple HIG 极简视觉样式 (.vcs-*)
    ========================================================================= */

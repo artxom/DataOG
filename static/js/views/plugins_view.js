@@ -483,7 +483,7 @@ export class PluginsView {
           onClick: () => openNewToolWizardDialog(),
         },
         svgIcon("sparkles", 14),
-        el("span", { text: "开发新工具 (导出 Init 包)" })
+        el("span", { text: "开发新工具…" })
       )
     );
 
