@@ -1,0 +1,1382 @@
+/**
+ * 便利工具箱专属样式 (style.css)
+ * Apple macOS HIG 风格：居中高留白卡片、Inset Grouped List、环形进度、Apple Pay 回执单
+ * 严禁依赖或修改平台 workbench.css，全部使用 --os-* / --status-* 双色自适应令牌。
+ */
+
+.tk-root {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  color: var(--os-text);
+  background: var(--os-subtle-bg);
+}
+
+.tk-root .tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.tk-root .mono {
+  font-family: var(--font-mono);
+}
+
+/* 左侧栏：专注 DatabaseTree + SidebarResizer */
+.tk-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--os-sidebar-bg);
+  transition: opacity 0.18s ease;
+}
+
+.tk-sidebar.is-dimmed {
+  opacity: 0.56;
+}
+
+.tk-tree-section {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 顶栏居中分段切换器 */
+.tk-header-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--os-seg-track);
+  gap: 2px;
+}
+
+.tk-header-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--os-text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.tk-header-seg-btn:hover {
+  color: var(--os-text);
+}
+
+.tk-header-seg-btn.is-active {
+  background: var(--os-seg-thumb);
+  color: var(--os-text);
+  font-weight: 600;
+  box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.12);
+}
+
+.tk-header-conn-select {
+  max-width: 190px;
+}
+
+/* 右侧主画布 */
+.tk-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--os-subtle-bg);
+}
+
+.tk-activity-wrap {
+  padding: 8px 20px 0;
+  flex-shrink: 0;
+}
+
+.tk-activity-wrap:empty,
+.tk-activity-wrap.is-hidden {
+  display: none;
+}
+
+.tk-panel-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tk-canvas-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 22px 24px 32px;
+  display: flex;
+  flex-direction: column;
+}
+
+.tk-center-stage {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.tk-center-stage.is-centered-y {
+  margin: auto;
+}
+
+/* 入场微动效 */
+.tk-stage-enter {
+  animation: tkStageIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes tkStageIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.994);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tkPulseSoft {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+@keyframes tkCheckPop {
+  from {
+    opacity: 0;
+    transform: scale(0.62);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.tk-pulse-soft {
+  animation: tkPulseSoft 1.7s ease-in-out infinite;
+}
+
+.tk-check-pop {
+  animation: tkCheckPop 380ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+/* 顶部静谧 4 步指示器 */
+.tk-stepper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  user-select: none;
+}
+
+.tk-step-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--os-muted);
+  border: none;
+  background: transparent;
+  padding: 3px 5px;
+  border-radius: 8px;
+  font-family: inherit;
+  cursor: default;
+  transition: color 0.14s ease;
+}
+
+.tk-step-item.is-clickable {
+  cursor: pointer;
+}
+
+.tk-step-item.is-clickable:hover {
+  color: var(--os-text);
+}
+
+.tk-step-item.is-active {
+  color: var(--os-text);
+  font-weight: 600;
+}
+
+.tk-step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--os-seg-track);
+  color: var(--os-text-secondary);
+}
+
+.tk-step-item.is-active .tk-step-num {
+  background: var(--os-accent);
+  color: #ffffff;
+}
+
+.tk-step-item.is-done .tk-step-num {
+  background: color-mix(in srgb, var(--status-success) 16%, transparent);
+  color: var(--status-success);
+}
+
+.tk-step-line {
+  width: 24px;
+  height: 1px;
+  background: var(--os-border-strong);
+}
+
+/* Apple 居中主卡片 */
+.tk-apple-card,
+.tk-card {
+  background: var(--os-win-bg);
+  border: 1px solid var(--os-border);
+  border-radius: 16px;
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+  max-width: 100%;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 28px -10px rgba(0, 0, 0, 0.09);
+}
+
+.tk-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tk-stage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tk-stage-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--os-text);
+}
+
+.tk-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Apple Inset Grouped List */
+.tk-inset-group {
+  background: var(--os-subtle-bg);
+  border: 1px solid var(--os-border);
+  border-radius: 13px;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.tk-inset-row {
+  padding: 13px 15px;
+  min-width: 0;
+}
+
+.tk-inset-row + .tk-inset-row {
+  border-top: 1px solid var(--os-border);
+}
+
+.tk-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tk-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--os-text-secondary);
+}
+
+.tk-muted-line {
+  font-size: 12px;
+  color: var(--os-muted);
+}
+
+/* 目标表胶囊区 */
+.tk-chip-flow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.tk-table-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--os-accent) 12%, transparent);
+  color: var(--os-accent);
+  border: 1px solid color-mix(in srgb, var(--os-accent) 26%, transparent);
+}
+
+.tk-chip-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  cursor: pointer;
+  padding: 0;
+  line-height: 1;
+  font-size: 13px;
+}
+
+.tk-chip-x:hover {
+  opacity: 1;
+}
+
+.tk-ghost-input {
+  flex: 1;
+  min-width: 165px;
+  border: none;
+  background: transparent;
+  color: var(--os-text);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  padding: 4px 6px;
+  border-radius: 6px;
+  outline: none;
+}
+
+.tk-ghost-input:focus {
+  background: var(--os-win-bg);
+  box-shadow: 0 0 0 1px var(--os-border-strong);
+}
+
+.tk-ghost-input::placeholder {
+  color: var(--os-muted);
+}
+
+/* 候选日期列小按钮 */
+.tk-col-chip {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--os-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.tk-col-chip:hover {
+  background: var(--os-hover);
+  color: var(--os-text);
+}
+
+.tk-col-chip.is-active {
+  background: color-mix(in srgb, var(--os-accent) 13%, transparent);
+  color: var(--os-accent);
+  border-color: color-mix(in srgb, var(--os-accent) 28%, transparent);
+  font-weight: 600;
+}
+
+.tk-col-input {
+  width: 132px;
+}
+
+/* 第 1 步视觉日期流向卡片 */
+.tk-date-flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.48fr);
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.tk-date-box {
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.tk-date-box-label {
+  font-size: 11.5px;
+  color: var(--os-muted);
+}
+
+.tk-date-native {
+  width: 100%;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--os-text);
+  font-family: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  outline: none;
+  padding: 0;
+}
+
+.tk-date-range-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tk-date-arrow-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.tk-arrow-glyph {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--os-accent);
+  line-height: 1;
+}
+
+.tk-quick-btn {
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  color: var(--os-text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.tk-quick-btn:hover {
+  background: var(--os-hover);
+  color: var(--os-text);
+}
+
+.tk-quick-btn.is-active {
+  background: color-mix(in srgb, var(--os-accent) 12%, transparent);
+  color: var(--os-accent);
+  border-color: color-mix(in srgb, var(--os-accent) 28%, transparent);
+}
+
+/* 通用语义胶囊 */
+.tk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tk-pill.is-primary {
+  background: color-mix(in srgb, var(--os-accent) 12%, transparent);
+  color: var(--os-accent);
+  border: 1px solid color-mix(in srgb, var(--os-accent) 26%, transparent);
+}
+
+.tk-pill.is-success {
+  background: color-mix(in srgb, var(--status-success) 13%, transparent);
+  color: var(--status-success);
+  border: 1px solid color-mix(in srgb, var(--status-success) 28%, transparent);
+}
+
+.tk-pill.is-warning {
+  background: color-mix(in srgb, var(--status-warn) 14%, transparent);
+  color: var(--status-warn);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 30%, transparent);
+}
+
+.tk-pill.is-error {
+  background: color-mix(in srgb, var(--status-danger) 13%, transparent);
+  color: var(--status-danger);
+  border: 1px solid color-mix(in srgb, var(--status-danger) 28%, transparent);
+}
+
+.tk-pill.is-neutral {
+  background: var(--os-seg-track);
+  color: var(--os-text-secondary);
+  border: 1px solid var(--os-border);
+}
+
+.tk-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-block;
+  background: var(--os-muted);
+}
+
+.tk-dot.is-primary { background: var(--os-accent); }
+.tk-dot.is-success { background: var(--status-success); }
+.tk-dot.is-warning { background: var(--status-warn); }
+.tk-dot.is-error { background: var(--status-danger); }
+
+.tk-accent-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--os-accent);
+  display: inline-block;
+}
+
+/* 卡片底部行动条 */
+.tk-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+
+.tk-cta-primary {
+  padding: 7px 18px !important;
+  height: auto !important;
+  border-radius: 10px !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+}
+
+/* KPI 网格 */
+.tk-kpi-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tk-kpi-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tk-kpi-tile {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  text-align: center;
+}
+
+.tk-kpi-tile.is-left {
+  text-align: left;
+}
+
+.tk-kpi-label {
+  font-size: 11.5px;
+  color: var(--os-muted);
+}
+
+.tk-kpi-val {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--os-text);
+  margin-top: 3px;
+  letter-spacing: -0.01em;
+}
+
+.tk-kpi-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--os-muted);
+}
+
+/* 第 2 步预检核对行 */
+.tk-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.tk-check-row:hover:not(.is-blocked) {
+  background: var(--os-hover);
+}
+
+.tk-check-row.is-blocked {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.tk-check-left {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.tk-check-left input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.tk-check-meta {
+  min-width: 0;
+}
+
+.tk-check-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tk-check-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--os-text);
+  word-break: break-all;
+}
+
+.tk-check-sub {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.tk-check-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* 第 3 步：苹果风环形总体进度画布 */
+.tk-progress-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 6px 0 4px;
+}
+
+.tk-ring-wrap {
+  position: relative;
+  width: 144px;
+  height: 144px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.tk-ring-svg {
+  width: 144px;
+  height: 144px;
+  transform: rotate(-90deg);
+}
+
+.tk-ring-bg {
+  fill: none;
+  stroke: var(--os-border-strong);
+  stroke-width: 8;
+  opacity: 0.5;
+}
+
+.tk-ring-fg {
+  fill: none;
+  stroke: var(--os-accent);
+  stroke-width: 8;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 380ms cubic-bezier(0.22, 1, 0.36, 1), stroke 220ms ease;
+}
+
+.tk-ring-fg.is-success {
+  stroke: var(--status-success);
+}
+
+.tk-ring-fg.is-warning {
+  stroke: var(--status-warn);
+}
+
+.tk-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.tk-ring-pct {
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--os-text);
+  line-height: 1.05;
+}
+
+.tk-ring-steps {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  margin-top: 3px;
+}
+
+.tk-progress-now {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.tk-day-track {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.tk-day-pill {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid var(--os-border);
+  color: var(--os-muted);
+  transition: all 0.24s ease;
+}
+
+.tk-day-pill.is-done {
+  background: color-mix(in srgb, var(--status-success) 13%, transparent);
+  border-color: color-mix(in srgb, var(--status-success) 28%, transparent);
+  color: var(--status-success);
+}
+
+.tk-day-pill.is-current {
+  background: color-mix(in srgb, var(--os-accent) 13%, transparent);
+  border-color: color-mix(in srgb, var(--os-accent) 30%, transparent);
+  color: var(--os-accent);
+  font-weight: 600;
+}
+
+.tk-queue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  font-size: 12px;
+}
+
+.tk-queue-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+  border: 1px solid var(--os-border);
+  color: var(--os-muted);
+}
+
+.tk-queue-icon.is-success {
+  background: color-mix(in srgb, var(--status-success) 14%, transparent);
+  border-color: color-mix(in srgb, var(--status-success) 28%, transparent);
+  color: var(--status-success);
+}
+
+.tk-queue-icon.is-error {
+  background: color-mix(in srgb, var(--status-danger) 14%, transparent);
+  border-color: color-mix(in srgb, var(--status-danger) 28%, transparent);
+  color: var(--status-danger);
+}
+
+.tk-queue-icon.is-primary {
+  background: color-mix(in srgb, var(--os-accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--os-accent) 30%, transparent);
+  color: var(--os-accent);
+}
+
+.tk-queue-icon.is-warning {
+  background: color-mix(in srgb, var(--status-warn) 14%, transparent);
+  border-color: color-mix(in srgb, var(--status-warn) 30%, transparent);
+  color: var(--status-warn);
+}
+
+.tk-progress-foot {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+/* 第 4 步：Apple Pay 风格回执单 */
+.tk-receipt-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.tk-hero-glyph {
+  width: 48px;
+  height: 48px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 21px;
+  font-weight: 700;
+}
+
+.tk-hero-glyph.is-success {
+  background: color-mix(in srgb, var(--status-success) 15%, transparent);
+  color: var(--status-success);
+  border: 1px solid color-mix(in srgb, var(--status-success) 30%, transparent);
+}
+
+.tk-hero-glyph.is-warning {
+  background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+  color: var(--status-warn);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 32%, transparent);
+}
+
+.tk-hero-glyph.is-error {
+  background: color-mix(in srgb, var(--status-danger) 15%, transparent);
+  color: var(--status-danger);
+  border: 1px solid color-mix(in srgb, var(--status-danger) 30%, transparent);
+}
+
+.tk-hero-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--os-text);
+}
+
+.tk-hero-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--os-muted);
+}
+
+.tk-receipt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tk-receipt-row-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.tk-receipt-row-meta {
+  min-width: 0;
+}
+
+.tk-receipt-tbl {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--os-text);
+  word-break: break-all;
+}
+
+.tk-receipt-sub {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.tk-receipt-row-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.tk-receipt-empty {
+  text-align: center;
+  padding: 16px;
+}
+
+.tk-receipt-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--os-muted);
+  padding: 0 2px;
+}
+
+.tk-digest-short {
+  opacity: 0.85;
+}
+
+.tk-receipt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 12px;
+  border-top: 1px solid var(--os-border);
+}
+
+/* 历史回执列表（Apple Wallet 风格） */
+.tk-filter-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tk-search-input {
+  flex: 1;
+  min-width: 170px;
+}
+
+.tk-wallet-row {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  color: var(--os-text);
+  transition: background 0.12s ease;
+}
+
+.tk-wallet-row:hover {
+  background: var(--os-hover);
+}
+
+.tk-wallet-row.is-selected {
+  background: var(--os-win-bg);
+}
+
+.tk-wallet-right {
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.tk-wallet-rows {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.tk-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--os-muted);
+}
+
+/* 更多工具 2x2 卡片网格 */
+.tk-app-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.tk-app-card {
+  padding: 18px 20px;
+  gap: 14px;
+  justify-content: space-between;
+}
+
+.tk-app-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.tk-app-squircle {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.tk-app-squircle.is-primary {
+  background: color-mix(in srgb, var(--os-accent) 14%, transparent);
+  color: var(--os-accent);
+}
+
+.tk-app-squircle.is-info {
+  background: color-mix(in srgb, var(--status-info) 14%, transparent);
+  color: var(--status-info);
+}
+
+.tk-app-squircle.is-warning {
+  background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+  color: var(--status-warn);
+}
+
+.tk-app-squircle.is-success {
+  background: color-mix(in srgb, var(--status-success) 15%, transparent);
+  color: var(--status-success);
+}
+
+.tk-app-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tk-app-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.tk-app-sub {
+  font-size: 12px;
+  color: var(--os-text-secondary);
+  line-height: 1.45;
+}
+
+.tk-app-dialects {
+  font-size: 11px;
+  color: var(--os-muted);
+  margin-top: 2px;
+}
+
+.tk-app-open-btn {
+  width: 100%;
+  justify-content: center;
+}
+
+/* 静谧折叠区与弹窗内容 */
+.tk-details-quiet {
+  border: 1px solid var(--os-border);
+  border-radius: 10px;
+  padding: 8px 11px;
+  background: var(--os-subtle-bg);
+}
+
+.tk-details-quiet > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--os-text-secondary);
+  user-select: none;
+}
+
+.tk-details-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tk-sheet-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tk-sheet-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+
+.tk-sheet-row-label {
+  color: var(--os-text);
+  font-weight: 500;
+}
+
+.tk-sheet-select {
+  max-width: 220px;
+}
+
+.tk-sheet-num {
+  width: 96px;
+}
+
+.tk-textarea {
+  height: auto;
+  min-height: 68px;
+  padding: 8px 10px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.tk-pre-box {
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.tk-inline-alert {
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.tk-inline-alert.is-warning {
+  background: color-mix(in srgb, var(--status-warn) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-warn) 28%, transparent);
+  color: var(--os-text);
+}
+
+.tk-inline-alert.is-error {
+  background: color-mix(in srgb, var(--status-danger) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--status-danger) 28%, transparent);
+  color: var(--os-text);
+}
+
+.tk-step-compact-list {
+  max-height: 180px;
+  overflow-y: auto;
+}
+
+.tk-step-mini-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  font-size: 11.5px;
+}
+
+.tk-step-seq {
+  color: var(--os-muted);
+}
+
+.tk-step-act {
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.tk-step-detail {
+  max-width: 280px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tk-muted-tag {
+  font-size: 11px;
+  color: var(--os-muted);
+}
+
+/* 统一防 <select> 换行截断与双箭头守卫（含标题栏与弹窗中的 select） */
+.tk-root select.mac-input,
+select.tk-header-conn-select,
+select.tk-sheet-select,
+.tk-sheet-stack select.mac-input {
+  -webkit-appearance: none;
+  appearance: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  max-width: 100%;
+  line-height: 26px;
+}
+
+.tk-inline-select {
+  max-width: min(210px, 100%);
+}
+
+/* 表锁清场：模式选择双卡片、超时细进度条、会话 SQL 预览与实时事件列表 */
+.tk-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.tk-mode-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  color: var(--os-text);
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.tk-mode-card:hover {
+  background: var(--os-hover);
+}
+
+.tk-mode-card.is-active {
+  border-color: var(--os-accent);
+  background: color-mix(in srgb, var(--os-accent) 9%, var(--os-win-bg));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--os-accent) 26%, transparent);
+}
+
+.tk-mode-glyph {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 600;
+  flex-shrink: 0;
+  background: var(--os-seg-track);
+  color: var(--os-text-secondary);
+}
+
+.tk-mode-card.is-active .tk-mode-glyph {
+  background: color-mix(in srgb, var(--os-accent) 16%, transparent);
+  color: var(--os-accent);
+}
+
+.tk-mode-meta {
+  min-width: 0;
+}
+
+.tk-mode-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.tk-mode-sub {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  margin-top: 2px;
+}
+
+.tk-timeout-bar {
+  width: min(260px, 82%);
+  height: 4px;
+  border-radius: 999px;
+  background: var(--os-seg-track);
+  overflow: hidden;
+}
+
+.tk-timeout-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--os-accent);
+  transition: width 320ms ease;
+}
+
+.tk-session-sql {
+  max-width: 440px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tk-live-event-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+@media (max-width: 780px) {
+  .tk-mode-grid {
+    grid-template-columns: 1fr;
+  }
+  .tk-date-flow {
+    grid-template-columns: 1fr;
+  }
+  .tk-date-arrow-col {
+    flex-direction: row;
+  }
+  .tk-kpi-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .tk-app-grid {
+    grid-template-columns: 1fr;
+  }
+}

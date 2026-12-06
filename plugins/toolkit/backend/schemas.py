@@ -1,0 +1,110 @@
+"""便利工具箱请求体 Pydantic 强校验模型 (schemas.py)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Literal
+
+from pydantic import BaseModel, Field
+
+
+class CopyDateOptionsPayload(BaseModel):
+    date_format_override: Literal[
+        "auto",
+        "YYYYMMDD",
+        "YYYY-MM-DD",
+        "YYYY/MM/DD",
+        "INT_YYYYMMDD",
+        "DATE",
+        "TIMESTAMP_RANGE",
+    ] = Field(default="auto")
+    skip_source_date: bool = Field(default=True)
+    skip_empty_source: bool = Field(default=True)
+    allow_partition_ops: bool = Field(default=True)
+    split_partition_mode: Literal[
+        "auto_maxvalue_and_gap",
+        "maxvalue_only",
+        "always_split",
+        "disabled",
+    ] = Field(default="auto_maxvalue_and_gap")
+    update_global_index: bool = Field(default=True)
+    inceptor_write_mode: Literal["auto", "insert_overwrite", "acid_dml"] = Field(default="auto")
+    inceptor_txn_type: str = Field(default="", max_length=48)
+    commit_mode: Literal["auto", "per_table", "per_day"] = Field(default="auto")
+    verify_rowcount: Literal["auto", "always", "never"] = Field(default="auto")
+    escape_underscore_in_patterns: bool = Field(default=True)
+    max_days: int = Field(default=90, ge=1, le=3660)
+    timeout_sec: int = Field(default=120, ge=10, le=3600)
+    continue_on_error: bool = Field(default=True)
+
+
+class CopyDateRequestPayload(BaseModel):
+    connection_id: str = Field(..., min_length=1, max_length=128)
+    selected_tables: List[str] = Field(default_factory=list)
+    table_patterns: str = Field(default="", max_length=8000)
+    exclude_tables: List[str] = Field(default_factory=list)
+    date_column: str = Field(..., min_length=1, max_length=128)
+    source_date: str = Field(..., min_length=8, max_length=32)
+    target_date: str = Field(..., min_length=8, max_length=2000)
+    parent_run_id: str = Field(default="", max_length=64)
+    options: CopyDateOptionsPayload = Field(default_factory=CopyDateOptionsPayload)
+
+
+class DateColumnSuggestPayload(BaseModel):
+    connection_id: str = Field(..., min_length=1, max_length=128)
+    tables: List[str] = Field(default_factory=list)
+
+
+class PresetSavePayload(BaseModel):
+    preset_id: str = Field(default="", max_length=64)
+    tool_id: str = Field(default="copy_date", min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    connection_id: str = Field(default="", max_length=128)
+    config: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AIParamAssistPayload(BaseModel):
+    instruction: str = Field(..., min_length=1, max_length=2000)
+    connection_id: str = Field(default="", max_length=128)
+
+
+class AIPlanAnalyzePayload(BaseModel):
+    plan_result: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AIRunDiagnosePayload(BaseModel):
+    run_id: str = Field(..., min_length=1, max_length=64)
+
+
+class KillLockOptionsPayload(BaseModel):
+    mode: Literal["guard", "single"] = Field(default="guard")
+    action_mode: Literal["terminate", "cancel"] = Field(default="terminate")
+    quiet_seconds: int = Field(default=10, ge=3, le=120)
+    max_timeout_sec: int = Field(default=300, ge=10, le=3600)
+    poll_interval_sec: float = Field(default=1.0, ge=0.05, le=10.0)
+    match_mode: Literal["word_boundary", "fuzzy_ilike"] = Field(default="word_boundary")
+    include_idle: bool = Field(default=False)
+    same_database_only: bool = Field(default=True)
+    min_duration_sec: int = Field(default=0, ge=0, le=86400)
+    exclude_users: List[str] = Field(default_factory=list)
+    exclude_apps: List[str] = Field(default_factory=list)
+    exclude_ips: List[str] = Field(default_factory=list)
+    simulate_demo: bool = Field(default=False)
+
+
+class KillLockSessionTargetPayload(BaseModel):
+    coorname: str = Field(default="", max_length=64)
+    pid: int = Field(..., ge=1)
+    usename: str = Field(default="", max_length=128)
+    client_ip: str = Field(default="local", max_length=128)
+    state: str = Field(default="", max_length=64)
+    short_query: str = Field(default="", max_length=500)
+    query: str = Field(default="", max_length=16000)
+
+
+class KillLockRequestPayload(BaseModel):
+    connection_id: str = Field(..., min_length=1, max_length=128)
+    selected_tables: List[str] = Field(default_factory=list)
+    table_patterns: str = Field(default="", max_length=4000)
+    selected_sessions: List[KillLockSessionTargetPayload] = Field(default_factory=list)
+    options: KillLockOptionsPayload = Field(default_factory=KillLockOptionsPayload)

@@ -1,0 +1,682 @@
+"""批量日期复制端到端集成测试（真实 SQLite 读写 + 事务回滚 + 并发锁 + 取消 + 崩溃恢复 + 多格式审计导出）(tests/test_copy_date_e2e.py)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SDK_DIR = os.environ.get("DATAOG_SDK_DIR", "").strip() or os.path.join(_ROOT, ".dataog_sdk")
+if _SDK_DIR not in sys.path:
+    sys.path.insert(0, _SDK_DIR)
+
+import dev_host
+
+
+def _seed_test_tables(sqlite_path: str) -> None:
+    conn = sqlite3.connect(sqlite_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE fact_sales_ymd (
+                biz_dt CHAR(8) NOT NULL,
+                order_id TEXT NOT NULL,
+                amt REAL NOT NULL,
+                PRIMARY KEY (biz_dt, order_id)
+            );
+            INSERT INTO fact_sales_ymd VALUES
+                ('20260301', 'O1', 100.5),
+                ('20260301', 'O2', 250.0);
+
+            CREATE TABLE fact_sales_iso (
+                biz_dt TEXT NOT NULL,
+                order_id TEXT NOT NULL,
+                amt REAL NOT NULL,
+                PRIMARY KEY (biz_dt, order_id)
+            );
+            INSERT INTO fact_sales_iso VALUES
+                ('2026-03-01', 'I1', 88.0);
+
+            CREATE TABLE fact_sales_int (
+                biz_dt INTEGER NOT NULL,
+                order_id TEXT NOT NULL,
+                amt REAL NOT NULL,
+                PRIMARY KEY (biz_dt, order_id)
+            );
+            INSERT INTO fact_sales_int VALUES
+                (20260301, 'N1', 66.0);
+
+            CREATE TABLE fact_events_ts (
+                biz_dt TIMESTAMP NOT NULL,
+                ev_id TEXT NOT NULL,
+                note TEXT NOT NULL
+            );
+            INSERT INTO fact_events_ts VALUES
+                ('2026-03-01 14:25:30', 'E1', 'afternoon'),
+                ('2026-03-01 09:05:10', 'E2', 'morning');
+
+            CREATE TABLE fact_rollback_guard (
+                biz_dt TEXT NOT NULL,
+                rec_id TEXT NOT NULL,
+                val INT NOT NULL,
+                PRIMARY KEY (biz_dt, rec_id)
+            );
+            INSERT INTO fact_rollback_guard VALUES ('2026-03-01', 'R1', 10);
+            CREATE TRIGGER trg_fail_on_0303
+            BEFORE INSERT ON fact_rollback_guard
+            WHEN NEW.biz_dt = '2026-03-03'
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated failure on day 2');
+            END;
+
+            CREATE VIEW v_sales_view AS SELECT * FROM fact_sales_ymd;
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestCopyDateEndToEnd(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.app = dev_host.create_dev_app(_ROOT, data_dir=self._tmp.name)
+        self.client = dev_host.DevTestClient(self.app)
+        self.ctx = self.app.state.platform_ctx
+        self.demo_db = self.ctx.connection_hub.sample_db_path
+        _seed_test_tables(self.demo_db)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _query_demo(self, sql: str):
+        conn = sqlite3.connect(self.demo_db)
+        try:
+            return conn.execute(sql).fetchall()
+        finally:
+            conn.close()
+
+    def test_plan_execute_multiformat_overlap_and_idempotency(self) -> None:
+        # 1. 预检评估（包含 4 种不同日期存储格式的表，且目标区间有意覆盖来源日 2026-03-01）
+        plan_resp = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/plan",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": [
+                    "main.fact_sales_ymd",
+                    "main.fact_sales_iso",
+                    "main.fact_sales_int",
+                    "main.fact_events_ts",
+                ],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-01 ~ 2026-03-03",
+            },
+        )
+        self.assertEqual(plan_resp.status_code, 200)
+        plan = plan_resp.json()
+        self.assertTrue(plan["ok"])
+        self.assertTrue(plan["source_date_overlap"])
+        self.assertEqual(plan["summary"]["matched"], 4)
+        self.assertEqual(plan["summary"]["blocked"], 0)
+
+        by_tbl = {t["table_name"]: t for t in plan["tables"]}
+        self.assertEqual(by_tbl["fact_sales_ymd"]["detected_date_format"], "YYYYMMDD")
+        self.assertEqual(by_tbl["fact_sales_iso"]["detected_date_format"], "YYYY-MM-DD")
+        self.assertEqual(by_tbl["fact_sales_int"]["detected_date_format"], "INT_YYYYMMDD")
+        self.assertEqual(by_tbl["fact_events_ts"]["detected_date_format"], "TIMESTAMP_RANGE")
+        self.assertEqual(by_tbl["fact_sales_ymd"]["source_row_count"], 2)
+
+        # 2. 执行复制
+        exec_resp = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": [
+                    "main.fact_sales_ymd",
+                    "main.fact_sales_iso",
+                    "main.fact_sales_int",
+                    "main.fact_events_ts",
+                ],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-01 ~ 2026-03-03",
+            },
+        )
+        self.assertEqual(exec_resp.status_code, 200)
+        ex = exec_resp.json()
+        self.assertTrue(ex["ok"])
+        self.assertEqual(ex["status"], "SUCCESS")
+        self.assertEqual(ex["summary"]["succeeded_tables"], 4)
+        self.assertEqual(ex["summary"]["total_inserted_rows"], (2 + 1 + 1 + 2) * 2)  # 跳过 03-01，复制 03-02 & 03-03
+
+        # 验证来源日 2026-03-01 数据完好无损（无自毁），且目标两天数据精确写入
+        ymd_rows = self._query_demo("SELECT biz_dt, COUNT(1) FROM fact_sales_ymd GROUP BY biz_dt ORDER BY biz_dt")
+        self.assertEqual(ymd_rows, [("20260301", 2), ("20260302", 2), ("20260303", 2)])
+
+        int_rows = self._query_demo("SELECT biz_dt, COUNT(1) FROM fact_sales_int GROUP BY biz_dt ORDER BY biz_dt")
+        self.assertEqual(int_rows, [(20260301, 1), (20260302, 1), (20260303, 1)])
+
+        # 验证 TIMESTAMP 保留原时分秒偏移
+        ts_0302 = sorted(r[0] for r in self._query_demo("SELECT biz_dt FROM fact_events_ts WHERE biz_dt LIKE '2026-03-02%'"))
+        self.assertEqual(ts_0302, ["2026-03-02 09:05:10", "2026-03-02 14:25:30"])
+
+        # 3. 幂等重跑 2026-03-02：先删旧再插，总行数保持精确不变
+        rerun = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_ymd"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02",
+            },
+        ).json()
+        self.assertEqual(rerun["status"], "SUCCESS")
+        self.assertEqual(rerun["summary"]["total_deleted_rows"], 2)
+        self.assertEqual(rerun["summary"]["total_inserted_rows"], 2)
+        self.assertEqual(self._query_demo("SELECT COUNT(1) FROM fact_sales_ymd WHERE biz_dt='20260302'")[0][0], 2)
+
+        # 4. 审计账本校验 + 全部 4 种格式导出 + 篡改检测
+        run_id = ex["run_id"]
+        detail = self.client.get(f"/api/modules/toolkit/audit/runs/{run_id}").json()
+        self.assertTrue(detail["ok"])
+        self.assertTrue(detail["digest_valid"])
+        self.assertGreater(detail["item_count"], 10)
+
+        for fmt in ("xlsx", "csv", "json", "txt"):
+            exp = self.client.get(f"/api/modules/toolkit/audit/runs/{run_id}/export?fmt={fmt}")
+            self.assertEqual(exp.status_code, 200, msg=f"Export failed for {fmt}")
+            self.assertGreater(len(exp.content), 20)
+            if fmt == "json":
+                parsed = json.loads(exp.text)
+                self.assertTrue(parsed["digest_valid"])
+            elif fmt == "csv":
+                self.assertTrue(exp.content.startswith(b"\xef\xbb\xbf"))
+            elif fmt == "xlsx":
+                import openpyxl
+
+                wb = openpyxl.load_workbook(io.BytesIO(exp.content))
+                self.assertEqual(wb.sheetnames, ["执行汇总", "步骤与SQL明细"])
+
+        # 模拟私有库审计明细被篡改 -> digest_valid 必须立刻报警 False
+        with self.ctx.store.module_db(scope="private") as pconn:
+            pconn.execute("UPDATE plg_toolkit_audit_items SET affected_rows = 99999 WHERE run_id = ? AND seq = 1", (run_id,))
+        tampered = self.client.get(f"/api/modules/toolkit/audit/runs/{run_id}").json()
+        self.assertFalse(tampered["digest_valid"])
+
+    def test_empty_source_protection(self) -> None:
+        # 2026-01-01 为 0 行，不应清空 2026-03-01 的现有数据
+        res = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_ymd"],
+                "date_column": "biz_dt",
+                "source_date": "2026-01-01",
+                "target_date": "2026-03-01",
+                "options": {"skip_empty_source": True},
+            },
+        ).json()
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(res["summary"]["skipped_tables"], 1)
+        self.assertEqual(self._query_demo("SELECT COUNT(1) FROM fact_sales_ymd WHERE biz_dt='20260301'")[0][0], 2)
+
+    def test_per_table_atomic_rollback_cross_table_isolation_and_retry(self) -> None:
+        # fact_sales_iso 成功；fact_rollback_guard 在第 1 天(03-02)成功后，第 2 天(03-03)触发异常 -> 整表回滚！
+        res = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_iso", "main.fact_rollback_guard"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02 ~ 2026-03-03",
+            },
+        ).json()
+        self.assertEqual(res["status"], "PARTIAL")
+        self.assertEqual(res["summary"]["succeeded_tables"], 1)
+        self.assertEqual(res["summary"]["failed_tables"], 1)
+        self.assertEqual(res["failed_tables"], ["main.fact_rollback_guard"])
+
+        # fact_sales_iso 两日均提交成功
+        self.assertEqual(self._query_demo("SELECT COUNT(1) FROM fact_sales_iso")[0][0], 3)
+        # fact_rollback_guard 第 1 天(03-02)的写入必须被原子回滚，仅保留原本 03-01 的 1 行！
+        self.assertEqual(
+            self._query_demo("SELECT biz_dt FROM fact_rollback_guard ORDER BY biz_dt"),
+            [("2026-03-01",)],
+        )
+
+        # AI 故障诊断端点
+        diag = self.client.post("/api/modules/toolkit/ai/diagnose-run", json={"run_id": res["run_id"]}).json()
+        self.assertTrue(diag["ok"])
+        self.assertTrue(diag["can_retry"])
+
+        # 修复触发器后，携带 parent_run_id 一键重试失败表
+        conn = sqlite3.connect(self.demo_db)
+        conn.execute("DROP TRIGGER trg_fail_on_0303")
+        conn.commit()
+        conn.close()
+
+        retry = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": res["failed_tables"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02 ~ 2026-03-03",
+                "parent_run_id": res["run_id"],
+            },
+        ).json()
+        self.assertEqual(retry["status"], "SUCCESS")
+        self.assertEqual(retry["parent_run_id"], res["run_id"])
+        self.assertEqual(self._query_demo("SELECT COUNT(1) FROM fact_rollback_guard")[0][0], 3)
+
+    def test_table_lock_conflict_cancel_and_crash_recovery(self) -> None:
+        from dataog_plugins.toolkit.audit import AuditService
+        from dataog_plugins.toolkit.db_session import TABLE_LOCK_REGISTRY
+        from dataog_plugins.toolkit.service import ToolkitService
+
+        # 1. 表级并发写互斥锁拦截
+        held = TABLE_LOCK_REGISTRY.acquire_many("conn_demo_sqlite", ["main.fact_sales_ymd"], "RUN-BUSY-001")
+        try:
+            conflict = self.client.post(
+                "/api/modules/toolkit/tools/copy-date/execute",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "selected_tables": ["main.fact_sales_ymd"],
+                    "date_column": "biz_dt",
+                    "source_date": "2026-03-01",
+                    "target_date": "2026-03-02",
+                },
+            )
+            self.assertEqual(conflict.status_code, 400)
+            self.assertIn("RUN-BUSY-001", conflict.json()["error"])
+        finally:
+            TABLE_LOCK_REGISTRY.release_many(held, "RUN-BUSY-001")
+
+        # 2. 协作式取消（第 2 天取消 -> 当前表整表回滚）
+        calls = {"n": 0}
+
+        def cancel_after_day1() -> bool:
+            calls["n"] += 1
+            return calls["n"] >= 3
+
+        svc = ToolkitService(self.ctx)
+        cancelled_res = svc.execute_copy_date(
+            {
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_iso"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-05 ~ 2026-03-07",
+            },
+            cancel_check=cancel_after_day1,
+        )
+        self.assertEqual(cancelled_res["status"], "CANCELLED")
+        # 确认 03-05 已被回滚，库中不存在 03-05
+        self.assertEqual(self._query_demo("SELECT COUNT(1) FROM fact_sales_iso WHERE biz_dt='2026-03-05'")[0][0], 0)
+
+        # 3. 进程异常退出遗留 RUNNING 恢复为 INTERRUPTED
+        audit = AuditService(self.ctx.store)
+        stale_id = audit.create_run(
+            tool_id="copy_date",
+            tool_version="1.0.0",
+            connection_id="conn_demo_sqlite",
+            connection_name="demo",
+            db_type="SQLITE",
+            connection_target_snapshot="sqlite://demo",
+            params={},
+            options={},
+        )
+        ToolkitService.on_startup(self.ctx)
+        reconciled = audit.get_run_detail(stale_id)
+        self.assertEqual(reconciled["run"]["status"], "INTERRUPTED")
+        self.assertTrue(reconciled["digest_valid"])
+
+    def test_presets_suggestions_ai_and_roadmap(self) -> None:
+        ov = self.client.get("/api/modules/toolkit/overview").json()
+        self.assertTrue(ov["ok"])
+        tool_ids = [t["tool_id"] for t in ov["tools"]]
+        self.assertIn("copy_date", tool_ids)
+        self.assertIn("ddl_extract_restore", tool_ids)
+        self.assertIn("dws_session_guard", tool_ids)
+        self.assertIn("table_physical_tuning", tool_ids)
+
+        # 日期列自动联想
+        sug = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/suggest-columns",
+            json={"connection_id": "conn_demo_sqlite", "tables": ["main.fact_sales_ymd", "main.dim_customer"]},
+        ).json()
+        self.assertTrue(sug["ok"])
+        col_names = [s["column_name"] for s in sug["suggestions"]]
+        self.assertIn("biz_dt", col_names)
+        self.assertIn("open_date", col_names)
+
+        # 工作区模板 CRUD
+        saved = self.client.post(
+            "/api/modules/toolkit/presets",
+            json={
+                "tool_id": "copy_date",
+                "name": "日终核心表模板",
+                "connection_id": "conn_demo_sqlite",
+                "config": {"selectedTables": ["main.fact_sales_ymd"], "dateColumn": "biz_dt"},
+            },
+        ).json()
+        self.assertTrue(saved["ok"])
+        pid = saved["item"]["preset_id"]
+
+        listed = self.client.get("/api/modules/toolkit/presets?tool_id=copy_date").json()
+        self.assertEqual(len(listed["items"]), 1)
+
+        deleted = self.client.delete(f"/api/modules/toolkit/presets/{pid}").json()
+        self.assertTrue(deleted["deleted"])
+
+        # AI 参数解析（离线规则兜底）
+        ai_p = self.client.post(
+            "/api/modules/toolkit/ai/assist-params",
+            json={
+                "instruction": "把 main.fact_sales_% 从 2026-03-01 补到 2026-03-02 ~ 2026-03-05，日期字段是 biz_dt",
+                "connection_id": "conn_demo_sqlite",
+            },
+        ).json()
+        self.assertTrue(ai_p["ok"])
+        self.assertEqual(ai_p["suggestion"]["table_patterns"], "main.fact_sales_%")
+        self.assertEqual(ai_p["suggestion"]["date_column"], "biz_dt")
+        self.assertEqual(ai_p["suggestion"]["source_date"], "2026-03-01")
+        self.assertEqual(ai_p["suggestion"]["target_date"], "2026-03-02 ~ 2026-03-05")
+
+        ai_p2 = self.client.post(
+            "/api/modules/toolkit/ai/assist-params",
+            json={
+                "instruction": "把 fact_sales_% 从昨天复制到今天，日期列 biz_dt",
+                "connection_id": "conn_demo_sqlite",
+            },
+        ).json()
+        self.assertTrue(ai_p2["ok"])
+        self.assertEqual(ai_p2["suggestion"]["table_patterns"], "fact_sales_%")
+        self.assertTrue(bool(ai_p2["suggestion"]["source_date"]))
+        self.assertTrue(bool(ai_p2["suggestion"]["target_date"]))
+
+    def test_wildcards_exclusions_missing_col_verify_and_ai_plan(self) -> None:
+        # 通配符匹配 main.fact_sales_% + 缺失日期列的 dim_customer
+        plan = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/plan",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.dim_customer"],
+                "table_patterns": "main.fact_sales_%",
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-04",
+            },
+        ).json()
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["summary"]["matched"], 4)  # dim_customer + 3 fact_sales_*
+        self.assertEqual(plan["summary"]["blocked"], 1)  # dim_customer 缺 biz_dt
+
+        # AI 预检风险解读
+        ai_plan = self.client.post(
+            "/api/modules/toolkit/ai/analyze-plan",
+            json={"plan_result": plan},
+        ).json()
+        self.assertTrue(ai_plan["ok"])
+        self.assertIn("阻断", ai_plan["analysis"])
+
+        # 带 exclude_tables + verify_rowcount="always" 执行
+        ex = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "table_patterns": "main.fact_sales_%",
+                "exclude_tables": ["main.fact_sales_int"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-04",
+                "options": {"verify_rowcount": "always"},
+            },
+        ).json()
+        self.assertEqual(ex["status"], "SUCCESS")
+        self.assertEqual(ex["summary"]["matched_tables"], 2)  # int 被排除
+        self.assertEqual(self._query_demo("SELECT COUNT(1) FROM fact_sales_int WHERE biz_dt=20260304")[0][0], 0)
+        self.assertEqual(self._query_demo("SELECT COUNT(1) FROM fact_sales_ymd WHERE biz_dt='20260304'")[0][0], 2)
+
+        detail = self.client.get(f"/api/modules/toolkit/audit/runs/{ex['run_id']}").json()
+        verify_items = [it for it in detail["items"] if it["action_type"] == "VERIFY_COUNT"]
+        self.assertEqual(len(verify_items), 2)
+
+    def test_per_day_partial_commit_accounting_and_cancel(self) -> None:
+        from dataog_plugins.toolkit.service import ToolkitService
+
+        # 1. per_day 模式：第 1 天(03-02)提交 1 行，第 2 天(03-03)触发器失败回滚第 2 天 -> 审计主单必须如实记录已提交的 1 行！
+        res = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_rollback_guard"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02 ~ 2026-03-03",
+                "options": {"commit_mode": "per_day"},
+            },
+        ).json()
+        self.assertEqual(res["status"], "FAILED")
+        self.assertEqual(res["summary"]["total_inserted_rows"], 1)
+        self.assertEqual(res["summary"]["total_deleted_rows"], 0)
+        self.assertEqual(
+            self._query_demo("SELECT biz_dt FROM fact_rollback_guard ORDER BY biz_dt"),
+            [("2026-03-01",), ("2026-03-02",)],
+        )
+
+        # 2. per_day 模式中途取消：第 1 天已提交，审计必须如实记录 1 行且不误报"已回滚"
+        calls = {"n": 0}
+
+        def cancel_after_day1() -> bool:
+            calls["n"] += 1
+            return calls["n"] >= 3
+
+        svc = ToolkitService(self.ctx)
+        cres = svc.execute_copy_date(
+            {
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_iso"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-05 ~ 2026-03-07",
+                "options": {"commit_mode": "per_day"},
+            },
+            cancel_check=cancel_after_day1,
+        )
+        self.assertEqual(cres["status"], "CANCELLED")
+        self.assertEqual(cres["summary"]["total_inserted_rows"], 1)
+        self.assertIn("已提交 1 天", cres["tables"][0]["message"])
+
+    def test_view_blocker_unmatched_rules_enum_validation_and_string_ms_timestamp(self) -> None:
+        # 1. 显式点名视图 + 拼写错误表名：plan 必须标出 VIEW 阻断且在 unmatched_rules 提示拼写错误
+        plan = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/plan",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.v_sales_view"],
+                "table_patterns": "main.typo_nonexistent_tbl",
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02",
+            },
+        ).json()
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["summary"]["matched"], 1)
+        self.assertEqual(plan["summary"]["blocked"], 1)
+        self.assertEqual(plan["tables"][0]["object_type"], "VIEW")
+        self.assertIn("main.typo_nonexistent_tbl", plan["unmatched_rules"])
+
+        # 2. 直接对阻断对象执行 -> 必须返回 FAILED，不能误报 SUCCESS
+        ex_blk = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.v_sales_view", "main.dim_customer"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02",
+            },
+        ).json()
+        self.assertEqual(ex_blk["status"], "FAILED")
+        self.assertEqual(ex_blk["summary"]["failed_tables"], 2)
+        self.assertEqual(ex_blk["summary"]["succeeded_tables"], 0)
+
+        # 篡改审计主单 error_message 字段（非空更新） -> SHA-256 必须检出异常
+        run_id = ex_blk["run_id"]
+        self.assertTrue(self.client.get(f"/api/modules/toolkit/audit/runs/{run_id}").json()["digest_valid"])
+        with self.ctx.store.module_db(scope="private") as pconn:
+            pconn.execute("UPDATE plg_toolkit_audit_runs SET error_message = 'tampered' WHERE run_id = ?", (run_id,))
+        self.assertFalse(self.client.get(f"/api/modules/toolkit/audit/runs/{run_id}").json()["digest_valid"])
+
+        # 3. 非法枚举选项必须被 Pydantic 严格拦截 (HTTP 422)
+        bad_opt = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_ymd"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02",
+                "options": {"commit_mode": "per_days"},
+            },
+        )
+        self.assertEqual(bad_opt.status_code, 422)
+
+        # 4. TEXT 列存 ISO-8601 带 'T' 与毫秒时间戳：端到端完整保留后缀
+        conn = sqlite3.connect(self.demo_db)
+        conn.executescript(
+            """
+            CREATE TABLE fact_str_ms (
+                tx_time TEXT NOT NULL,
+                ev_id TEXT NOT NULL
+            );
+            INSERT INTO fact_str_ms VALUES ('2026-03-01T14:25:30.456', 'M1');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        ex_ms = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_str_ms"],
+                "date_column": "tx_time",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-05",
+            },
+        ).json()
+        self.assertEqual(ex_ms["status"], "SUCCESS")
+        rows_ms = self._query_demo("SELECT tx_time FROM fact_str_ms ORDER BY tx_time")
+        self.assertEqual(rows_ms, [("2026-03-01T14:25:30.456",), ("2026-03-05T14:25:30.456",)])
+
+    def test_llm_hallucinated_enum_sanitization_and_fallback_set_dedup(self) -> None:
+        from dataog_plugins.toolkit.ai_assistant import ToolkitAIAssistant
+        from dataog_plugins.toolkit.dialects.base import DayStepAction
+        from dataog_plugins.toolkit.dialects.sqlite import SqliteDialectAdapter
+        from dataog_plugins.toolkit.service import ToolkitService
+
+        # 1. 模拟 DeepSeek V4 flash 返回带 <think> 标签及非法枚举值的 JSON，验证严格清洗为合法枚举
+        class FakeLlmHub:
+            def list_available_models(self):
+                return [{"model": "deepseek-v4-flash"}]
+
+            def chat_completion(self, **_kwargs):
+                return {
+                    "model": "deepseek-v4-flash",
+                    "content": (
+                        "<think>分析用户需求...</think>\n"
+                        '```json\n{"table_patterns":"rdam.fact_%","date_column":"biz_dt",'
+                        '"source_date":"2026-03-01","target_date":"2026-03-02 ~ 2026-03-04",'
+                        '"split_partition_mode":"hallucinated_mode","inceptor_write_mode":"overwrite_magic"}\n```'
+                    ),
+                }
+
+        fake_ctx = type("FakeCtx", (), {"llm_hub": FakeLlmHub()})()
+        ai = ToolkitAIAssistant(fake_ctx)
+        res_ai = ai.assist_copy_date_params(instruction="把 rdam.fact_% 补数")
+        self.assertEqual(res_ai["source"], "llm")
+        self.assertEqual(res_ai["suggestion"]["split_partition_mode"], "auto_maxvalue_and_gap")
+        self.assertEqual(res_ai["suggestion"]["inceptor_write_mode"], "auto")
+
+        # 2. 验证 SET_SESSION 多日去重 + 非事务 fallback_sql 自动降级执行
+        orig_build = SqliteDialectAdapter.build_day_steps
+
+        def patched_build(self_adapter, meta, live_part_info, source_date, target_date, options):
+            base_steps = orig_build(self_adapter, meta, live_part_info, source_date, target_date, options)
+            prep = DayStepAction(phase="PREPARE", action_type="SET_SESSION", sql="SELECT 1", description="session prep")
+            del_with_fb = DayStepAction(
+                phase="CLEANUP",
+                action_type="TRUNCATE_PARTITION",
+                sql="INVALID SQL THAT FAILS",
+                description="test fallback",
+                use_savepoint=True,
+                fallback_sql=base_steps[0].sql,
+                fallback_action_type="DELETE",
+            )
+            return [prep, del_with_fb, base_steps[1]]
+
+        SqliteDialectAdapter.build_day_steps = patched_build  # type: ignore[assignment]
+        try:
+            svc = ToolkitService(self.ctx)
+            ex = svc.execute_copy_date(
+                {
+                    "connection_id": "conn_demo_sqlite",
+                    "selected_tables": ["main.fact_sales_ymd"],
+                    "date_column": "biz_dt",
+                    "source_date": "2026-03-01",
+                    "target_date": "2026-03-02 ~ 2026-03-04",
+                }
+            )
+        finally:
+            SqliteDialectAdapter.build_day_steps = orig_build  # type: ignore[assignment]
+
+        self.assertEqual(ex["status"], "SUCCESS")
+        self.assertEqual(ex["summary"]["total_inserted_rows"], 6)
+        detail = self.client.get(f"/api/modules/toolkit/audit/runs/{ex['run_id']}").json()
+        set_items = [it for it in detail["items"] if it["action_type"] == "SET_SESSION"]
+        fb_items = [it for it in detail["items"] if it["action_type"] == "TRUNCATE_PARTITION_FALLBACK"]
+        # 3 天内相同 SET_SESSION 仅执行 1 次，且每天都触发了 SAVEPOINT 降级为 DELETE
+        self.assertEqual(len(set_items), 1)
+        self.assertEqual(len(fb_items), 3)
+
+    def test_live_progress_endpoint_records_structured_table_and_day_progress(self) -> None:
+        resp = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute?task_id=tsk_progress_e2e_1",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_ymd", "main.fact_sales_iso"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02 ~ 2026-03-03",
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["status"], "SUCCESS")
+
+        prog_resp = self.client.get("/api/modules/toolkit/tools/copy-date/progress/tsk_progress_e2e_1")
+        self.assertEqual(prog_resp.status_code, 200)
+        pdata = prog_resp.json()
+        self.assertTrue(pdata["ok"])
+        self.assertTrue(pdata["found"])
+        prog = pdata["progress"]
+        self.assertEqual(prog["status"], "SUCCESS")
+        self.assertEqual(prog["percent"], 100)
+        self.assertEqual(prog["days"], ["2026-03-02", "2026-03-03"])
+        self.assertEqual(len(prog["tables"]), 2)
+        self.assertEqual(prog["tables"][0]["status"], "SUCCESS")
+        self.assertEqual(prog["tables"][0]["days_done"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

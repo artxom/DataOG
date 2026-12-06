@@ -1,0 +1,1393 @@
+/**
+ * 表锁清场与会话守护面板 (views/kill_lock_panel.js)
+ * 严格遵循 Apple HIG 4 步聚焦切换卡片流：
+ *   1. 选定目标（目标表 + 持续守护/单次查杀模式 + 快捷静默/超时胶囊；策略/模板收纳至按需 Modal）
+ *   2. 核对会话（3 格 KPI + 精简持锁/活跃会话清单 + SQL 详情弹窗）
+ *   3. 守护清场（苹果风双态 SVG 静默倒计时圆环 + 静默胶囊轨道 + 实时击杀流水 + 静谧停止守护）
+ *   4. 完成回执（复用共享 Apple Pay 风格回执单 + SQL 存证 + 导出 + AI 诊断）
+ */
+
+import { clearEl, copyText, el } from "/js/core/dom.js";
+import { isAbortError } from "/js/core/http.js";
+import { tasksApi } from "/js/core/platform_api.js";
+import { Modal } from "/js/ui/modal.js";
+import { SqlCodeBox } from "/js/ui/sql_code_box.js";
+import { createTaskId } from "/js/ui/task_activity_bar.js";
+import { Toast } from "/js/ui/toast.js";
+import { toolkitApi } from "../api.js";
+import { buildReceiptCard, formatDurationCompact } from "./receipt_card.js";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const TOOL_ID = "dws_session_guard";
+
+function svgEl(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+  }
+  for (const ch of children) {
+    if (ch instanceof Node) node.appendChild(ch);
+  }
+  return node;
+}
+
+function syncSelectTitle(sel) {
+  if (!sel) return;
+  const opt = sel.options?.[sel.selectedIndex];
+  sel.title = opt ? opt.text : "";
+}
+
+function defaultKillOptions() {
+  return {
+    mode: "guard", // guard | single
+    action_mode: "terminate", // terminate | cancel
+    quiet_seconds: 10,
+    max_timeout_sec: 300,
+    poll_interval_sec: 1.0,
+    match_mode: "word_boundary", // word_boundary | fuzzy_ilike
+    include_idle: false,
+    same_database_only: true,
+    min_duration_sec: 0,
+    exclude_users: [],
+    exclude_apps: [],
+    exclude_ips: [],
+    simulate_demo: false,
+  };
+}
+
+function splitCsvTokens(raw) {
+  return String(raw || "")
+    .split(/[,，;\n]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+function formatSecLabel(sec) {
+  const n = Math.max(0, Math.round(Number(sec || 0)));
+  if (n < 60) return `${n}s`;
+  const m = Math.floor(n / 60);
+  const s = n % 60;
+  return s ? `${m}m ${s}s` : `${m}m`;
+}
+
+export class KillLockPanel {
+  constructor({
+    getConnections,
+    getActiveConnectionId,
+    onSelectConnection,
+    onSyncTreeSelection,
+    getPresets,
+    onPresetsChanged,
+    onRunCompleted,
+    onOpenAuditDetail,
+    onStepChanged = null,
+  }) {
+    this.getConnections = getConnections;
+    this.getActiveConnectionId = getActiveConnectionId;
+    this.onSelectConnection = onSelectConnection;
+    this.onSyncTreeSelection = onSyncTreeSelection;
+    this.getPresets = getPresets;
+    this.onPresetsChanged = onPresetsChanged;
+    this.onRunCompleted = onRunCompleted;
+    this.onOpenAuditDetail = onOpenAuditDetail;
+    this.onStepChanged = onStepChanged;
+
+    this.root = el("div", { className: "tk-canvas-scroll" });
+    this.step = 1; // 1: target | 2: review | 3: guard | 4: receipt
+
+    this.form = {
+      selectedTables: [],
+      tablePatterns: "",
+      options: defaultKillOptions(),
+    };
+
+    this.scanResult = null;
+    this.selectedSessionKeys = new Set();
+    this.execResult = null;
+    this.busyScan = false;
+    this.busyExec = false;
+
+    this.liveProgress = null;
+    this._activeTaskId = "";
+    this._activeAbortCtrl = null;
+    this._pollTimer = null;
+    this._elapsedTimer = null;
+    this._aiDiagCache = new Map();
+  }
+
+  destroy() {
+    this._stopProgressPolling();
+    this._activeAbortCtrl?.abort();
+  }
+
+  _setStep(nextStep) {
+    if (this.step !== nextStep) {
+      this.step = nextStep;
+      this.onStepChanged?.(nextStep);
+    }
+  }
+
+  _stopProgressPolling() {
+    clearInterval(this._pollTimer);
+    clearInterval(this._elapsedTimer);
+    this._pollTimer = null;
+    this._elapsedTimer = null;
+  }
+
+  _activeConnection() {
+    const cid = this.getActiveConnectionId();
+    return (this.getConnections() || []).find((c) => c.connection_id === cid) || null;
+  }
+
+  _isSqliteConn(conn) {
+    return String(conn?.db_type || conn?.dialect?.dialect_id || "").toUpperCase() === "SQLITE";
+  }
+
+  _hasCustomStrategy() {
+    const def = defaultKillOptions();
+    const cur = this.form.options;
+    const keys = [
+      "action_mode",
+      "match_mode",
+      "include_idle",
+      "same_database_only",
+      "min_duration_sec",
+      "poll_interval_sec",
+    ];
+    if (keys.some((k) => cur[k] !== def[k])) return true;
+    return (
+      (cur.exclude_users || []).length > 0 ||
+      (cur.exclude_apps || []).length > 0 ||
+      (cur.exclude_ips || []).length > 0
+    );
+  }
+
+  handleConnectionChanged(_connId, treeTables = []) {
+    if (this.busyExec) return;
+    this.form.selectedTables = Array.isArray(treeTables) ? [...treeTables] : [];
+    const conn = this._activeConnection();
+    if (!this._isSqliteConn(conn)) {
+      this.form.options.simulate_demo = false;
+    }
+    this.scanResult = null;
+    this.selectedSessionKeys.clear();
+    if (this.step === 2) this._setStep(1);
+    this.render();
+  }
+
+  setSelectedTablesFromTree(tables) {
+    if (this.busyExec) return;
+    this.form.selectedTables = Array.isArray(tables) ? [...tables] : [];
+    if (this.step === 2) {
+      this.scanResult = null;
+      this.selectedSessionKeys.clear();
+      this._setStep(1);
+    }
+    this.render();
+  }
+
+  applyPrefillFromRun(run) {
+    if (!run || this.busyExec) return;
+    const p = run.params || {};
+    const opts = run.options || {};
+    const connId = run.connection_id || this.getActiveConnectionId();
+    if (connId && connId !== this.getActiveConnectionId()) {
+      this.onSelectConnection(connId, { syncTablesFromTree: false });
+    }
+    this.form.selectedTables = Array.isArray(p.selected_tables) ? [...p.selected_tables] : [];
+    this.form.tablePatterns = String(p.table_patterns || "");
+    this.form.options = { ...defaultKillOptions(), ...opts };
+    if (connId) this.onSyncTreeSelection(connId, this.form.selectedTables);
+    this.scanResult = null;
+    this.selectedSessionKeys.clear();
+    this._setStep(1);
+    this.render();
+    Toast.info("已回填历史清场参数");
+  }
+
+  _buildPayload({ includeSelectedSessions = false } = {}) {
+    const conn = this._activeConnection();
+    const isSqlite = this._isSqliteConn(conn);
+    const opts = {
+      ...this.form.options,
+      simulate_demo: isSqlite ? Boolean(this.form.options.simulate_demo) : false,
+    };
+    const payload = {
+      connection_id: this.getActiveConnectionId(),
+      selected_tables: [...this.form.selectedTables],
+      table_patterns: String(this.form.tablePatterns || "").trim(),
+      selected_sessions: [],
+      options: opts,
+    };
+    if (includeSelectedSessions && this.scanResult?.sessions) {
+      payload.selected_sessions = this.scanResult.sessions
+        .filter((s) => this.selectedSessionKeys.has(s.session_key))
+        .map((s) => ({
+          coorname: String(s.coorname || ""),
+          pid: Number(s.pid),
+          usename: String(s.usename || ""),
+          client_ip: String(s.client_ip || "local"),
+          state: String(s.state || ""),
+          short_query: String(s.short_query || ""),
+          query: String(s.query || ""),
+        }));
+    }
+    return payload;
+  }
+
+  // ==================== 核心动作：扫描 / 执行 / 停止 ====================
+
+  async handleScan() {
+    if (this.busyScan || this.busyExec) return;
+    const connId = this.getActiveConnectionId();
+    if (!connId) {
+      Toast.warn("请先选择数据源");
+      return;
+    }
+    const hasTables = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
+    if (this.form.options.mode === "guard" && !hasTables) {
+      Toast.warn("持续守护模式请至少选择或填写一张目标表");
+      return;
+    }
+
+    const taskId = createTaskId("kill_scan");
+    this.busyScan = true;
+    this.render();
+    try {
+      const res = await toolkitApi.scanKillLock(this._buildPayload(), { taskId });
+      if (res.supported === false) {
+        Toast.warn(res.message || "当前数据源不支持集群会话扫描");
+        return;
+      }
+      this.scanResult = res;
+      this.selectedSessionKeys = new Set((res.sessions || []).map((s) => s.session_key));
+      this._setStep(2);
+      const cnt = Number(res.summary?.matched || 0);
+      Toast.success(cnt > 0 ? `扫描完成，命中 ${cnt} 个会话` : "扫描完成，当前无阻塞会话");
+    } catch (err) {
+      Toast.error(err.message || "扫描持锁会话失败");
+    } finally {
+      this.busyScan = false;
+      this.render();
+    }
+  }
+
+  async handleExecute() {
+    if (this.busyExec || this.busyScan) return;
+    const conn = this._activeConnection();
+    const connId = this.getActiveConnectionId();
+    if (!connId) {
+      Toast.warn("请先选择数据源");
+      return;
+    }
+    const mode = this.form.options.mode;
+    const isSingle = mode === "single";
+    const selectedCnt = this.selectedSessionKeys.size;
+    if (isSingle && selectedCnt === 0) {
+      Toast.warn("请至少勾选一个待终结会话");
+      return;
+    }
+
+    const actionWord = this.form.options.action_mode === "cancel" ? "取消查询" : "强杀会话";
+    const targets = this.scanResult?.target_tables || [];
+    const targetDesc = targets.length ? targets.join("、") : "已选会话";
+    const confirmMsg = isSingle
+      ? `将在「${conn?.name || connId}」对 ${selectedCnt} 个已选会话执行${actionWord}，全程写入不可变审计账本。`
+      : `将在「${conn?.name || connId}」对 ${targetDesc} 启动持续守护清场（${actionWord} · 静默 ${this.form.options.quiet_seconds}s 释放 · 超时 ${this.form.options.max_timeout_sec}s），全程写入不可变审计账本。`;
+
+    const confirmed = await Modal.confirm({
+      title: isSingle ? `确认${actionWord}` : "启动持续守护清场",
+      message: confirmMsg,
+      confirmText: isSingle ? `执行${actionWord}` : "启动守护",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    const taskId = createTaskId("kill_exec");
+    this._activeTaskId = taskId;
+    this._activeAbortCtrl = new AbortController();
+    this.busyExec = true;
+
+    this.liveProgress = {
+      task_id: taskId,
+      connection_name: conn?.name || connId,
+      mode,
+      action_mode: this.form.options.action_mode,
+      target_tables: targets,
+      status: "RUNNING",
+      phase: "SCANNING",
+      quiet_sec: 0,
+      quiet_target_sec: Number(this.form.options.quiet_seconds || 10),
+      max_timeout_sec: Number(this.form.options.max_timeout_sec || 300),
+      poll_round: 0,
+      reset_count: 0,
+      total_killed: 0,
+      total_gone: 0,
+      total_failed: 0,
+      last_loop_killed: 0,
+      last_loop_matched: 0,
+      last_event: isSingle ? "正在下发精准查杀指令…" : "正在连接集群并开启守护巡检…",
+      active_nodes: [],
+      events: [],
+      started_at_ms: Date.now(),
+      elapsed_ms: 0,
+      cancelling: false,
+    };
+
+    this._setStep(3);
+    this.render();
+    this._startProgressPolling(taskId);
+
+    const payload = this._buildPayload({ includeSelectedSessions: isSingle });
+    try {
+      const res = await toolkitApi.executeKillLock(payload, {
+        taskId,
+        signal: this._activeAbortCtrl.signal,
+      });
+      this._stopProgressPolling();
+      this.execResult = {
+        ...res,
+        tool_id: TOOL_ID,
+        connection_name: conn?.name || connId,
+      };
+      this._setStep(4);
+      this.onRunCompleted?.(this.execResult);
+      if (res.status === "SUCCESS") {
+        Toast.success(mode === "guard" ? "目标表已清场释放" : "精准查杀已完成");
+      } else if (res.status === "TIMEOUT") {
+        Toast.warn(res.warning || "守护已达超时上限退出");
+      } else if (res.status === "CANCELLED") {
+        Toast.info("已停止守护并生成审计回执");
+      } else {
+        Toast.error(res.error || res.message || "清场存在异常，请查看回执");
+      }
+    } catch (err) {
+      this._stopProgressPolling();
+      if (isAbortError(err)) {
+        Toast.info("已中止清场请求");
+        this._setStep(2);
+        this.onRunCompleted?.();
+      } else if (err?.data?.run_id) {
+        this.execResult = {
+          ...err.data,
+          tool_id: TOOL_ID,
+          connection_name: conn?.name || connId,
+        };
+        this._setStep(4);
+        this.onRunCompleted?.(this.execResult);
+        Toast.error(err.message || "清场失败，已记录审计回执");
+      } else {
+        Toast.error(err.message || "清场执行失败");
+        this._setStep(this.scanResult ? 2 : 1);
+      }
+    } finally {
+      this.busyExec = false;
+      this._activeTaskId = "";
+      this._activeAbortCtrl = null;
+      this.render();
+    }
+  }
+
+  _startProgressPolling(taskId) {
+    this._stopProgressPolling();
+    const poll = async () => {
+      if (!this.busyExec || this._activeTaskId !== taskId) return;
+      try {
+        const res = await toolkitApi.getKillLockProgress(taskId);
+        if (res?.found && res.progress && this.liveProgress) {
+          this.liveProgress = {
+            ...this.liveProgress,
+            ...res.progress,
+            started_at_ms: this.liveProgress.started_at_ms,
+            cancelling: this.liveProgress.cancelling,
+          };
+          this.render();
+        }
+      } catch (_err) {
+        // 轮询瞬时异常静默跳过
+      }
+    };
+    this._pollTimer = setInterval(poll, 360);
+    this._elapsedTimer = setInterval(() => {
+      if (this.step === 3 && this.liveProgress) {
+        this.liveProgress.elapsed_ms = Date.now() - this.liveProgress.started_at_ms;
+        const metaEl = this.root.querySelector("#tkKillProgressMetaLine");
+        if (metaEl) metaEl.textContent = this._formatProgressMeta(this.liveProgress);
+      }
+    }, 450);
+  }
+
+  _formatProgressMeta(p) {
+    const elapsedSec = Math.max(0.1, Number(p.elapsed_ms || 0) / 1000);
+    const maxSec = Number(p.max_timeout_sec || 300);
+    const roundTxt = p.poll_round ? `第 ${p.poll_round} 轮巡检 · ` : "";
+    const resetTxt = p.reset_count > 0 ? ` · 重置 ${p.reset_count} 次` : "";
+    return `${roundTxt}已耗时 ${formatDurationCompact(elapsedSec * 1000)} / 上限 ${formatSecLabel(maxSec)}${resetTxt}`;
+  }
+
+  async _handleStopGuard() {
+    if (!this.busyExec || !this._activeTaskId) return;
+    if (this.liveProgress) {
+      this.liveProgress.cancelling = true;
+      this.render();
+    }
+    try {
+      await tasksApi.cancel(this._activeTaskId);
+      Toast.info("正在安全停止守护并封存回执…");
+    } catch (_err) {
+      this._activeAbortCtrl?.abort();
+    }
+  }
+
+  // ==================== 按需 Apple Sheet 弹窗 ====================
+
+  _openSessionDetailModal(sess) {
+    const sqlText = [
+      `-- 目标节点: ${sess.coorname || "local"} | PID: ${sess.pid} | 用户: ${sess.usename || "-"} | IP: ${sess.client_ip || "local"}`,
+      `-- 状态: ${sess.state || "-"} | 耗时: ${sess.duration_sec || 0}s | 匹配方式: ${sess.match_source || "-"}`,
+      sess.lock_modes?.length ? `-- 持有/等待锁: ${sess.lock_modes.join(", ")}` : null,
+      "",
+      "-- [待下发查杀 SQL]",
+      sess.preview_sql || "-- (无)",
+      "",
+      "-- [原会话查询 SQL]",
+      sess.query || "-- (空)",
+    ]
+      .filter((x) => x !== null)
+      .join("\n");
+
+    const box = new SqlCodeBox({
+      title: `${sess.coorname || "local"} · PID ${sess.pid}`,
+      filename: `session_${sess.pid}.sql`,
+      downloadLabel: ".sql",
+      readOnly: true,
+      placeholder: "会话锁详情与待下发查杀 SQL（只读）",
+      minHeight: "230px",
+      value: sqlText,
+    });
+
+    Modal.open({
+      title: `会话详情 · PID ${sess.pid}`,
+      width: "min(640px, 94vw)",
+      body: el("div", { className: "tk-sheet-stack" }, box.root),
+      footer: [
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          text: "复制查杀 SQL",
+          onClick: async () => {
+            await copyText(sess.preview_sql || "");
+            Toast.success("已复制查杀 SQL");
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          text: "关闭",
+          onClick: () => Modal.close("close"),
+        }),
+      ],
+    });
+  }
+
+  _openPresetsModal() {
+    const bodyEl = el("div", { className: "tk-sheet-stack" });
+
+    const renderBody = () => {
+      const presets = (this.getPresets() || []).filter((p) => p.tool_id === TOOL_ID);
+      const nameInput = el("input", {
+        className: "mac-input",
+        style: { flex: "1", minWidth: "160px" },
+        placeholder: "新清场模板名称…",
+      });
+
+      const saveRow = el(
+        "div",
+        { className: "tk-row" },
+        nameInput,
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          text: "保存当前参数",
+          onClick: async () => {
+            const name = nameInput.value.trim();
+            if (!name) {
+              Toast.warn("请输入模板名称");
+              return;
+            }
+            try {
+              await toolkitApi.savePreset({
+                tool_id: TOOL_ID,
+                name,
+                connection_id: this.getActiveConnectionId(),
+                config: {
+                  selected_tables: this.form.selectedTables,
+                  table_patterns: this.form.tablePatterns,
+                  options: this.form.options,
+                },
+              });
+              Toast.success(`已保存模板「${name}」`);
+              await this.onPresetsChanged?.();
+              renderBody();
+            } catch (err) {
+              Toast.error(err.message || "保存模板失败");
+            }
+          },
+        })
+      );
+
+      const listEl = presets.length
+        ? el(
+            "div",
+            { className: "tk-inset-group" },
+            presets.map((p) => {
+              const cfg = p.config || {};
+              const tbls = [...(cfg.selected_tables || []), ...splitCsvTokens(cfg.table_patterns)];
+              const modeTxt = cfg.options?.mode === "single" ? "单次查杀" : `守护 ${cfg.options?.quiet_seconds || 10}s`;
+              return el(
+                "div",
+                { className: "tk-inset-row tk-row-between" },
+                el(
+                  "div",
+                  { className: "tk-receipt-row-meta" },
+                  el("div", { className: "tk-receipt-tbl", text: p.name }),
+                  el("div", { className: "tk-muted-line", text: `${tbls.length} 表 · ${modeTxt}` })
+                ),
+                el(
+                  "div",
+                  { className: "tk-row" },
+                  el("button", {
+                    type: "button",
+                    className: "mac-btn btn-xs mac-btn-primary",
+                    text: "应用",
+                    onClick: () => {
+                      if (p.connection_id && p.connection_id !== this.getActiveConnectionId()) {
+                        this.onSelectConnection(p.connection_id, { syncTablesFromTree: false });
+                      }
+                      this.form.selectedTables = Array.isArray(cfg.selected_tables) ? [...cfg.selected_tables] : [];
+                      this.form.tablePatterns = String(cfg.table_patterns || "");
+                      if (cfg.options) this.form.options = { ...defaultKillOptions(), ...cfg.options };
+                      if (p.connection_id) this.onSyncTreeSelection(p.connection_id, this.form.selectedTables);
+                      Modal.close("apply");
+                      this.render();
+                      Toast.success(`已应用模板「${p.name}」`);
+                    },
+                  }),
+                  el("button", {
+                    type: "button",
+                    className: "mac-btn btn-xs",
+                    text: "删除",
+                    onClick: async () => {
+                      try {
+                        await toolkitApi.deletePreset(p.preset_id);
+                        Toast.success("已删除模板");
+                        await this.onPresetsChanged?.();
+                        renderBody();
+                      } catch (err) {
+                        Toast.error(err.message || "删除失败");
+                      }
+                    },
+                  })
+                )
+              );
+            })
+          )
+        : el("div", { className: "tk-muted-line", text: "当前工作区暂无已保存的表锁清场模板。" });
+
+      clearEl(bodyEl, saveRow, listEl);
+    };
+
+    renderBody();
+    Modal.open({
+      title: "表锁清场模板",
+      width: "min(500px, 92vw)",
+      body: bodyEl,
+      footer: [
+        el("button", { type: "button", className: "mac-btn mac-btn-primary", text: "完成", onClick: () => Modal.close("done") }),
+      ],
+    });
+  }
+
+  _openStrategyModal() {
+    const opts = this.form.options;
+
+    const mkSelect = (label, ariaLabel, key, choices) => {
+      const sel = el(
+        "select",
+        {
+          className: "mac-input tk-sheet-select",
+          "aria-label": ariaLabel,
+          onChange: (e) => {
+            syncSelectTitle(e.target);
+            opts[key] = e.target.value;
+            this.render();
+          },
+        },
+        choices.map(([v, txt]) => el("option", { value: v, selected: opts[key] === v, text: txt }))
+      );
+      syncSelectTitle(sel);
+      return el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: label }),
+        sel
+      );
+    };
+
+    const mkSwitch = (label, key) =>
+      el(
+        "label",
+        { className: "tk-inset-row tk-sheet-row", style: { cursor: "pointer" } },
+        el("span", { className: "tk-sheet-row-label", text: label }),
+        el("input", {
+          type: "checkbox",
+          checked: Boolean(opts[key]),
+          onChange: (e) => {
+            opts[key] = Boolean(e.target.checked);
+            this.render();
+          },
+        })
+      );
+
+    const mkCsvRow = (label, key, placeholder) =>
+      el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: label }),
+        el("input", {
+          className: "mac-input tk-sheet-select mono",
+          placeholder,
+          value: (opts[key] || []).join(", "),
+          onInput: (e) => {
+            opts[key] = splitCsvTokens(e.target.value);
+          },
+          onBlur: () => this.render(),
+        })
+      );
+
+    const minDurInput = el("input", {
+      type: "number",
+      min: "0",
+      max: "86400",
+      className: "mac-input tk-sheet-num",
+      value: String(opts.min_duration_sec || 0),
+      onBlur: (e) => {
+        opts.min_duration_sec = Math.max(0, Math.min(86400, Math.round(Number(e.target.value) || 0)));
+        e.target.value = String(opts.min_duration_sec);
+        this.render();
+      },
+    });
+
+    const coreGroup = el(
+      "div",
+      { className: "tk-inset-group" },
+      mkSelect("查杀动作", "会话查杀动作类型", "action_mode", [
+        ["terminate", "强杀会话 (pg_terminate_backend)"],
+        ["cancel", "温和取消查询 (pg_cancel_backend)"],
+      ]),
+      mkSelect("SQL 匹配精度", "SQL 表名匹配精度", "match_mode", [
+        ["word_boundary", "精准词边界匹配（推荐）"],
+        ["fuzzy_ilike", "兼容原版模糊包含 (ILIKE)"],
+      ]),
+      mkSwitch("仅限当前数据库 (current_database)", "same_database_only"),
+      mkSwitch("包含无锁空闲连接 (state = idle)", "include_idle"),
+      el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: "全库扫描最小时长 (秒)" }),
+        minDurInput
+      )
+    );
+
+    const whitelistGroup = el(
+      "div",
+      { className: "tk-inset-group" },
+      mkCsvRow("保护用户白名单", "exclude_users", "如 rdsadmin, monitor"),
+      mkCsvRow("保护应用名白名单", "exclude_apps", "如 Data.O.G, pg_dump"),
+      mkCsvRow("保护客户端 IP", "exclude_ips", "如 10.20.0.1")
+    );
+
+    Modal.open({
+      title: "清场高级策略",
+      width: "min(520px, 92vw)",
+      body: el("div", { className: "tk-sheet-stack" }, coreGroup, whitelistGroup),
+      footer: [
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          text: "恢复默认",
+          onClick: () => {
+            const keepMode = opts.mode;
+            const keepSim = opts.simulate_demo;
+            this.form.options = { ...defaultKillOptions(), mode: keepMode, simulate_demo: keepSim };
+            Modal.close("reset");
+            this.render();
+            Toast.info("已恢复默认清场策略");
+          },
+        }),
+        el("button", { type: "button", className: "mac-btn mac-btn-primary", text: "完成", onClick: () => Modal.close("done") }),
+      ],
+    });
+  }
+
+  // ==================== 顶部静谧 4 步指示器 ====================
+
+  _renderStepper() {
+    const steps = [
+      [1, "选定目标"],
+      [2, "核对会话"],
+      [3, "守护清场"],
+      [4, "完成回执"],
+    ];
+    const children = [];
+    steps.forEach(([num, label], idx) => {
+      const isActive = this.step === num;
+      const isDone = this.step > num;
+      const clickable = !this.busyExec && ((num === 1 && this.step !== 1) || (num === 2 && Boolean(this.scanResult)));
+      children.push(
+        el(
+          "button",
+          {
+            type: "button",
+            className: `tk-step-item ${isActive ? "is-active" : ""} ${isDone ? "is-done" : ""} ${
+              clickable ? "is-clickable" : ""
+            }`.trim(),
+            disabled: !clickable,
+            onClick: () => {
+              if (!clickable) return;
+              this._setStep(num);
+              this.render();
+            },
+          },
+          el("span", { className: "tk-step-num tabular-nums", text: isDone ? "✓" : String(num) }),
+          el("span", { text: label })
+        )
+      );
+      if (idx < steps.length - 1) {
+        children.push(el("span", { className: "tk-step-line" }));
+      }
+    });
+    return el("nav", { className: "tk-stepper", "aria-label": "表锁清场步骤" }, children);
+  }
+
+  // ==================== 第 1 步：选定目标 ====================
+
+  _renderStep1() {
+    const conn = this._activeConnection();
+    const isSqlite = this._isSqliteConn(conn);
+    const opts = this.form.options;
+    const isGuard = opts.mode === "guard";
+    const hasTables = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
+    const canScan = Boolean(conn) && !this.busyScan && (!isGuard || hasTables) && (!isSqlite || opts.simulate_demo);
+
+    const patternInput = el("input", {
+      id: "tkKillTableInput",
+      className: "tk-chip-inline-input mono",
+      placeholder: isGuard
+        ? this.form.selectedTables.length
+          ? "继续追加表名…"
+          : "在左侧勾选，或输入表名（如 rdam.fact_sales）"
+        : "可选输入表名，留空扫描全库阻塞会话…",
+      value: this.form.tablePatterns,
+      onInput: (e) => {
+        this.form.tablePatterns = e.target.value;
+        const btn = this.root.querySelector("#tkKillScanBtn");
+        if (btn) {
+          const okTbl = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
+          btn.disabled = !(Boolean(conn) && !this.busyScan && (!isGuard || okTbl) && (!isSqlite || opts.simulate_demo));
+        }
+      },
+    });
+
+    const mkModeCard = (modeVal, glyph, title, sub) => {
+      const active = opts.mode === modeVal;
+      return el(
+        "button",
+        {
+          type: "button",
+          className: `tk-mode-card ${active ? "is-active" : ""}`.trim(),
+          onClick: () => {
+            if (opts.mode !== modeVal) {
+              opts.mode = modeVal;
+              this.render();
+            }
+          },
+        },
+        el("span", { className: "tk-mode-glyph", text: glyph }),
+        el(
+          "div",
+          { className: "tk-mode-meta" },
+          el("div", { className: "tk-mode-title", text: title }),
+          el("div", { className: "tk-mode-sub", text: sub })
+        )
+      );
+    };
+
+    const quietPills = [5, 10, 15, 30].map((sec) =>
+      el("button", {
+        type: "button",
+        className: `tk-quick-btn tabular-nums ${opts.quiet_seconds === sec ? "is-active" : ""}`.trim(),
+        text: `${sec}s`,
+        onClick: () => {
+          opts.quiet_seconds = sec;
+          this.render();
+        },
+      })
+    );
+
+    const timeoutPills = [60, 300, 600].map((sec) =>
+      el("button", {
+        type: "button",
+        className: `tk-quick-btn tabular-nums ${opts.max_timeout_sec === sec ? "is-active" : ""}`.trim(),
+        text: formatSecLabel(sec),
+        onClick: () => {
+          opts.max_timeout_sec = sec;
+          this.render();
+        },
+      })
+    );
+
+    const customDot = this._hasCustomStrategy() ? el("span", { className: "tk-accent-dot" }) : null;
+    const actionFoot = opts.action_mode === "cancel" ? "温和取消查询" : "跨 CN 强杀会话";
+    const dialectFoot = !conn
+      ? "请先在右上角选择数据源"
+      : isSqlite
+      ? opts.simulate_demo
+        ? "DWS 双 CN 仿真演练 · 不会影响真实库"
+        : "SQLite 无集群会话 · 可开启上方仿真演练"
+      : `${conn.dialect?.display_name || conn.db_type} · ${actionFoot}`;
+
+    return el(
+      "section",
+      { className: "tk-apple-card tk-stage-enter" },
+      el(
+        "div",
+        { className: "tk-card-header" },
+        el("h2", { className: "tk-stage-title", text: "表锁清场" }),
+        el(
+          "div",
+          { className: "tk-row" },
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            text: "模板",
+            onClick: () => this._openPresetsModal(),
+          }),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mac-btn btn-xs",
+              onClick: () => this._openStrategyModal(),
+            },
+            el("span", { text: "策略" }),
+            customDot
+          )
+        )
+      ),
+
+      el(
+        "div",
+        { className: "tk-inset-group" },
+        // 行 1：目标表
+        el(
+          "div",
+          { className: "tk-inset-row" },
+          el(
+            "div",
+            { className: "tk-row-between" },
+            el("span", { className: "tk-field-label", text: "目标表" }),
+            el("span", {
+              className: "tk-muted-line tabular-nums",
+              text: this.form.selectedTables.length
+                ? `已勾选 ${this.form.selectedTables.length} 张`
+                : isGuard
+                ? "在左侧目录树勾选"
+                : "可留空扫全库",
+            })
+          ),
+          el(
+            "div",
+            { className: "tk-chip-flow" },
+            this.form.selectedTables.map((fq) =>
+              el(
+                "span",
+                { className: "tk-table-chip mono" },
+                el("span", { text: fq }),
+                el("button", {
+                  type: "button",
+                  className: "tk-chip-x",
+                  "aria-label": `移除 ${fq}`,
+                  text: "×",
+                  onClick: () => {
+                    this.form.selectedTables = this.form.selectedTables.filter((x) => x !== fq);
+                    const cid = this.getActiveConnectionId();
+                    if (cid) this.onSyncTreeSelection(cid, this.form.selectedTables);
+                    this.render();
+                  },
+                })
+              )
+            ),
+            patternInput
+          )
+        ),
+
+        // 行 2：清场方式
+        el(
+          "div",
+          { className: "tk-inset-row" },
+          el("div", { className: "tk-field-label", text: "清场方式", style: { marginBottom: "8px" } }),
+          el(
+            "div",
+            { className: "tk-mode-grid" },
+            mkModeCard("guard", "◉", "持续守护清场", `循环查杀 · 静默 ${opts.quiet_seconds}s 释放`),
+            mkModeCard("single", "⚡", "单次精准查杀", "勾选指定会话 · 立即终结")
+          )
+        ),
+
+        // 行 3：静默与超时快捷胶囊（仅守护模式）
+        isGuard
+          ? el(
+              "div",
+              { className: "tk-inset-row tk-row-between" },
+              el("span", { className: "tk-field-label", text: "静默释放判定" }),
+              el("div", { className: "tk-row" }, quietPills)
+            )
+          : null,
+        isGuard
+          ? el(
+              "div",
+              { className: "tk-inset-row tk-row-between" },
+              el("span", { className: "tk-field-label", text: "最大超时兜底" }),
+              el("div", { className: "tk-row" }, timeoutPills)
+            )
+          : null,
+
+        // 离线 SQLite 沙箱专用演练开关
+        isSqlite
+          ? el(
+              "label",
+              { className: "tk-inset-row tk-row-between", style: { cursor: "pointer" } },
+              el(
+                "div",
+                { className: "tk-row" },
+                el("span", { className: "tk-field-label", text: "DWS 双 CN 仿真演练" }),
+                el("span", { className: "tk-pill is-primary", text: "离线体验" })
+              ),
+              el("input", {
+                id: "tkKillSimToggle",
+                type: "checkbox",
+                checked: Boolean(opts.simulate_demo),
+                onChange: (e) => {
+                  opts.simulate_demo = Boolean(e.target.checked);
+                  if (opts.simulate_demo && !this.form.selectedTables.length && !this.form.tablePatterns.trim()) {
+                    this.form.tablePatterns = "rdam.fact_sales";
+                  }
+                  this.render();
+                },
+              })
+            )
+          : null
+      ),
+
+      el(
+        "div",
+        { className: "tk-card-footer" },
+        el("span", { className: "tk-muted-line", text: dialectFoot }),
+        el("button", {
+          id: "tkKillScanBtn",
+          type: "button",
+          className: "mac-btn mac-btn-primary tk-cta-primary",
+          disabled: !canScan,
+          text: this.busyScan ? "扫描中…" : "扫描持锁会话 →",
+          onClick: () => this.handleScan(),
+        })
+      )
+    );
+  }
+
+  // ==================== 第 2 步：核对会话 ====================
+
+  _renderStep2() {
+    const sr = this.scanResult;
+    if (!sr) {
+      this._setStep(1);
+      return this._renderStep1();
+    }
+    const sessions = sr.sessions || [];
+    const sum = sr.summary || {};
+    const isGuard = this.form.options.mode === "guard";
+    const selectedCnt = this.selectedSessionKeys.size;
+    const nodesCnt = (sum.nodes || []).length;
+
+    const filterNoteParts = [];
+    if (sum.ignored_self) filterNoteParts.push(`保护 ${sum.ignored_self} 个自身会话`);
+    if (sum.ignored_whitelist) filterNoteParts.push(`保护 ${sum.ignored_whitelist} 个白名单`);
+    if (sum.ignored_idle) filterNoteParts.push(`忽略 ${sum.ignored_idle} 个无锁空闲连接`);
+
+    const rows = sessions.length
+      ? sessions.map((s) => {
+          const checked = this.selectedSessionKeys.has(s.session_key);
+          const isLock = Boolean(s.is_holding_lock);
+          const isIdleTx = String(s.state || "").toLowerCase().includes("in transaction");
+          const dotTone = isLock ? "error" : isIdleTx ? "warning" : "primary";
+          const badgeText = isLock
+            ? (s.lock_modes?.[0] || "真实持锁").replace(/Lock$/, "")
+            : isIdleTx
+            ? "事务未提交"
+            : s.match_source === "SQL"
+            ? "SQL 命中"
+            : "活跃查询";
+          const badgeTone = isLock ? "error" : isIdleTx ? "warning" : "primary";
+
+          return el(
+            "div",
+            { className: "tk-inset-row tk-check-row" },
+            el(
+              "div",
+              { className: "tk-check-left" },
+              !isGuard
+                ? el("input", {
+                    type: "checkbox",
+                    checked,
+                    "aria-label": `选择 ${s.coorname || "local"} PID ${s.pid}`,
+                    onChange: (e) => {
+                      if (e.target.checked) this.selectedSessionKeys.add(s.session_key);
+                      else this.selectedSessionKeys.delete(s.session_key);
+                      this.render();
+                    },
+                  })
+                : el("span", { className: `tk-dot is-${dotTone}`, style: { marginTop: "5px" } }),
+              el(
+                "div",
+                { className: "tk-check-meta" },
+                el(
+                  "div",
+                  { className: "tk-check-title-line" },
+                  el("span", {
+                    className: "tk-check-name mono",
+                    text: `${s.coorname || "local"} · ${s.pid}`,
+                  }),
+                  el("span", {
+                    className: "tk-muted-tag",
+                    text: `${s.usename || "-"} @ ${s.client_ip || "local"}${s.duration_sec ? ` · ${s.duration_sec}s` : ""}`,
+                  })
+                ),
+                el("div", {
+                  className: "tk-check-sub mono tk-session-sql",
+                  title: s.query || "",
+                  text: s.short_query || "(无查询文本)",
+                })
+              )
+            ),
+            el(
+              "div",
+              { className: "tk-check-right" },
+              el("span", { className: `tk-pill is-${badgeTone}`, text: badgeText }),
+              el("button", {
+                type: "button",
+                className: "mac-btn btn-xs",
+                text: "详情",
+                onClick: () => this._openSessionDetailModal(s),
+              })
+            )
+          );
+        })
+      : [
+          el(
+            "div",
+            { className: "tk-inset-row tk-receipt-empty" },
+            el("span", {
+              className: "tk-muted-line",
+              text: isGuard
+                ? `当前无阻塞进程，启动后将连续静默守护 ${this.form.options.quiet_seconds} 秒确认无新进程闯入。`
+                : "当前未检测到阻塞或活跃目标会话。",
+            })
+          ),
+        ];
+
+    const primaryText = isGuard
+      ? `启动守护清场 (${this.form.options.quiet_seconds}s) →`
+      : `终结已选 (${selectedCnt}) →`;
+
+    return el(
+      "section",
+      { className: "tk-apple-card tk-stage-enter" },
+      el(
+        "div",
+        { className: "tk-card-header" },
+        el(
+          "div",
+          { className: "tk-row" },
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            text: "← 修改",
+            onClick: () => {
+              this._setStep(1);
+              this.render();
+            },
+          }),
+          el("h2", { className: "tk-stage-title", text: "核对持锁会话" })
+        ),
+        el(
+          "div",
+          { className: "tk-row" },
+          sr.simulated ? el("span", { className: "tk-pill is-primary", text: "仿真数据" }) : null,
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            disabled: this.busyScan,
+            text: this.busyScan ? "扫描中…" : "重新扫描",
+            onClick: () => this.handleScan(),
+          })
+        )
+      ),
+
+      // 3 格精简 KPI
+      el(
+        "div",
+        { className: "tk-kpi-3" },
+        el(
+          "div",
+          { className: "tk-kpi-tile is-left" },
+          el("div", { className: "tk-kpi-label", text: "命中进程" }),
+          el("div", { className: "tk-kpi-val tabular-nums", text: `${sessions.length} 个` })
+        ),
+        el(
+          "div",
+          { className: "tk-kpi-tile is-left" },
+          el("div", { className: "tk-kpi-label", text: "真实持锁" }),
+          el("div", { className: "tk-kpi-val tabular-nums", text: `${sum.holding_lock || 0} 个` })
+        ),
+        el(
+          "div",
+          { className: "tk-kpi-tile is-left" },
+          el("div", { className: "tk-kpi-label", text: "涉及节点" }),
+          el("div", { className: "tk-kpi-val tabular-nums", text: `${nodesCnt} 节点` })
+        )
+      ),
+
+      ...(sr.warnings || []).map((w) => el("div", { className: "tk-inline-alert is-warning", text: w })),
+
+      el("div", { className: "tk-inset-group" }, rows),
+
+      filterNoteParts.length
+        ? el("div", { className: "tk-muted-line", text: `安全过滤：${filterNoteParts.join(" · ")}` })
+        : null,
+
+      el(
+        "div",
+        { className: "tk-card-footer" },
+        el("span", {
+          className: "tk-muted-line",
+          text: `${this.form.options.action_mode === "cancel" ? "pg_cancel_backend" : "pg_terminate_backend"} · 不可变 SHA-256 存证`,
+        }),
+        el("button", {
+          id: "tkKillExecuteBtn",
+          type: "button",
+          className: "mac-btn mac-btn-primary tk-cta-primary",
+          disabled: !isGuard && selectedCnt === 0,
+          text: primaryText,
+          onClick: () => this.handleExecute(),
+        })
+      )
+    );
+  }
+
+  // ==================== 第 3 步：苹果风格静默清场进度 ====================
+
+  _renderStep3() {
+    const p = this.liveProgress;
+    if (!p) {
+      this._setStep(1);
+      return this._renderStep1();
+    }
+
+    const quietTarget = Math.max(1, Number(p.quiet_target_sec || 10));
+    const quietSec = Math.max(0, Math.min(quietTarget, Number(p.quiet_sec || 0)));
+    const isKilling = p.phase === "KILLING" || (p.last_loop_killed > 0 && quietSec === 0);
+    const pct = p.mode === "guard" ? Math.round((quietSec / quietTarget) * 100) : 65;
+
+    const r = 58;
+    const circ = 2 * Math.PI * r;
+    const dashOffset = circ * (1 - pct / 100);
+    const fgToneClass = isKilling ? "is-warning" : quietSec > 0 ? "is-success" : "";
+
+    const ringSvg = svgEl(
+      "svg",
+      { class: "tk-ring-svg", viewBox: "0 0 136 136", "aria-label": `静默进度 ${quietSec} / ${quietTarget} 秒` },
+      svgEl("circle", { class: "tk-ring-bg", cx: "68", cy: "68", r: String(r) }),
+      svgEl("circle", {
+        class: `tk-ring-fg ${fgToneClass}`.trim(),
+        cx: "68",
+        cy: "68",
+        r: String(r),
+        "stroke-dasharray": circ.toFixed(1),
+        "stroke-dashoffset": dashOffset.toFixed(1),
+      })
+    );
+
+    const centerMain = p.mode === "guard" ? `${quietSec} / ${quietTarget}s` : `${p.total_killed || 0}`;
+    const centerSub = p.cancelling
+      ? "正在停止"
+      : isKilling
+      ? "补刀击杀中"
+      : p.mode === "guard"
+      ? "连续静默"
+      : "已终结";
+
+    // 静默秒数胶囊轨道（最多显示 15 颗）
+    const pillCount = Math.min(15, quietTarget);
+    const quietPills =
+      p.mode === "guard"
+        ? Array.from({ length: pillCount }, (_, i) => {
+            const threshold = Math.ceil(((i + 1) * quietTarget) / pillCount);
+            const done = quietSec >= threshold;
+            const current = !done && quietSec === threshold - 1 && !isKilling;
+            return el("span", {
+              className: `tk-day-pill tabular-nums ${done ? "is-done" : current ? "is-current" : ""}`.trim(),
+              text: `${threshold}s`,
+            });
+          })
+        : [];
+
+    const elapsedPct = Math.min(
+      100,
+      Math.round((Number(p.elapsed_ms || 0) / 1000 / Math.max(1, Number(p.max_timeout_sec || 300))) * 100)
+    );
+
+    const events = (p.events || []).slice(0, 12);
+    const eventRows = events.map((ev) => {
+      const tone = ev.status === "SUCCESS" ? "success" : ev.status === "SKIPPED" ? "warning" : "error";
+      const sym = ev.status === "SUCCESS" ? "✓" : ev.status === "SKIPPED" ? "↷" : "!";
+      const label = ev.status === "SUCCESS" ? "已终结" : ev.status === "SKIPPED" ? "已退出" : "异常";
+      return el(
+        "div",
+        { className: "tk-inset-row tk-queue-row" },
+        el(
+          "div",
+          { className: "tk-row" },
+          el("span", { className: `tk-queue-icon is-${tone}`, text: sym }),
+          el("span", { className: "tk-muted-tag mono", text: ev.time || "" }),
+          el("span", { className: "mono", text: `${ev.coorname || "local"} · ${ev.pid}` }),
+          el("span", { className: "tk-muted-line", text: `${ev.usename || "-"}@${ev.client_ip || "local"}` })
+        ),
+        el("span", { className: `tk-pill is-${tone}`, text: label })
+      );
+    });
+
+    return el(
+      "section",
+      { className: "tk-apple-card tk-stage-enter" },
+      el(
+        "div",
+        { className: "tk-progress-hero" },
+        el(
+          "div",
+          { className: "tk-ring-wrap" },
+          ringSvg,
+          el(
+            "div",
+            { className: "tk-ring-center" },
+            el("span", { className: "tk-ring-pct tabular-nums", text: centerMain }),
+            el("span", { className: "tk-ring-steps", text: centerSub })
+          )
+        ),
+        el(
+          "div",
+          { className: "tk-progress-now" },
+          el("span", { className: `tk-dot is-${isKilling ? "warning" : "success"} tk-pulse-soft` }),
+          el("span", { text: p.cancelling ? "正在安全停止守护并封存回执…" : p.last_event || "正在守护清场…" })
+        ),
+        el("div", {
+          id: "tkKillProgressMetaLine",
+          className: "tk-muted-line tabular-nums",
+          text: this._formatProgressMeta(p),
+        }),
+        p.mode === "guard"
+          ? el("div", { className: "tk-timeout-bar" }, el("div", { className: "tk-timeout-fill", style: { width: `${elapsedPct}%` } }))
+          : null,
+        quietPills.length ? el("div", { className: "tk-day-track" }, quietPills) : null
+      ),
+
+      el(
+        "div",
+        { className: "tk-kpi-3" },
+        el(
+          "div",
+          { className: "tk-kpi-tile" },
+          el("div", { className: "tk-kpi-label", text: "累计终结" }),
+          el("div", { className: "tk-kpi-val tabular-nums", text: `${p.total_killed || 0}` })
+        ),
+        el(
+          "div",
+          { className: "tk-kpi-tile" },
+          el("div", { className: "tk-kpi-label", text: "本轮命中" }),
+          el("div", { className: "tk-kpi-val tabular-nums", text: `${p.last_loop_matched || 0}` })
+        ),
+        el(
+          "div",
+          { className: "tk-kpi-tile" },
+          el("div", { className: "tk-kpi-label", text: "跳过 / 异常" }),
+          el("div", { className: "tk-kpi-val tabular-nums", text: `${(p.total_gone || 0) + (p.total_failed || 0)}` })
+        )
+      ),
+
+      eventRows.length ? el("div", { className: "tk-inset-group tk-live-event-list" }, eventRows) : null,
+
+      el(
+        "div",
+        { className: "tk-progress-foot" },
+        el("button", {
+          id: "tkKillStopBtn",
+          type: "button",
+          className: "mac-btn",
+          disabled: Boolean(p.cancelling),
+          text: p.cancelling ? "正在停止…" : "停止守护",
+          onClick: () => this._handleStopGuard(),
+        })
+      )
+    );
+  }
+
+  // ==================== 第 4 步：完成回执 ====================
+
+  _renderStep4() {
+    if (!this.execResult) {
+      this._setStep(1);
+      return this._renderStep1();
+    }
+    return buildReceiptCard({
+      receipt: this.execResult,
+      mode: "stage",
+      aiDiagCache: this._aiDiagCache,
+      onNewJob: () => {
+        this._setStep(1);
+        this.render();
+      },
+      onOpenHistory: (runId) => this.onOpenAuditDetail?.(runId),
+    });
+  }
+
+  render() {
+    const prevTop = this.root.scrollTop;
+    let stageCard;
+    if (this.step === 1) stageCard = this._renderStep1();
+    else if (this.step === 2) stageCard = this._renderStep2();
+    else if (this.step === 3) stageCard = this._renderStep3();
+    else stageCard = this._renderStep4();
+
+    clearEl(
+      this.root,
+      el(
+        "div",
+        { className: `tk-center-stage ${this.step === 1 || this.step === 3 ? "is-centered-y" : ""}`.trim() },
+        this._renderStepper(),
+        stageCard
+      )
+    );
+    this.root.scrollTop = prevTop;
+  }
+}

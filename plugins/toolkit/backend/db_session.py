@@ -1,0 +1,554 @@
+"""统一数据库读写会话管理、事务/SAVEPOINT 封装与表级并发互斥锁 (db_session.py)."""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import re
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+_SAFE_SAVEPOINT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,48}$")
+
+
+def strip_trailing_semicolon(sql: str) -> str:
+    """剥离 SQL 末尾多余分号与空白（避免 Inceptor / DM8 / Oracle JDBC 语法报错）."""
+    return str(sql or "").strip().rstrip(";").strip()
+
+
+def adapt_sql_placeholders(sql: str, target_style: str) -> str:
+    """将 SQL 中的 `%s` / `?` 占位符安全转换为目标驱动风格 (qmark / pyformat / numeric)，忽略引号字面量/标识符内部."""
+    if target_style not in ("qmark", "pyformat", "numeric"):
+        return sql
+    out: List[str] = []
+    i = 0
+    n = len(sql)
+    in_sq = False
+    in_dq = False
+    num_idx = 0
+    while i < n:
+        ch = sql[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            out.append(ch)
+            if ch == '"':
+                if i + 1 < n and sql[i + 1] == '"':
+                    out.append('"')
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "%" and i + 1 < n and sql[i + 1] == "%":
+            out.append("%%" if target_style == "pyformat" else "%")
+            i += 2
+            continue
+        if ch == "%" and i + 1 < n and sql[i + 1] == "s":
+            num_idx += 1
+            if target_style == "qmark":
+                out.append("?")
+            elif target_style == "numeric":
+                out.append(f":{num_idx}")
+            else:
+                out.append("%s")
+            i += 2
+            continue
+        if ch == "?":
+            num_idx += 1
+            if target_style == "pyformat":
+                out.append("%s")
+            elif target_style == "numeric":
+                out.append(f":{num_idx}")
+            else:
+                out.append("?")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def normalize_db_value(val: Any) -> Any:
+    """将 JDBC Java 对象或特殊驱动类型安全转换为原生 Python 标量."""
+    if val is None or isinstance(val, (str, int, float, bool, bytes)):
+        return val
+    # 兼容 datetime / date / Decimal 等常见 Python 类型
+    type_mod = type(val).__module__
+    if type_mod in ("datetime", "decimal"):
+        return val
+    # 兼容 jaydebeapi / JPype 返回的 Java 对象
+    try:
+        return str(val)
+    except Exception:
+        return repr(val)
+
+
+@dataclasses.dataclass
+class SqlExecResult:
+    """单条 SQL 执行结果封装."""
+
+    rowcount: int = -1
+    columns: List[str] = dataclasses.field(default_factory=list)
+    rows: List[Tuple[Any, ...]] = dataclasses.field(default_factory=list)
+    elapsed_ms: int = 0
+
+
+class ManagedDbSession:
+    """屏蔽 psycopg2 / jaydebeapi(JDBC) / sqlite3 等驱动差异的统一会话封装."""
+
+    def __init__(
+        self,
+        raw_conn: Any,
+        *,
+        db_type: str = "",
+        writable: bool = False,
+        supports_savepoint: bool = True,
+    ) -> None:
+        self.raw_conn = raw_conn
+        self.db_type = str(db_type or "").upper()
+        self.writable = bool(writable)
+        self.supports_savepoint = bool(supports_savepoint)
+        self._is_sqlite = isinstance(raw_conn, sqlite3.Connection)
+        self._is_jdbc = hasattr(raw_conn, "jconn")
+        self._param_style = self._detect_param_style()
+        self._in_transaction = False
+        self._probe_seq = 0
+        self._orig_autocommit: Optional[bool] = None
+        self._orig_isolation_level: Any = None
+        self._capture_initial_state()
+
+    def _detect_param_style(self) -> str:
+        if self._is_jdbc or self._is_sqlite:
+            return "qmark"
+        mod_name = type(self.raw_conn).__module__ or ""
+        low = mod_name.lower()
+        if any(k in low for k in ("psycopg", "pymysql", "mysql", "mariadb", "pyodbc")):
+            return "qmark" if "pyodbc" in low else "pyformat"
+        if any(k in low for k in ("oracledb", "cx_oracle")):
+            return "numeric"
+        if "dmpython" in low:
+            return "qmark"
+        return "pyformat"
+
+    def _capture_initial_state(self) -> None:
+        try:
+            if self._is_jdbc:
+                self._orig_autocommit = bool(self.raw_conn.jconn.getAutoCommit())
+            elif self._is_sqlite:
+                self._orig_isolation_level = self.raw_conn.isolation_level
+            elif hasattr(self.raw_conn, "autocommit"):
+                self._orig_autocommit = bool(self.raw_conn.autocommit)
+        except Exception:
+            self._orig_autocommit = None
+
+    def _rollback_implicit_tx(self) -> None:
+        """清理非显式事务状态下的底层隐式事务或已中止事务（防 PG/DWS INERROR 事务污染）."""
+        if self._is_sqlite or self._in_transaction:
+            return
+        try:
+            self.raw_conn.rollback()
+        except Exception:
+            if self._is_jdbc:
+                try:
+                    self.raw_conn.jconn.rollback()
+                except Exception:
+                    pass
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._in_transaction
+
+    def set_autocommit(self, enabled: bool, *, strict: bool = False) -> bool:
+        flag = bool(enabled)
+        if self._is_sqlite:
+            # SQLite 在 isolation_level=None 模式下为自动提交，显式 BEGIN 开启事务
+            try:
+                self.raw_conn.isolation_level = None
+                return True
+            except Exception:
+                if strict:
+                    raise
+                return False
+
+        # 在切换 psycopg2 / JDBC autocommit 之前，先清理可能存在的隐式只读事务，避免
+        # `set_session cannot be used inside a transaction` 错误
+        if not self._in_transaction:
+            self._rollback_implicit_tx()
+
+        if self._is_jdbc:
+            try:
+                self.raw_conn.jconn.setAutoCommit(flag)
+                return True
+            except Exception:
+                if strict:
+                    raise
+                return False
+        if hasattr(self.raw_conn, "autocommit"):
+            try:
+                self.raw_conn.autocommit = flag
+                return True
+            except Exception:
+                if strict:
+                    raise
+                return False
+        return True
+
+    def begin(self) -> None:
+        if not self.writable:
+            raise RuntimeError("只读会话不允许开启写入事务")
+        if self._in_transaction:
+            return
+        if self._is_sqlite:
+            self.raw_conn.isolation_level = None
+            cur = self.raw_conn.cursor()
+            try:
+                cur.execute("BEGIN")
+            finally:
+                cur.close()
+            self._in_transaction = True
+            return
+        self._rollback_implicit_tx()
+        self.set_autocommit(False, strict=True)
+        self._in_transaction = True
+
+    def commit(self) -> None:
+        if not self._in_transaction:
+            return
+        if self._is_sqlite:
+            cur = self.raw_conn.cursor()
+            try:
+                cur.execute("COMMIT")
+            finally:
+                cur.close()
+            self._in_transaction = False
+            return
+        try:
+            self.raw_conn.commit()
+        except Exception:
+            if self._is_jdbc:
+                self.raw_conn.jconn.commit()
+            else:
+                raise
+        finally:
+            self._in_transaction = False
+
+    def rollback(self) -> None:
+        if not self._in_transaction:
+            # 即便未显式标记，也尝试清理底层可能存在的隐式事务
+            self._rollback_implicit_tx()
+            return
+        try:
+            if self._is_sqlite:
+                cur = self.raw_conn.cursor()
+                try:
+                    cur.execute("ROLLBACK")
+                finally:
+                    cur.close()
+            else:
+                try:
+                    self.raw_conn.rollback()
+                except Exception:
+                    if self._is_jdbc:
+                        self.raw_conn.jconn.rollback()
+                    else:
+                        raise
+        finally:
+            self._in_transaction = False
+
+    def cleanup_for_pool(self) -> None:
+        """归还底座暖连接池前强制回滚未提交事务并恢复原始 autocommit，严防污染连接池."""
+        try:
+            if self._in_transaction:
+                self.rollback()
+            else:
+                self._rollback_implicit_tx()
+        except Exception:
+            pass
+        try:
+            if self._orig_autocommit is not None:
+                self.set_autocommit(self._orig_autocommit)
+            elif self._is_sqlite and self._orig_isolation_level is not None:
+                self.raw_conn.isolation_level = self._orig_isolation_level
+        except Exception:
+            pass
+
+    def execute(
+        self,
+        sql: str,
+        params: Optional[Sequence[Any]] = None,
+        *,
+        fetch: str = "none",
+    ) -> SqlExecResult:
+        """执行单条 SQL，返回结构化结果；fetch 支持 none / one / all."""
+        clean_sql = strip_trailing_semicolon(sql)
+        if not clean_sql:
+            return SqlExecResult(rowcount=0)
+        t0 = time.perf_counter()
+        cur = self.raw_conn.cursor()
+        try:
+            if params is not None:
+                exec_sql = adapt_sql_placeholders(clean_sql, self._param_style)
+                cur.execute(exec_sql, params)
+            else:
+                cur.execute(clean_sql)
+            cols = [str(d[0]) for d in (cur.description or [])]
+            rows: List[Tuple[Any, ...]] = []
+            if fetch == "one":
+                one = cur.fetchone()
+                if one is not None:
+                    rows = [tuple(normalize_db_value(v) for v in one)]
+            elif fetch == "all":
+                raw_rows = cur.fetchall() or []
+                rows = [tuple(normalize_db_value(v) for v in r) for r in raw_rows]
+            raw_rc = getattr(cur, "rowcount", -1)
+            rc = int(raw_rc) if raw_rc is not None else -1
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+            return SqlExecResult(rowcount=rc, columns=cols, rows=rows, elapsed_ms=elapsed_ms)
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+
+    def query_all(self, sql: str, params: Optional[Sequence[Any]] = None) -> List[Tuple[Any, ...]]:
+        return self.execute(sql, params=params, fetch="all").rows
+
+    def query_one(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[Tuple[Any, ...]]:
+        rows = self.execute(sql, params=params, fetch="one").rows
+        return rows[0] if rows else None
+
+    def query_scalar(self, sql: str, params: Optional[Sequence[Any]] = None, default: Any = None) -> Any:
+        row = self.query_one(sql, params=params)
+        if row is None or len(row) == 0:
+            return default
+        return row[0]
+
+    def _run_probe(self, sql: str, params: Optional[Sequence[Any]], *, fetch: str) -> Optional[SqlExecResult]:
+        """事务安全的试探性只读查询：失败时自动回滚 SAVEPOINT 或隐式事务，杜绝 PG/DWS INERROR 污染."""
+        if self._in_transaction and self.supports_savepoint:
+            self._probe_seq += 1
+            sp_name = f"sp_probe_{self._probe_seq}"
+            try:
+                with self.savepoint(sp_name):
+                    return self.execute(sql, params=params, fetch=fetch)
+            except Exception:
+                return None
+        try:
+            return self.execute(sql, params=params, fetch=fetch)
+        except Exception:
+            self._rollback_implicit_tx()
+            return None
+
+    def probe_all(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[List[Tuple[Any, ...]]]:
+        res = self._run_probe(sql, params, fetch="all")
+        return res.rows if res is not None else None
+
+    def probe_one(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[Tuple[Any, ...]]:
+        res = self._run_probe(sql, params, fetch="one")
+        if res is None or not res.rows:
+            return None
+        return res.rows[0]
+
+    def probe_scalar(self, sql: str, params: Optional[Sequence[Any]] = None, default: Any = None) -> Any:
+        row = self.probe_one(sql, params=params)
+        if row is None or len(row) == 0:
+            return default
+        return row[0]
+
+    def reset_idle_transaction(self) -> None:
+        """在开启显式写入事务或连续元信息只读探测后，清理底层可能残留的隐式读事务."""
+        self._rollback_implicit_tx()
+
+    @contextlib.contextmanager
+    def savepoint(self, name: str) -> Iterator[None]:
+        """在事务内包裹显式 SAVEPOINT，避免试探性语句失败污染整个 PG/DWS 事务."""
+        clean_name = str(name or "").strip()
+        if not _SAFE_SAVEPOINT_RE.match(clean_name):
+            raise ValueError(f"非法 SAVEPOINT 名称: {name!r}")
+        if not (self._in_transaction and self.supports_savepoint):
+            yield
+            return
+        self.execute(f"SAVEPOINT {clean_name}")
+        try:
+            yield
+        except Exception:
+            try:
+                self.execute(f"ROLLBACK TO SAVEPOINT {clean_name}")
+                self.execute(f"RELEASE SAVEPOINT {clean_name}")
+            except Exception:
+                pass
+            raise
+        else:
+            try:
+                self.execute(f"RELEASE SAVEPOINT {clean_name}")
+            except Exception:
+                pass
+
+
+class TableLockConflictError(RuntimeError):
+    """目标表正在被另一个活跃任务变更时抛出."""
+
+    def __init__(self, message: str, *, locked_tables: Optional[Dict[str, str]] = None) -> None:
+        super().__init__(message)
+        self.locked_tables = dict(locked_tables or {})
+
+
+class TableLockRegistry:
+    """进程内 (connection_id, schema.table) 粒度并发写互斥锁注册表."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._held: Dict[Tuple[str, str], str] = {}
+
+    @staticmethod
+    def _norm_key(connection_id: str, fq_table: str) -> Tuple[str, str]:
+        return (str(connection_id or "").strip(), str(fq_table or "").strip().lower())
+
+    def acquire_many(self, connection_id: str, fq_tables: Iterable[str], owner_run_id: str) -> List[Tuple[str, str]]:
+        keys = sorted({self._norm_key(connection_id, t) for t in fq_tables if str(t or "").strip()})
+        if not keys:
+            return []
+        with self._guard:
+            conflicts: Dict[str, str] = {}
+            for k in keys:
+                if k in self._held:
+                    conflicts[k[1]] = self._held[k]
+            if conflicts:
+                detail = ", ".join(f"{tbl}(占用任务 {rid})" for tbl, rid in conflicts.items())
+                raise TableLockConflictError(
+                    f"存在正在执行变更的目标表，为防止锁冲突与脏写已拦截：{detail}",
+                    locked_tables=conflicts,
+                )
+            for k in keys:
+                self._held[k] = owner_run_id
+            return keys
+
+    def release_many(self, keys: Iterable[Tuple[str, str]], owner_run_id: str) -> None:
+        with self._guard:
+            for k in keys:
+                if self._held.get(k) == owner_run_id:
+                    self._held.pop(k, None)
+
+    def snapshot(self) -> Dict[str, str]:
+        with self._guard:
+            return {f"{cid}::{tbl}": rid for (cid, tbl), rid in self._held.items()}
+
+
+TABLE_LOCK_REGISTRY = TableLockRegistry()
+
+
+def get_connection_profile_snapshot(ctx: Any, connection_id: str) -> Dict[str, Any]:
+    """提取数据源快照信息用于审计账本固化."""
+    prof = ctx.connection_hub.require_profile(connection_id)
+    db_type = str(getattr(prof, "db_type", "") or "").upper()
+    name = str(getattr(prof, "name", "") or connection_id)
+    host = str(getattr(prof, "host", "") or "")
+    port = getattr(prof, "port", "")
+    dbname = str(getattr(prof, "dbname", "") or "")
+    default_schema = str(getattr(prof, "default_schema", "") or "")
+    sqlite_path = str(getattr(prof, "sqlite_path", "") or "")
+    if db_type == "SQLITE":
+        target = f"sqlite://{sqlite_path or dbname} (schema={default_schema or 'main'})"
+    else:
+        hp = f"{host}:{port}" if host and port else (host or "local")
+        target = f"{hp}/{dbname}" + (f" (schema={default_schema})" if default_schema else "")
+    return {
+        "connection_id": connection_id,
+        "connection_name": name,
+        "db_type": db_type,
+        "default_schema": default_schema,
+        "target_snapshot": target,
+    }
+
+
+@contextlib.contextmanager
+def open_readonly_session(
+    ctx: Any,
+    connection_id: str,
+    *,
+    timeout_sec: int = 30,
+) -> Iterator[ManagedDbSession]:
+    """打开只读探测会话（优先底座 readonly_session）."""
+    prof = ctx.connection_hub.require_profile(connection_id)
+    db_type = str(getattr(prof, "db_type", "") or "").upper()
+    with ctx.connection_hub.readonly_session(connection_id, timeout_sec=timeout_sec) as raw_conn:
+        sess = ManagedDbSession(raw_conn, db_type=db_type, writable=False, supports_savepoint=False)
+        try:
+            yield sess
+        finally:
+            sess.reset_idle_transaction()
+
+
+@contextlib.contextmanager
+def open_writable_session(
+    ctx: Any,
+    connection_id: str,
+    *,
+    timeout_sec: int = 120,
+    supports_savepoint: bool = True,
+) -> Iterator[ManagedDbSession]:
+    """打开可写变更会话（真实 Data.O.G 走 connection_hub.session；离线 SDK 沙箱 SQLite 自动降级本地直连）."""
+    prof = ctx.connection_hub.require_profile(connection_id)
+    db_type = str(getattr(prof, "db_type", "") or "").upper()
+
+    if hasattr(ctx.connection_hub, "session"):
+        with ctx.connection_hub.session(connection_id, timeout_sec=timeout_sec) as raw_conn:
+            sess = ManagedDbSession(
+                raw_conn,
+                db_type=db_type,
+                writable=True,
+                supports_savepoint=supports_savepoint,
+            )
+            try:
+                yield sess
+            finally:
+                sess.cleanup_for_pool()
+        return
+
+    # 离线 SDK 沙箱兼容：仅允许本地 SQLite 文件降级直连读写
+    if db_type == "SQLITE":
+        sqlite_path = str(getattr(prof, "sqlite_path", "") or "").strip()
+        if not sqlite_path:
+            raise RuntimeError(f"SQLite 连接 [{connection_id}] 缺少 sqlite_path，无法建立可写会话")
+        raw_conn = sqlite3.connect(sqlite_path, timeout=max(10.0, float(timeout_sec)), check_same_thread=False)
+        raw_conn.row_factory = sqlite3.Row
+        raw_conn.isolation_level = None
+        sess = ManagedDbSession(
+            raw_conn,
+            db_type=db_type,
+            writable=True,
+            supports_savepoint=supports_savepoint,
+        )
+        try:
+            yield sess
+        finally:
+            try:
+                sess.cleanup_for_pool()
+            finally:
+                raw_conn.close()
+        return
+
+    raise RuntimeError(
+        f"当前宿主 ConnectionHub 未暴露可写 session() 接口，不支持对 {db_type} 数据源执行写变更（请挂载至真实 Data.O.G 运行）"
+    )

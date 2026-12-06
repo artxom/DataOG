@@ -1,0 +1,252 @@
+"""SQLite 方言适配器 — 供离线 SDK 沙箱与全链路自动化集成测试使用 (dialects/sqlite.py)."""
+
+from __future__ import annotations
+
+import datetime
+import re
+from typing import Any, Dict, List, Sequence, Tuple
+
+from ..db_session import ManagedDbSession
+from .base import (
+    ColumnMeta,
+    DateFormatKind,
+    DayStepAction,
+    DialectAdapter,
+    DialectCapabilities,
+    PartitionInfo,
+    TableInspectMeta,
+    compile_table_rule,
+    is_string_column_type,
+    pattern_matches,
+)
+
+
+class SqliteDialectAdapter(DialectAdapter):
+    """SQLite 适配器（完整支持事务回滚、主键冲突检测、多种日期文本/整型/时间戳格式）."""
+
+    @property
+    def capabilities(self) -> DialectCapabilities:
+        return DialectCapabilities(
+            dialect_id="SQLITE",
+            display_name="SQLite (离线沙箱)",
+            identifier_quote='"',
+            supports_transactional_ddl=True,
+            supports_dml_rollback=True,
+            supports_savepoint=True,
+            supports_split_partition=False,
+            supports_insert_overwrite=False,
+            supports_acid_delete=True,
+            rowcount_reliable=True,
+            default_commit_mode="per_table",
+            supports_session_kill=False,
+            supports_ddl_extract=True,
+            supports_physical_tuning=False,
+            notes="支持单表原子事务回滚与 SAVEPOINT，适用于离线功能验证与单测",
+        )
+
+    def format_fq_table(self, schema_name: str, table_name: str) -> str:
+        if schema_name and schema_name.lower() != "main":
+            return f"{self.quote_ident(schema_name)}.{self.quote_ident(table_name)}"
+        return self.quote_ident(table_name)
+
+    def get_current_schema(self, session: ManagedDbSession) -> str:
+        return self.default_schema or "main"
+
+    def format_date_literal(self, d: datetime.date, fmt: DateFormatKind, col_raw_type: str = "") -> str:
+        if fmt == DateFormatKind.YYYYMMDD:
+            return f"'{d.strftime('%Y%m%d')}'"
+        if fmt == DateFormatKind.YYYY_SLASH_MM_DD:
+            return f"'{d.strftime('%Y/%m/%d')}'"
+        if fmt == DateFormatKind.INT_YYYYMMDD:
+            return d.strftime("%Y%m%d")
+        if fmt == DateFormatKind.TIMESTAMP_RANGE:
+            return f"'{d.strftime('%Y-%m-%d')} 00:00:00'"
+        return f"'{d.strftime('%Y-%m-%d')}'"
+
+    def format_target_date_select_expr(
+        self,
+        col_name: str,
+        source_date: datetime.date,
+        target_date: datetime.date,
+        fmt: DateFormatKind,
+        col_raw_type: str = "",
+    ) -> str:
+        if fmt == DateFormatKind.TIMESTAMP_RANGE:
+            delta_days = (target_date - source_date).days
+            qcol = self.quote_ident(col_name)
+            if delta_days == 0:
+                return qcol
+            if is_string_column_type(col_raw_type):
+                return self.format_string_timestamp_select_expr(qcol, target_date)
+            sign = "+" if delta_days > 0 else "-"
+            return f"datetime({qcol}, '{sign}{abs(delta_days)} days')"
+        return self.format_date_literal(target_date, fmt, col_raw_type)
+
+    def resolve_tables(
+        self,
+        session: ManagedDbSession,
+        *,
+        selected_tables: Sequence[str],
+        table_patterns: str,
+        escape_underscore: bool = True,
+    ) -> List[Tuple[str, str]]:
+        cur_schema = self.get_current_schema(session)
+        rules: List[Tuple[str, str, bool]] = []
+        for fq in selected_tables or ():
+            s, t, _ = compile_table_rule(fq, default_schema=cur_schema, escape_underscore=True)
+            if t:
+                rules.append((s or cur_schema, t, False))
+        for raw_line in re.split(r"[,，;\n]+", str(table_patterns or "")):
+            tok = raw_line.strip()
+            if not tok:
+                continue
+            s, t, is_wild = compile_table_rule(tok, default_schema=cur_schema, escape_underscore=escape_underscore)
+            if t:
+                rules.append((s or cur_schema, t, is_wild))
+
+        if not rules:
+            return []
+
+        rows = session.query_all(
+            "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+        matched: List[Tuple[str, str]] = []
+        seen: set[Tuple[str, str]] = set()
+        for r in rows:
+            tname = str(r[0] or "")
+            obj_type = str(r[1] or "table").lower() if len(r) > 1 else "table"
+            for sp, tp, is_wild in rules:
+                # 通配符仅匹配物理表；显式点名的视图保留以便预检显式标红阻断
+                if is_wild and obj_type != "table":
+                    continue
+                eff_esc = True if not is_wild else escape_underscore
+                if pattern_matches(cur_schema, sp, escape_underscore=eff_esc) and pattern_matches(
+                    tname, tp, escape_underscore=eff_esc
+                ):
+                    key = (cur_schema, tname)
+                    if key not in seen:
+                        seen.add(key)
+                        matched.append(key)
+                    break
+        matched.sort(key=lambda x: (x[0].lower(), x[1].lower()))
+        return matched
+
+    def inspect_table(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        date_column: str,
+        source_date: datetime.date,
+        options: Dict[str, Any],
+    ) -> TableInspectMeta:
+        meta = TableInspectMeta(schema_name=schema_name or "main", table_name=table_name, sql_compatibility="SQLITE")
+        obj = session.query_one(
+            "SELECT type FROM sqlite_master WHERE name = ? AND type IN ('table', 'view')",
+            (table_name,),
+        )
+        if not obj:
+            meta.blockers.append(f"物理表 [{table_name}] 不存在")
+            return meta
+        if str(obj[0]).lower() == "view":
+            meta.object_type = "VIEW"
+            meta.blockers.append("目标对象为视图而非物理表，无法写入复制数据")
+            return meta
+
+        qtbl = self.quote_ident(table_name)
+        # 优先使用 table_xinfo 以识别 SQLite 3.31+ 生成列 (hidden IN (2, 3))
+        try:
+            col_rows = session.query_all(f"PRAGMA table_xinfo({qtbl})")
+            has_hidden = True
+        except Exception:
+            col_rows = session.query_all(f"PRAGMA table_info({qtbl})")
+            has_hidden = False
+
+        target_col_low = str(date_column or "").strip().lower()
+        pk_cols: List[Tuple[int, str]] = []
+        for cr in col_rows:
+            cid = int(cr[0])
+            cname = str(cr[1])
+            ctype = str(cr[2] or "TEXT")
+            notnull = bool(cr[3])
+            pk_ord = int(cr[5] or 0)
+            hidden = int(cr[6] or 0) if (has_hidden and len(cr) > 6) else 0
+            if hidden == 1:
+                continue  # 隐藏辅助列
+            is_gen = hidden in (2, 3)
+            cm = ColumnMeta(
+                name=cname,
+                raw_type=ctype,
+                ordinal=cid + 1,
+                is_nullable=not notnull,
+                is_primary_key=pk_ord > 0,
+                is_generated=is_gen,
+            )
+            meta.columns.append(cm)
+            if pk_ord > 0:
+                pk_cols.append((pk_ord, cname))
+            if cname.lower() == target_col_low:
+                meta.date_column = cm
+
+        if meta.date_column is None:
+            meta.blockers.append(f"缺失日期字段 [{date_column}]")
+            return meta
+        if meta.date_column.is_generated:
+            meta.blockers.append(f"日期字段 [{meta.date_column.name}] 为生成列，无法显式写入")
+            return meta
+
+        if pk_cols:
+            pk_cols.sort(key=lambda x: x[0])
+            meta.pk_columns = [c for _, c in pk_cols]
+            if meta.date_column.name not in meta.pk_columns:
+                meta.unique_constraints_missing_date.append(f"PRIMARY KEY({','.join(meta.pk_columns)})")
+
+        # 检测唯一索引
+        try:
+            idx_rows = session.query_all(f"PRAGMA index_list({qtbl})")
+            for idx in idx_rows:
+                idx_name = str(idx[1])
+                is_unique = bool(idx[2])
+                origin = str(idx[3] if len(idx) > 3 else "")
+                if is_unique and origin != "pk":
+                    iinfo = session.query_all(f"PRAGMA index_info({self.quote_ident(idx_name)})")
+                    icols = [str(r[2]) for r in iinfo if len(r) > 2 and r[2]]
+                    if icols and meta.date_column.name not in icols:
+                        meta.unique_constraints_missing_date.append(f"{idx_name}({','.join(icols)})")
+        except Exception:
+            pass
+
+        if meta.unique_constraints_missing_date:
+            meta.warnings.append(
+                f"主键/唯一索引不含日期列 [{', '.join(meta.unique_constraints_missing_date)}]，跨日复制可能触发主键冲突"
+            )
+
+        override = str((options or {}).get("date_format_override") or "auto")
+        fmt, src_desc, has_time = self.probe_date_format(
+            session, schema_name, table_name, meta.date_column, source_date, override=override
+        )
+        meta.detected_date_format = fmt
+        meta.format_detection_source = src_desc
+        meta.has_non_midnight_time = has_time
+        return meta
+
+    def describe_table_strategy(
+        self,
+        meta: TableInspectMeta,
+        target_dates: Sequence[datetime.date],
+        options: Dict[str, Any],
+    ) -> str:
+        if meta.blockers:
+            return "阻断（无法执行）"
+        return "SQLite 物理表 (单表事务 DELETE + INSERT)"
+
+    def build_day_steps(
+        self,
+        meta: TableInspectMeta,
+        live_part_info: PartitionInfo,
+        source_date: datetime.date,
+        target_date: datetime.date,
+        options: Dict[str, Any],
+    ) -> List[DayStepAction]:
+        _ = (live_part_info, options)
+        return self.build_standard_delete_insert_steps(meta, source_date, target_date)

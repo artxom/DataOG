@@ -1,0 +1,1762 @@
+/**
+ * 批量日期数据复制面板 (views/copy_date_panel.js)
+ * Apple HIG 4 步聚焦切换卡片流：
+ *   1. 选定范围（目标表 + 日期字段 + 视觉化日期映射，AI/模板/策略收纳至按需弹窗）
+ *   2. 核对清单（3 格 KPI + 精简预检勾选清单 + 返回修改）
+ *   3. 执行进度（苹果风 SVG 环形总进度 + 脉冲当前项 + 按日胶囊轨道 + 逐表队列 + 静谧中止）
+ *   4. 完成回执（Apple Pay 风格清晰回执单 + SQL 存证 + 导出 + 重试失败表）
+ */
+
+import { badge, clearEl, el, svgIcon } from "/js/core/dom.js";
+import { isAbortError } from "/js/core/http.js";
+import { tasksApi } from "/js/core/platform_api.js";
+import { Modal } from "/js/ui/modal.js";
+import { createTaskId } from "/js/ui/task_activity_bar.js";
+import { Toast } from "/js/ui/toast.js";
+import { toolkitApi } from "../api.js";
+import {
+  buildReceiptCard,
+  formatCompactCount,
+  statusVisualMeta,
+} from "./receipt_card.js";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+function svgEl(tag, attrs = {}, ...children) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+  }
+  for (const ch of children) {
+    if (ch instanceof Node) node.appendChild(ch);
+  }
+  return node;
+}
+
+function syncSelectTitle(sel) {
+  if (!sel) return;
+  const opt = sel.options?.[sel.selectedIndex];
+  sel.title = opt ? opt.text : "";
+}
+
+function defaultDateIso(offsetDays = 0) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function shiftIsoDate(isoStr, offsetDays) {
+  const dt = parseIsoDayStrict(isoStr);
+  if (!dt) return defaultDateIso(offsetDays);
+  const next = new Date(dt.getTime() + offsetDays * 86400000);
+  return next.toISOString().slice(0, 10);
+}
+
+function parseIsoDayStrict(raw) {
+  const s = String(raw || "").trim();
+  const m1 = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  const m2 = s.match(/^(\d{4})(\d{2})(\d{2})$/);
+  const m = m1 || m2;
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() + 1 !== mo ||
+    dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return dt;
+}
+
+function estimateTargetSummary(srcRaw, tgtRaw, maxDays = 90, skipSource = true) {
+  const srcDt = parseIsoDayStrict(srcRaw);
+  const cap = Math.max(1, Math.min(3660, Number(maxDays) || 90));
+  const tokens = String(tgtRaw || "")
+    .split(/[,，;\n]+/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (!tokens.length) {
+    return { valid: false, days: 0, effDays: 0, overlap: false, dateList: [], text: "待填日期" };
+  }
+  const daySet = new Set();
+  for (const tok of tokens) {
+    const parts = tok.split(/\s*(?:~|\.\.|至|到)\s*/);
+    if (parts.length === 1) {
+      const d = parseIsoDayStrict(parts[0]);
+      if (!d) return { valid: false, days: 0, effDays: 0, overlap: false, dateList: [], text: "日期无效" };
+      daySet.add(d.getTime());
+    } else if (parts.length === 2) {
+      let d1 = parseIsoDayStrict(parts[0]);
+      let d2 = parseIsoDayStrict(parts[1]);
+      if (!d1 || !d2) return { valid: false, days: 0, effDays: 0, overlap: false, dateList: [], text: "区间无效" };
+      if (d1.getTime() > d2.getTime()) {
+        const tmp = d1;
+        d1 = d2;
+        d2 = tmp;
+      }
+      const span = Math.round((d2.getTime() - d1.getTime()) / 86400000) + 1;
+      if (span > cap) {
+        return { valid: false, days: span, effDays: 0, overlap: false, dateList: [], text: `超上限 (${span}/${cap})` };
+      }
+      for (let i = 0; i < span; i += 1) {
+        daySet.add(d1.getTime() + i * 86400000);
+      }
+    } else {
+      return { valid: false, days: 0, effDays: 0, overlap: false, dateList: [], text: "语法无效" };
+    }
+  }
+  if (daySet.size > cap) {
+    return { valid: false, days: daySet.size, effDays: 0, overlap: false, dateList: [], text: `超上限 (${daySet.size}/${cap})` };
+  }
+  const sorted = Array.from(daySet)
+    .sort((a, b) => a - b)
+    .map((ms) => new Date(ms).toISOString().slice(0, 10));
+  const srcIso = srcDt ? srcDt.toISOString().slice(0, 10) : "";
+  const overlap = Boolean(srcIso && sorted.includes(srcIso));
+  const effDays = overlap && skipSource ? sorted.filter((d) => d !== srcIso).length : sorted.length;
+  const text = overlap && skipSource ? `净 ${effDays} 天 · 跳过源日` : `共 ${sorted.length} 天`;
+  return { valid: true, days: sorted.length, effDays, overlap, dateList: sorted, text };
+}
+
+function defaultOptions() {
+  return {
+    date_format_override: "auto",
+    skip_source_date: true,
+    skip_empty_source: true,
+    allow_partition_ops: true,
+    split_partition_mode: "auto_maxvalue_and_gap",
+    update_global_index: true,
+    inceptor_write_mode: "auto",
+    inceptor_txn_type: "",
+    commit_mode: "auto",
+    verify_rowcount: "auto",
+    escape_underscore_in_patterns: true,
+    max_days: 90,
+    timeout_sec: 120,
+    continue_on_error: true,
+  };
+}
+
+export class CopyDatePanel {
+  constructor({
+    getConnections,
+    getActiveConnectionId,
+    onSelectConnection,
+    onSyncTreeSelection,
+    getPresets,
+    onPresetsChanged,
+    onRunCompleted,
+    onOpenAuditDetail,
+    onStepChanged = null,
+    activityBar,
+  }) {
+    this.getConnections = getConnections;
+    this.getActiveConnectionId = getActiveConnectionId;
+    this.onSelectConnection = onSelectConnection;
+    this.onSyncTreeSelection = onSyncTreeSelection;
+    this.getPresets = getPresets;
+    this.onPresetsChanged = onPresetsChanged;
+    this.onRunCompleted = onRunCompleted;
+    this.onOpenAuditDetail = onOpenAuditDetail;
+    this.onStepChanged = onStepChanged;
+    this.activityBar = activityBar;
+
+    this.root = el("div", { className: "tk-canvas-scroll" });
+    this.step = 1; // 1: scope | 2: preflight | 3: progress | 4: receipt
+
+    const defSrc = defaultDateIso(-1);
+    const defTgt = defaultDateIso(0);
+    this.form = {
+      selectedTables: [],
+      tablePatterns: "",
+      dateColumn: "",
+      sourceDate: defSrc,
+      targetMode: "range", // "range" | "multi"
+      targetStart: defTgt,
+      targetEnd: defTgt,
+      targetDateRaw: defTgt,
+      options: defaultOptions(),
+    };
+
+    this.suggestedColumns = [];
+    this.planResult = null;
+    this.excludedInPlan = new Set();
+    this.execResult = null;
+    this.busyPlan = false;
+    this.busyExec = false;
+
+    this.liveProgress = null;
+    this._activeTaskId = "";
+    this._activeAbortCtrl = null;
+    this._pollTimer = null;
+    this._elapsedTimer = null;
+    this._suggestTimer = null;
+    this._suggestHost = null;
+    this._aiDiagCache = new Map();
+  }
+
+  destroy() {
+    clearTimeout(this._suggestTimer);
+    this._stopProgressPolling();
+    this._activeAbortCtrl?.abort();
+  }
+
+  _setStep(nextStep) {
+    if (this.step !== nextStep) {
+      this.step = nextStep;
+      this.onStepChanged?.(nextStep);
+    }
+  }
+
+  _stopProgressPolling() {
+    clearInterval(this._pollTimer);
+    clearInterval(this._elapsedTimer);
+    this._pollTimer = null;
+    this._elapsedTimer = null;
+  }
+
+  _effectiveTargetDateExpr() {
+    if (this.form.targetMode === "multi") {
+      return String(this.form.targetDateRaw || "").trim();
+    }
+    const s = String(this.form.targetStart || "").trim();
+    const e = String(this.form.targetEnd || "").trim();
+    if (s && e && s !== e) return `${s} ~ ${e}`;
+    return s || e;
+  }
+
+  _syncRangeFromRaw(rawExpr) {
+    const raw = String(rawExpr || "").trim();
+    this.form.targetDateRaw = raw;
+    if (!raw) return;
+    if (/[,，;\n]/.test(raw)) {
+      this.form.targetMode = "multi";
+      return;
+    }
+    const parts = raw.split(/\s*(?:~|\.\.|至|到)\s*/);
+    if (parts.length === 1 && parseIsoDayStrict(parts[0])) {
+      const iso = parseIsoDayStrict(parts[0]).toISOString().slice(0, 10);
+      this.form.targetMode = "range";
+      this.form.targetStart = iso;
+      this.form.targetEnd = iso;
+    } else if (parts.length === 2 && parseIsoDayStrict(parts[0]) && parseIsoDayStrict(parts[1])) {
+      const i1 = parseIsoDayStrict(parts[0]).toISOString().slice(0, 10);
+      const i2 = parseIsoDayStrict(parts[1]).toISOString().slice(0, 10);
+      this.form.targetMode = "range";
+      this.form.targetStart = i1 <= i2 ? i1 : i2;
+      this.form.targetEnd = i1 <= i2 ? i2 : i1;
+    } else {
+      this.form.targetMode = "multi";
+    }
+  }
+
+  _hasCustomStrategy() {
+    const def = defaultOptions();
+    const cur = this.form.options;
+    return Object.keys(def).some((k) => cur[k] !== def[k]);
+  }
+
+  handleConnectionChanged(_connId, treeTables = []) {
+    if (this.busyExec) return;
+    this.form.selectedTables = Array.isArray(treeTables) ? [...treeTables] : [];
+    this.suggestedColumns = [];
+    this.planResult = null;
+    this.excludedInPlan.clear();
+    if (this.step === 2) this._setStep(1);
+    this.render();
+    this._scheduleSuggestColumns();
+  }
+
+  setSelectedTablesFromTree(tables) {
+    if (this.busyExec) return;
+    this.form.selectedTables = Array.isArray(tables) ? [...tables] : [];
+    if (this.step === 2) {
+      this.planResult = null;
+      this.excludedInPlan.clear();
+      this._setStep(1);
+    }
+    this.render();
+    this._scheduleSuggestColumns();
+  }
+
+  applyPrefillFromRun(run, { retryFailedOnly = false, failedTables = [] } = {}) {
+    if (!run || this.busyExec) return;
+    const p = run.params || {};
+    const connId = run.connection_id || this.getActiveConnectionId();
+    if (connId && connId !== this.getActiveConnectionId()) {
+      this.onSelectConnection(connId, { syncTablesFromTree: false });
+    }
+    if (retryFailedOnly && failedTables.length) {
+      this.form.selectedTables = [...failedTables];
+      this.form.tablePatterns = "";
+    } else {
+      this.form.selectedTables = Array.isArray(p.selected_tables) ? [...p.selected_tables] : [];
+      this.form.tablePatterns = String(p.table_patterns || "");
+    }
+    this.form.dateColumn = String(p.date_column || this.form.dateColumn || "");
+    if (p.source_date) {
+      const sd = parseIsoDayStrict(p.source_date);
+      this.form.sourceDate = sd ? sd.toISOString().slice(0, 10) : String(p.source_date);
+    }
+    if (p.target_date) {
+      this._syncRangeFromRaw(p.target_date);
+    }
+    if (run.options && typeof run.options === "object") {
+      this.form.options = { ...defaultOptions(), ...run.options };
+    }
+    this.planResult = null;
+    this.excludedInPlan.clear();
+    this._setStep(1);
+    if (connId) {
+      this.onSyncTreeSelection(connId, this.form.selectedTables);
+    }
+    this.render();
+    Toast.info(
+      retryFailedOnly
+        ? `已载入 ${failedTables.length} 张失败表参数`
+        : `已载入批次 ${run.run_id} 参数`
+    );
+  }
+
+  _scheduleSuggestColumns() {
+    clearTimeout(this._suggestTimer);
+    const connId = this.getActiveConnectionId();
+    if (!connId || !this.form.selectedTables.length) {
+      this.suggestedColumns = [];
+      this._syncSuggestChipsDom();
+      return;
+    }
+    this._suggestTimer = setTimeout(async () => {
+      try {
+        const res = await toolkitApi.suggestDateColumns(connId, this.form.selectedTables);
+        this.suggestedColumns = (res.suggestions || [])
+          .map((s) => ({
+            name: String(s.column_name || s.name || "").trim(),
+            raw_type: String(s.data_type || s.raw_type || "").trim(),
+          }))
+          .filter((s) => Boolean(s.name));
+        if (!this.form.dateColumn && this.suggestedColumns.length) {
+          this.form.dateColumn = this.suggestedColumns[0].name;
+          const colInput = this.root.querySelector("#tkDateColInput");
+          if (colInput && document.activeElement !== colInput) {
+            colInput.value = this.form.dateColumn;
+          }
+          this._syncStep1CtaDom();
+        }
+        this._syncSuggestChipsDom();
+      } catch (_err) {
+        // 离线或元数据未就绪时静默忽略
+      }
+    }, 220);
+  }
+
+  _syncSuggestChipsDom() {
+    if (!this._suggestHost || !this._suggestHost.isConnected) return;
+    const chips = this.suggestedColumns.slice(0, 4).map((s) =>
+      el("button", {
+        type: "button",
+        className: `tk-col-chip ${this.form.dateColumn === s.name ? "is-active" : ""}`.trim(),
+        title: `${s.name} (${s.raw_type || ""})`,
+        text: s.name,
+        onClick: () => {
+          this.form.dateColumn = s.name;
+          const colInput = this.root.querySelector("#tkDateColInput");
+          if (colInput) colInput.value = s.name;
+          this._syncSuggestChipsDom();
+          this._syncStep1CtaDom();
+        },
+      })
+    );
+    clearEl(this._suggestHost, chips);
+  }
+
+  _syncStep1CtaDom() {
+    const nextBtn = this.root.querySelector("#tkGoPreflightBtn");
+    if (!nextBtn) return;
+    const connId = this.getActiveConnectionId();
+    const tgtExpr = this._effectiveTargetDateExpr();
+    const sum = estimateTargetSummary(
+      this.form.sourceDate,
+      tgtExpr,
+      this.form.options.max_days,
+      this.form.options.skip_source_date
+    );
+    const hasTarget = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
+    nextBtn.disabled =
+      this.busyPlan ||
+      !connId ||
+      !hasTarget ||
+      !this.form.dateColumn.trim() ||
+      !parseIsoDayStrict(this.form.sourceDate) ||
+      !sum.valid;
+  }
+
+  _buildPayload({ overrideTables = null, parentRunId = "" } = {}) {
+    const connId = this.getActiveConnectionId();
+    const hasOverride = Array.isArray(overrideTables);
+    return {
+      connection_id: connId,
+      selected_tables: hasOverride ? [...overrideTables] : [...this.form.selectedTables],
+      table_patterns: hasOverride ? "" : this.form.tablePatterns.trim(),
+      date_column: this.form.dateColumn.trim(),
+      source_date: this.form.sourceDate.trim(),
+      target_date: this._effectiveTargetDateExpr(),
+      exclude_tables: hasOverride ? [] : Array.from(this.excludedInPlan),
+      parent_run_id: parentRunId,
+      options: { ...this.form.options },
+    };
+  }
+
+  async handlePlan() {
+    const connId = this.getActiveConnectionId();
+    if (!connId) {
+      Toast.warn("请先选择数据源");
+      return;
+    }
+    if (!this.form.selectedTables.length && !this.form.tablePatterns.trim()) {
+      Toast.warn("请先在左侧勾选表或输入通配规则");
+      return;
+    }
+    if (!this.form.dateColumn.trim()) {
+      Toast.warn("请填写日期字段");
+      return;
+    }
+    const tgtExpr = this._effectiveTargetDateExpr();
+    const sum = estimateTargetSummary(
+      this.form.sourceDate,
+      tgtExpr,
+      this.form.options.max_days,
+      this.form.options.skip_source_date
+    );
+    if (!sum.valid) {
+      Toast.warn(`目标日期无效：${sum.text}`);
+      return;
+    }
+
+    this.busyPlan = true;
+    this.render();
+    try {
+      const payload = this._buildPayload();
+      const res = await this.activityBar.track(
+        "预检评估",
+        (taskOpts) => toolkitApi.planCopyDate(payload, taskOpts),
+        { prefix: "copy_plan" }
+      );
+      this.planResult = res;
+      this.excludedInPlan.clear();
+      for (const row of res.tables || []) {
+        if (row.status === "BLOCKED") {
+          this.excludedInPlan.add(row.fq_name);
+        }
+      }
+      this._setStep(2);
+    } catch (err) {
+      if (!isAbortError(err)) {
+        Toast.error(err.message || "预检评估失败");
+      }
+    } finally {
+      this.busyPlan = false;
+      this.render();
+    }
+  }
+
+  async handleExecute({ overrideTables = null, parentRunId = "" } = {}) {
+    const connId = this.getActiveConnectionId();
+    if (!connId) {
+      Toast.warn("请先选择数据源");
+      return;
+    }
+    const conn = (this.getConnections() || []).find((c) => c.connection_id === connId);
+    const tgtExpr = this._effectiveTargetDateExpr();
+    const sum = estimateTargetSummary(
+      this.form.sourceDate,
+      tgtExpr,
+      this.form.options.max_days,
+      this.form.options.skip_source_date
+    );
+    if (!sum.valid) {
+      Toast.warn(`目标日期无效：${sum.text}`);
+      return;
+    }
+
+    const planRows = this.planResult?.tables || [];
+    const selectedPlanRows = Array.isArray(overrideTables)
+      ? overrideTables.map((fq) => ({ fq_name: fq, status: "READY" }))
+      : planRows.filter((t) => t.status !== "BLOCKED" && !this.excludedInPlan.has(t.fq_name));
+
+    if (!selectedPlanRows.length && !Array.isArray(overrideTables)) {
+      Toast.warn("请至少保留一张可执行表");
+      return;
+    }
+
+    const tblCount = selectedPlanRows.length;
+    const confirmed = await Modal.confirm({
+      title: parentRunId ? "重试失败表" : "开始批量日期复制",
+      message: `将在「${conn?.name || connId}」对 ${tblCount} 张表执行 ${this.form.sourceDate} → ${tgtExpr}（${sum.text}），全程写入不可变审计回执。`,
+      confirmText: "开始复制",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!confirmed) return;
+
+    const taskId = createTaskId("copy_exec");
+    this._activeTaskId = taskId;
+    this._activeAbortCtrl = new AbortController();
+    this.busyExec = true;
+
+    const fqNames = selectedPlanRows.map((r) => r.fq_name);
+    this.liveProgress = {
+      task_id: taskId,
+      connection_name: conn?.name || connId,
+      status: "RUNNING",
+      percent: 6,
+      total_steps: Math.max(1, fqNames.length * Math.max(1, sum.dateList.length)),
+      done_steps: 0,
+      days: sum.dateList,
+      active_table_idx: 0,
+      active_table: fqNames[0] || "",
+      active_day: sum.dateList[0] || "",
+      active_day_idx: 0,
+      active_stage: "准备写入会话",
+      started_at_ms: Date.now(),
+      elapsed_ms: 0,
+      cancelling: false,
+      tables: fqNames.map((fq, idx) => ({
+        fq_name: fq,
+        status: idx === 0 ? "RUNNING" : "PENDING",
+        days_done: 0,
+        total_days: sum.dateList.length,
+        inserted_rows: 0,
+        duration_ms: 0,
+      })),
+    };
+
+    this._setStep(3);
+    this.render();
+    this._startProgressPolling(taskId);
+
+    const payload = this._buildPayload({ overrideTables, parentRunId });
+    try {
+      const res = await toolkitApi.executeCopyDate(payload, {
+        taskId,
+        signal: this._activeAbortCtrl.signal,
+      });
+      this._stopProgressPolling();
+      this.execResult = this._enrichExecResult(res, conn?.name || connId, tgtExpr, sum.days);
+      this._setStep(4);
+      this.onRunCompleted?.(this.execResult);
+      if (res.status === "SUCCESS") {
+        Toast.success("批量日期复制已完成");
+      } else if (res.status === "PARTIAL") {
+        Toast.warn(res.warning || "部分表执行失败，可一键重试");
+      } else if (res.status === "CANCELLED") {
+        Toast.info("任务已中止");
+      } else {
+        Toast.error(res.error || res.message || "执行失败");
+      }
+    } catch (err) {
+      this._stopProgressPolling();
+      if (isAbortError(err)) {
+        Toast.info("已发送中止请求");
+        this._setStep(1);
+        this.onRunCompleted?.();
+      } else if (err?.data?.run_id) {
+        this.execResult = this._enrichExecResult(err.data, conn?.name || connId, tgtExpr, sum.days);
+        this._setStep(4);
+        this.onRunCompleted?.(this.execResult);
+        Toast.error(err.message || "执行失败，已记录审计回执");
+      } else {
+        Toast.error(err.message || "执行失败");
+        this._setStep(this.planResult ? 2 : 1);
+      }
+    } finally {
+      this.busyExec = false;
+      this._activeTaskId = "";
+      this._activeAbortCtrl = null;
+      this.render();
+    }
+  }
+
+  _enrichExecResult(res, connName, tgtExpr, daysCount) {
+    return {
+      ...res,
+      connection_name: connName,
+      days_count: daysCount,
+      days_label: `${daysCount} 天`,
+      date_flow_label: `${this.form.sourceDate} → ${tgtExpr}`,
+    };
+  }
+
+  _startProgressPolling(taskId) {
+    this._stopProgressPolling();
+    const poll = async () => {
+      if (!this.busyExec || this._activeTaskId !== taskId) return;
+      try {
+        const res = await toolkitApi.getCopyDateProgress(taskId);
+        if (res?.found && res.progress && this.liveProgress) {
+          this.liveProgress = {
+            ...this.liveProgress,
+            ...res.progress,
+            started_at_ms: this.liveProgress.started_at_ms,
+            cancelling: this.liveProgress.cancelling,
+          };
+          this.render();
+        }
+      } catch (_err) {
+        // 轮询瞬时异常静默跳过
+      }
+    };
+    this._pollTimer = setInterval(poll, 360);
+    this._elapsedTimer = setInterval(() => {
+      if (this.step === 3 && this.liveProgress) {
+        this.liveProgress.elapsed_ms = Date.now() - this.liveProgress.started_at_ms;
+        this._syncElapsedTextDom();
+      }
+    }, 500);
+  }
+
+  _syncElapsedTextDom() {
+    const elMeta = this.root.querySelector("#tkProgressMetaLine");
+    if (!elMeta || !this.liveProgress) return;
+    elMeta.textContent = this._formatProgressMetaLine(this.liveProgress);
+  }
+
+  _formatProgressMetaLine(p) {
+    const elapsedSec = Math.max(0.1, Number(p.elapsed_ms || 0) / 1000);
+    const pct = Number(p.percent || 0);
+    const etaStr =
+      pct >= 12 && pct < 100
+        ? ` · 预计剩余 ~${Math.max(1, Math.round((elapsedSec / pct) * (100 - pct)))}s`
+        : "";
+    const dayStr = p.active_day ? `当前日期 ${p.active_day} · ` : "";
+    return `${dayStr}已耗时 ${elapsedSec.toFixed(1)}s${etaStr}`;
+  }
+
+  async _handleCancelExecution() {
+    if (!this.busyExec || !this._activeTaskId) return;
+    if (this.liveProgress) {
+      this.liveProgress.cancelling = true;
+      this.render();
+    }
+    try {
+      await tasksApi.cancel(this._activeTaskId);
+      Toast.info("正在安全中止并回滚当前表…");
+    } catch (_err) {
+      this._activeAbortCtrl?.abort();
+    }
+  }
+
+  // ==================== 按需 Apple Sheet 弹窗 ====================
+
+  _openAiAssistModal() {
+    const connId = this.getActiveConnectionId();
+    const promptInput = el("textarea", {
+      className: "mac-input tk-textarea",
+      rows: "3",
+      placeholder: "例如：把 rdam.fact_% 从昨天补数到 2026-12-01 ~ 2026-12-05，日期列 biz_dt",
+    });
+    const statusBox = el("div", { className: "tk-muted-line", text: "解析结果仅回填表单，不直接写库。" });
+    let busy = false;
+
+    const applyBtn = el("button", {
+      type: "button",
+      className: "mac-btn mac-btn-primary",
+      text: "解析并回填",
+      onClick: async () => {
+        const text = promptInput.value.trim();
+        if (!text || busy) {
+          if (!text) Toast.warn("请输入自然语言需求");
+          return;
+        }
+        busy = true;
+        applyBtn.disabled = true;
+        statusBox.textContent = "正在解析参数…";
+        try {
+          const res = await toolkitApi.aiAssistParams(text, connId);
+          const s = res.suggestion || {};
+          if (s.table_patterns) this.form.tablePatterns = s.table_patterns;
+          if (s.date_column) this.form.dateColumn = s.date_column;
+          if (s.source_date) {
+            const sd = parseIsoDayStrict(s.source_date);
+            this.form.sourceDate = sd ? sd.toISOString().slice(0, 10) : s.source_date;
+          }
+          if (s.target_date) this._syncRangeFromRaw(s.target_date);
+          if (s.split_partition_mode) this.form.options.split_partition_mode = s.split_partition_mode;
+          if (s.inceptor_write_mode) this.form.options.inceptor_write_mode = s.inceptor_write_mode;
+          Modal.close("apply");
+          this.render();
+          Toast.success(res.source === "llm" ? `已由 ${res.model} 回填参数` : "已由规则回填参数");
+        } catch (err) {
+          statusBox.textContent = err.message || "解析失败";
+          Toast.error(err.message || "AI 填参失败");
+        } finally {
+          busy = false;
+          applyBtn.disabled = false;
+        }
+      },
+    });
+
+    Modal.open({
+      title: "✦ AI 自然语言填参",
+      width: "min(500px, 92vw)",
+      body: el("div", { className: "tk-sheet-stack" }, promptInput, statusBox),
+      footer: [
+        el("button", { type: "button", className: "mac-btn", text: "取消", onClick: () => Modal.close("cancel") }),
+        applyBtn,
+      ],
+    });
+  }
+
+  _openPresetsModal() {
+    const bodyEl = el("div", { className: "tk-sheet-stack" });
+
+    const renderBody = () => {
+      const presets = (this.getPresets() || []).filter((p) => p.tool_id === "copy_date");
+      const nameInput = el("input", {
+        className: "mac-input",
+        style: { flex: "1", minWidth: "160px" },
+        placeholder: "新模板名称…",
+      });
+
+      const saveRow = el(
+        "div",
+        { className: "tk-row" },
+        nameInput,
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          text: "保存当前参数",
+          onClick: async () => {
+            const name = nameInput.value.trim();
+            if (!name) {
+              Toast.warn("请输入模板名称");
+              return;
+            }
+            try {
+              await toolkitApi.savePreset({
+                tool_id: "copy_date",
+                name,
+                connection_id: this.getActiveConnectionId(),
+                config: {
+                  selected_tables: this.form.selectedTables,
+                  table_patterns: this.form.tablePatterns,
+                  date_column: this.form.dateColumn,
+                  source_date: this.form.sourceDate,
+                  target_date: this._effectiveTargetDateExpr(),
+                  options: this.form.options,
+                },
+              });
+              Toast.success(`已保存模板「${name}」`);
+              await this.onPresetsChanged?.();
+              renderBody();
+            } catch (err) {
+              Toast.error(err.message || "保存模板失败");
+            }
+          },
+        })
+      );
+
+      const listEl = presets.length
+        ? el(
+            "div",
+            { className: "tk-inset-group" },
+            presets.map((p) => {
+              const cfg = p.config || {};
+              const metaTxt = `${(cfg.selected_tables || []).length} 表${cfg.date_column ? ` · ${cfg.date_column}` : ""}`;
+              return el(
+                "div",
+                { className: "tk-inset-row tk-row-between" },
+                el(
+                  "div",
+                  { className: "tk-receipt-row-meta" },
+                  el("div", { className: "tk-receipt-tbl", text: p.name }),
+                  el("div", { className: "tk-muted-line", text: metaTxt })
+                ),
+                el(
+                  "div",
+                  { className: "tk-row" },
+                  el("button", {
+                    type: "button",
+                    className: "mac-btn btn-xs mac-btn-primary",
+                    text: "应用",
+                    onClick: () => {
+                      if (p.connection_id && p.connection_id !== this.getActiveConnectionId()) {
+                        this.onSelectConnection(p.connection_id, { syncTablesFromTree: false });
+                      }
+                      this.form.selectedTables = Array.isArray(cfg.selected_tables) ? [...cfg.selected_tables] : [];
+                      this.form.tablePatterns = String(cfg.table_patterns || "");
+                      this.form.dateColumn = String(cfg.date_column || "");
+                      if (cfg.source_date) {
+                        const sd = parseIsoDayStrict(cfg.source_date);
+                        this.form.sourceDate = sd ? sd.toISOString().slice(0, 10) : String(cfg.source_date);
+                      }
+                      if (cfg.target_date) this._syncRangeFromRaw(cfg.target_date);
+                      if (cfg.options) this.form.options = { ...defaultOptions(), ...cfg.options };
+                      if (p.connection_id) this.onSyncTreeSelection(p.connection_id, this.form.selectedTables);
+                      Modal.close("apply");
+                      this.render();
+                      Toast.success(`已应用模板「${p.name}」`);
+                    },
+                  }),
+                  el("button", {
+                    type: "button",
+                    className: "mac-btn btn-xs",
+                    text: "删除",
+                    onClick: async () => {
+                      try {
+                        await toolkitApi.deletePreset(p.preset_id);
+                        Toast.success("已删除模板");
+                        await this.onPresetsChanged?.();
+                        renderBody();
+                      } catch (err) {
+                        Toast.error(err.message || "删除失败");
+                      }
+                    },
+                  })
+                )
+              );
+            })
+          )
+        : el("div", { className: "tk-muted-line", text: "当前工作区暂无已保存模板。" });
+
+      clearEl(bodyEl, saveRow, listEl);
+    };
+
+    renderBody();
+    Modal.open({
+      title: "工作区模板",
+      width: "min(500px, 92vw)",
+      body: bodyEl,
+      footer: [
+        el("button", { type: "button", className: "mac-btn mac-btn-primary", text: "完成", onClick: () => Modal.close("done") }),
+      ],
+    });
+  }
+
+  _openStrategyModal() {
+    const opts = this.form.options;
+    const conn = (this.getConnections() || []).find((c) => c.connection_id === this.getActiveConnectionId());
+    const dialect = conn?.dialect || {};
+
+    const mkSwitch = (label, key) =>
+      el(
+        "label",
+        { className: "tk-inset-row tk-sheet-row", style: { cursor: "pointer" } },
+        el("span", { className: "tk-sheet-row-label", text: label }),
+        el("input", {
+          type: "checkbox",
+          checked: Boolean(opts[key]),
+          onChange: (e) => {
+            opts[key] = Boolean(e.target.checked);
+            this.render();
+          },
+        })
+      );
+
+    const mkSelect = (label, ariaLabel, key, choices) => {
+      const sel = el(
+        "select",
+        {
+          className: "mac-input tk-sheet-select",
+          "aria-label": ariaLabel,
+          onChange: (e) => {
+            syncSelectTitle(e.target);
+            opts[key] = e.target.value;
+            this.render();
+          },
+        },
+        choices.map(([v, txt]) => el("option", { value: v, selected: opts[key] === v, text: txt }))
+      );
+      syncSelectTitle(sel);
+      return el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: label }),
+        sel
+      );
+    };
+
+    const maxDaysInput = el("input", {
+      type: "number",
+      min: "1",
+      max: "3660",
+      className: "mac-input tk-sheet-num",
+      value: String(opts.max_days),
+      onInput: (e) => {
+        const n = Number(e.target.value);
+        if (Number.isFinite(n) && n >= 1) opts.max_days = Math.min(3660, Math.round(n));
+      },
+      onBlur: (e) => {
+        const clamped = Math.max(1, Math.min(3660, Math.round(Number(e.target.value) || 90)));
+        opts.max_days = clamped;
+        e.target.value = String(clamped);
+        this.render();
+      },
+    });
+
+    const timeoutInput = el("input", {
+      type: "number",
+      min: "10",
+      max: "3600",
+      className: "mac-input tk-sheet-num",
+      value: String(opts.timeout_sec),
+      onInput: (e) => {
+        const n = Number(e.target.value);
+        if (Number.isFinite(n) && n >= 10) opts.timeout_sec = Math.min(3600, Math.round(n));
+      },
+      onBlur: (e) => {
+        const clamped = Math.max(10, Math.min(3600, Math.round(Number(e.target.value) || 120)));
+        opts.timeout_sec = clamped;
+        e.target.value = String(clamped);
+      },
+    });
+
+    const inceptorTxnInput = el("input", {
+      className: "mac-input tk-sheet-select mono",
+      placeholder: "如 inceptor / holodesk",
+      value: opts.inceptor_txn_type,
+      onInput: (e) => {
+        opts.inceptor_txn_type = e.target.value.trim();
+      },
+    });
+
+    const coreSwitches = el(
+      "div",
+      { className: "tk-inset-group" },
+      mkSwitch("目标含来源日自动跳过", "skip_source_date"),
+      mkSwitch("源日为空表自动跳过", "skip_empty_source"),
+      mkSwitch("允许日分区截断 / 新建", "allow_partition_ops"),
+      mkSwitch("DWS 自动更新全局索引 (GPI)", "update_global_index"),
+      mkSwitch("通配规则转义下划线 _", "escape_underscore_in_patterns"),
+      mkSwitch("单表失败回滚后继续其余表", "continue_on_error")
+    );
+
+    const dialectRules = el(
+      "div",
+      { className: "tk-inset-group" },
+      mkSelect("日期格式", "日期格式策略", "date_format_override", [
+        ["auto", "自动探测"],
+        ["YYYYMMDD", "字符 YYYYMMDD"],
+        ["YYYY-MM-DD", "字符 YYYY-MM-DD"],
+        ["YYYY/MM/DD", "字符 YYYY/MM/DD"],
+        ["INT_YYYYMMDD", "整数 YYYYMMDD"],
+        ["DATE", "DATE 类型"],
+        ["TIMESTAMP_RANGE", "TIMESTAMP / ORA DATE"],
+      ]),
+      mkSelect("DWS SPLIT 分区", "华为 DWS SPLIT 分区策略", "split_partition_mode", [
+        ["auto_maxvalue_and_gap", "自动 (MAXVALUE / 空洞)"],
+        ["maxvalue_only", "仅拆分 MAXVALUE"],
+        ["always_split", "强拆所有包含分区"],
+        ["disabled", "禁用 (降级 DELETE)"],
+      ]),
+      mkSelect("星环 Inceptor 模式", "星环 Inceptor 写入模式", "inceptor_write_mode", [
+        ["auto", "自动适配"],
+        ["insert_overwrite", "优先 OVERWRITE"],
+        ["acid_dml", "强制 ACID DML"],
+      ]),
+      el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: "Inceptor transaction.type" }),
+        inceptorTxnInput
+      ),
+      mkSelect("事务提交粒度", "事务提交粒度", "commit_mode", [
+        ["auto", "按方言自动"],
+        ["per_table", "单表原子回滚"],
+        ["per_day", "按天提交"],
+      ]),
+      mkSelect("写入行数核验", "写入行数核验策略", "verify_rowcount", [
+        ["auto", "自动"],
+        ["always", "始终 COUNT 核验"],
+        ["never", "不额外 COUNT"],
+      ]),
+      el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: "最大覆盖天数" }),
+        maxDaysInput
+      ),
+      el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: "超时时间 (秒)" }),
+        timeoutInput
+      )
+    );
+
+    const body = el(
+      "div",
+      { className: "tk-sheet-stack" },
+      dialect.notes ? el("div", { className: "tk-muted-line", text: `${dialect.display_name || ""}：${dialect.notes}` }) : null,
+      coreSwitches,
+      dialectRules
+    );
+
+    Modal.open({
+      title: "执行策略",
+      width: "min(540px, 92vw)",
+      body,
+      footer: [
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          text: "恢复默认",
+          onClick: () => {
+            this.form.options = defaultOptions();
+            Modal.close("reset");
+            this.render();
+            Toast.info("已恢复默认策略");
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          text: "完成",
+          onClick: () => {
+            Modal.close("done");
+            this.render();
+          },
+        }),
+      ],
+    });
+  }
+
+  async _openAiPlanModal() {
+    if (!this.planResult) return;
+    const bodyEl = el("div", { className: "tk-sheet-stack" }, el("div", { className: "tk-muted-line", text: "正在评估预检风险…" }));
+    Modal.open({
+      title: "✦ AI 预检风险解读",
+      width: "min(540px, 92vw)",
+      body: bodyEl,
+      footer: [
+        el("button", { type: "button", className: "mac-btn mac-btn-primary", text: "关闭", onClick: () => Modal.close("close") }),
+      ],
+    });
+    try {
+      const res = await toolkitApi.aiAnalyzePlan(this.planResult);
+      clearEl(
+        bodyEl,
+        el("div", { className: "tk-row" }, svgIcon("sparkles", 14), badge(res.source === "llm" ? `AI · ${res.model}` : "规则解读", "info")),
+        el("pre", { className: "tk-pre-box", text: res.analysis || "暂无建议" })
+      );
+    } catch (err) {
+      clearEl(bodyEl, el("div", { className: "tk-inline-alert is-error", text: err.message || "AI 解读失败" }));
+    }
+  }
+
+  // ==================== 顶部静谧 4 步指示器 ====================
+
+  _renderStepper() {
+    const steps = [
+      [1, "选定范围"],
+      [2, "核对清单"],
+      [3, "执行进度"],
+      [4, "完成回执"],
+    ];
+    const items = [];
+    steps.forEach(([num, label], idx) => {
+      if (idx > 0) items.push(el("span", { className: "tk-step-line" }));
+      const isActive = this.step === num;
+      const isDone = this.step > num;
+      const canJump =
+        !this.busyExec &&
+        ((num === 1 && this.step !== 1) ||
+          (num === 2 && this.planResult && this.step !== 2) ||
+          (num === 4 && this.execResult && this.step !== 4));
+      items.push(
+        el(
+          "button",
+          {
+            type: "button",
+            className: `tk-step-item ${isActive ? "is-active" : ""} ${isDone ? "is-done" : ""} ${canJump ? "is-clickable" : ""}`.trim(),
+            disabled: !canJump,
+            onClick: () => {
+              if (canJump) {
+                this._setStep(num);
+                this.render();
+              }
+            },
+          },
+          el("span", { className: "tk-step-num tabular-nums", text: isDone ? "✓" : String(num) }),
+          el("span", { text: label })
+        )
+      );
+    });
+    return el("div", { className: "tk-stepper", "aria-label": "操作步骤" }, items);
+  }
+
+  // ==================== 第 1 步：选定范围 ====================
+
+  _renderStep1() {
+    const conn = (this.getConnections() || []).find((c) => c.connection_id === this.getActiveConnectionId());
+    const dialect = conn?.dialect || {};
+    const tgtExpr = this._effectiveTargetDateExpr();
+    const sum = estimateTargetSummary(
+      this.form.sourceDate,
+      tgtExpr,
+      this.form.options.max_days,
+      this.form.options.skip_source_date
+    );
+    const hasTarget = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
+    const canNext =
+      !this.busyPlan &&
+      Boolean(conn) &&
+      hasTarget &&
+      Boolean(this.form.dateColumn.trim()) &&
+      Boolean(parseIsoDayStrict(this.form.sourceDate)) &&
+      sum.valid;
+
+    // 候选列容器（保留引用以便异步联想原地更新而不丢焦点）
+    this._suggestHost = el("div", { className: "tk-row" });
+    this._syncSuggestChipsDom();
+
+    const patternInput = el("input", {
+      className: "tk-ghost-input",
+      placeholder: `+ 通配规则 (如 ${conn?.default_schema || "rdam"}.fact_%)`,
+      value: this.form.tablePatterns,
+      onInput: (e) => {
+        this.form.tablePatterns = e.target.value;
+        this._syncStep1CtaDom();
+      },
+    });
+
+    const dateColInput = el("input", {
+      id: "tkDateColInput",
+      className: "mac-input mono tk-col-input",
+      placeholder: "如 biz_dt",
+      value: this.form.dateColumn,
+      onInput: (e) => {
+        this.form.dateColumn = e.target.value;
+        this._syncStep1CtaDom();
+      },
+    });
+
+    const srcDateInput = el("input", {
+      type: "date",
+      className: "tk-date-native tabular-nums",
+      "aria-label": "来源基准日",
+      value: parseIsoDayStrict(this.form.sourceDate)
+        ? parseIsoDayStrict(this.form.sourceDate).toISOString().slice(0, 10)
+        : "",
+      onChange: (e) => {
+        this.form.sourceDate = e.target.value;
+        this.render();
+      },
+    });
+
+    const targetBoxBody =
+      this.form.targetMode === "multi"
+        ? el("input", {
+            className: "tk-date-native mono tabular-nums",
+            "aria-label": "目标多日表达式",
+            placeholder: "如 2026-12-01, 2026-12-05 ~ 2026-12-07",
+            value: this.form.targetDateRaw,
+            onInput: (e) => {
+              this.form.targetDateRaw = e.target.value;
+              const pill = this.root.querySelector("#tkDateCountPill");
+              const nextSum = estimateTargetSummary(
+                this.form.sourceDate,
+                this.form.targetDateRaw,
+                this.form.options.max_days,
+                this.form.options.skip_source_date
+              );
+              if (pill) {
+                pill.textContent = nextSum.text;
+                pill.className = `tk-pill tabular-nums ${
+                  !nextSum.valid ? "is-error" : nextSum.overlap ? "is-warning" : "is-primary"
+                }`;
+              }
+              this._syncStep1CtaDom();
+            },
+          })
+        : el(
+            "div",
+            { className: "tk-date-range-pair" },
+            el("input", {
+              type: "date",
+              className: "tk-date-native tabular-nums",
+              "aria-label": "目标开始日期",
+              value: this.form.targetStart,
+              onChange: (e) => {
+                this.form.targetStart = e.target.value;
+                if (!this.form.targetEnd || this.form.targetEnd < this.form.targetStart) {
+                  this.form.targetEnd = this.form.targetStart;
+                }
+                this.form.targetDateRaw = this._effectiveTargetDateExpr();
+                this.render();
+              },
+            }),
+            el("span", { className: "tk-muted-line", text: "~" }),
+            el("input", {
+              type: "date",
+              className: "tk-date-native tabular-nums",
+              "aria-label": "目标结束日期",
+              value: this.form.targetEnd,
+              onChange: (e) => {
+                this.form.targetEnd = e.target.value;
+                this.form.targetDateRaw = this._effectiveTargetDateExpr();
+                this.render();
+              },
+            })
+          );
+
+    const quickApplyRange = (daysSpan) => {
+      const start = shiftIsoDate(this.form.sourceDate, 1);
+      const end = shiftIsoDate(this.form.sourceDate, daysSpan);
+      this.form.targetMode = "range";
+      this.form.targetStart = start;
+      this.form.targetEnd = end;
+      this.form.targetDateRaw = this._effectiveTargetDateExpr();
+      this.render();
+    };
+
+    const customDot = this._hasCustomStrategy() ? el("span", { className: "tk-accent-dot" }) : null;
+    const dialectFoot = conn
+      ? `${dialect.display_name || conn.db_type} · ${
+          (this.form.options.commit_mode === "auto" ? dialect.default_commit_mode : this.form.options.commit_mode) ===
+          "per_day"
+            ? "按天提交"
+            : "单表原子回滚"
+        }`
+      : "请先在右上角选择数据源";
+
+    return el(
+      "section",
+      { className: "tk-apple-card tk-stage-enter" },
+      // 卡片顶栏：标题 + 安静的按需工具按钮
+      el(
+        "div",
+        { className: "tk-card-header" },
+        el("h2", { className: "tk-stage-title", text: "复制日期数据" }),
+        el(
+          "div",
+          { className: "tk-row" },
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            text: "✦ AI 填参",
+            onClick: () => this._openAiAssistModal(),
+          }),
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            text: "模板",
+            onClick: () => this._openPresetsModal(),
+          }),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mac-btn btn-xs",
+              onClick: () => this._openStrategyModal(),
+            },
+            el("span", { text: "策略" }),
+            customDot
+          )
+        )
+      ),
+
+      // Apple Grouped Inset Form
+      el(
+        "div",
+        { className: "tk-inset-group" },
+        // 行 1：目标表
+        el(
+          "div",
+          { className: "tk-inset-row" },
+          el(
+            "div",
+            { className: "tk-row-between" },
+            el("span", { className: "tk-field-label", text: "目标表" }),
+            el("span", {
+              className: "tk-muted-line tabular-nums",
+              text: this.form.selectedTables.length
+                ? `已勾选 ${this.form.selectedTables.length} 张`
+                : "在左侧目录树勾选",
+            })
+          ),
+          el(
+            "div",
+            { className: "tk-chip-flow" },
+            this.form.selectedTables.map((fq) =>
+              el(
+                "span",
+                { className: "tk-table-chip mono" },
+                el("span", { text: fq }),
+                el("button", {
+                  type: "button",
+                  className: "tk-chip-x",
+                  "aria-label": `移除 ${fq}`,
+                  text: "×",
+                  onClick: () => {
+                    this.form.selectedTables = this.form.selectedTables.filter((x) => x !== fq);
+                    const cid = this.getActiveConnectionId();
+                    if (cid) this.onSyncTreeSelection(cid, this.form.selectedTables);
+                    this.render();
+                  },
+                })
+              )
+            ),
+            patternInput
+          )
+        ),
+
+        // 行 2：日期字段
+        el(
+          "div",
+          { className: "tk-inset-row tk-row-between" },
+          el("label", { className: "tk-field-label", for: "tkDateColInput", text: "日期字段" }),
+          el("div", { className: "tk-row" }, this._suggestHost, dateColInput)
+        ),
+
+        // 行 3：视觉化日期流向（来源日 → 目标区间）
+        el(
+          "div",
+          { className: "tk-inset-row" },
+          el(
+            "div",
+            { className: "tk-row-between" },
+            el("span", { className: "tk-field-label", text: "日期映射" }),
+            el(
+              "div",
+              { className: "tk-row" },
+              el("button", { type: "button", className: "tk-quick-btn", text: "次日", onClick: () => quickApplyRange(1) }),
+              el("button", { type: "button", className: "tk-quick-btn", text: "连续 5 天", onClick: () => quickApplyRange(5) }),
+              el("button", { type: "button", className: "tk-quick-btn", text: "连续 7 天", onClick: () => quickApplyRange(7) }),
+              el("button", {
+                type: "button",
+                className: `tk-quick-btn ${this.form.targetMode === "multi" ? "is-active" : ""}`.trim(),
+                text: this.form.targetMode === "multi" ? "切换区间" : "离散多日",
+                onClick: () => {
+                  if (this.form.targetMode === "range") {
+                    this.form.targetDateRaw = this._effectiveTargetDateExpr();
+                    this.form.targetMode = "multi";
+                  } else {
+                    this._syncRangeFromRaw(this.form.targetDateRaw);
+                    this.form.targetMode = "range";
+                  }
+                  this.render();
+                },
+              })
+            )
+          ),
+          el(
+            "div",
+            { className: "tk-date-flow" },
+            el(
+              "div",
+              { className: "tk-date-box" },
+              el("span", { className: "tk-date-box-label", text: "来源基准日" }),
+              srcDateInput
+            ),
+            el(
+              "div",
+              { className: "tk-date-arrow-col" },
+              el("span", { className: "tk-arrow-glyph", text: "→" }),
+              el("span", {
+                id: "tkDateCountPill",
+                className: `tk-pill tabular-nums ${
+                  !sum.valid ? "is-error" : sum.overlap ? "is-warning" : "is-primary"
+                }`,
+                text: sum.text,
+              })
+            ),
+            el(
+              "div",
+              { className: "tk-date-box" },
+              el("span", {
+                className: "tk-date-box-label",
+                text: this.form.targetMode === "multi" ? "目标日期表达式" : "目标区间",
+              }),
+              targetBoxBody
+            )
+          )
+        )
+      ),
+
+      // 卡片底部：单一主操作按钮
+      el(
+        "div",
+        { className: "tk-card-footer" },
+        el("span", { className: "tk-muted-line", text: dialectFoot }),
+        el("button", {
+          id: "tkGoPreflightBtn",
+          type: "button",
+          className: "mac-btn mac-btn-primary tk-cta-primary",
+          disabled: !canNext,
+          text: this.busyPlan ? "预检中…" : "下一步：预检 →",
+          onClick: () => this.handlePlan(),
+        })
+      )
+    );
+  }
+
+  // ==================== 第 2 步：核对清单 ====================
+
+  _renderStep2() {
+    const pr = this.planResult;
+    if (!pr) {
+      this._setStep(1);
+      return this._renderStep1();
+    }
+    const tables = pr.tables || [];
+    const selectedExec = tables.filter((t) => t.status !== "BLOCKED" && !this.excludedInPlan.has(t.fq_name));
+    const daysCnt = Number(pr.total_days ?? (Array.isArray(pr.target_dates) ? pr.target_dates.length : 0));
+    const rangeDisplay = String(pr.target_range_display || this._effectiveTargetDateExpr() || "");
+    const estRows = selectedExec.reduce((acc, t) => {
+      const effD = Number(t.effective_target_days ?? daysCnt);
+      return acc + Math.max(0, Number(t.source_row_count || 0)) * Math.max(0, effD);
+    }, 0);
+    const unmatched = pr.unmatched_rules || [];
+
+    const checkRows = tables.length
+      ? tables.map((t) => {
+          const isBlocked = t.status === "BLOCKED";
+          const checked = !isBlocked && !this.excludedInPlan.has(t.fq_name);
+          const tone =
+            t.status === "READY" ? "success" : t.status === "BLOCKED" ? "error" : "warning";
+          const label =
+            t.status === "READY"
+              ? "就绪"
+              : t.status === "WARNING"
+              ? "提醒"
+              : t.status === "SKIP"
+              ? "跳过"
+              : "阻断";
+          const extraNote = (t.blockers || [])[0] || (t.warnings || [])[0] || "";
+          const stratTxt = String(t.strategy || t.strategy_summary || "");
+          const colTypeTxt = String(t.date_column_type || t.date_col_type || "");
+          const fmtTxt = String(t.detected_date_format || t.date_format || "");
+          const metaBadgeTxt = colTypeTxt && fmtTxt ? `${colTypeTxt} · ${fmtTxt}` : fmtTxt || colTypeTxt;
+          const subLine = `${stratTxt}${extraNote ? (stratTxt ? ` · ${extraNote}` : extraNote) : ""}`;
+          const srcTxt =
+            t.source_row_count != null && t.source_row_count >= 0
+              ? `${formatCompactCount(t.source_row_count)}/天`
+              : "-";
+
+          return el(
+            "label",
+            { className: `tk-inset-row tk-check-row ${isBlocked ? "is-blocked" : ""}`.trim() },
+            el(
+              "div",
+              { className: "tk-check-left" },
+              el("input", {
+                type: "checkbox",
+                checked,
+                disabled: isBlocked,
+                onChange: (e) => {
+                  if (e.target.checked) this.excludedInPlan.delete(t.fq_name);
+                  else this.excludedInPlan.add(t.fq_name);
+                  this.render();
+                },
+              }),
+              el(
+                "div",
+                { className: "tk-check-meta" },
+                el(
+                  "div",
+                  { className: "tk-check-title-line" },
+                  el("span", { className: "tk-check-name mono", text: t.fq_name }),
+                  metaBadgeTxt
+                    ? el("span", { className: "tk-muted-tag mono", text: metaBadgeTxt })
+                    : null
+                ),
+                subLine ? el("div", { className: "tk-check-sub", text: subLine }) : null
+              )
+            ),
+            el(
+              "div",
+              { className: "tk-check-right" },
+              el("span", { className: "tk-muted-line tabular-nums", text: srcTxt }),
+              el("span", { className: `tk-pill is-${tone}`, text: label })
+            )
+          );
+        })
+      : [
+          el(
+            "div",
+            { className: "tk-inset-row tk-receipt-empty" },
+            el("span", { className: "tk-muted-line", text: "未命中任何物理表，请返回检查表名或权限。" })
+          ),
+        ];
+
+    return el(
+      "section",
+      { className: "tk-apple-card tk-stage-enter" },
+      // 顶栏：返回修改 + 标题 + 日期摘要 + AI 风险按钮
+      el(
+        "div",
+        { className: "tk-card-header" },
+        el(
+          "div",
+          { className: "tk-row" },
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            text: "← 修改",
+            onClick: () => {
+              this._setStep(1);
+              this.render();
+            },
+          }),
+          el("h2", { className: "tk-stage-title", text: "核对执行清单" })
+        ),
+        el(
+          "div",
+          { className: "tk-row" },
+          el("span", {
+            className: "tk-muted-line tabular-nums",
+            text: `${pr.source_date} → ${rangeDisplay}`,
+          }),
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            text: "✦ AI 风险",
+            onClick: () => this._openAiPlanModal(),
+          })
+        )
+      ),
+
+      // 3 格精简 KPI
+      el(
+        "div",
+        { className: "tk-kpi-3" },
+        el(
+          "div",
+          { className: "tk-kpi-tile is-left" },
+          el("div", { className: "tk-kpi-label", text: "执行表数" }),
+          el(
+            "div",
+            { className: "tk-kpi-val tabular-nums" },
+            `${selectedExec.length} `,
+            el("span", { className: "tk-kpi-sub", text: `/ ${tables.length}` })
+          )
+        ),
+        el(
+          "div",
+          { className: "tk-kpi-tile is-left" },
+          el("div", { className: "tk-kpi-label", text: "复制天数" }),
+          el(
+            "div",
+            { className: "tk-kpi-val tabular-nums" },
+            `${daysCnt} `,
+            el("span", { className: "tk-kpi-sub", text: "天" })
+          )
+        ),
+        el(
+          "div",
+          { className: "tk-kpi-tile is-left" },
+          el("div", { className: "tk-kpi-label", text: "预计写入" }),
+          el("div", { className: "tk-kpi-val tabular-nums", text: formatCompactCount(estRows) })
+        )
+      ),
+
+      unmatched.length
+        ? el("div", {
+            className: "tk-inline-alert is-warning",
+            text: `未命中规则：${unmatched.join("、")}`,
+          })
+        : null,
+
+      // Apple Inset Grouped 清单
+      el("div", { className: "tk-inset-group" }, checkRows),
+
+      // 底部主按钮
+      el(
+        "div",
+        { className: "tk-card-footer" },
+        el("span", {
+          className: "tk-muted-line",
+          text: `${pr.effective_commit_mode === "per_day" ? "按天提交" : "单表原子回滚"} · 自动生成不可变审计回执`,
+        }),
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary tk-cta-primary",
+          disabled: !selectedExec.length,
+          text: `开始复制 (${selectedExec.length} 表 · ${daysCnt} 天)`,
+          onClick: () => this.handleExecute(),
+        })
+      )
+    );
+  }
+
+  // ==================== 第 3 步：苹果风格总体进度展示 ====================
+
+  _renderStep3() {
+    const p = this.liveProgress;
+    if (!p) {
+      this._setStep(1);
+      return this._renderStep1();
+    }
+
+    const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+    const r = 58;
+    const circ = 2 * Math.PI * r;
+    const dashOffset = circ * (1 - pct / 100);
+
+    const ringSvg = svgEl(
+      "svg",
+      { class: "tk-ring-svg", viewBox: "0 0 136 136", "aria-label": `总体进度 ${pct}%` },
+      svgEl("circle", { class: "tk-ring-bg", cx: "68", cy: "68", r: String(r) }),
+      svgEl("circle", {
+        class: "tk-ring-fg",
+        cx: "68",
+        cy: "68",
+        r: String(r),
+        "stroke-dasharray": circ.toFixed(1),
+        "stroke-dashoffset": dashOffset.toFixed(1),
+      })
+    );
+
+    const tables = p.tables || [];
+    const activeTbl = tables[p.active_table_idx] || tables[0] || { fq_name: p.active_table || "-", days_done: 0 };
+    const allDays = p.days || [];
+    const visibleDays = allDays.slice(0, 12);
+    const hiddenDaysCount = Math.max(0, allDays.length - visibleDays.length);
+
+    const dayPills = visibleDays.map((d, idx) => {
+      const done = idx < Number(activeTbl.days_done || 0);
+      const current = idx === Number(p.active_day_idx || 0) && activeTbl.status === "RUNNING";
+      return el("span", {
+        className: `tk-day-pill tabular-nums ${done ? "is-done" : current ? "is-current" : ""}`.trim(),
+        text: d.length >= 10 ? d.slice(5) : d,
+      });
+    });
+    if (hiddenDaysCount > 0) {
+      dayPills.push(el("span", { className: "tk-day-pill tabular-nums", text: `+${hiddenDaysCount} 天` }));
+    }
+
+    const queueRows = tables.map((t) => {
+      const st = String(t.status || "PENDING").toUpperCase();
+      let iconEl;
+      let rightTxt;
+      if (st === "SUCCESS") {
+        iconEl = el("span", { className: "tk-queue-icon is-success", text: "✓" });
+        rightTxt = `+${formatCompactCount(t.inserted_rows || 0)} 行`;
+      } else if (st === "FAILED") {
+        iconEl = el("span", { className: "tk-queue-icon is-error", text: "!" });
+        rightTxt = "已回滚";
+      } else if (st === "SKIPPED") {
+        iconEl = el("span", { className: "tk-queue-icon is-warning", text: "↷" });
+        rightTxt = "已跳过";
+      } else if (st === "RUNNING") {
+        iconEl = el("span", { className: "tk-queue-icon is-primary" }, el("span", { className: "tk-dot is-primary tk-pulse-soft" }));
+        rightTxt = `${t.days_done || 0} / ${t.total_days || allDays.length} 天`;
+      } else {
+        iconEl = el("span", { className: "tk-queue-icon", text: "·" });
+        rightTxt = "等待中";
+      }
+      return el(
+        "div",
+        { className: "tk-inset-row tk-queue-row" },
+        el(
+          "div",
+          { className: "tk-row" },
+          iconEl,
+          el("span", {
+            className: `mono ${st === "PENDING" ? "tk-muted-line" : ""}`,
+            text: t.fq_name,
+          })
+        ),
+        el("span", { className: "tk-muted-line tabular-nums", text: rightTxt })
+      );
+    });
+
+    return el(
+      "section",
+      { className: "tk-apple-card tk-stage-enter" },
+      el(
+        "div",
+        { className: "tk-progress-hero" },
+        el(
+          "div",
+          { className: "tk-ring-wrap" },
+          ringSvg,
+          el(
+            "div",
+            { className: "tk-ring-center" },
+            el("span", { className: "tk-ring-pct tabular-nums", text: `${pct}%` }),
+            el("span", {
+              className: "tk-ring-steps tabular-nums",
+              text: `${p.done_steps || 0} / ${p.total_steps || 1}`,
+            })
+          )
+        ),
+        el(
+          "div",
+          { className: "tk-progress-now" },
+          el("span", { className: "tk-dot is-primary tk-pulse-soft" }),
+          el("span", {
+            text: p.cancelling
+              ? "正在安全中止并回滚…"
+              : `正在处理 ${p.active_table || activeTbl.fq_name || p.connection_name}`,
+          })
+        ),
+        el("div", {
+          id: "tkProgressMetaLine",
+          className: "tk-muted-line tabular-nums",
+          text: this._formatProgressMetaLine(p),
+        }),
+        dayPills.length ? el("div", { className: "tk-day-track" }, dayPills) : null
+      ),
+      queueRows.length ? el("div", { className: "tk-inset-group" }, queueRows) : null,
+      el(
+        "div",
+        { className: "tk-progress-foot" },
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          disabled: Boolean(p.cancelling),
+          text: p.cancelling ? "正在中止…" : "停止并回滚当前表",
+          onClick: () => this._handleCancelExecution(),
+        })
+      )
+    );
+  }
+
+  // ==================== 第 4 步：Apple Pay 风格清晰回执单 ====================
+
+  _renderStep4() {
+    if (!this.execResult) {
+      this._setStep(1);
+      return this._renderStep1();
+    }
+    return buildReceiptCard({
+      receipt: this.execResult,
+      mode: "stage",
+      aiDiagCache: this._aiDiagCache,
+      onRetryFailed: (failedTables, parentRunId) =>
+        this.handleExecute({ overrideTables: failedTables, parentRunId }),
+      onNewJob: () => {
+        this._setStep(1);
+        this.render();
+      },
+      onOpenHistory: (runId) => this.onOpenAuditDetail?.(runId),
+    });
+  }
+
+  render() {
+    const prevTop = this.root.scrollTop;
+    let stageCard;
+    if (this.step === 1) stageCard = this._renderStep1();
+    else if (this.step === 2) stageCard = this._renderStep2();
+    else if (this.step === 3) stageCard = this._renderStep3();
+    else stageCard = this._renderStep4();
+
+    clearEl(
+      this.root,
+      el(
+        "div",
+        { className: `tk-center-stage ${this.step === 1 || this.step === 3 ? "is-centered-y" : ""}`.trim() },
+        this._renderStepper(),
+        stageCard
+      )
+    );
+    this.root.scrollTop = prevTop;
+  }
+}

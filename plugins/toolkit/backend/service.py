@@ -1,0 +1,292 @@
+"""便利工具箱核心业务编排服务 (service.py)."""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from core.platform.context import PlatformContext
+
+from .ai_assistant import ToolkitAIAssistant
+from .audit import AUDIT_ITEMS_TABLE, AUDIT_RUNS_TABLE, AuditService
+from .db_session import TABLE_LOCK_REGISTRY
+from .dialects import describe_connection_dialect
+from .presets import PRESETS_TABLE, PresetService
+from .tools import get_tool_registry
+from .tools.copy_date import LIVE_PROGRESS_STORE
+from .tools.kill_lock import KILL_LOCK_PROGRESS_STORE
+
+META_KEY_LAST_TOOL = "toolkit_last_tool_id"
+META_KEY_LAST_CONN = "toolkit_last_connection_id"
+
+_DATE_COL_NAME_HINT_RE = re.compile(
+    r"(?:^|_)(?:dt|date|day|ymd|rq|biz_dt|etl_dt|stat_dt|data_dt|tx_time|open_date|create_time|update_time|busi_date|acct_date|ods_date|part_dt)(?:$|_)",
+    re.IGNORECASE,
+)
+
+
+class ToolkitService:
+    """统一编排工具注册表、方言能力展示、不可变审计账本、工作区模板与轻量 AI 辅助."""
+
+    def __init__(self, ctx: PlatformContext) -> None:
+        self.ctx = ctx
+        self.audit = AuditService(ctx.store)
+        self.presets = PresetService(ctx.store)
+        self.ai = ToolkitAIAssistant(ctx)
+        self.registry = get_tool_registry()
+
+    @staticmethod
+    def ensure_schema(store: Any) -> None:
+        AuditService.ensure_schema(store)
+        PresetService.ensure_schema(store)
+
+    @staticmethod
+    def on_startup(ctx: Any) -> None:
+        ToolkitService.ensure_schema(ctx.store)
+        AuditService(ctx.store).mark_stale_running_interrupted()
+
+    def get_overview(self) -> Dict[str, Any]:
+        conns_raw = self.ctx.connection_hub.list_profiles() or []
+        enriched_conns: List[Dict[str, Any]] = []
+        for c in conns_raw:
+            item = dict(c)
+            item["dialect"] = describe_connection_dialect(item)
+            enriched_conns.append(item)
+
+        recent_runs = self.audit.list_runs(page=1, page_size=12)
+        presets = self.presets.list_presets()
+        llm_models = []
+        try:
+            llm_models = self.ctx.llm_hub.list_available_models() or []
+        except Exception:
+            llm_models = []
+
+        return {
+            "ok": True,
+            "plugin_id": "toolkit",
+            "tables": {
+                "workspace": [PRESETS_TABLE],
+                "private": [AUDIT_RUNS_TABLE, AUDIT_ITEMS_TABLE],
+            },
+            "last_tool_id": self.ctx.store.get_meta(META_KEY_LAST_TOOL, "copy_date") or "copy_date",
+            "last_connection_id": self.ctx.store.get_meta(META_KEY_LAST_CONN, "") or "",
+            "tools": self.registry.list_descriptors(include_planned=True),
+            "connections": enriched_conns,
+            "recent_runs": recent_runs["items"],
+            "total_runs": recent_runs["total"],
+            "presets": presets,
+            "active_locks": TABLE_LOCK_REGISTRY.snapshot(),
+            "ai_ready": len(llm_models) > 0,
+            "ai_models": llm_models[:8],
+        }
+
+    def list_tools(self) -> List[Dict[str, Any]]:
+        return self.registry.list_descriptors(include_planned=True)
+
+    def suggest_date_columns(self, connection_id: str, tables: List[str]) -> Dict[str, Any]:
+        """根据已勾选表的元数据自动联想候选日期列（按命中表数和字段名/类型置信度排序）."""
+        scored: Dict[str, Dict[str, Any]] = {}
+        prof = self.ctx.connection_hub.require_profile(connection_id)
+        def_schema = str(getattr(prof, "default_schema", "") or "")
+
+        for raw_fq in (tables or [])[:15]:
+            fq = str(raw_fq or "").strip()
+            if not fq:
+                continue
+            if "." in fq:
+                sch, tbl = fq.split(".", 1)
+            else:
+                sch, tbl = def_schema, fq
+            try:
+                tmeta = self.ctx.metadata_hub.get_table_metadata(connection_id, sch, tbl)
+            except Exception:
+                continue
+            cols = tmeta.get("columns", []) if isinstance(tmeta, dict) else (getattr(tmeta, "columns", None) or [])
+            for c in cols:
+                cname = str(c.get("column_name") if isinstance(c, dict) else getattr(c, "column_name", "") or "").strip()
+                ctype = str(c.get("data_type") if isinstance(c, dict) else getattr(c, "data_type", "") or "").strip()
+                if not cname:
+                    continue
+                low_t = ctype.lower()
+                score = 0
+                if "date" in low_t or "time" in low_t:
+                    score += 4
+                if _DATE_COL_NAME_HINT_RE.search(cname):
+                    score += 5
+                if "char(8)" in low_t or "varchar(8)" in low_t or "char(10)" in low_t:
+                    score += 2
+                if score <= 0:
+                    continue
+                key = cname.lower()
+                cur = scored.get(key) or {"column_name": cname, "data_type": ctype, "table_hits": 0, "score": 0}
+                cur["table_hits"] += 1
+                cur["score"] += score
+                scored[key] = cur
+
+        ranked = sorted(scored.values(), key=lambda x: (-x["table_hits"], -x["score"], x["column_name"].lower()))
+        return {"ok": True, "suggestions": ranked[:12]}
+
+    def plan_copy_date(
+        self,
+        params: Dict[str, Any],
+        *,
+        progress_cb: Optional[Callable[..., None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        conn_id = str(params.get("connection_id") or "").strip()
+        if conn_id:
+            try:
+                self.ctx.store.save_meta(META_KEY_LAST_CONN, conn_id)
+                self.ctx.store.save_meta(META_KEY_LAST_TOOL, "copy_date")
+            except Exception:
+                pass
+        tool = self.registry.get("copy_date")
+        return tool.plan(self.ctx, params, progress_cb=progress_cb, cancel_check=cancel_check)
+
+    def execute_copy_date(
+        self,
+        params: Dict[str, Any],
+        *,
+        task_id: str = "",
+        progress_cb: Optional[Callable[..., None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        conn_id = str(params.get("connection_id") or "").strip()
+        if conn_id:
+            try:
+                self.ctx.store.save_meta(META_KEY_LAST_CONN, conn_id)
+                self.ctx.store.save_meta(META_KEY_LAST_TOOL, "copy_date")
+            except Exception:
+                pass
+        tool = self.registry.get("copy_date")
+        return tool.execute(
+            self.ctx, params, task_id=task_id, progress_cb=progress_cb, cancel_check=cancel_check
+        )
+
+    @staticmethod
+    def get_copy_date_progress(task_id: str) -> Dict[str, Any]:
+        snap = LIVE_PROGRESS_STORE.get(str(task_id or "").strip())
+        if not snap:
+            return {"ok": True, "found": False, "progress": None}
+        return {"ok": True, "found": True, "progress": snap}
+
+    def scan_kill_lock(
+        self,
+        params: Dict[str, Any],
+        *,
+        progress_cb: Optional[Callable[..., None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        conn_id = str(params.get("connection_id") or "").strip()
+        if conn_id:
+            try:
+                self.ctx.store.save_meta(META_KEY_LAST_CONN, conn_id)
+                self.ctx.store.save_meta(META_KEY_LAST_TOOL, "dws_session_guard")
+            except Exception:
+                pass
+        tool = self.registry.get("dws_session_guard")
+        return tool.plan(self.ctx, params, progress_cb=progress_cb, cancel_check=cancel_check)
+
+    def execute_kill_lock(
+        self,
+        params: Dict[str, Any],
+        *,
+        task_id: str = "",
+        progress_cb: Optional[Callable[..., None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        conn_id = str(params.get("connection_id") or "").strip()
+        if conn_id:
+            try:
+                self.ctx.store.save_meta(META_KEY_LAST_CONN, conn_id)
+                self.ctx.store.save_meta(META_KEY_LAST_TOOL, "dws_session_guard")
+            except Exception:
+                pass
+        tool = self.registry.get("dws_session_guard")
+        return tool.execute(
+            self.ctx, params, task_id=task_id, progress_cb=progress_cb, cancel_check=cancel_check
+        )
+
+    @staticmethod
+    def get_kill_lock_progress(task_id: str) -> Dict[str, Any]:
+        snap = KILL_LOCK_PROGRESS_STORE.get(str(task_id or "").strip())
+        if not snap:
+            return {"ok": True, "found": False, "progress": None}
+        return {"ok": True, "found": True, "progress": snap}
+
+    def list_audit_runs(
+        self,
+        *,
+        tool_id: str = "",
+        connection_id: str = "",
+        status: str = "",
+        keyword: str = "",
+        page: int = 1,
+        page_size: int = 30,
+    ) -> Dict[str, Any]:
+        res = self.audit.list_runs(
+            tool_id=tool_id,
+            connection_id=connection_id,
+            status=status,
+            keyword=keyword,
+            page=page,
+            page_size=page_size,
+        )
+        return {"ok": True, **res}
+
+    def get_audit_run(self, run_id: str) -> Dict[str, Any]:
+        detail = self.audit.get_run_detail(run_id, include_items=True)
+        return {"ok": True, **detail}
+
+    def export_audit_run(self, run_id: str, fmt: str = "xlsx") -> Tuple[bytes, str, str]:
+        return self.audit.export_run(run_id, fmt=fmt)
+
+    def list_presets(self, tool_id: str = "") -> List[Dict[str, Any]]:
+        return self.presets.list_presets(tool_id=tool_id)
+
+    def save_preset(
+        self,
+        *,
+        tool_id: str,
+        name: str,
+        config: Dict[str, Any],
+        description: str = "",
+        connection_id: str = "",
+        preset_id: str = "",
+    ) -> Dict[str, Any]:
+        return self.presets.save_preset(
+            tool_id=tool_id,
+            name=name,
+            config=config,
+            description=description,
+            connection_id=connection_id,
+            preset_id=preset_id,
+        )
+
+    def delete_preset(self, preset_id: str) -> bool:
+        return self.presets.delete_preset(preset_id)
+
+    def ai_assist_params(self, instruction: str, connection_id: str = "") -> Dict[str, Any]:
+        catalog_tables: List[str] = []
+        if connection_id:
+            try:
+                tree = self.ctx.metadata_hub.get_catalog_tree(connection_id)
+                for t in (tree.get("tables") or [])[:50]:
+                    s = t.get("schema_name") or ""
+                    n = t.get("table_name") or ""
+                    if n:
+                        catalog_tables.append(f"{s}.{n}" if s else n)
+            except Exception:
+                pass
+        return self.ai.assist_copy_date_params(
+            instruction=instruction,
+            connection_id=connection_id,
+            catalog_tables=catalog_tables,
+        )
+
+    def ai_analyze_plan(self, plan_result: Dict[str, Any]) -> Dict[str, Any]:
+        return self.ai.analyze_plan(plan_result)
+
+    def ai_diagnose_run(self, run_id: str) -> Dict[str, Any]:
+        detail = self.audit.get_run_detail(run_id, include_items=True)
+        return self.ai.diagnose_failed_run(detail)

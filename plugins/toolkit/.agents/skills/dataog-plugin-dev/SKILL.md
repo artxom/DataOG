@@ -1,0 +1,24 @@
+---
+name: dataog-plugin-dev
+description: >-
+  Guide for developing, testing, validating, previewing, and packaging a Data.O.G 4.0
+  external plugin module in this standalone workspace.
+---
+
+# Data.O.G 4.0 独立插件开发标准工作流
+
+> **重要执行约定**：用户不会自行手动运行终端命令。Antigravity 在完成代码编辑后必须主动代为调用 `validate_plugin.py`、`unittest`、需要预览时启动 `dev_host.py --no-browser`，以及按需运行 `pack_plugin.py --check-only` 或签名打包。
+
+1. 先阅读 `AGENTS.md`、`.dataog_sdk/CONTRACT.md` 与 `plugin.json`，确认 `plugin_id`、`api_prefix` (`/api/modules/<plugin_id>`) 与所需存储表 (`storage.workspace_tables` / `storage.private_tables`)。
+2. 编辑 `backend/`：
+   - 若使用业务表，在 `backend/service.py` 通过 `ctx.store.register_table_schema(..., scope="workspace" | "private")` 建表，用 `ctx.store.module_db(scope=...)` 读写。
+   - 查询数据库只用 `ctx.query_engine.execute_readonly_sql(...)` 或 `ctx.connection_hub.readonly_session(...)`。
+   - 长耗时任务使用 `core.platform.http_utils.run_tracked_task`。
+   - 内部文件引用一律使用相对导入（`from .service import ...`）。
+3. 编辑 `frontend/`：
+   - `register.js` 调用 `registerDesktopApp({ id, title, iconPath, iconGradient, stylesheets: ["/plugins/<plugin_id>/style.css"], loader: ... })`。
+   - 仅从 `/js/core/*` 与 `/js/ui/*` 导入，100% 使用 `el()` / `clearEl()` 构造 DOM，弹窗使用 `Modal`，提示使用 `Toast`；有左侧分栏时复用 `/js/ui/sidebar_resizer.js`。
+4. 主动验证与预览（由 Antigravity 自动执行）：
+   - 运行 `python3 .dataog_sdk/validate_plugin.py`
+   - 运行 `python3 -m unittest discover -s tests -p "test_*.py" -v`
+   - 需要视觉验证时运行 `python3 .dataog_sdk/dev_host.py --port 18090 --no-browser` 并打开浏览器预览。
