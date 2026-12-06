@@ -888,7 +888,12 @@ def create_dev_app(plugin_dir: str = ".", *, data_dir: Optional[str] = None) -> 
 
     @app.get("/api/platform/plugins/sdk/meta")
     def dev_sdk_meta():
-        return {"ok": True, "platform_abi": "4.0", "platform_version": ctx.app_version}
+        return {
+            "ok": True,
+            "platform_abi": "4.0",
+            "platform_version": ctx.app_version,
+            "can_create_in_repo": False,
+        }
 
     @app.get("/api/platform/connections")
     def dev_connections():
@@ -1712,8 +1717,9 @@ __GOAL_BRIEF_SECTION__## 1. 工作区结构与严苛红线
   - **根绝对导入**：导入平台底座前端模块必须使用 `/js/core/*.js` 与 `/js/ui/*.js`（以及 `/plugins/<plugin_id>/style.css`），详见 [`.dataog_sdk/frontend_api.d.ts`](.dataog_sdk/frontend_api.d.ts)。
   - **零 XSS 与非阻塞交互**：严禁出现 `innerHTML`、`outerHTML`、`insertAdjacentHTML`、`document.write`、`eval`、`new Function` 及 `window.alert`/`confirm`/`prompt`；一律使用 `/js/core/dom.js` (`el` / `clearEl`) 与 `/js/ui/modal.js` (`Modal`)。
   - **左侧栏与目录树统一规范**：若界面包含左侧分栏（`.mac-sidebar` / Schema 目录树选单），一律复用 `/js/ui/sidebar_resizer.js` (`SidebarResizer`) 挂载 `.mac-split-resizer` 支持拖拽调宽与持久化；若挂载 `/js/ui/database_tree.js` (`DatabaseTree`)，须接入「忽略」「忽略其他」与已忽略 Schema 恢复能力。
+- **单仓托管与忽略红线**：本插件托管于 Data.O.G 主仓 `plugins/__PLUGIN_ID__/`（目录名与 `plugin.json` 中 `plugin_id` 严格一致）。`.dataog_sdk/`、`.dataog_dev_data/`、`dist/` 与真实客户样本 `*.xlsx` 均已由 `.gitignore` 忽略，**严禁提交入库**；`tests/test_plugin.py` 优先读取 `DATAOG_SDK_DIR` 环境变量以原生兼容主仓 `tools/ci_plugin_runner.py verify` 与 GitHub Actions 零漂移校验。
 
-## 2. Antigravity 可直接调用的双轨校验、预览与打包命令
+## 2. Antigravity 可直接调用的双轨校验、预览、联调与独立发版命令
 1. **运行强合约与离线 ASGI 冒烟校验（每次改完必跑）**：
    ```bash
    python3 .dataog_sdk/validate_plugin.py
@@ -1726,14 +1732,25 @@ __GOAL_BRIEF_SECTION__## 1. 工作区结构与严苛红线
    ```bash
    python3 .dataog_sdk/dev_host.py --port 18090 --no-browser
    ```
-4. **热挂载到本机真实 Data.O.G 联调真实数据库 / AI 大模型**（在 Data.O.G 主仓库目录执行）：
+4. **单仓开发、统一校验与真实底座热挂载联调**（方式 A：直接用 Antigravity 打开 `DataOG/plugins/__PLUGIN_ID__/` 隔离开发；以下命令在 Data.O.G 主仓库根目录执行）：
    ```bash
-   python3 app.py --dev-plugin /path/to/this_plugin_workspace
+   # 从主仓派生/刷新最新本地 .dataog_sdk/
+   python3 tools/ci_plugin_runner.py sync-sdk __PLUGIN_ID__
+
+   # 主仓零漂移全量校验（语法 + 强合约 + 单元测试 + 打包预检）
+   python3 tools/ci_plugin_runner.py verify __PLUGIN_ID__
+
+   # 热挂载到本机真实 Data.O.G 联调真实数据库 / AI 大模型
+   python3 app.py --dev-plugin plugins/__PLUGIN_ID__
    ```
-5. **发布打包（生成可过银行网关的 `.zip` 与 `.dogapp`）**：
+5. **独立插件发版（触发 GitHub Actions 矩阵校验 + Ed25519 签名打包 + 独立 Release，与主程序 `v*` 标签彻底隔离）**：
+   ```bash
+   git tag -a plugin/__PLUGIN_ID__/v__PLUGIN_VERSION__ -m "Release plugin __PLUGIN_ID__ v__PLUGIN_VERSION__"
+   git push origin plugin/__PLUGIN_ID__/v__PLUGIN_VERSION__
+   ```
+   本地离线打包预检或手动签名打包（备选）：
    ```bash
    python3 .dataog_sdk/pack_plugin.py --check-only
-   # 生产签名打包（由发布者提供私钥路径或环境变量 DATAOG_UPDATE_SIGNING_KEY）：
    python3 .dataog_sdk/pack_plugin.py --sign-key /path/to/master_ed25519.key --output-dir dist
    ```
 '''
@@ -1758,7 +1775,10 @@ description: >-
 3. 编辑 `frontend/`：
    - `register.js` 调用 `registerDesktopApp({ id, title, iconPath, iconGradient, stylesheets: ["/plugins/<plugin_id>/style.css"], loader: ... })`。
    - 仅从 `/js/core/*` 与 `/js/ui/*` 导入，100% 使用 `el()` / `clearEl()` 构造 DOM，弹窗使用 `Modal`，提示使用 `Toast`；有左侧分栏时复用 `/js/ui/sidebar_resizer.js`。
-4. 主动验证与预览（由 Antigravity 自动执行）：
+4. 测试与单仓规范：
+   - `tests/test_plugin.py` 必须优先读取 `DATAOG_SDK_DIR` 环境变量（回退 `_ROOT/.dataog_sdk`），以原生兼容主仓 `python3 tools/ci_plugin_runner.py verify <plugin_id>` 与 GitHub Actions 零漂移校验。
+   - 单仓模式下 `.dataog_sdk/`、`.dataog_dev_data/`、`dist/` 与客户样本 `*.xlsx` 均严禁提交入库；需要刷新本地 SDK 时在主仓执行 `python3 tools/ci_plugin_runner.py sync-sdk <plugin_id>`。
+5. 主动验证与预览（由 Antigravity 自动执行）：
    - 运行 `python3 .dataog_sdk/validate_plugin.py`
    - 运行 `python3 -m unittest discover -s tests -p "test_*.py" -v`
    - 需要视觉验证时运行 `python3 .dataog_sdk/dev_host.py --port 18090 --no-browser` 并打开浏览器预览。
@@ -1766,30 +1786,42 @@ description: >-
 
 STARTER_README_MD_TEMPLATE = r'''# __PLUGIN_NAME__ (`__PLUGIN_ID__`)
 
-基于 **Data.O.G 4.0 Plugin SDK (`v__PLATFORM_VERSION__` / ABI `v4.0`)** 创建的独立可拼插应用插件工作区。
+基于 **Data.O.G 4.0 Plugin SDK (`v__PLATFORM_VERSION__` / ABI `v4.0`)** 构建的可拼插应用插件：__PLUGIN_SUMMARY__
 
-__GOAL_BRIEF_SECTION__## 使用方式（专为 Gemini Antigravity 优化）
+__GOAL_BRIEF_SECTION__## 本地隔离开发（零主仓上下文）
 
-1. 解压后，直接用 **Gemini Antigravity** 打开本目录作为工作区。
-2. 直接告诉 Antigravity 你想实现的功能即可；工作区内的 `AGENTS.md`、`.agents/skills/dataog-plugin-dev/SKILL.md` 与 `.dataog_sdk/` 已完整声明所有平台契约、校验器、测试宿主与打包工具，**Antigravity 会自动调用它们，无需你手动敲命令**。
+本插件托管在 `DataOG/plugins/__PLUGIN_ID__/`，`.dataog_sdk/` 不提交到 Git，由主仓实时派生以保证零 ABI 漂移。
 
-## Antigravity 自动调用的工具清单
+### 方式 A：直接以子目录打开（推荐，最轻量）
+1. 如需刷新最新本地 `.dataog_sdk/`，在 Data.O.G 主仓执行：
+   ```bash
+   python3 tools/ci_plugin_runner.py sync-sdk __PLUGIN_ID__
+   ```
+2. 直接用 **Antigravity** 打开 `DataOG/plugins/__PLUGIN_ID__/` 作为独立工作区即可（零主仓上下文干扰，Antigravity 会自动调用校验、单测与预览命令，Git 自动提交至主仓）。
+
+### 方式 B：物理独立目录隔离（支持并行独立分支）
+```bash
+python3 tools/ci_plugin_runner.py setup-worktree __PLUGIN_ID__ --dest ../DataOG-plugin-__PLUGIN_ID__
+```
+该命令通过 `git worktree` + `sparse-checkout` 创建一个仅含本插件的物理独立目录并自动注入 `.dataog_sdk/`。
+
+## 离线自测、真实底座联调与独立发版
 
 ```bash
-# 1. 插件离线强合约与 ASGI 冒烟校验
+# 1. 插件目录内离线强合约校验、单元测试与沙箱预览
 python3 .dataog_sdk/validate_plugin.py
-
-# 2. 自动化单元测试
 python3 -m unittest discover -s tests -p "test_*.py" -v
-
-# 3. 启动离线 macOS 桌面沙箱预览界面 (http://127.0.0.1:18090)
 python3 .dataog_sdk/dev_host.py --port 18090 --no-browser
 
-# 4. 挂载到本机真实 Data.O.G 联调（在 Data.O.G 主仓库目录执行）
-python3 app.py --dev-plugin "$(pwd)"
+# 2. 主仓统一零漂移校验（在 Data.O.G 主仓根目录执行）
+python3 tools/ci_plugin_runner.py verify __PLUGIN_ID__
 
-# 5. 签名打包为 .zip / .dogapp 安装包
-python3 .dataog_sdk/pack_plugin.py --sign-key /path/to/master_ed25519.key --output-dir dist
+# 3. 热挂载到本机真实 Data.O.G 联调真实库与 AI 模型（在主仓根目录执行）
+python3 app.py --dev-plugin plugins/__PLUGIN_ID__
+
+# 4. 触发 GitHub Actions 独立插件签名打包与 Release 发布
+git tag -a plugin/__PLUGIN_ID__/v__PLUGIN_VERSION__ -m "Release plugin __PLUGIN_ID__ v__PLUGIN_VERSION__"
+git push origin plugin/__PLUGIN_ID__/v__PLUGIN_VERSION__
 ```
 '''
 
@@ -1856,9 +1888,11 @@ class SampleQueryPayload(BaseModel):
 
 STARTER_GITIGNORE = r'''__pycache__/
 *.py[cod]
+.dataog_sdk/
 .dataog_dev_data/
 dist/
 *.dogapp
+*.xlsx
 .DS_Store
 '''
 
@@ -2479,7 +2513,7 @@ import tempfile
 import unittest
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-_SDK_DIR = os.path.join(_ROOT, ".dataog_sdk")
+_SDK_DIR = os.environ.get("DATAOG_SDK_DIR", "").strip() or os.path.join(_ROOT, ".dataog_sdk")
 if _SDK_DIR not in sys.path:
     sys.path.insert(0, _SDK_DIR)
 

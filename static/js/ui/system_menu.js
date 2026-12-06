@@ -120,7 +120,7 @@ export function openAboutDialog() {
     typeof document !== "undefined"
       ? document.querySelector?.('meta[name="dataog-ui-version"]')?.getAttribute?.("content")
       : "";
-  const ver = String(store.state.version || metaVer || "4.6.0");
+  const ver = String(store.state.version || metaVer || "4.6.1");
   const abi = String(store.state.platformAbi || "4.0");
   const about = store.state.about || {};
   const author = String(about.author || "artxom");
@@ -221,6 +221,113 @@ export function openAboutDialog() {
   });
 }
 
+function renderCreateSuccessReceipt(res) {
+  const relPath = String(res?.workspace_rel_path || `plugins/${res?.plugin_id || ""}`);
+  const cmds = res?.commands || {};
+  const devMountCmd = String(cmds.dev_mount || `python3 app.py --dev-plugin ${relPath}`);
+  const verifyCmd = String(cmds.verify || `python3 tools/ci_plugin_runner.py verify ${res?.plugin_id || ""}`);
+  const releaseCmd = String(
+    cmds.release_tag ||
+      `git tag -a plugin/${res?.plugin_id || ""}/v${res?.version || "1.0.0"} -m "Release plugin ${res?.plugin_id || ""} v${res?.version || "1.0.0"}" && git push origin plugin/${res?.plugin_id || ""}/v${res?.version || "1.0.0"}`
+  );
+
+  const makeCopyBtn = (value, label, btnText = "复制") =>
+    el(
+      "button",
+      {
+        type: "button",
+        className: "btn btn-xs",
+        onClick: async () => {
+          try {
+            await copyText(value);
+            Toast.success(`已复制${label}`);
+          } catch (_err) {
+            Toast.warn(`请手动复制: ${value}`);
+          }
+        },
+      },
+      svgIcon("copy", 12),
+      el("span", { text: btnText })
+    );
+
+  const makeCmdRow = (title, cmdText, copyLabel) =>
+    el(
+      "div",
+      { className: "sdk-receipt-cmd-row" },
+      el(
+        "div",
+        { style: { minWidth: "0", display: "grid", gap: "3px" } },
+        el("span", { className: "sdk-receipt-cmd-lbl", text: title }),
+        el("code", { className: "sdk-receipt-cmd-code mono", text: cmdText })
+      ),
+      makeCopyBtn(cmdText, copyLabel)
+    );
+
+  const body = el(
+    "div",
+    { className: "sdk-receipt-body" },
+    el(
+      "div",
+      { className: "sdk-receipt-hero" },
+      el("div", { className: "sdk-receipt-icon", "aria-hidden": "true" }, svgIcon("check", 22)),
+      el("div", { className: "sdk-receipt-title", text: "已创建插件工作区" }),
+      el("div", {
+        className: "sdk-receipt-sub mono",
+        text: `${res?.name || res?.plugin_id} (${res?.plugin_id}) · v${res?.version || "1.0.0"} · ABI v${res?.platform_abi || "4.0"}`,
+      })
+    ),
+    el(
+      "div",
+      { className: "sdk-receipt-card" },
+      el(
+        "div",
+        { className: "sdk-receipt-path-row" },
+        el(
+          "div",
+          { className: "sdk-receipt-path-main mono" },
+          svgIcon("folder", 15),
+          el("span", { text: relPath })
+        ),
+        makeCopyBtn(relPath, "工作区路径", "复制路径")
+      ),
+      el(
+        "div",
+        { className: "sdk-receipt-hint" },
+        svgIcon("sparkles", 13),
+        el("span", { text: "可直接用 Antigravity 打开该子目录进行隔离开发" })
+      )
+    ),
+    el(
+      "div",
+      { className: "sdk-receipt-commands" },
+      makeCmdRow("真实底座热挂载联调", devMountCmd, "热挂载命令"),
+      makeCmdRow("零漂移校验与单测", verifyCmd, "校验命令"),
+      makeCmdRow("推送标签独立发版", releaseCmd, "发版标签命令")
+    )
+  );
+
+  const createAnotherBtn = el("button", {
+    type: "button",
+    className: "mac-btn",
+    text: "继续创建另一个",
+    onClick: () => openNewToolWizardDialog(),
+  });
+  const doneBtn = el("button", {
+    type: "button",
+    className: "mac-btn mac-btn-primary",
+    autofocus: true,
+    text: "完成",
+    onClick: () => Modal.close("created"),
+  });
+
+  Modal.open({
+    title: "插件工作区已就绪",
+    body,
+    footer: [createAnotherBtn, doneBtn],
+    width: "600px",
+  });
+}
+
 export async function openNewToolWizardDialog() {
   let meta = null;
   try {
@@ -228,6 +335,11 @@ export async function openNewToolWizardDialog() {
   } catch (_err) {
     meta = null;
   }
+
+  const canCreateInRepo = Boolean(meta?.can_create_in_repo);
+  const existingRepoIds = new Set(
+    Array.isArray(meta?.existing_repo_plugin_ids) ? meta.existing_repo_plugin_ids : []
+  );
 
   const iconPresets =
     Array.isArray(meta?.icon_presets) && meta.icon_presets.length
@@ -270,7 +382,9 @@ export async function openNewToolWizardDialog() {
   const previewMetaEl = el("div", {
     className: "mono muted",
     style: { fontSize: "11.5px" },
-    text: "id: my_new_tool · /api/modules/my_new_tool",
+    text: canCreateInRepo
+      ? "plugins/my_new_tool · /api/modules/my_new_tool"
+      : "id: my_new_tool · /api/modules/my_new_tool",
   });
   const previewSummaryEl = el("div", {
     className: "muted",
@@ -279,16 +393,40 @@ export async function openNewToolWizardDialog() {
   });
   const validationEl = el("div", { className: "sdk-wizard-error", hidden: true });
 
-  const submitBtn = el("button", {
+  const createWorkspaceBtn = canCreateInRepo
+    ? el("button", {
+        type: "button",
+        className: "mac-btn mac-btn-primary",
+        text: "直接创建到 plugins/<plugin_id>/ 工作区",
+      })
+    : null;
+  const exportZipBtn = el("button", {
     type: "button",
-    className: "mac-btn mac-btn-primary",
-    text: "生成并下载开发包 (.zip)",
+    className: canCreateInRepo ? "mac-btn" : "mac-btn mac-btn-primary",
+    text: canCreateInRepo ? "导出为 ZIP 压缩包" : "生成并下载开发包 (.zip)",
   });
   const cancelBtn = el("button", {
     type: "button",
     className: "mac-btn",
     text: "取消",
     onClick: () => Modal.close("cancel"),
+  });
+
+  const buildPayload = () => ({
+    plugin_id: draft.plugin_id.trim(),
+    name: draft.name.trim(),
+    summary: draft.summary.trim(),
+    version: draft.version.trim(),
+    author: draft.author.trim() || "artxom",
+    icon_preset: draft.icon_preset,
+    icon_gradient: draft.icon_gradient,
+    order: draft.order,
+    reset_on_workspace_switch: draft.reset_on_workspace_switch,
+    include_workspace_table: draft.include_workspace_table,
+    workspace_table_name: draft.workspace_table_name.trim(),
+    include_private_table: draft.include_private_table,
+    private_table_name: draft.private_table_name.trim(),
+    goal_brief: draft.goal_brief.trim(),
   });
 
   const validateDraft = () => {
@@ -324,21 +462,37 @@ export async function openNewToolWizardDialog() {
     const curIcon = iconPresets.find((i) => i.id === draft.icon_preset) || iconPresets[0];
     previewSquircle.style.background = draft.icon_gradient;
     clearEl(previewSquircle, drawCustomSvg(curIcon.path, 24));
-    const showPid = draft.plugin_id.trim() || "my_new_tool";
+    const rawPid = draft.plugin_id.trim();
+    const showPid = rawPid || "my_new_tool";
     previewTitleEl.textContent = draft.name.trim() || "我的新工具";
-    previewMetaEl.textContent = `id: ${showPid} · /api/modules/${showPid} · v${draft.version.trim() || "1.0.0"}`;
+    previewMetaEl.textContent = canCreateInRepo
+      ? `plugins/${showPid} · /api/modules/${showPid} · v${draft.version.trim() || "1.0.0"}`
+      : `id: ${showPid} · /api/modules/${showPid} · v${draft.version.trim() || "1.0.0"}`;
     previewSummaryEl.textContent =
       draft.summary.trim() || "基于 Data.O.G 4.0 SDK 构建的独立可拼插应用";
 
     const errMsg = validateDraft();
-    if (errMsg && (draft.name.trim() || draft.plugin_id.trim())) {
+    const repoConflictMsg =
+      !errMsg && canCreateInRepo && rawPid && existingRepoIds.has(rawPid)
+        ? `工作区 plugins/${rawPid} 已存在，请更换 plugin_id 或改用导出 ZIP`
+        : "";
+    const displayErr = errMsg || repoConflictMsg;
+
+    if (displayErr && (draft.name.trim() || rawPid)) {
       validationEl.hidden = false;
-      validationEl.textContent = errMsg;
+      validationEl.textContent = displayErr;
     } else {
       validationEl.hidden = true;
       validationEl.textContent = "";
     }
-    submitBtn.disabled = submitting || Boolean(errMsg);
+
+    if (createWorkspaceBtn) {
+      if (!submitting) {
+        createWorkspaceBtn.textContent = `直接创建到 plugins/${rawPid || "<plugin_id>"}/ 工作区`;
+      }
+      createWorkspaceBtn.disabled = submitting || Boolean(errMsg) || Boolean(repoConflictMsg);
+    }
+    exportZipBtn.disabled = submitting || Boolean(errMsg);
   };
 
   const nameInput = el("input", {
@@ -506,7 +660,42 @@ export async function openNewToolWizardDialog() {
     },
   });
 
-  submitBtn.addEventListener("click", async () => {
+  if (createWorkspaceBtn) {
+    createWorkspaceBtn.addEventListener("click", async () => {
+      if (submitting) return;
+      const errMsg = validateDraft();
+      const rawPid = draft.plugin_id.trim();
+      if (errMsg) {
+        validationEl.hidden = false;
+        validationEl.textContent = errMsg;
+        return;
+      }
+      if (existingRepoIds.has(rawPid)) {
+        validationEl.hidden = false;
+        validationEl.textContent = `工作区 plugins/${rawPid} 已存在，请更换 plugin_id 或改用导出 ZIP`;
+        return;
+      }
+      submitting = true;
+      createWorkspaceBtn.disabled = true;
+      exportZipBtn.disabled = true;
+      createWorkspaceBtn.textContent = "正在创建工作区...";
+      try {
+        const res = await platformApi.createPluginSdkWorkspace(buildPayload());
+        existingRepoIds.add(res.plugin_id || rawPid);
+        Toast.success(`已在 ${res.workspace_rel_path || `plugins/${rawPid}`} 创建插件工作区`);
+        renderCreateSuccessReceipt(res);
+      } catch (err) {
+        validationEl.hidden = false;
+        validationEl.textContent = err?.message || "创建插件工作区失败";
+        Toast.error(err?.message || "创建插件工作区失败");
+      } finally {
+        submitting = false;
+        syncPreview();
+      }
+    });
+  }
+
+  exportZipBtn.addEventListener("click", async () => {
     if (submitting) return;
     const errMsg = validateDraft();
     if (errMsg) {
@@ -515,39 +704,25 @@ export async function openNewToolWizardDialog() {
       return;
     }
     submitting = true;
-    submitBtn.disabled = true;
-    submitBtn.textContent = "正在生成开发包...";
+    exportZipBtn.disabled = true;
+    if (createWorkspaceBtn) createWorkspaceBtn.disabled = true;
+    const prevZipLabel = exportZipBtn.textContent;
+    exportZipBtn.textContent = "正在生成开发包...";
     try {
-      const pid = draft.plugin_id.trim();
-      const ver = draft.version.trim();
+      const payload = buildPayload();
       await platformApi.exportPluginSdkZip(
-        {
-          plugin_id: pid,
-          name: draft.name.trim(),
-          summary: draft.summary.trim(),
-          version: ver,
-          author: draft.author.trim() || "artxom",
-          icon_preset: draft.icon_preset,
-          icon_gradient: draft.icon_gradient,
-          order: draft.order,
-          reset_on_workspace_switch: draft.reset_on_workspace_switch,
-          include_workspace_table: draft.include_workspace_table,
-          workspace_table_name: draft.workspace_table_name.trim(),
-          include_private_table: draft.include_private_table,
-          private_table_name: draft.private_table_name.trim(),
-          goal_brief: draft.goal_brief.trim(),
-        },
-        `DataOG-Plugin-Init-${pid}-v${ver}.zip`
+        payload,
+        `DataOG-Plugin-Init-${payload.plugin_id}-v${payload.version}.zip`
       );
       Modal.close("exported");
-      Toast.success(`已导出 ${pid} 开发初始化包，解压后即可用 Antigravity 打开开发`);
+      Toast.success(`已导出 ${payload.plugin_id} 开发初始化包，解压后即可用 Antigravity 打开开发`);
     } catch (err) {
       validationEl.hidden = false;
       validationEl.textContent = err?.message || "导出开发包失败";
       Toast.error(err?.message || "导出开发包失败");
     } finally {
       submitting = false;
-      submitBtn.textContent = "生成并下载开发包 (.zip)";
+      exportZipBtn.textContent = prevZipLabel;
       syncPreview();
     }
   });
@@ -613,16 +788,18 @@ export async function openNewToolWizardDialog() {
       { className: "sdk-wizard-tip" },
       svgIcon("sparkles", 14),
       el("span", {
-        text: "下载 .zip 解压后，直接用 Gemini Antigravity 打开解压出的文件夹即可；包内已附带完整底座契约、离线沙箱与自动校验/打包脚本说明，Antigravity 会主动调用，无需你手动输入命令。",
+        text: canCreateInRepo
+          ? "将直接生成到 plugins/<plugin_id>/（.dataog_sdk/ 已自动忽略入库），用 Antigravity 打开该子目录即可隔离开发。"
+          : "下载 .zip 解压后，直接用 Antigravity 打开解压目录即可离线开发、校验与预览。",
       })
     )
   );
 
   syncPreview();
   Modal.open({
-    title: "开发新工具 — 导出 Antigravity Init 包",
+    title: canCreateInRepo ? "开发新工具 — 创建插件工作区" : "开发新工具 — 导出插件开发包",
     body,
-    footer: [cancelBtn, submitBtn],
+    footer: createWorkspaceBtn ? [cancelBtn, exportZipBtn, createWorkspaceBtn] : [cancelBtn, exportZipBtn],
     width: "640px",
   });
 }
@@ -699,7 +876,7 @@ export class SystemMenuController {
       }),
       this._makeItem({
         label: "开发新工具…",
-        hint: "Init .zip",
+        hint: "Plugin SDK",
         icon: "sparkles",
         requiresAuth: true,
         onSelect: () => openNewToolWizardDialog(),

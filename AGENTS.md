@@ -74,18 +74,18 @@
    - **分支清理**：合并与打标推送完成后及时删除已使命终结的临时工作分支，确认远端 `main` 与新标签就位。
 
 ## 5. 当前代码基线快照
-- **当前主干最新正式版本**：**`v4.6.0`**（在 `v4.5.x` Git / SVN 团队工作区同步之上，升级为强制按分支命名的 `<branch>/<branch>.dataog.json` 多小文件 JSON/JSONL 增量分片同步，彻底消除本地工作区命名冲突并实现未改动分片零上传，并新增 `/api/platform/vcs/progress` 与苹果风 SVG 环形实时进度界面）。
+- **当前主干最新正式版本**：**`v4.6.1`**（固化 `plugins/<plugin_id>/` 单仓统一托管与本地隔离开发/独立发布规范；升级「开发新工具」向导与后端 `/api/platform/plugins/sdk/create-workspace`，源码态默认直接在主仓 `plugins/<plugin_id>/` 创建插件工作区并原位展示 Apple HIG 成功回执与快捷联调/发版命令，冻结态自动回退为 ZIP 导出；脚手架单测统一支持 `DATAOG_SDK_DIR` 零漂移 CI 校验）。
 - **核心入口、脚本与工具**：
-  - `update_bootstrap.py`（纯标准库 `DGP2` 解密认证 + `zipimport` 增量验签装载器）、`app.py`（`BASE_APP_VERSION = "4.6.0"`）、`core/app_kernel.py`（FastAPI `4.6.0` 微内核、`/plugins/{id}/{path}` 静态路由、`--dev-plugin`、`--smoke-test`）、`build_update_pack.py`、`build_exe.py` / `build_windows.bat` / `.github/workflows/ci.yml`、`requirements.txt`、`docs/PLUGIN_SDK_4_0.md`、`docs/MODULE_SDK_3_0.md`、`knowledge_packs/`。
-  - `tools/export_plugin_sdk.py` & `tools/sdk_templates.py`（底座 SDK 导出器的 CLI 薄包装）、`tools/admin_console/` & `DataOG_Console.command`、`tools/keygen_src/` & `tools/build_keygen.py`、`demo_sandbox/`：全部严格排除于客户安装包之外。
+  - `update_bootstrap.py`（纯标准库 `DGP2` 解密认证 + `zipimport` 增量验签装载器）、`app.py`（`BASE_APP_VERSION = "4.6.1"`）、`core/app_kernel.py`（FastAPI `4.6.1` 微内核、`/plugins/{id}/{path}` 静态路由、`--dev-plugin`、`--smoke-test`）、`build_update_pack.py`、`build_exe.py` / `build_windows.bat` / `.github/workflows/ci.yml` / `.github/workflows/plugins-release.yml`、`requirements.txt`、`docs/PLUGIN_SDK_4_0.md`、`docs/MODULE_SDK_3_0.md`、`knowledge_packs/`。
+  - `tools/ci_plugin_runner.py`（官方外置插件统一矩阵发现、`sync-sdk` 派生、`verify` 零漂移校验、`pack` Ed25519 签名打包与 `setup-worktree` 物理隔离）、`tools/export_plugin_sdk.py` & `tools/sdk_templates.py`（底座 SDK 导出器的 CLI 薄包装）、`tools/admin_console/` & `DataOG_Console.command`、`tools/keygen_src/` & `tools/build_keygen.py`、`demo_sandbox/`：全部严格排除于客户安装包之外。
 - **全局共享底座 (`core/platform/`，前缀 `/api/platform`) & 核心引擎 (`core/`)**：
-  - `module_registry.py`、`plugin_package.py`（`DGAP` 加密混淆 + Ed25519 双重验签 + 契约校验 + 禁二进制扩展）、`plugin_hub.py`（`rt_plg/` 仓、目录吸纳、单插件故障隔离、启停/回退/安全卸载清表）、`plugin_sdk_exporter.py` & `plugin_sdk_templates.py`（零漂移 + 冻结态回退内置 SDK 导出）、`http_utils.py`、`context.py`（`version="4.6.0"`、`platform_abi="4.0"`、`about` 元信息、Gate 2 复核与 `close()`）、`router.py` + `routes/`（10 领域子路由含 `vcs_sync.py` `/vcs/*`、`plugins.py` `/plugins/sdk/{meta,export}`、`updates.py`、`knowledge.py`、`diagnostics.py`）、`schemas.py`、`models.py`（含 `TableMeta.unique_keys`）、`diagnostics_hub.py`、`update_hub.py`。
+  - `module_registry.py`、`plugin_package.py`（`DGAP` 加密混淆 + Ed25519 双重验签 + 契约校验 + 禁二进制扩展）、`plugin_hub.py`（`rt_plg/` 仓、顶层 `.dogapp`/`.zip`/`.dat` 目录吸纳、单插件故障隔离、启停/回退/安全卸载清表）、`plugin_sdk_exporter.py` & `plugin_sdk_templates.py`（零漂移 + 冻结态回退内置 SDK 导出 + 源码态 `create_plugin_workspace_in_repo`）、`http_utils.py`、`context.py`（`version="4.6.1"`、`platform_abi="4.0"`、`about` 元信息、Gate 2 复核与 `close()`）、`router.py` + `routes/`（10 领域子路由含 `vcs_sync.py` `/vcs/*`、`plugins.py` `/plugins/sdk/{meta,create-workspace,export}`、`updates.py`、`knowledge.py`、`diagnostics.py`）、`schemas.py`、`models.py`（含 `TableMeta.unique_keys`）、`diagnostics_hub.py`、`update_hub.py`。
   - `storage_paths.py`（含 `rt_upd`/`rt_plg`/`rt_vcs` 脱敏防线）、`storage/`（含 `drop_plugin_tables` 硬保护清表）、`workspace_hub.py`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"`）、`vcs_sync/`（`sharded_bundle.py` 分支同名多小文件分片与零上传增量比对 + `backends.py` Git/SVN 双引擎与目录/引号 CLI 智能解析 + `hub.py` `VcsSyncHub` 自动发现/15 分钟定时提交/并发合并/实时进度/版本回退）、`license_hub.py` & `_license_native_src/`、`asset_store.py`、`standard_catalog.py`、`offline_report/`、`import_progress.py`、`excel_io.py` & `core/excel_formula.py`、`readonly_guard.py`、`knowledge_hub.py` & `builtin_dialect_kb.py`、`sql_risk_guard.py`、`llm_hub.py`、`driver_manager.py` & `inceptor_client.py`、`connection_hub.py`、`metadata_hub.py`（跨库唯一索引采集）、`query_engine.py`、`dialects/`、`core/dws_engine.py`。
-- **五大系统预装模块 (`modules/`, 导出 `MODULE_SPEC`, 严格零互引) & 外部 `.dogapp` 插件**：
-  - `modules/standard_migrator/`（含 `sql_rewriter.py`/`sql_rewrite_llm.py`/`xml_rewriter.py`/`xml_rewrite_llm.py`/`xml_rewrite_mixin.py`/`changelog_mixin.py`）、`modules/cross_comparator/`、`modules/ddl_translator/`、`modules/data_explorer/`（含 `data_editor_sql.py`/`data_editor_service.py`）、`modules/ai_assistant/`（含 `sql_static_analyzer.py`/`goal_runner.py`）；外置插件以 `dataog_plugins.<id>` 隔离加载，与预装应用平权共享桌面与底座。
+- **五大系统预装模块 (`modules/`, 导出 `MODULE_SPEC`, 严格零互引) & 单仓托管官方外置插件 (`plugins/`)**：
+  - `modules/standard_migrator/`（含 `sql_rewriter.py`/`sql_rewrite_llm.py`/`xml_rewriter.py`/`xml_rewrite_llm.py`/`xml_rewrite_mixin.py`/`changelog_mixin.py`）、`modules/cross_comparator/`、`modules/ddl_translator/`、`modules/data_explorer/`（含 `data_editor_sql.py`/`data_editor_service.py`）、`modules/ai_assistant/`（含 `sql_static_analyzer.py`/`goal_runner.py`）；外置插件源码托管于 `plugins/<plugin_id>/`（已入库 `cbhb`、`toolkit`），运行期以 `dataog_plugins.<id>` 隔离加载，与预装应用平权共享桌面与底座。
 - **前端 ES Modules 工作台 (`static/`)**：
   - `index.html`、`dataog.ico`、`assets/`（内置 `default_wallpaper.jpg` 与 `default_logo.jpg`）、`css/tokens.css` & `workbench.css`、`js/main.js`（启动加载 `loadExternalPluginApps`、`SystemMenuController` 与 VCS 启动自动拉取短周期补拉）、`js/core/`（7 个零耦合底座模块，`app_registry.js` 含动态外部插件加载）、`js/apps/`、`js/api/`、`js/ui/`（含 `system_menu.js`、统一 `sidebar_resizer.js`、`database_tree.js` 与 `sql_code_box.js`）、`js/views/`（含 `vcs_sync_view.js` 集成至 `settings_view.js`「版本同步」、`code_adjust_view.js` & `code_adjust/` Step 4 双子工作台、`explorer/` 在线编辑网格/验证码弹窗/变更回滚日志、`plugins_view.js` 等）。
-- **自动化测试套件 (`tests/`，共 172 项全绿)**：`test_core.py` (17)、`test_platform.py` (23)、`test_modules_and_api.py` (29)、`test_workspace_separation.py` (10)、`test_license_auth.py` (7)、`test_modular_architecture.py` (7)、`test_ai_assistant_and_kb.py` (10)、`test_diagnostics_benchmark.py` (6)、`test_incremental_updates.py` (8)、`test_migration_risk_and_rollback.py` (4)、`test_sql_script_rewriter.py` (8)、`test_xml_script_rewriter.py` (8)、`test_plugin_platform.py` (8)、`test_data_editor.py` (5)、`test_vcs_sync.py` (17)、`test_admin_console.py` (3)、`test_demo_sandbox.py` (2)。
+- **自动化测试套件 (`tests/`，共 173 项全绿)**：`test_core.py` (17)、`test_platform.py` (23)、`test_modules_and_api.py` (29)、`test_workspace_separation.py` (10)、`test_license_auth.py` (7)、`test_modular_architecture.py` (7)、`test_ai_assistant_and_kb.py` (10)、`test_diagnostics_benchmark.py` (6)、`test_incremental_updates.py` (8)、`test_migration_risk_and_rollback.py` (4)、`test_sql_script_rewriter.py` (8)、`test_xml_script_rewriter.py` (8)、`test_plugin_platform.py` (9)、`test_data_editor.py` (5)、`test_vcs_sync.py` (17)、`test_admin_console.py` (3)、`test_demo_sandbox.py` (2)。
 
 ## 6. AI 只读探查四道硬隔离铁律
 涉及 AI 自动查询必须复用 `QueryEngine.execute_readonly_sql`，严禁仅靠 Prompt 软约束：
@@ -93,3 +93,20 @@
 2. **会话级硬件只读锁 (`DriverManager.open_connection(..., readonly=True)`)**：SQLite `mode=ro` + `query_only=ON`、PG/DWS `set_session(readonly=True)`、PyMySQL `READ ONLY` 事务、JDBC `setReadOnly(True)`。
 3. **零提交与无条件回滚 (`ConnectionHub.readonly_session`)**：只读路径零 `commit()`，退出 `finally` 无条件 `rollback()`。
 4. **行数/超时/步数熔断**：单步上限 `200` 行、`12s` 超时，`data_explorer` 单轮最多 `8` 步熔断（`ai_assistant` 常规上限 `10` 步 / Goal 模式 `25` 步）。
+
+## 7. 外置插件单仓托管与发布规范
+所有自研/官方外置应用插件均遵循 **「单仓统一托管 × 本地子目录隔离开发 × 独立命名空间标签发布」** 标准（参考 `plugins/cbhb/`、`plugins/toolkit/`、`tools/ci_plugin_runner.py` 与 `.github/workflows/plugins-release.yml`）：
+1. **单仓源码布局与运行期天然隔离**：
+   - 所有官方/自研插件源码统一托管在主仓 `plugins/<plugin_id>/`，目录名必须与 `plugin.json` 中的 `plugin_id` 严格一致；
+   - `core/platform/plugin_hub.py` 的 `scan_install_dir_plugins()` 仅扫描 `plugins/` 顶层 `.dogapp`/`.zip`/`.dat` 文件包，自动忽略源码子目录，开发态源码与客户端运行期安装通道天然隔离。
+2. **`.gitignore` 强制防线（防 ABI 漂移与数据泄密）**：
+   - 根 `.gitignore` 严格忽略 `plugins/*/.dataog_sdk/`、`plugins/*/.dataog_dev_data/`、`plugins/*/dist/`、`plugins/*/*.xlsx` 与 `plugins/*.{dogapp,zip,dat}`；
+   - **严禁将 `.dataog_sdk/` 或真实客户样本文件提交入库**；插件单测 `tests/test_plugin.py` 必须优先读取 `DATAOG_SDK_DIR` 环境变量（回退 `_ROOT/.dataog_sdk`），确保 CI 与本地均使用主仓实时派生的零漂移 SDK。
+3. **开发模式（方式 A 优先）与一键脚手架创建**：
+   - 源码态启动 Data.O.G 后，通过左上角系统菜单 **「开发新工具…」**（`POST /api/platform/plugins/sdk/create-workspace`）默认直接在主仓 `plugins/<plugin_id>/` 生成完整源码、`.agents/` 与本地 gitignored `.dataog_sdk/`（冻结态 `DataOG.exe` 下 `can_create_in_repo=false`，严禁向安装目录写源码，自动回退为导出 `.zip`）；
+   - 日常开发采用 **方式 A**：直接用 Antigravity 打开 `DataOG/plugins/<plugin_id>/` 作为独立工作区（零主仓上下文干扰，Git 自动提交至主仓）；需要刷新最新本地 SDK 时在主仓执行 `python3 tools/ci_plugin_runner.py sync-sdk <plugin_id>`；如需并行独立分支亦可使用方式 B：`python3 tools/ci_plugin_runner.py setup-worktree <plugin_id> --dest ../DataOG-plugin-<plugin_id>`；
+   - 联调真实数据库或 AI 模型时，在主仓执行 `python3 app.py --dev-plugin plugins/<plugin_id>`。
+4. **统一 CI 校验与独立插件 Release 发布**：
+   - 统一由 `tools/ci_plugin_runner.py`（`list` / `detect` / `sync-sdk` / `verify` / `pack`）与 `.github/workflows/plugins-release.yml` 接管；
+   - 提交前在主仓执行 `python3 tools/ci_plugin_runner.py verify <plugin_id>` 完成语法、强合约、单元测试与打包预检；
+   - 独立发版采用命名空间标签 `plugin/<plugin_id>/v<semver>`（与主程序 `v*` 标签彻底隔离），推送标签后自动触发 GitHub Actions 矩阵校验、复用主仓 `DATAOG_UPDATE_SIGNING_KEY` 执行 Ed25519 加密签名打包并发布独立插件 GitHub Release。

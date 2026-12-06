@@ -8,6 +8,27 @@
 
 ---
 
+## [4.6.1] - 2026-12-07
+
+> **外置插件单仓托管规范固化与「开发新工具」直接创建 `plugins/<plugin_id>/` 工作区向导升级**：全面对齐主仓 `plugins/<plugin_id>/` 统一托管与本地子目录隔离开发标准（方式 A）及 `plugin/<plugin_id>/v<semver>` 独立 CI 发版流水线；源码态「开发新工具…」默认直接在主仓 `plugins/<plugin_id>/` 创建插件工作区并原位展示 Apple HIG 成功回执与一键复制命令，冻结态 `DataOG.exe` 自动回退为 ZIP 下载。
+
+### Added
+- **源码态直接创建主仓插件工作区能力 (`core/platform/plugin_sdk_exporter.py`, `core/platform/routes/plugins.py`, `static/js/core/platform_api.js`)**：
+  - 新增 `can_create_plugin_workspace_in_repo()`、`create_plugin_workspace_in_repo()` 与 `POST /api/platform/plugins/sdk/create-workspace`，在源码开发态原子创建 `plugins/<plugin_id>/` 完整插件源码、`.agents/` 与本地 gitignored `.dataog_sdk/`；严格拦截已存在目录防覆盖（HTTP `409`）及冻结打包态写入（HTTP `403`），响应体仅返回相对路径 `plugins/<plugin_id>` 与相对联调/校验/发版命令，零物理与私有路径泄露；
+  - `GET /api/platform/plugins/sdk/meta` 新增返回 `can_create_in_repo`、`plugins_rel_dir` 与 `existing_repo_plugin_ids` 字段，同时完整保留 `POST /api/platform/plugins/sdk/export` 供冻结态与手动 ZIP 导出兜底。
+- **前端「开发新工具」向导与 Apple HIG 成功回执卡 (`static/js/ui/system_menu.js`, `static/js/views/plugins_view.js`, `static/css/workbench.css`)**：
+  - 当 `meta.can_create_in_repo === true` 时，主按钮升级为「直接创建到 `plugins/<plugin_id>/` 工作区」，「导出为 ZIP 压缩包」降级为次要辅助按钮；冻结态下自动回退为「生成并下载开发包 (.zip)」主按钮；
+  - 工作区创建成功后在 `<dialog>` 内原位渲染 Apple HIG 回执卡，展示相对路径 `plugins/<plugin_id>`、「可直接用 Antigravity 打开该子目录进行隔离开发」指引，以及热挂载联调、零漂移校验与独立发版标签的一键复制按钮。
+
+### Changed
+- **脚手架模板与主仓单仓插件规范对齐 (`core/platform/plugin_sdk_templates.py`, `AGENTS.md`, `docs/PLUGIN_SDK_4_0.md`)**：
+  - 生成的 `tests/test_plugin.py` 改为优先读取 `DATAOG_SDK_DIR` 环境变量（回退 `_ROOT/.dataog_sdk`），天生兼容 `tools/ci_plugin_runner.py verify` 与 GitHub Actions 零漂移校验；同步升级生成的 `AGENTS.md`、`README.md`、`SKILL.md`、`.gitignore` 与 `dev_host.py`；
+  - 在主仓 `AGENTS.md` 新增第 7 节「外置插件单仓托管与发布规范」，并同步更新 `docs/PLUGIN_SDK_4_0.md`。
+- **版本号同步发布 (`v4.6.1`)**：
+  - 同步升级 `4.6.0 -> 4.6.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；在 `tests/test_plugin_platform.py` 增补单仓工作区创建、零漂移 `DATAOG_SDK_DIR` 单测、409/403 边界与双态前端向导 Node.js 回归测试至 9 组，全量 **173 项**自动化单元测试全绿）。
+
+---
+
 ## [4.6.0] - 2026-12-04
 
 > **Git / SVN 分支同名多小文件增量分片同步与实时进度显示**：彻底解耦远端在线文件名与本机工作区命名冲突（强制按 Git/SVN 分支名命名 `<branch>/<branch>.dataog.json` 及分片目录），将原本 40+ MB 的单体 `.dataog.db` 拆分为按业务域与「连接 × Schema」精细切分的确定性纯文本 JSON/JSONL 小文件，仅写入并提交实际新增/修改/删除的分片；同步期间在「版本同步」界面实时呈现苹果风环形 SVG 进度指示、阶段轨道与增量传输体积。

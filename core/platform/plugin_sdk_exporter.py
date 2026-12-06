@@ -97,8 +97,49 @@ _ICON_BY_ID = {item["id"]: item["path"] for item in ICON_PRESETS}
 _GRADIENT_VALUES = {item["value"] for item in GRADIENT_PRESETS}
 
 
+class PluginWorkspaceExistsError(FileExistsError):
+    """目标插件目录 plugins/<plugin_id> 已存在时抛出，路由层映射为 HTTP 409."""
+
+
+class PluginWorkspaceForbiddenError(PermissionError):
+    """冻结打包态或非源码开发态禁止向程序目录写源码时抛出，路由层映射为 HTTP 403."""
+
+
 def _repo_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _default_plugins_root() -> str:
+    """定位主仓 plugins/ 托管目录（独立函数便于单测隔离，不影响源码 AST 桩生成）."""
+    return os.path.join(_repo_root(), "plugins")
+
+
+def can_create_plugin_workspace_in_repo() -> bool:
+    """仅在源码开发态允许向仓库 plugins/<plugin_id>/ 直接创建插件工作区（冻结态严格返回 False）."""
+    if getattr(sys, "frozen", False):
+        return False
+    root = _repo_root()
+    return os.path.isfile(os.path.join(root, "core", "platform", "plugin_sdk_exporter.py"))
+
+
+def _list_existing_repo_plugin_ids() -> List[str]:
+    """仅返回主仓 plugins/ 下已存在的安全 plugin_id 目录名（零物理路径泄露）."""
+    if not can_create_plugin_workspace_in_repo():
+        return []
+    p_root = _default_plugins_root()
+    if not os.path.isdir(p_root):
+        return []
+    found: List[str] = []
+    try:
+        for entry in sorted(os.listdir(p_root)):
+            if not _SAFE_PLUGIN_ID_RE.match(entry):
+                continue
+            full = os.path.join(p_root, entry)
+            if os.path.exists(full):
+                found.append(entry)
+    except OSError:
+        return []
+    return found
 
 
 def _resolve_static_dir() -> str:
@@ -135,17 +176,21 @@ def _detect_platform_version() -> str:
             return ver
     except Exception:
         pass
-    return "4.6.0"
+    return "4.6.1"
 
 
 def get_plugin_sdk_meta(platform_version: str = "") -> Dict[str, Any]:
-    """返回前端「开发新工具」向导所需的预设选项、默认作者与保留标识."""
+    """返回前端「开发新工具」向导所需的预设选项、默认作者、保留标识与源码工作区创建能力."""
     ver = str(platform_version or "").strip() or _detect_platform_version()
+    can_create = can_create_plugin_workspace_in_repo()
     return {
         "ok": True,
         "platform_version": ver,
         "platform_abi": PLATFORM_ABI_VERSION,
         "default_author": DEFAULT_AUTHOR,
+        "can_create_in_repo": can_create,
+        "plugins_rel_dir": "plugins",
+        "existing_repo_plugin_ids": _list_existing_repo_plugin_ids() if can_create else [],
         "reserved_ids": sorted(RESERVED_PLUGIN_IDS),
         "icon_presets": [dict(i) for i in ICON_PRESETS],
         "gradient_presets": [dict(g) for g in GRADIENT_PRESETS],
@@ -661,6 +706,7 @@ def export_plugin_sdk(
     vars_map = {
         "__PLATFORM_VERSION__": platform_version,
         "__PLUGIN_ID__": pid,
+        "__PLUGIN_VERSION__": cfg["version"],
         "__APP_ID__": app_id,
         "__PLUGIN_NAME__": cfg["name"],
         "__PLUGIN_SUMMARY__": cfg["summary"],
@@ -822,3 +868,107 @@ def export_plugin_sdk_zip_bytes(
             _write_dir_to_zip(zf, stage_dir, prefix=f"{cfg['plugin_id']}/" if wrap_root_dir else "")
         filename = f"DataOG-Plugin-Init-{cfg['plugin_id']}-v{cfg['version']}.zip"
         return buf.getvalue(), filename, meta
+
+
+def create_plugin_workspace_in_repo(
+    *,
+    plugin_id: str,
+    name: str,
+    summary: str = "",
+    version: str = "1.0.0",
+    author: str = DEFAULT_AUTHOR,
+    icon_preset: str = "cube",
+    icon_gradient: str = "",
+    order: int = 70,
+    reset_on_workspace_switch: bool = True,
+    include_workspace_table: bool = True,
+    workspace_table_name: str = "",
+    include_private_table: bool = False,
+    private_table_name: str = "",
+    goal_brief: str = "",
+    plugins_root: Optional[str] = None,
+) -> Dict[str, Any]:
+    """在源码开发态直接向主仓 `plugins/<plugin_id>/` 创建插件工作区（严禁冻结态写入、防误覆盖、零路径泄露）."""
+    if not can_create_plugin_workspace_in_repo():
+        raise PluginWorkspaceForbiddenError(
+            "当前运行于冻结打包态或非源码环境，禁止向程序目录写入插件源码，请改用「导出为 ZIP 压缩包」。"
+        )
+
+    cfg = validate_plugin_sdk_config(
+        plugin_id=plugin_id,
+        name=name,
+        summary=summary,
+        version=version,
+        author=author,
+        icon_preset=icon_preset,
+        icon_gradient=icon_gradient,
+        order=order,
+        reset_on_workspace_switch=reset_on_workspace_switch,
+        include_workspace_table=include_workspace_table,
+        workspace_table_name=workspace_table_name,
+        include_private_table=include_private_table,
+        private_table_name=private_table_name,
+        goal_brief=goal_brief,
+    )
+    pid = cfg["plugin_id"]
+    ver = cfg["version"]
+
+    base_plugins_dir = os.path.realpath(
+        os.path.abspath(plugins_root) if plugins_root else _default_plugins_root()
+    )
+    os.makedirs(base_plugins_dir, exist_ok=True)
+    target_dir = os.path.realpath(os.path.join(base_plugins_dir, pid))
+    if os.path.dirname(target_dir) != base_plugins_dir:
+        raise ValueError("非法的目标插件路径")
+
+    try:
+        os.mkdir(target_dir)
+    except FileExistsError as exc:
+        raise PluginWorkspaceExistsError(
+            f"插件目录 plugins/{pid} 已存在，为避免误覆盖已有源码已中止创建，请更换 plugin_id。"
+        ) from exc
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="dataog_sdk_stage_") as tmp:
+            stage_dir = os.path.join(tmp, pid)
+            meta = export_plugin_sdk(
+                out_dir=stage_dir,
+                plugin_id=pid,
+                plugin_name=cfg["name"],
+                plugin_summary=cfg["summary"],
+                version=ver,
+                author=cfg["author"],
+                icon_preset=cfg["icon_preset"],
+                icon_gradient=cfg["icon_gradient"],
+                order=cfg["order"],
+                reset_on_workspace_switch=cfg["reset_on_workspace_switch"],
+                include_workspace_table=cfg["include_workspace_table"],
+                workspace_table_name=cfg["workspace_table_name"] or "",
+                include_private_table=cfg["include_private_table"],
+                private_table_name=cfg["private_table_name"] or "",
+                goal_brief=cfg["goal_brief"],
+            )
+            shutil.copytree(stage_dir, target_dir, dirs_exist_ok=True)
+    except Exception:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise
+
+    rel_path = f"plugins/{pid}"
+    release_tag = f"plugin/{pid}/v{ver}"
+    return {
+        "ok": True,
+        "plugin_id": pid,
+        "name": cfg["name"],
+        "version": ver,
+        "platform_version": meta["platform_version"],
+        "platform_abi": PLATFORM_ABI_VERSION,
+        "workspace_rel_path": rel_path,
+        "release_tag": release_tag,
+        "commands": {
+            "dev_mount": f"python3 app.py --dev-plugin {rel_path}",
+            "verify": f"python3 tools/ci_plugin_runner.py verify {pid}",
+            "sync_sdk": f"python3 tools/ci_plugin_runner.py sync-sdk {pid}",
+            "release_tag": f'git tag -a {release_tag} -m "Release plugin {pid} v{ver}" && git push origin {release_tag}',
+        },
+        "message": f"已在 {rel_path} 创建插件工作区，可直接用 Antigravity 打开该子目录进行隔离开发。",
+    }
