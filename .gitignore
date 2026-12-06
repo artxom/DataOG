@@ -48,7 +48,6 @@ htmlcov/
 build/
 dist/
 updates/
-plugins/
 *.dgp
 *.dogapp
 *.spec
@@ -76,3 +75,15 @@ Desktop.ini
 # =============================================================================
 demo_sandbox/output/
 demo_sandbox/.demo_home/
+
+# =============================================================================
+# 6. 官方插件源码目录的本地派生 SDK 与运行期临时文件（由主仓实时生成，防 ABI 漂移）
+# =============================================================================
+plugins/*.dogapp
+plugins/*.zip
+plugins/*.dat
+plugins/*/.dataog_sdk/
+plugins/*/.dataog_dev_data/
+plugins/*/dist/
+plugins/*/*.xlsx
+dist_plugins/

@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "api_version": "4.0",
+  "plugin_id": "cbhb",
+  "name": "渤海银行行内平台对接",
+  "version": "1.0.0",
+  "summary": "按 Schema 融合落标绑定与跨环境对比成果，支持批量治理配置、AI 推断预览采纳及 PG/DWS 双模板导出",
+  "author": "artxom",
+  "min_platform_version": "4.0.0",
+  "max_platform_version": "",
+  "desktop_app": {
+    "app_id": "cbhb",
+    "title": "渤海银行行内平台对接",
+    "default_summary": "按 Schema 导出渤海银行 PG/DWS 元数据登记模板",
+    "entry_js": "register.js",
+    "stylesheets": [
+      "style.css"
+    ],
+    "order": 70
+  },
+  "backend": {
+    "entry": "backend/__init__.py",
+    "api_prefix": "/api/modules/cbhb"
+  },
+  "storage": {
+    "workspace_tables": [
+      "plg_cbhb_table_configs",
+      "plg_cbhb_column_overrides",
+      "plg_cbhb_relations",
+      "plg_cbhb_schema_settings",
+      "plg_cbhb_vocab"
+    ],
+    "private_tables": [
+      "plg_cbhb_local_prefs"
+    ],
+    "workspace_meta_keys": [
+      "cbhb_last_conn_id",
+      "cbhb_last_schema",
+      "cbhb_last_template_profile"
+    ]
+  }
+}

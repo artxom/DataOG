@@ -1,0 +1,233 @@
+name: Official Plugins CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "plugins/**"
+      - "core/platform/**"
+      - "tools/ci_plugin_runner.py"
+      - ".github/workflows/plugins-release.yml"
+    tags:
+      - "plugin/*/v*.*.*"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "plugins/**"
+      - "core/platform/**"
+      - "tools/ci_plugin_runner.py"
+      - ".github/workflows/plugins-release.yml"
+  workflow_dispatch:
+    inputs:
+      plugin_id:
+        description: "目标插件 ID（填 all 表示全部官方插件，或填具体插件如 cbhb）"
+        type: string
+        default: "all"
+      create_release:
+        description: "打包完成后自动发布/更新对应插件的独立 GitHub Release"
+        type: boolean
+        default: false
+      require_signing:
+        description: "未配置 DATAOG_UPDATE_SIGNING_KEY 时强制失败"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
+
+jobs:
+  detect:
+    name: Detect Target Plugins
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      plugins_json: ${{ steps.detect.outputs.plugins_json }}
+      has_plugins: ${{ steps.detect.outputs.has_plugins }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Detect affected or tagged plugins
+        id: detect
+        run: |
+          python3 tools/ci_plugin_runner.py detect \
+            --event "${{ github.event_name }}" \
+            --ref-type "${{ github.ref_type }}" \
+            --ref-name "${{ github.ref_name }}" \
+            --base-sha "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --head-sha "${{ github.sha }}" \
+            --input-plugin "${{ inputs.plugin_id || 'all' }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+  validate-and-test:
+    name: Validate & Test (${{ matrix.plugin }})
+    needs: detect
+    if: needs.detect.outputs.has_plugins == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJson(needs.detect.outputs.plugins_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install plugin SDK & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi openpyxl python-multipart pydantic
+
+      - name: Verify plugin contract, syntax & unit tests
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            python3 tools/ci_plugin_runner.py verify "${{ matrix.plugin }}" --expect-tag "${{ github.ref_name }}"
+          else
+            python3 tools/ci_plugin_runner.py verify "${{ matrix.plugin }}"
+          fi
+
+  pack-and-release:
+    name: Pack & Release (${{ matrix.plugin }})
+    needs:
+      - detect
+      - validate-and-test
+    if: github.event_name != 'pull_request' && needs.detect.outputs.has_plugins == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJson(needs.detect.outputs.plugins_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install plugin SDK dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi openpyxl python-multipart pydantic
+
+      - name: Read plugin metadata
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import json, os
+          pid = "${{ matrix.plugin }}"
+          with open(f"plugins/{pid}/plugin.json", "r", encoding="utf-8") as fh:
+              m = json.load(fh)
+          ver = str(m["version"]).strip()
+          name = str(m.get("name") or pid).strip()
+          tag = f"plugin/{pid}/v{ver}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"plugin_id={pid}\n")
+              out.write(f"plugin_name={name}\n")
+              out.write(f"version={ver}\n")
+              out.write(f"tag_name={tag}\n")
+          PY
+
+      - name: Check signing secret availability
+        id: sign_check
+        env:
+          HAS_KEY: ${{ secrets.DATAOG_UPDATE_SIGNING_KEY != '' }}
+        run: |
+          IS_TAG="${{ github.ref_type == 'tag' }}"
+          MANUAL_REL="${{ inputs.create_release == true }}"
+          REQUIRE_SIGN="${{ inputs.require_signing == true }}"
+          if [ "$HAS_KEY" = "true" ]; then
+            echo "can_pack=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_pack=false" >> "$GITHUB_OUTPUT"
+            if [ "$IS_TAG" = "true" ] || [ "$MANUAL_REL" = "true" ] || [ "$REQUIRE_SIGN" = "true" ]; then
+              echo "::error::缺少仓库 Secret DATAOG_UPDATE_SIGNING_KEY，无法执行插件签名打包。"
+              exit 1
+            fi
+          fi
+
+      - name: Build signed .zip and .dogapp package
+        if: steps.sign_check.outputs.can_pack == 'true'
+        env:
+          DATAOG_UPDATE_SIGNING_KEY: ${{ secrets.DATAOG_UPDATE_SIGNING_KEY }}
+        run: |
+          python3 tools/ci_plugin_runner.py pack "${{ matrix.plugin }}" \
+            --output-dir "dist_plugins/${{ matrix.plugin }}" \
+            --skip-verify
+          ls -lh "dist_plugins/${{ matrix.plugin }}"
+
+      - name: Write build summary
+        if: steps.sign_check.outputs.can_pack == 'true'
+        run: |
+          {
+            echo "### ✅ Data.O.G 官方插件打包完成"
+            echo ""
+            echo "- **Plugin**: \`${{ steps.meta.outputs.plugin_name }}\` (\`${{ steps.meta.outputs.plugin_id }}\`)"
+            echo "- **Version**: \`v${{ steps.meta.outputs.version }}\`"
+            echo "- **Release Tag**: \`${{ steps.meta.outputs.tag_name }}\`"
+            echo ""
+            echo '```text'
+            cat "dist_plugins/${{ matrix.plugin }}/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload workflow artifacts
+        if: steps.sign_check.outputs.can_pack == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DataOG-Plugin-${{ steps.meta.outputs.plugin_id }}-v${{ steps.meta.outputs.version }}
+          path: |
+            dist_plugins/${{ matrix.plugin }}/DataOG-Plugin-*.zip
+            dist_plugins/${{ matrix.plugin }}/DataOG-Plugin-*.dogapp
+            dist_plugins/${{ matrix.plugin }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create or update plugin GitHub Release
+        if: >-
+          steps.sign_check.outputs.can_pack == 'true' &&
+          (github.ref_type == 'tag' || inputs.create_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PID="${{ steps.meta.outputs.plugin_id }}"
+          PNAME="${{ steps.meta.outputs.plugin_name }}"
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag_name }}"
+          OUT="dist_plugins/${PID}"
+          ZIP_FILE="${OUT}/DataOG-Plugin-${PID}-v${VER}.zip"
+          DOGAPP_FILE="${OUT}/DataOG-Plugin-${PID}-v${VER}.dogapp"
+          SUM_FILE="${OUT}/SHA256SUMS.txt"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP_FILE}" "${DOGAPP_FILE}" "${SUM_FILE}" --clobber
+          else
+            gh release create "${TAG}" \
+              "${ZIP_FILE}" "${DOGAPP_FILE}" "${SUM_FILE}" \
+              --target "${{ github.sha }}" \
+              --title "Plugin: ${PNAME} (${PID}) v${VER}" \
+              --generate-notes
+          fi
