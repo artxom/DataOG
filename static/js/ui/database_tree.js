@@ -135,6 +135,7 @@ export class DatabaseTree {
       onManageIgnoredSchemas = null,
       onFocusSelectionChange = null,
       onActiveConnectionChange = null,
+      onRefreshConnection = null,
       renderTableBadge = null,
       renderConnectionBadge = null,
       selectionMode = "single",
@@ -148,6 +149,7 @@ export class DatabaseTree {
     this.onManageIgnoredSchemas = onManageIgnoredSchemas;
     this.onFocusSelectionChange = onFocusSelectionChange;
     this.onActiveConnectionChange = onActiveConnectionChange;
+    this.onRefreshConnection = onRefreshConnection;
     this.renderTableBadge = renderTableBadge;
     this.renderConnectionBadge = renderConnectionBadge;
     this.selectionMode = selectionMode === "multi" ? "multi" : "single";
@@ -328,13 +330,88 @@ export class DatabaseTree {
     this.renderTreeBody();
   }
 
+  _invalidateConnectionColumnsCache(connId) {
+    if (!connId || !this.tableColumnsCache) return;
+    const prefix = `${connId}::`;
+    for (const k of [...this.tableColumnsCache.keys()]) {
+      if (k.startsWith(prefix)) {
+        this.tableColumnsCache.delete(k);
+      }
+    }
+  }
+
+  async _refreshExpandedTablesForConnection(conn, catalogRes) {
+    const cid = conn?.connection_id;
+    if (!cid || !this.expandedTables?.size) return;
+    const prefix = `${cid}::`;
+    const expandedKeys = [...this.expandedTables].filter((k) => k.startsWith(prefix));
+    if (!expandedKeys.length) return;
+
+    let liveTablesSet = null;
+    if (Array.isArray(catalogRes?.tables)) {
+      const defSch = String(conn.default_schema || "default").toLowerCase();
+      liveTablesSet = new Set(
+        catalogRes.tables.map((t) => {
+          const sn = String(t.schema_name || defSch).toLowerCase();
+          const tn = String(t.table_name || "").toLowerCase();
+          return `${sn}::${tn}`;
+        })
+      );
+    }
+
+    for (const key of expandedKeys) {
+      const rest = key.slice(prefix.length);
+      const sepIdx = rest.indexOf("::");
+      if (sepIdx < 0) {
+        this.expandedTables.delete(key);
+        continue;
+      }
+      const schemaName = rest.slice(0, sepIdx);
+      const tableName = rest.slice(sepIdx + 2);
+      if (!tableName) {
+        this.expandedTables.delete(key);
+        continue;
+      }
+      if (liveTablesSet) {
+        const liveKey = `${String(schemaName || conn.default_schema || "default").toLowerCase()}::${tableName.toLowerCase()}`;
+        if (!liveTablesSet.has(liveKey)) {
+          this.expandedTables.delete(key);
+          continue;
+        }
+      }
+      try {
+        const detail = await platformApi.getTableDetail(cid, schemaName, tableName, true);
+        if (this._destroyed) return;
+        if (detail?.table?.exists === false) {
+          this.expandedTables.delete(key);
+          continue;
+        }
+        const distSet = new Set(
+          (detail?.table?.distribute_keys || []).map((k) => String(k).toLowerCase())
+        );
+        const partSet = new Set(
+          (detail?.table?.partition_keys || []).map((k) => String(k).toLowerCase())
+        );
+        const cols = (detail?.table?.columns || []).map((c) => ({
+          ...c,
+          is_distribute_key: distSet.has(String(c.column_name || "").toLowerCase()),
+          is_partition_key: partSet.has(String(c.column_name || "").toLowerCase()),
+        }));
+        this.tableColumnsCache.set(key, cols);
+      } catch (_err) {
+        this.expandedTables.delete(key);
+      }
+    }
+  }
+
   async _refreshConnection(conn, ev) {
     ev.stopPropagation();
+    const cid = conn.connection_id;
     try {
       const res = await this.activityBar.track(
         `刷新 ${conn.name} 目录`,
         async ({ taskId, signal }) => {
-          const data = await platformApi.refreshMetadataTree(conn.connection_id, null, {
+          const data = await platformApi.refreshMetadataTree(cid, null, {
             taskId,
             signal,
           });
@@ -344,8 +421,19 @@ export class DatabaseTree {
         { prefix: "tree_ref", cancellable: true, exclusive: false }
       );
       if (this._destroyed) return;
-      this.expandedConns.add(conn.connection_id);
-      store.updateCatalogTree(conn.connection_id, res);
+      this.expandedConns.add(cid);
+      this._invalidateConnectionColumnsCache(cid);
+      await this._refreshExpandedTablesForConnection(conn, res);
+      if (this._destroyed) return;
+      store.updateCatalogTree(cid, res);
+      if (typeof this.onRefreshConnection === "function") {
+        await this.onRefreshConnection({
+          connectionId: cid,
+          connection: conn,
+          catalog: res,
+        });
+      }
+      if (this._destroyed) return;
       Toast.success(res.message || "元数据已刷新");
     } catch (err) {
       if (isAbortError(err)) return;

@@ -8,6 +8,24 @@
 
 ---
 
+## [4.7.3] - 2026-12-07
+
+> **修复「落标绑定与贯标」左侧栏刷新按钮未真实重读表结构缓存的缺陷**：点击左侧数据库目录树 `↻` 刷新按钮时，后端同步失效已缓存表列结构标记 (`columns_cached = 0`)，前端同步清空内存列缓存、强刷已展开表字段并驱动「落标绑定与贯标」工作台真实重读最新表结构与树徽标。
+
+### Fixed
+- **目录刷新同步失效表列缓存 (`core/platform/storage/platform_repos.py`, `core/platform/metadata_hub.py`)**：
+  - `PlatformStateStore.save_catalog_snapshot()` 新增关键字参数 `invalidate_table_cache: bool = False`，`MetadataHub.refresh_catalog()` 默认以 `invalidate_table_cache=True` 将被刷新范围内的 `meta_tables.columns_cached` 重置为 `0`（同时保留现存表 `meta_columns` 供离线检索与统计使用），确保后续单表查看或批量核验即使携带 `force_refresh=false` 也会真实探查数据库最新列、类型、注释、主键与分布键并回写缓存。
+- **目录树与「落标绑定与贯标」工作台联动重读 (`static/js/ui/database_tree.js`, `static/js/views/standard_migrator_view.js`)**：
+  - `DatabaseTree._refreshConnection()` 刷新成功后自动清理该连接的 `tableColumnsCache` 内存缓存、以 `force_refresh=true` 重拉当前仍展开表的列结构（已删除表自动收起移除），并触发 `onRefreshConnection` 回调；
+  - `StandardMigratorView` 接入 `onRefreshConnection` 清理 `_knownTableColCounts`：若当前位于「字段落标绑定与核验」且已打开表，自动以 `force_refresh=true` 立即重读当前表并同步树徽标（修复删减字段后徽标分母仍卡在旧最大值的偏差）；若当前位于队列/变更日志页签，标记 `_bindingsForceRefreshOnReturn` 在切回时强制重读；
+  - 新增 `test_sidebar_refresh_invalidates_table_cache_and_reloads_migrator_view` 覆盖真库 SQLite + FastAPI 缓存失效重读与 Node.js 前端树/工作台联动（全量 **181 项**自动化单元测试全绿）。
+
+### Changed
+- **版本号同步发布 (`v4.7.3`)**：
+  - 同步升级 `4.7.2 -> 4.7.3` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变）。
+
+---
+
 ## [4.7.2] - 2026-12-07
 
 > **所有已安装外置插件原生支持 Dock 右侧无损最小化与恢复**：重构桌面窗口宿主为持久化窗口会话 (`appWindows`)，彻底解除对插件 `this.root` 的隐式依赖，全面支持任意外置插件在 Dock 分隔线右侧最小化与无损恢复（完整保留 DOM、输入状态、滚动位置、顶栏插槽与异步挂载现场），并补齐插件别名归一化、僵尸项自动清理与多插件紧凑 Dock 排版。

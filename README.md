@@ -1,4 +1,4 @@
-# Data.O.G v4.7.2 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v4.7.3 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -65,9 +65,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.7.2，引导增量加载并重导出内核公开入口）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.7.3，引导增量加载并重导出内核公开入口）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 4.7.2 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
+│   ├── app_kernel.py             # FastAPI 4.7.3 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -188,7 +188,8 @@ DataOG/
 | **`v4.6.1`** | `feat/monorepo-plugin-wizard` → `main` | **外置插件单仓托管规范固化与「开发新工具」直接创建 `plugins/<plugin_id>/` 工作区向导升级**：在主仓文档固化 `plugins/<plugin_id>/` 单仓托管、方式 A 子目录隔离开发、`sync-sdk`/`verify` 与 `plugin/<plugin_id>/v<semver>` 独立发版规范；新增 `POST /api/platform/plugins/sdk/create-workspace`（源码态直接创建工作区、409 防覆盖、冻结态 403 边界、全响应零路径脱敏）与 `meta.can_create_in_repo`；脚手架 `tests/test_plugin.py` 优先读取 `DATAOG_SDK_DIR` 原生兼容 CI 零漂移校验；前端向导源码态默认直接创建并原位呈现 Apple HIG 成功回执卡与一键复制热挂载/校验/发版命令，冻结态自动回退为 ZIP 导出（173 项测试全绿） |
 | **`v4.7.0`** | `feat/dynamic-standard-adaptation` → `main` | **库级动态落标适配引擎、原长直转 `NVARCHAR2` 与防缩水贯标工作流**：官方 46 列标准字典保持 100% 原样可无损重导，为每个数据源连接独立挂接动态落标适配策略（内置 `原样直通` / `UTF-8 1:3 扩容` / `UTF-8MB4 1:4 扩容` / `字符语义直转 NVARCHAR2` 四套预设及团队共享自定义模板），支持跨方言基础类型改写（含 `VARCHAR(n)→NVARCHAR2(n)` 原长改写及严格区分 `NVARCHAR`/`VARCHAR`）、字符倍率与上限溢出升级、有序条件细分例外与防缩水保护（偏宽含无界 `TEXT`/`CLOB` 标「部分落标」且入队不缩窄、容量不足严判「未落标」防溢出）；Step 2「对标设置」抽屉集成双栏实时试算预览弹窗与表格/离线报告原标准溯源，随 `.dataog.db` 工作区导出/合并与 Git/SVN 分片同步流转（176 项测试全绿） |
 | **`v4.7.1`** | `feat/merge-migration-changelogs` → `main` | **合并同事版本与 Git / SVN 同步全面纳入落标变更日志与还原点**：将 `migration_change_logs` 与 `migration_checkpoints` 纳入团队工作区增量合并引擎、三步合并向导及 Git / SVN 并发智能合并 (`merge_newer`)，支持 `supplement` / `newer`（单调回滚传播）/ `overwrite` 策略、自动重映射数据源连接与全部整数外键 (`rollback_of_change_id` / `rolled_back_by_id` / `anchor_log_id`)，并通过 Lamport 单调因果时间线排序严格保持跨同事改名链与回滚审计顺序（179 项测试全绿） |
-| **`v4.7.2`**（当前正式版） | `fix/plugin-native-dock-minimization` → `main` | **所有已安装外置插件原生支持 Dock 右侧无损最小化与恢复**：将桌面窗口宿主升级为持久化窗口会话 (`appWindows`)，彻底解除对插件 `this.root` 的隐式依赖，全面支持任意外置插件在 Dock 分隔线右侧无损最小化与恢复（完整保留 DOM、输入内容、滚动位置、顶栏插槽与异步挂载现场），并补齐插件别名归一化、僵尸项自动清理与多插件 `.is-compact` 紧凑 Dock 排版（180 项测试全绿） |
+| **`v4.7.2`** | `fix/plugin-native-dock-minimization` → `main` | **所有已安装外置插件原生支持 Dock 右侧无损最小化与恢复**：将桌面窗口宿主升级为持久化窗口会话 (`appWindows`)，彻底解除对插件 `this.root` 的隐式依赖，全面支持任意外置插件在 Dock 分隔线右侧无损最小化与恢复（完整保留 DOM、输入内容、滚动位置、顶栏插槽与异步挂载现场），并补齐插件别名归一化、僵尸项自动清理与多插件 `.is-compact` 紧凑 Dock 排版（180 项测试全绿） |
+| **`v4.7.3`**（当前正式版） | `fix/sidebar-refresh-table-metadata` → `main` | **修复「落标绑定与贯标」左侧栏刷新按钮未真实重读表结构缓存的缺陷**：`MetadataHub.refresh_catalog()` 默认置位 `invalidate_table_cache=True` 使已缓存表的 `columns_cached` 失效，前端 `DatabaseTree` 同步清空内存列缓存并强刷已展开表字段，`StandardMigratorView` 接入 `onRefreshConnection` 驱动当前打开表与树徽标实时重读最新表结构（181 项测试全绿） |
 
 ---
 
@@ -199,7 +200,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（180 项，发布前本地执行）
+# 运行全量自动化单元测试（181 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

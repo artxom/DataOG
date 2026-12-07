@@ -162,6 +162,7 @@ export class StandardMigratorView {
     this.selectedBindCols = new Set();
     this._stagingInFlight = false;
     this._bindingsDirtyAfterMigration = false;
+    this._bindingsForceRefreshOnReturn = false;
     this._bindingSearchTimer = null;
     this._queueSearchTimer = null;
     this._bindingStageBtn = null;
@@ -304,6 +305,30 @@ export class StandardMigratorView {
           this._syncFormatFromConnection(connectionId);
         }
         this.toggleSettingsDrawer(true);
+      },
+      onRefreshConnection: async ({ connectionId }) => {
+        if (this._destroyed || !connectionId) return;
+        const colPrefix = `${connectionId}::`;
+        for (const k of [...this._knownTableColCounts.keys()]) {
+          if (k.startsWith(colPrefix)) {
+            this._knownTableColCounts.delete(k);
+          }
+        }
+        if (connectionId !== this.activeConnId) {
+          this.tree.renderTreeBody();
+          return;
+        }
+        if (this.subMode === "bindings" && this.activeTable) {
+          await this.loadTableCompliance(true);
+        } else {
+          if (this.activeTable) {
+            this._bindingsDirtyAfterMigration = true;
+            this._bindingsForceRefreshOnReturn = true;
+          }
+          if (this.subMode === "bindings") {
+            await this.loadBindingsOverview();
+          }
+        }
       },
       onPreviewTable: async ({ connectionId, schemaName, tableName }) => {
         const switchedConn = connectionId !== this.activeConnId;
@@ -810,11 +835,10 @@ export class StandardMigratorView {
     const partialCount = Number(st?.partial_compliant_count || 0);
     const nonCompliantCount = Number(st?.non_compliant_count || 0);
     const knownCols = Number(this._knownTableColCounts?.get(`${cid}::${key}`) || 0);
-    const physicalTotalCols = Math.max(
-      Number(st?.total_cols || 0),
-      Number(tbl?.col_count || 0),
-      knownCols
-    );
+    const physicalTotalCols =
+      knownCols > 0
+        ? knownCols
+        : Math.max(Number(st?.total_cols || 0), Number(tbl?.col_count || 0));
     const hasPhysicalTotal = physicalTotalCols > 0;
 
     let denom = 0;
@@ -1442,11 +1466,63 @@ export class StandardMigratorView {
     }
   }
 
+  _syncTableMetaToTreeCache(connId, tableRes) {
+    if (!connId || !tableRes) return;
+    const actualSchema = tableRes?.table?.schema_name || this.activeSchema || "public";
+    const actualTable = tableRes?.table?.table_name || this.activeTable || "";
+    if (!actualTable) return;
+    const schLow = String(actualSchema).trim().toLowerCase();
+    const tblLow = String(actualTable).trim().toLowerCase();
+    const cols = Array.isArray(tableRes.columns) ? tableRes.columns : [];
+    const totCols = Number(tableRes?.summary?.total_cols ?? cols.length ?? 0);
+    const countKey = `${connId}::${schLow}.${tblLow}`;
+    if (totCols > 0) {
+      this._knownTableColCounts.set(countKey, totCols);
+    } else {
+      this._knownTableColCounts.delete(countKey);
+    }
+
+    const catTree = store.state.catalogTrees?.[connId];
+    if (catTree && Array.isArray(catTree.tables)) {
+      const catHit = catTree.tables.find((t) => {
+        const ts = String(t?.schema_name || "").trim().toLowerCase();
+        const tt = String(t?.table_name || "").trim().toLowerCase();
+        return tt === tblLow && (!ts || ts === schLow);
+      });
+      if (catHit) {
+        catHit.col_count = totCols;
+        if (typeof tableRes?.table?.table_comment === "string") {
+          catHit.table_comment = tableRes.table.table_comment;
+        }
+      }
+    }
+
+    const treeKey = `${connId}::${actualSchema}::${actualTable}`;
+    if (
+      this.tree?.tableColumnsCache &&
+      (this.tree.tableColumnsCache.has(treeKey) || this.tree.expandedTables?.has(treeKey))
+    ) {
+      this.tree.tableColumnsCache.set(
+        treeKey,
+        cols.map((c) => ({
+          ordinal_position: c.ordinal_position,
+          column_name: c.column_name,
+          data_type: c.data_type,
+          column_comment: c.column_comment || "",
+          is_primary_key: Boolean(c.is_primary_key),
+          is_distribute_key: Boolean(c.is_distribute_key),
+          is_partition_key: Boolean(c.is_partition_key),
+        }))
+      );
+    }
+  }
+
   async loadTableCompliance(forceRefresh = false) {
     if (!this.activeConnId || !this.activeTable) {
       this.render();
       return;
     }
+    this._bindingsForceRefreshOnReturn = false;
     const targetLabel = this.activeSchema
       ? `${this.activeSchema}.${this.activeTable}`
       : this.activeTable;
@@ -1467,12 +1543,7 @@ export class StandardMigratorView {
       if (this._destroyed) return;
       this.tableCheck = res;
       if (res.table_stats) this.tableStats = res.table_stats;
-      const schKey = String(res.table?.schema_name || this.activeSchema || "public").toLowerCase();
-      const tblKey = String(res.table?.table_name || this.activeTable || "").toLowerCase();
-      const totCols = Number(res.summary?.total_cols || (res.columns || []).length || 0);
-      if (this.activeConnId && tblKey && totCols > 0) {
-        this._knownTableColCounts.set(`${this.activeConnId}::${schKey}.${tblKey}`, totCols);
-      }
+      this._syncTableMetaToTreeCache(this.activeConnId, res);
       if (res.table) {
         this.activeSchema = res.table.schema_name || this.activeSchema;
         this.selectedSchema = this.activeSchema || this.selectedSchema;
@@ -1778,6 +1849,13 @@ export class StandardMigratorView {
       );
       if (this._destroyed) return;
       if (res.table_stats) this.tableStats = res.table_stats;
+      if (Array.isArray(res.tables)) {
+        for (const tr of res.tables) {
+          this._syncTableMetaToTreeCache(this.activeConnId, tr);
+        }
+      } else if (res.active_table) {
+        this._syncTableMetaToTreeCache(this.activeConnId, res.active_table);
+      }
       if (res.active_table) {
         this.tableCheck = res.active_table;
       } else if (this.activeTable && res.tables?.length) {
@@ -2593,8 +2671,10 @@ export class StandardMigratorView {
               this.activeConnId &&
               this.activeTable
             ) {
+              const forceReload = Boolean(this._bindingsForceRefreshOnReturn);
               this._bindingsDirtyAfterMigration = false;
-              this.loadTableCompliance(false);
+              this._bindingsForceRefreshOnReturn = false;
+              this.loadTableCompliance(forceReload);
               return;
             }
             if (t.id === "changelog") {
