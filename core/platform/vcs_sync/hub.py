@@ -179,6 +179,8 @@ def _format_stats_brief(stats: Dict[str, Any]) -> str:
         parts.append(f"表对 {stats['cross_tables_count']}")
     if stats.get("migration_items_count"):
         parts.append(f"贯标 {stats['migration_items_count']}")
+    if stats.get("migration_change_logs_count"):
+        parts.append(f"变更日志 {stats['migration_change_logs_count']}")
     if stats.get("connections_count"):
         parts.append(f"连接 {stats['connections_count']}")
     return " · ".join(parts)

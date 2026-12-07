@@ -539,9 +539,14 @@ export class WorkspaceView {
             `标准 ${wsStats.standards_count ?? 0}`,
             `绑标 ${wsStats.field_bindings_count ?? 0}`,
             `跨环境表对 ${wsStats.cross_tables_count ?? 0}`,
+            Number(wsStats.migration_change_logs_count || 0) > 0
+              ? `变更日志 ${wsStats.migration_change_logs_count}`
+              : "",
             `数据源 ${wsStats.connections_count ?? 0}`,
             formatBytes(w.size_bytes || 0),
-          ].join(" · ");
+          ]
+            .filter(Boolean)
+            .join(" · ");
           return el(
             "div",
             { className: `list-row-card ${w.is_active ? "ws-row-active" : ""}` },

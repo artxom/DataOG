@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import datetime
 import hashlib
@@ -69,6 +70,7 @@ ALL_MERGE_MODULES: Tuple[str, ...] = (
     "field_standard_bindings",
     "cross_mappings",
     "migration_items",
+    "migration_change_logs",
     "connection_topology",
     "metadata_cache",
 )
@@ -143,6 +145,112 @@ _STD_DICT_COLS: Tuple[str, ...] = (
     "extra_attrs_json",
     "updated_at",
 )
+
+_MIGRATION_CHANGE_LOG_COLS: Tuple[str, ...] = (
+    "change_uid",
+    "batch_id",
+    "execution_group_id",
+    "event_type",
+    "status",
+    "connection_id",
+    "connection_name",
+    "db_type",
+    "schema_name",
+    "table_name",
+    "source_item_id",
+    "ordinal_position",
+    "std_code",
+    "before_col_name",
+    "before_col_type",
+    "before_col_comment",
+    "after_col_name",
+    "after_col_type",
+    "after_col_comment",
+    "name_changed",
+    "type_changed",
+    "comment_changed",
+    "risk_level",
+    "risk_rank",
+    "risk_code",
+    "risk_label",
+    "risk_factors_json",
+    "is_lossy",
+    "strategy",
+    "backup_table_name",
+    "forward_sql",
+    "rollback_sql",
+    "rollback_of_change_id",
+    "rolled_back_by_id",
+    "rolled_back_at",
+    "note",
+    "created_at",
+)
+
+_MIGRATION_CHECKPOINT_COLS: Tuple[str, ...] = (
+    "checkpoint_uid",
+    "name",
+    "description",
+    "connection_id",
+    "connection_name",
+    "anchor_log_id",
+    "auto_created",
+    "created_at",
+)
+
+
+def _changelog_uid(row: Dict[str, Any], mapped_cid: str) -> str:
+    uid = str(row.get("change_uid") or "").strip()
+    if uid:
+        return uid
+    raw = "|".join(
+        [
+            str(mapped_cid or "").strip().lower(),
+            str(row.get("schema_name") or "public").strip().lower(),
+            str(row.get("table_name") or "").strip().lower(),
+            str(row.get("event_type") or "MIGRATION").strip().upper(),
+            str(row.get("before_col_name") or "").strip().lower(),
+            str(row.get("after_col_name") or "").strip().lower(),
+            str(row.get("created_at") or "").strip(),
+        ]
+    )
+    return f"chg_legacy_{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:14]}"
+
+
+def _checkpoint_uid(row: Dict[str, Any], mapped_cid: str) -> str:
+    uid = str(row.get("checkpoint_uid") or "").strip()
+    if uid:
+        return uid
+    raw = "|".join(
+        [
+            str(mapped_cid or "").strip().lower(),
+            str(row.get("name") or "").strip(),
+            str(row.get("created_at") or "").strip(),
+        ]
+    )
+    return f"cp_legacy_{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _is_src_changelog_newer(src: Dict[str, Any], loc: Dict[str, Any]) -> bool:
+    src_st = str(src.get("status") or "").strip().upper()
+    loc_st = str(loc.get("status") or "").strip().upper()
+    if src_st == "ROLLED_BACK" and loc_st != "ROLLED_BACK":
+        return True
+    if loc_st == "ROLLED_BACK" and src_st != "ROLLED_BACK":
+        return False
+    src_ts = max(str(src.get("rolled_back_at") or ""), str(src.get("created_at") or ""))
+    loc_ts = max(str(loc.get("rolled_back_at") or ""), str(loc.get("created_at") or ""))
+    return bool(src_ts and src_ts > loc_ts)
+
+
+def _resolve_anchor_uid(anchor_id: int, id_to_uid: Dict[int, str], ids_sorted: List[int]) -> str:
+    if anchor_id <= 0 or not ids_sorted:
+        return ""
+    if anchor_id in id_to_uid:
+        return id_to_uid[anchor_id]
+    pos = bisect.bisect_right(ids_sorted, anchor_id) - 1
+    if pos >= 0:
+        return id_to_uid.get(ids_sorted[pos], "")
+    return ""
 
 
 def _now_str() -> str:
@@ -582,6 +690,8 @@ class WorkspaceManager:
             "cross_tables_count": 0,
             "cross_columns_count": 0,
             "migration_items_count": 0,
+            "migration_change_logs_count": 0,
+            "migration_checkpoints_count": 0,
             "connections_count": 0,
             "meta_tables_count": 0,
         }
@@ -605,6 +715,8 @@ class WorkspaceManager:
                     ("cross_table_bindings", "cross_tables_count"),
                     ("cross_column_bindings", "cross_columns_count"),
                     ("migration_items", "migration_items_count"),
+                    ("migration_change_logs", "migration_change_logs_count"),
+                    ("migration_checkpoints", "migration_checkpoints_count"),
                     ("connection_topology", "connections_count"),
                     ("meta_tables", "meta_tables_count"),
                 )
@@ -661,6 +773,8 @@ class WorkspaceManager:
                 "cross_tables_count": 0,
                 "cross_columns_count": 0,
                 "migration_items_count": 0,
+                "migration_change_logs_count": 0,
+                "migration_checkpoints_count": 0,
                 "connections_count": 0,
                 "meta_tables_count": 0,
             },
@@ -1210,6 +1324,9 @@ class WorkspaceManager:
                         # 4. migration_items diff
                         mig_info = self._inspect_migration_items(sconn, src_tables, lconn, conn_id_map)
 
+                        # 4b. migration_change_logs + migration_checkpoints diff
+                        mcl_info = self._inspect_migration_change_logs(sconn, src_tables, lconn, conn_id_map)
+
                         # 5. connection_topology summary
                         topo_new = sum(1 for c in conn_preview if c["action"] == "ADD")
                         topo_matched = len(conn_preview) - topo_new
@@ -1249,6 +1366,7 @@ class WorkspaceManager:
                         "field_standard_bindings": fsb_info,
                         "cross_mappings": cross_info,
                         "migration_items": mig_info,
+                        "migration_change_logs": mcl_info,
                         "connection_topology": topo_info,
                         "metadata_cache": meta_info,
                     },
@@ -1553,6 +1671,107 @@ class WorkspaceManager:
         }
 
     @staticmethod
+    def _inspect_migration_change_logs(
+        sconn: sqlite3.Connection,
+        src_tables: Set[str],
+        lconn: sqlite3.Connection,
+        conn_id_map: Dict[str, str],
+    ) -> Dict[str, int]:
+        local_logs: Dict[str, Dict[str, Any]] = {}
+        for r in lconn.execute("SELECT * FROM migration_change_logs ORDER BY id ASC").fetchall():
+            rd = dict(r)
+            uid = _changelog_uid(rd, str(rd.get("connection_id") or ""))
+            local_logs[uid] = rd
+
+        local_cps: Dict[str, Dict[str, Any]] = {}
+        for r in lconn.execute("SELECT * FROM migration_checkpoints ORDER BY id ASC").fetchall():
+            rd = dict(r)
+            uid = _checkpoint_uid(rd, str(rd.get("connection_id") or ""))
+            local_cps[uid] = rd
+
+        src_logs_rows: List[Dict[str, Any]] = []
+        if "migration_change_logs" in src_tables:
+            scols = _get_table_columns(sconn, "migration_change_logs")
+            sel_cols = [c for c in ("id", *_MIGRATION_CHANGE_LOG_COLS) if c in scols]
+            if sel_cols:
+                col_sql = ", ".join(f'"{c}"' for c in sel_cols)
+                ord_sql = '"id" ASC' if "id" in scols else col_sql
+                src_logs_rows = [
+                    dict(r)
+                    for r in sconn.execute(
+                        f'SELECT {col_sql} FROM "migration_change_logs" ORDER BY {ord_sql}'
+                    ).fetchall()
+                ]
+
+        src_cps_rows: List[Dict[str, Any]] = []
+        if "migration_checkpoints" in src_tables:
+            cp_scols = _get_table_columns(sconn, "migration_checkpoints")
+            cp_sel = [c for c in ("id", *_MIGRATION_CHECKPOINT_COLS) if c in cp_scols]
+            if cp_sel:
+                col_sql = ", ".join(f'"{c}"' for c in cp_sel)
+                ord_sql = '"id" ASC' if "id" in cp_scols else col_sql
+                src_cps_rows = [
+                    dict(r)
+                    for r in sconn.execute(
+                        f'SELECT {col_sql} FROM "migration_checkpoints" ORDER BY {ord_sql}'
+                    ).fetchall()
+                ]
+
+        log_new = log_conf = log_same = log_newer = 0
+        for sr in src_logs_rows:
+            raw_cid = str(sr.get("connection_id") or "").strip()
+            mapped_cid = conn_id_map.get(raw_cid, raw_cid) if raw_cid else ""
+            uid = _changelog_uid(sr, mapped_cid)
+            loc = local_logs.get(uid)
+            if loc is None:
+                log_new += 1
+                continue
+            same_state = (
+                str(sr.get("status") or "").strip().upper() == str(loc.get("status") or "").strip().upper()
+                and str(sr.get("rolled_back_at") or "") == str(loc.get("rolled_back_at") or "")
+                and str(sr.get("note") or "") == str(loc.get("note") or "")
+            )
+            if same_state:
+                log_same += 1
+            else:
+                log_conf += 1
+                if _is_src_changelog_newer(sr, loc):
+                    log_newer += 1
+
+        cp_new = cp_conf = cp_same = cp_newer = 0
+        for cp in src_cps_rows:
+            raw_cid = str(cp.get("connection_id") or "").strip()
+            mapped_cid = conn_id_map.get(raw_cid, raw_cid) if raw_cid else ""
+            uid = _checkpoint_uid(cp, mapped_cid)
+            loc = local_cps.get(uid)
+            if loc is None:
+                cp_new += 1
+                continue
+            same_cp = (
+                str(cp.get("name") or "") == str(loc.get("name") or "")
+                and str(cp.get("description") or "") == str(loc.get("description") or "")
+            )
+            if same_cp:
+                cp_same += 1
+            else:
+                cp_conf += 1
+                if str(cp.get("created_at") or "") > str(loc.get("created_at") or ""):
+                    cp_newer += 1
+
+        return {
+            "source_count": len(src_logs_rows) + len(src_cps_rows),
+            "local_count": len(local_logs) + len(local_cps),
+            "source_logs_count": len(src_logs_rows),
+            "local_logs_count": len(local_logs),
+            "source_checkpoints_count": len(src_cps_rows),
+            "local_checkpoints_count": len(local_cps),
+            "new_count": log_new + cp_new,
+            "conflict_count": log_conf + cp_conf,
+            "same_count": log_same + cp_same,
+            "newer_in_source_count": log_newer + cp_newer,
+        }
+
+    @staticmethod
     def _inspect_metadata_cache(
         sconn: sqlite3.Connection,
         src_tables: Set[str],
@@ -1662,6 +1881,13 @@ class WorkspaceManager:
                         if "migration_items" in chosen_set and "migration_items" in src_tables:
                             details["migration_items"] = self._merge_migration_items(
                                 sconn, lconn, eff_strategy, conn_id_map
+                            )
+
+                        if "migration_change_logs" in chosen_set and (
+                            "migration_change_logs" in src_tables or "migration_checkpoints" in src_tables
+                        ):
+                            details["migration_change_logs"] = self._merge_migration_change_logs(
+                                sconn, src_tables, lconn, conn_id_map, eff_strategy
                             )
 
                         if "metadata_cache" in chosen_set:
@@ -2463,6 +2689,364 @@ class WorkspaceManager:
         return {"added": added, "updated": updated, "skipped": skipped}
 
     @staticmethod
+    def _merge_migration_change_logs(
+        sconn: sqlite3.Connection,
+        src_tables: Set[str],
+        lconn: sqlite3.Connection,
+        conn_id_map: Dict[str, str],
+        strategy: str,
+    ) -> Dict[str, int]:
+        added = updated = skipped = 0
+        conn_names: Dict[str, str] = {
+            str(r["connection_id"]): str(r["name"] or "")
+            for r in lconn.execute("SELECT connection_id, name FROM connection_topology").fetchall()
+            if str(r["connection_id"] or "").strip()
+        }
+
+        # 1. 加载本地日志与 Checkpoint 并建立 UID 索引
+        local_log_rows = [
+            dict(r) for r in lconn.execute("SELECT * FROM migration_change_logs ORDER BY id ASC").fetchall()
+        ]
+        local_id_to_uid: Dict[int, str] = {}
+        local_ids_sorted: List[int] = []
+        merged_logs_by_uid: Dict[str, Dict[str, Any]] = {}
+        for r in local_log_rows:
+            orig_id = int(r.get("id") or 0)
+            uid = _changelog_uid(r, str(r.get("connection_id") or ""))
+            r["change_uid"] = uid
+            r["_origin"] = 0
+            r["_orig_id"] = orig_id
+            r["_uid"] = uid
+            merged_logs_by_uid[uid] = r
+            if orig_id > 0:
+                local_id_to_uid[orig_id] = uid
+                local_ids_sorted.append(orig_id)
+        for r in local_log_rows:
+            rb_of = int(r.get("rollback_of_change_id") or 0)
+            rb_by = int(r.get("rolled_back_by_id") or 0)
+            r["_rollback_of_uid"] = local_id_to_uid.get(rb_of, "") if rb_of > 0 else ""
+            r["_rolled_back_by_uid"] = local_id_to_uid.get(rb_by, "") if rb_by > 0 else ""
+
+        local_cp_rows = [
+            dict(r) for r in lconn.execute("SELECT * FROM migration_checkpoints ORDER BY id ASC").fetchall()
+        ]
+        merged_cps_by_uid: Dict[str, Dict[str, Any]] = {}
+        for cp in local_cp_rows:
+            orig_id = int(cp.get("id") or 0)
+            uid = _checkpoint_uid(cp, str(cp.get("connection_id") or ""))
+            cp["checkpoint_uid"] = uid
+            cp["_origin"] = 0
+            cp["_orig_id"] = orig_id
+            cp["_uid"] = uid
+            cp["_anchor_uid"] = _resolve_anchor_uid(
+                int(cp.get("anchor_log_id") or 0), local_id_to_uid, local_ids_sorted
+            )
+            merged_cps_by_uid[uid] = cp
+
+        # 2. 加载来源日志与 Checkpoint 并重映射 connection_id / connection_name / UID
+        src_log_rows: List[Dict[str, Any]] = []
+        if "migration_change_logs" in src_tables:
+            scols = _get_table_columns(sconn, "migration_change_logs")
+            sel_cols = [c for c in ("id", *_MIGRATION_CHANGE_LOG_COLS) if c in scols]
+            if sel_cols:
+                col_sql = ", ".join(f'"{c}"' for c in sel_cols)
+                ord_sql = '"id" ASC' if "id" in scols else col_sql
+                for idx, raw_r in enumerate(
+                    sconn.execute(f'SELECT {col_sql} FROM "migration_change_logs" ORDER BY {ord_sql}').fetchall(),
+                    start=1,
+                ):
+                    sr = dict(raw_r)
+                    raw_cid = str(sr.get("connection_id") or "").strip()
+                    mapped_cid = conn_id_map.get(raw_cid, raw_cid) if raw_cid else ""
+                    sr["connection_id"] = mapped_cid
+                    if mapped_cid and conn_names.get(mapped_cid):
+                        sr["connection_name"] = conn_names[mapped_cid]
+                    uid = _changelog_uid(sr, mapped_cid)
+                    sr["change_uid"] = uid
+                    orig_id = int(sr.get("id") or idx)
+                    sr["_origin"] = 1
+                    sr["_orig_id"] = orig_id
+                    sr["_uid"] = uid
+                    src_log_rows.append(sr)
+
+        src_id_to_uid: Dict[int, str] = {}
+        src_ids_sorted: List[int] = []
+        for sr in src_log_rows:
+            oid = int(sr["_orig_id"])
+            if oid > 0:
+                src_id_to_uid[oid] = sr["_uid"]
+                src_ids_sorted.append(oid)
+        for sr in src_log_rows:
+            rb_of = int(sr.get("rollback_of_change_id") or 0)
+            rb_by = int(sr.get("rolled_back_by_id") or 0)
+            sr["_rollback_of_uid"] = src_id_to_uid.get(rb_of, "") if rb_of > 0 else ""
+            sr["_rolled_back_by_uid"] = src_id_to_uid.get(rb_by, "") if rb_by > 0 else ""
+
+        src_cp_rows: List[Dict[str, Any]] = []
+        if "migration_checkpoints" in src_tables:
+            cp_scols = _get_table_columns(sconn, "migration_checkpoints")
+            cp_sel = [c for c in ("id", *_MIGRATION_CHECKPOINT_COLS) if c in cp_scols]
+            if cp_sel:
+                col_sql = ", ".join(f'"{c}"' for c in cp_sel)
+                ord_sql = '"id" ASC' if "id" in cp_scols else col_sql
+                for idx, raw_cp in enumerate(
+                    sconn.execute(f'SELECT {col_sql} FROM "migration_checkpoints" ORDER BY {ord_sql}').fetchall(),
+                    start=1,
+                ):
+                    cp = dict(raw_cp)
+                    raw_cid = str(cp.get("connection_id") or "").strip()
+                    mapped_cid = conn_id_map.get(raw_cid, raw_cid) if raw_cid else ""
+                    cp["connection_id"] = mapped_cid
+                    if mapped_cid and conn_names.get(mapped_cid):
+                        cp["connection_name"] = conn_names[mapped_cid]
+                    uid = _checkpoint_uid(cp, mapped_cid)
+                    cp["checkpoint_uid"] = uid
+                    cp["_origin"] = 1
+                    cp["_orig_id"] = int(cp.get("id") or idx)
+                    cp["_uid"] = uid
+                    cp["_anchor_uid"] = _resolve_anchor_uid(
+                        int(cp.get("anchor_log_id") or 0), src_id_to_uid, src_ids_sorted
+                    )
+                    src_cp_rows.append(cp)
+
+        # 3. 按策略合并日志与 Checkpoint
+        logs_changed = False
+        cps_changed = False
+
+        for sr in src_log_rows:
+            uid = sr["_uid"]
+            loc = merged_logs_by_uid.get(uid)
+            if loc is None:
+                merged_logs_by_uid[uid] = sr
+                added += 1
+                logs_changed = True
+                continue
+            same_state = (
+                str(sr.get("status") or "").strip().upper() == str(loc.get("status") or "").strip().upper()
+                and str(sr.get("rolled_back_at") or "") == str(loc.get("rolled_back_at") or "")
+                and str(sr.get("note") or "") == str(loc.get("note") or "")
+            )
+            if same_state:
+                skipped += 1
+                continue
+            should_update = strategy == "overwrite" or (
+                strategy == "newer" and _is_src_changelog_newer(sr, loc)
+            )
+            if should_update:
+                loc["status"] = str(sr.get("status") or loc.get("status") or "APPLIED")
+                loc["rolled_back_at"] = str(sr.get("rolled_back_at") or "")
+                if sr.get("_rolled_back_by_uid"):
+                    loc["_rolled_back_by_uid"] = sr["_rolled_back_by_uid"]
+                elif loc["status"].upper() != "ROLLED_BACK":
+                    loc["_rolled_back_by_uid"] = ""
+                if sr.get("note") is not None and str(sr.get("note") or ""):
+                    loc["note"] = str(sr.get("note") or "")
+                if not str(loc.get("std_code") or "").strip() and str(sr.get("std_code") or "").strip():
+                    loc["std_code"] = str(sr.get("std_code") or "").strip()
+                updated += 1
+                logs_changed = True
+            else:
+                skipped += 1
+
+        for cp in src_cp_rows:
+            uid = cp["_uid"]
+            loc = merged_cps_by_uid.get(uid)
+            if loc is None:
+                merged_cps_by_uid[uid] = cp
+                added += 1
+                cps_changed = True
+                continue
+            same_cp = (
+                str(cp.get("name") or "") == str(loc.get("name") or "")
+                and str(cp.get("description") or "") == str(loc.get("description") or "")
+            )
+            if same_cp:
+                skipped += 1
+                continue
+            should_update = strategy == "overwrite" or (
+                strategy == "newer" and str(cp.get("created_at") or "") > str(loc.get("created_at") or "")
+            )
+            if should_update:
+                loc["name"] = str(cp.get("name") or loc.get("name") or "")
+                loc["description"] = str(cp.get("description") or "")
+                updated += 1
+                cps_changed = True
+            else:
+                skipped += 1
+
+        if not logs_changed and not cps_changed:
+            return {"added": 0, "updated": 0, "skipped": skipped}
+
+        # 4. Lamport 单调因果时间线排序并重建自增 ID 与全部整数外键
+        all_logs = list(merged_logs_by_uid.values())
+        for origin_val in (0, 1):
+            running_ts = ""
+            origin_logs = sorted(
+                (r for r in all_logs if r["_origin"] == origin_val),
+                key=lambda x: x["_orig_id"],
+            )
+            for r in origin_logs:
+                cts = str(r.get("created_at") or "")
+                if cts > running_ts:
+                    running_ts = cts
+                r["_sort_ts"] = running_ts
+                r["_after_target_rank"] = 0
+
+        for r in all_logs:
+            target_uid = r.get("_rollback_of_uid") or ""
+            target_row = merged_logs_by_uid.get(target_uid) if target_uid else None
+            if target_row is not None:
+                if str(target_row.get("_sort_ts") or "") >= str(r.get("_sort_ts") or ""):
+                    r["_sort_ts"] = target_row["_sort_ts"]
+                r["_after_target_rank"] = 1
+
+        all_logs.sort(
+            key=lambda x: (
+                str(x.get("_sort_ts") or ""),
+                int(x.get("_after_target_rank") or 0),
+                int(x["_origin"]),
+                int(x["_orig_id"]),
+            )
+        )
+        uid_to_new_id: Dict[str, int] = {}
+        for new_id, r in enumerate(all_logs, start=1):
+            uid_to_new_id[r["_uid"]] = new_id
+            r["id"] = new_id
+
+        for r in all_logs:
+            r["rollback_of_change_id"] = uid_to_new_id.get(r.get("_rollback_of_uid") or "", 0)
+            r["rolled_back_by_id"] = uid_to_new_id.get(r.get("_rolled_back_by_uid") or "", 0)
+
+        def _row_tuple_for_log(r: Dict[str, Any]) -> Tuple[Any, ...]:
+            defaults: Dict[str, Any] = {
+                "change_uid": r["_uid"],
+                "batch_id": "",
+                "execution_group_id": "",
+                "event_type": "MIGRATION",
+                "status": "APPLIED",
+                "connection_id": "",
+                "connection_name": "",
+                "db_type": "",
+                "schema_name": "public",
+                "table_name": "",
+                "source_item_id": 0,
+                "ordinal_position": 0,
+                "std_code": "",
+                "before_col_name": "",
+                "before_col_type": "",
+                "before_col_comment": "",
+                "after_col_name": "",
+                "after_col_type": "",
+                "after_col_comment": "",
+                "name_changed": 0,
+                "type_changed": 0,
+                "comment_changed": 0,
+                "risk_level": "L4",
+                "risk_rank": 4,
+                "risk_code": "SAFE_CHANGE",
+                "risk_label": "",
+                "risk_factors_json": "[]",
+                "is_lossy": 0,
+                "strategy": "DIRECT_ALTER",
+                "backup_table_name": "",
+                "forward_sql": "",
+                "rollback_sql": "",
+                "rollback_of_change_id": 0,
+                "rolled_back_by_id": 0,
+                "rolled_back_at": "",
+                "note": "",
+                "created_at": "",
+            }
+            int_cols = {
+                "source_item_id",
+                "ordinal_position",
+                "name_changed",
+                "type_changed",
+                "comment_changed",
+                "risk_rank",
+                "is_lossy",
+                "rollback_of_change_id",
+                "rolled_back_by_id",
+            }
+            vals: List[Any] = [int(r["id"])]
+            for c in _MIGRATION_CHANGE_LOG_COLS:
+                v = r.get(c, defaults[c])
+                if c in int_cols:
+                    vals.append(int(v or 0))
+                else:
+                    vals.append(str(v if v is not None else defaults[c]))
+            return tuple(vals)
+
+        if logs_changed:
+            lconn.execute("DELETE FROM migration_change_logs")
+            has_seq = lconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+            ).fetchone()
+            if has_seq:
+                lconn.execute("DELETE FROM sqlite_sequence WHERE name = 'migration_change_logs'")
+            if all_logs:
+                cols_sql = ", ".join(f'"{c}"' for c in ("id", *_MIGRATION_CHANGE_LOG_COLS))
+                ph = ", ".join("?" for _ in range(1 + len(_MIGRATION_CHANGE_LOG_COLS)))
+                lconn.executemany(
+                    f'INSERT INTO migration_change_logs ({cols_sql}) VALUES ({ph})',
+                    [_row_tuple_for_log(r) for r in all_logs],
+                )
+
+        if cps_changed or logs_changed:
+            all_cps = list(merged_cps_by_uid.values())
+            for origin_val in (0, 1):
+                running_ts = ""
+                origin_cps = sorted(
+                    (c for c in all_cps if c["_origin"] == origin_val),
+                    key=lambda x: x["_orig_id"],
+                )
+                for c in origin_cps:
+                    cts = str(c.get("created_at") or "")
+                    if cts > running_ts:
+                        running_ts = cts
+                    c["_sort_ts"] = running_ts
+            all_cps.sort(
+                key=lambda x: (
+                    str(x.get("_sort_ts") or ""),
+                    int(x["_origin"]),
+                    int(x["_orig_id"]),
+                )
+            )
+            for new_cp_id, cp in enumerate(all_cps, start=1):
+                cp["id"] = new_cp_id
+                anchor_uid = cp.get("_anchor_uid") or ""
+                cp["anchor_log_id"] = uid_to_new_id.get(anchor_uid, 0) if anchor_uid else 0
+
+            lconn.execute("DELETE FROM migration_checkpoints")
+            has_seq = lconn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_sequence'"
+            ).fetchone()
+            if has_seq:
+                lconn.execute("DELETE FROM sqlite_sequence WHERE name = 'migration_checkpoints'")
+            if all_cps:
+                cp_cols_sql = ", ".join(f'"{c}"' for c in ("id", *_MIGRATION_CHECKPOINT_COLS))
+                cp_ph = ", ".join("?" for _ in range(1 + len(_MIGRATION_CHECKPOINT_COLS)))
+                lconn.executemany(
+                    f'INSERT INTO migration_checkpoints ({cp_cols_sql}) VALUES ({cp_ph})',
+                    [
+                        (
+                            int(cp["id"]),
+                            str(cp["_uid"]),
+                            str(cp.get("name") or ""),
+                            str(cp.get("description") or ""),
+                            str(cp.get("connection_id") or ""),
+                            str(cp.get("connection_name") or ""),
+                            int(cp.get("anchor_log_id") or 0),
+                            int(cp.get("auto_created") or 0),
+                            str(cp.get("created_at") or ""),
+                        )
+                        for cp in all_cps
+                    ],
+                )
+
+        return {"added": added, "updated": updated, "skipped": skipped}
+
+    @staticmethod
     def _merge_metadata_cache(
         sconn: sqlite3.Connection,
         src_tables: Set[str],
@@ -2666,7 +3250,11 @@ class WorkspaceManager:
             copy_keys.update({"cross_standard_filename", "cross_standard_imported_at"})
         if "connection_topology" in chosen_modules:
             copy_keys.update(conn_ref_keys)
-        if "field_standard_bindings" in chosen_modules or "migration_items" in chosen_modules:
+        if (
+            "field_standard_bindings" in chosen_modules
+            or "migration_items" in chosen_modules
+            or "migration_change_logs" in chosen_modules
+        ):
             copy_keys.add("migrator_connection_id")
         if "cross_mappings" in chosen_modules:
             copy_keys.update({"cross_source_connection_id", "cross_target_connection_id"})

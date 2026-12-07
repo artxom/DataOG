@@ -3381,6 +3381,348 @@ console.log("NODE_PROGRESS_CARD_OK");
         self.assertEqual(proc.returncode, 0, f"Node UI check failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         self.assertIn("NODE_PROGRESS_CARD_OK", proc.stdout)
 
+    def test_git_concurrent_sync_merges_migration_change_logs_and_checkpoints(self) -> None:
+        """真实 Git 双客户端并发同步：自动合并双方落标变更日志、Checkpoint 还原点及回滚状态并双向收敛."""
+        if not shutil.which("git"):
+            self.skipTest("git CLI 不可用")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bare_repo = _init_bare_git_repo(os.path.join(tmp, "collab_logs.git"))
+            app_a = create_app(private_root=os.path.join(tmp, "git_logs_va"))
+            app_b = create_app(private_root=os.path.join(tmp, "git_logs_vb"))
+            ctx_a: PlatformContext = app_a.state.platform_ctx
+            ctx_b: PlatformContext = app_b.state.platform_ctx
+            _activate_ctx(ctx_a)
+            _activate_ctx(ctx_b)
+            cli_a, cli_b = TestClient(app_a), TestClient(app_b)
+
+            try:
+                # 1. Client A 初始化基础变更日志与还原点并推送
+                ctx_a.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-git-dws",
+                        "name": "Git共享DWS",
+                        "db_type": "DWS",
+                        "host": "10.88.2.10",
+                        "port": 8000,
+                        "dbname": "dw_logs",
+                        "user": "u1",
+                        "password": "GitSecretPassword!",
+                    }
+                )
+                with ctx_a.store.module_db("workspace") as wa:
+                    wa.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, created_at
+                        ) VALUES (
+                            1, 'chg_base_1', 'b0', 'MIGRATION', 'APPLIED',
+                            'conn-git-dws', 'Git共享DWS', 'DWS', 'dwd', 't_base',
+                            'c0', 'varchar(16)', 'c1', 'varchar(32)',
+                            'L1', 1, 'DIRECT_ALTER', '2026-12-07 09:00:00'
+                        )
+                        """
+                    )
+                    wa.execute(
+                        """
+                        INSERT INTO migration_checkpoints (
+                            id, checkpoint_uid, name, description, connection_id, connection_name,
+                            anchor_log_id, auto_created, created_at
+                        ) VALUES (
+                            1, 'cp_base_1', '初始基准点', '', 'conn-git-dws', 'Git共享DWS',
+                            1, 0, '2026-12-07 09:01:00'
+                        )
+                        """
+                    )
+                r_init = cli_a.put(
+                    "/api/platform/vcs/config",
+                    json={"enabled": True, "provider": "git", "repo_url": bare_repo, "sync_immediately": True},
+                )
+                self.assertEqual(r_init.status_code, 200, r_init.text)
+
+                # 2. Client B 拉取初始版本
+                r_pull = cli_b.put(
+                    "/api/platform/vcs/config",
+                    json={"enabled": True, "provider": "git", "repo_url": bare_repo, "sync_immediately": True},
+                )
+                self.assertEqual(r_pull.status_code, 200, r_pull.text)
+
+                # 3. 并发演进：A 回滚 chg_base_1 并新增 chg_a_2 + cp_a；B 本地新增 chg_b_2 + cp_b
+                with ctx_a.store.module_db("workspace") as wa:
+                    wa.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, rollback_of_change_id, note, created_at
+                        ) VALUES (
+                            2, 'chg_base_rb_a', '', 'ROLLBACK', 'APPLIED',
+                            'conn-git-dws', 'Git共享DWS', 'DWS', 'dwd', 't_base',
+                            'c1', 'varchar(32)', 'c0', 'varchar(16)',
+                            'L4', 4, 'REVERSE_ALTER', 1, 'A 回滚基准', '2026-12-07 10:00:00'
+                        )
+                        """
+                    )
+                    wa.execute(
+                        """
+                        UPDATE migration_change_logs
+                        SET status = 'ROLLED_BACK', rolled_back_by_id = 2, rolled_back_at = '2026-12-07 10:00:00'
+                        WHERE id = 1
+                        """
+                    )
+                    wa.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, created_at
+                        ) VALUES (
+                            3, 'chg_a_2', 'ba', 'MIGRATION', 'APPLIED',
+                            'conn-git-dws', 'Git共享DWS', 'DWS', 'dwd', 't_a',
+                            'a_old', 'varchar(10)', 'a_new', 'varchar(20)',
+                            'L1', 1, 'DIRECT_ALTER', '2026-12-07 10:02:00'
+                        )
+                        """
+                    )
+                    wa.execute(
+                        """
+                        INSERT INTO migration_checkpoints (
+                            id, checkpoint_uid, name, description, connection_id, connection_name,
+                            anchor_log_id, auto_created, created_at
+                        ) VALUES (
+                            2, 'cp_a', 'A还原点', '', 'conn-git-dws', 'Git共享DWS',
+                            3, 0, '2026-12-07 10:03:00'
+                        )
+                        """
+                    )
+                r_ca = cli_a.post("/api/platform/vcs/commit", json={"message": "A 回滚并新增日志", "force": True})
+                self.assertEqual(r_ca.status_code, 200, r_ca.text)
+
+                with ctx_b.store.module_db("workspace") as wb:
+                    wb.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, created_at
+                        ) VALUES (
+                            2, 'chg_b_2', 'bb', 'MIGRATION', 'APPLIED',
+                            'conn-git-dws', 'Git共享DWS', 'DWS', 'dwd', 't_b',
+                            'b_old', 'varchar(10)', 'b_new', 'varchar(20)',
+                            'L1', 1, 'DIRECT_ALTER', '2026-12-07 10:05:00'
+                        )
+                        """
+                    )
+                    wb.execute(
+                        """
+                        INSERT INTO migration_checkpoints (
+                            id, checkpoint_uid, name, description, connection_id, connection_name,
+                            anchor_log_id, auto_created, created_at
+                        ) VALUES (
+                            2, 'cp_b', 'B还原点', '', 'conn-git-dws', 'Git共享DWS',
+                            2, 0, '2026-12-07 10:06:00'
+                        )
+                        """
+                    )
+
+                # 4. B 执行同步 -> merged_and_committed；A 再同步拉取收敛
+                r_sb = cli_b.post("/api/platform/vcs/sync")
+                self.assertEqual(r_sb.status_code, 200, r_sb.text)
+                b_sync = r_sb.json()["sync_result"]
+                self.assertEqual(b_sync["action"], "merged_and_committed")
+
+                r_sa = cli_a.post("/api/platform/vcs/sync")
+                self.assertEqual(r_sa.status_code, 200, r_sa.text)
+                self.assertEqual(r_sa.json()["sync_result"]["action"], "pulled")
+
+                for ctx_chk in (ctx_a, ctx_b):
+                    with ctx_chk.store.module_db("workspace") as wc:
+                        logs = {
+                            r["change_uid"]: dict(r)
+                            for r in wc.execute("SELECT * FROM migration_change_logs").fetchall()
+                        }
+                        cps = {
+                            r["checkpoint_uid"]: dict(r)
+                            for r in wc.execute("SELECT * FROM migration_checkpoints").fetchall()
+                        }
+                    self.assertEqual(set(logs.keys()), {"chg_base_1", "chg_base_rb_a", "chg_a_2", "chg_b_2"})
+                    self.assertEqual(set(cps.keys()), {"cp_base_1", "cp_a", "cp_b"})
+                    self.assertEqual(logs["chg_base_1"]["status"], "ROLLED_BACK")
+                    self.assertEqual(logs["chg_base_1"]["rolled_back_by_id"], logs["chg_base_rb_a"]["id"])
+                    self.assertEqual(logs["chg_base_rb_a"]["rollback_of_change_id"], logs["chg_base_1"]["id"])
+                    self.assertEqual(cps["cp_base_1"]["anchor_log_id"], logs["chg_base_1"]["id"])
+                    self.assertEqual(cps["cp_a"]["anchor_log_id"], logs["chg_a_2"]["id"])
+                    self.assertEqual(cps["cp_b"]["anchor_log_id"], logs["chg_b_2"]["id"])
+            finally:
+                ctx_a.close()
+                ctx_b.close()
+
+    def test_svn_concurrent_sync_merges_migration_change_logs_and_checkpoints(self) -> None:
+        """SVN 分支同名分片并发同步：完整合并双方落标变更日志与 Checkpoint 并双向收敛."""
+        with tempfile.TemporaryDirectory() as tmp:
+            svn_store = os.path.join(tmp, "svn_logs_store")
+            os.makedirs(svn_store, exist_ok=True)
+            svn_shim = _create_svn_shim_executable(tmp, svn_store)
+            svn_url = "https://svn.company.local/svn/dataog/branches/logs-collab"
+
+            app_a = create_app(private_root=os.path.join(tmp, "svn_logs_va"))
+            app_b = create_app(private_root=os.path.join(tmp, "svn_logs_vb"))
+            ctx_a: PlatformContext = app_a.state.platform_ctx
+            ctx_b: PlatformContext = app_b.state.platform_ctx
+            _activate_ctx(ctx_a)
+            _activate_ctx(ctx_b)
+            cli_a, cli_b = TestClient(app_a), TestClient(app_b)
+
+            try:
+                ctx_a.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-svn-logs",
+                        "name": "SVN共享DWS",
+                        "db_type": "DWS",
+                        "host": "10.88.3.10",
+                        "port": 8000,
+                        "dbname": "dw_svn_logs",
+                        "user": "u1",
+                        "password": "SvnSecretPassword!",
+                    }
+                )
+                with ctx_a.store.module_db("workspace") as wa:
+                    wa.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, created_at
+                        ) VALUES (
+                            1, 'chg_svn_base', 'sb0', 'MIGRATION', 'APPLIED',
+                            'conn-svn-logs', 'SVN共享DWS', 'DWS', 'dwd', 't_svn',
+                            's0', 'varchar(16)', 's1', 'varchar(32)',
+                            'L1', 1, 'DIRECT_ALTER', '2026-12-07 09:00:00'
+                        )
+                        """
+                    )
+                r1 = cli_a.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "svn",
+                        "repo_url": svn_url,
+                        "auth_mode": "password",
+                        "username": "u_a",
+                        "password": "PassA!123",
+                        "cli_path": svn_shim,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(r1.status_code, 200, r1.text)
+
+                r2 = cli_b.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "svn",
+                        "repo_url": svn_url,
+                        "auth_mode": "password",
+                        "username": "u_b",
+                        "password": "PassB!123",
+                        "cli_path": svn_shim,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(r2.status_code, 200, r2.text)
+
+                # A 新增日志 + Checkpoint 并提交；B 本地并发新增日志 + Checkpoint
+                with ctx_a.store.module_db("workspace") as wa:
+                    wa.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, created_at
+                        ) VALUES (
+                            2, 'chg_svn_a', 'sa', 'MIGRATION', 'APPLIED',
+                            'conn-svn-logs', 'SVN共享DWS', 'DWS', 'dwd', 't_svn_a',
+                            'sa0', 'varchar(10)', 'sa1', 'varchar(20)',
+                            'L1', 1, 'DIRECT_ALTER', '2026-12-07 10:00:00'
+                        )
+                        """
+                    )
+                    wa.execute(
+                        """
+                        INSERT INTO migration_checkpoints (
+                            id, checkpoint_uid, name, description, connection_id, connection_name,
+                            anchor_log_id, auto_created, created_at
+                        ) VALUES (
+                            1, 'cp_svn_a', 'SVN_A点', '', 'conn-svn-logs', 'SVN共享DWS',
+                            2, 0, '2026-12-07 10:01:00'
+                        )
+                        """
+                    )
+                r_ca = cli_a.post("/api/platform/vcs/commit", json={"message": "SVN A 提交日志", "force": True})
+                self.assertEqual(r_ca.status_code, 200, r_ca.text)
+
+                with ctx_b.store.module_db("workspace") as wb:
+                    wb.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, created_at
+                        ) VALUES (
+                            2, 'chg_svn_b', 'sb', 'MIGRATION', 'APPLIED',
+                            'conn-svn-logs', 'SVN共享DWS', 'DWS', 'dwd', 't_svn_b',
+                            'sb0', 'varchar(10)', 'sb1', 'varchar(20)',
+                            'L1', 1, 'DIRECT_ALTER', '2026-12-07 10:05:00'
+                        )
+                        """
+                    )
+                    wb.execute(
+                        """
+                        INSERT INTO migration_checkpoints (
+                            id, checkpoint_uid, name, description, connection_id, connection_name,
+                            anchor_log_id, auto_created, created_at
+                        ) VALUES (
+                            1, 'cp_svn_b', 'SVN_B点', '', 'conn-svn-logs', 'SVN共享DWS',
+                            2, 0, '2026-12-07 10:06:00'
+                        )
+                        """
+                    )
+
+                r_sb = cli_b.post("/api/platform/vcs/sync")
+                self.assertEqual(r_sb.status_code, 200, r_sb.text)
+                self.assertEqual(r_sb.json()["sync_result"]["action"], "merged_and_committed")
+
+                r_sa = cli_a.post("/api/platform/vcs/sync")
+                self.assertEqual(r_sa.status_code, 200, r_sa.text)
+                self.assertEqual(r_sa.json()["sync_result"]["action"], "pulled")
+
+                for ctx_chk in (ctx_a, ctx_b):
+                    with ctx_chk.store.module_db("workspace") as wc:
+                        logs = {
+                            r["change_uid"]: dict(r)
+                            for r in wc.execute("SELECT * FROM migration_change_logs").fetchall()
+                        }
+                        cps = {
+                            r["checkpoint_uid"]: dict(r)
+                            for r in wc.execute("SELECT * FROM migration_checkpoints").fetchall()
+                        }
+                    self.assertEqual(set(logs.keys()), {"chg_svn_base", "chg_svn_a", "chg_svn_b"})
+                    self.assertEqual(set(cps.keys()), {"cp_svn_a", "cp_svn_b"})
+                    self.assertEqual(cps["cp_svn_a"]["anchor_log_id"], logs["chg_svn_a"]["id"])
+                    self.assertEqual(cps["cp_svn_b"]["anchor_log_id"], logs["chg_svn_b"]["id"])
+            finally:
+                ctx_a.close()
+                ctx_b.close()
+
 
 if __name__ == "__main__":
     unittest.main()
