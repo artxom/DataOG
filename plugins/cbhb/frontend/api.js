@@ -45,6 +45,9 @@ export const cbhbApi = {
   batchUpdateTables: (payload) =>
     requestJson(`${BASE}/tables-batch-update`, { method: "POST", body: payload }),
 
+  bulkSaveTables: (payload) =>
+    requestJson(`${BASE}/tables-bulk-save`, { method: "POST", body: payload }),
+
   aiInferPreview: (payload, opts = {}) =>
     requestJson(`${BASE}/ai-infer-preview`, withRequestOpts({ method: "POST", body: payload }, opts)),
 
@@ -79,24 +82,75 @@ export const cbhbApi = {
   saveSchemaSettings: (payload) =>
     requestJson(`${BASE}/schema-settings`, { method: "PUT", body: payload }),
 
-  importHistory: (file, { connectionId, schemaName, mergeMode = "fill_empty", progressId = "" }, opts = {}) => {
+  previewDdmImport: (
+    file,
+    {
+      connectionId,
+      schemaName,
+      mergeMode = "overwrite",
+      sourceSchema = "",
+      matchScope = "matched_only",
+      syncColumnOverrides = true,
+      syncRelations = true,
+    },
+    opts = {}
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("connection_id", connectionId);
     fd.append("schema_name", schemaName);
     fd.append("merge_mode", mergeMode);
+    if (sourceSchema) fd.append("source_schema", sourceSchema);
+    fd.append("match_scope", matchScope);
+    fd.append("sync_column_overrides", syncColumnOverrides ? "true" : "false");
+    fd.append("sync_relations", syncRelations ? "true" : "false");
+    return uploadFormData(`${BASE}/import-ddm-preview`, fd, opts);
+  },
+
+  importHistory: (
+    file,
+    {
+      connectionId,
+      schemaName,
+      mergeMode = "fill_empty",
+      sourceSchema = "",
+      matchScope = "all",
+      selectedTables = null,
+      syncColumnOverrides = true,
+      syncRelations = true,
+      syncVocab = true,
+      progressId = "",
+    },
+    opts = {}
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("connection_id", connectionId);
+    fd.append("schema_name", schemaName);
+    fd.append("merge_mode", mergeMode);
+    if (sourceSchema) fd.append("source_schema", sourceSchema);
+    if (matchScope) fd.append("match_scope", matchScope);
+    if (Array.isArray(selectedTables)) {
+      fd.append("selected_tables_json", JSON.stringify(selectedTables));
+    }
+    fd.append("sync_column_overrides", syncColumnOverrides ? "true" : "false");
+    fd.append("sync_relations", syncRelations ? "true" : "false");
+    fd.append("sync_vocab", syncVocab ? "true" : "false");
     if (progressId) fd.append("progress_id", progressId);
     return uploadFormData(`${BASE}/import-history`, fd, opts);
   },
 
+  importDdm: (file, params, opts = {}) => cbhbApi.importHistory(file, params, opts),
+
   exportPreflight: (payload, opts = {}) =>
     requestJson(`${BASE}/export-preflight`, withRequestOpts({ method: "POST", body: payload }, opts)),
 
-  exportExcel: (payload, { taskId = "", fallbackName = "Model_4_export.xlsx" } = {}) =>
+  exportExcel: (payload, { taskId = "", signal = undefined, fallbackName = "Model_4_export.xlsx" } = {}) =>
     downloadApiFile(`${BASE}/export-excel`, {
       method: "POST",
       body: payload,
       taskId,
+      signal,
       fallbackName,
     }),
 };

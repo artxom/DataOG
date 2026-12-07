@@ -4,7 +4,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+_PG_FAMILY_DB_TYPES = frozenset(
+    {"PGSQL", "POSTGRES", "POSTGRESQL", "KINGBASE", "OPENGAUSS", "GAUSSDB", "DWS"}
+)
+_PG_PART_TTL_SEC = 120.0
+_PG_PART_CACHE: Dict[Tuple[str, str], Tuple[float, Set[str]]] = {}
+
+
+def clear_pg_partition_cache() -> None:
+    """清空 PG 分区子表内存缓存（供单测或强制刷新使用）."""
+    _PG_PART_CACHE.clear()
 
 
 def _norm(val: Any) -> str:
@@ -39,6 +51,158 @@ def _get_connection_profile_dict(ctx: Any, connection_id: str) -> Dict[str, Any]
         if str(p.get("connection_id") or "") == connection_id:
             return dict(p)
     return {"connection_id": connection_id, "name": connection_id, "db_type": ""}
+
+
+def _is_pg_family_profile(profile: Dict[str, Any]) -> bool:
+    db_type = str(profile.get("db_type") or "").strip().upper()
+    if db_type in _PG_FAMILY_DB_TYPES:
+        return True
+    if db_type == "JDBC":
+        jdbc_url = str(profile.get("jdbc_url") or "").strip().lower()
+        return any(k in jdbc_url for k in ("postgresql", "kingbase", "opengauss", "gaussdb"))
+    return False
+
+
+def _read_persisted_pg_children(ctx: Any, connection_id: str, schema_low: str) -> Set[str]:
+    pref_key = f"pg_part_children::{connection_id}::{schema_low}"
+    try:
+        with ctx.store.module_db(scope="private") as conn:
+            if not _sqlite_table_exists(conn, "plg_cbhb_local_prefs"):
+                return set()
+            row = conn.execute(
+                "SELECT pref_val FROM plg_cbhb_local_prefs WHERE pref_key = ?",
+                (pref_key,),
+            ).fetchone()
+            if row and row["pref_val"]:
+                return {_norm(x) for x in _parse_json_list(row["pref_val"]) if _norm(x)}
+    except Exception:
+        pass
+    return set()
+
+
+def _write_persisted_pg_children(
+    ctx: Any, connection_id: str, schema_low: str, children: Set[str]
+) -> None:
+    pref_key = f"pg_part_children::{connection_id}::{schema_low}"
+    try:
+        with ctx.store.module_db(scope="private") as conn:
+            if not _sqlite_table_exists(conn, "plg_cbhb_local_prefs"):
+                return
+            conn.execute(
+                """
+                INSERT INTO plg_cbhb_local_prefs (pref_key, pref_val, updated_at)
+                VALUES (?, ?, datetime('now', 'localtime'))
+                ON CONFLICT(pref_key) DO UPDATE SET
+                    pref_val = excluded.pref_val,
+                    updated_at = excluded.updated_at
+                """,
+                (pref_key, json.dumps(sorted(children), ensure_ascii=False)),
+            )
+    except Exception:
+        pass
+
+
+def probe_pg_partition_children(
+    ctx: Any,
+    connection_id: str,
+    schema_name: str,
+    *,
+    force_refresh: bool = False,
+) -> Set[str]:
+    """探测 PG 系数据库指定 Schema 下的分区子表（含声明式多级子分区与继承子表），保留分区主表."""
+    profile = _get_connection_profile_dict(ctx, connection_id)
+    if not _is_pg_family_profile(profile):
+        return set()
+
+    sch_low = _norm(schema_name)
+    cache_key = (connection_id, sch_low)
+    now = time.monotonic()
+    if not force_refresh and cache_key in _PG_PART_CACHE:
+        ts, cached_set = _PG_PART_CACHE[cache_key]
+        if (now - ts) < _PG_PART_TTL_SEC:
+            return set(cached_set)
+
+    found_children: Optional[Set[str]] = None
+    try:
+        with ctx.connection_hub.readonly_session(connection_id, timeout_sec=5) as conn:
+            cur = conn.cursor()
+            has_relispartition = False
+            try:
+                cur.execute(
+                    """
+                    SELECT 1
+                    FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'pg_catalog'
+                      AND c.relname = 'pg_class'
+                      AND a.attname = 'relispartition'
+                      AND NOT a.attisdropped
+                    LIMIT 1
+                    """
+                )
+                has_relispartition = bool(cur.fetchone())
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                has_relispartition = False
+
+            part_cond = (
+                """(
+                    COALESCE(c.relispartition, false)
+                    OR EXISTS (
+                        SELECT 1
+                        FROM pg_catalog.pg_inherits inh
+                        JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                        WHERE inh.inhrelid = c.oid
+                          AND p.relkind IN ('r', 'p', 'f')
+                    )
+                )"""
+                if has_relispartition
+                else """EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_inherits inh
+                    JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                    WHERE inh.inhrelid = c.oid
+                      AND p.relkind IN ('r', 'p', 'f')
+                )"""
+            )
+            cur.execute(
+                f"""
+                SELECT LOWER(n.nspname) AS sch_name, LOWER(c.relname) AS rel_name
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p', 'f')
+                  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname NOT LIKE 'pg_toast%%'
+                  AND n.nspname NOT LIKE 'pg_temp%%'
+                  AND {part_cond}
+                """
+            )
+            by_schema: Dict[str, Set[str]] = {}
+            for row in cur.fetchall() or []:
+                if not row or len(row) < 2 or not row[0] or not row[1]:
+                    continue
+                by_schema.setdefault(_norm(row[0]), set()).add(_norm(row[1]))
+
+            found_children = set(by_schema.get(sch_low, set()))
+            _PG_PART_CACHE[cache_key] = (now, set(found_children))
+            _write_persisted_pg_children(ctx, connection_id, sch_low, found_children)
+            for s_low, c_set in by_schema.items():
+                if s_low != sch_low:
+                    _PG_PART_CACHE[(connection_id, s_low)] = (now, set(c_set))
+    except Exception:
+        found_children = None
+
+    if found_children is not None:
+        return found_children
+
+    persisted = _read_persisted_pg_children(ctx, connection_id, sch_low)
+    if persisted:
+        _PG_PART_CACHE[cache_key] = (now, set(persisted))
+    return persisted
 
 
 def _read_cached_meta_tables(
@@ -107,13 +271,17 @@ def list_schema_objects(
     schema_name: str,
     *,
     include_views: bool = False,
+    force_refresh_partitions: bool = False,
 ) -> List[Dict[str, Any]]:
-    """列出选定数据源 + Schema 下的库表（可选含视图）及缓存状态."""
+    """列出选定数据源 + Schema 下的库表（可选含视图）及缓存状态（自动过滤 PG 分区子表）."""
     sch_low = _norm(schema_name)
     tree = ctx.metadata_hub.get_catalog_tree(connection_id, auto_refresh=False) or {}
     tables_raw = tree.get("tables") or []
     cached_tables = _read_cached_meta_tables(ctx, connection_id, schema_name)
     cached_cols = _read_cached_meta_columns(ctx, connection_id, schema_name)
+    excluded_children = probe_pg_partition_children(
+        ctx, connection_id, schema_name, force_refresh=force_refresh_partitions
+    )
 
     results: List[Dict[str, Any]] = []
     seen: Set[str] = set()
@@ -124,9 +292,14 @@ def list_schema_objects(
         if not tname:
             continue
         tkey = _norm(tname)
-        if tkey in seen:
+        if tkey in seen or tkey in excluded_children:
             continue
-        obj_type = str(item.get("object_type") or "TABLE").strip().upper()
+        if bool(item.get("is_partition_child")):
+            continue
+        raw_type = str(item.get("object_type") or "TABLE").strip().upper()
+        if raw_type in ("PARTITION", "TABLE PARTITION", "INDEX PARTITION"):
+            continue
+        obj_type = "TABLE" if raw_type == "PARTITIONED TABLE" else raw_type
         if not include_views and obj_type != "TABLE":
             continue
         seen.add(tkey)
@@ -157,7 +330,12 @@ def list_schema_objects(
     # 若目录树为空但 meta_tables 中有缓存记录，补充进来
     if not results and cached_tables:
         for tkey, cmeta in sorted(cached_tables.items()):
-            obj_type = str(cmeta.get("object_type") or "TABLE").strip().upper()
+            if tkey in excluded_children:
+                continue
+            raw_type = str(cmeta.get("object_type") or "TABLE").strip().upper()
+            if raw_type in ("PARTITION", "TABLE PARTITION", "INDEX PARTITION"):
+                continue
+            obj_type = "TABLE" if raw_type == "PARTITIONED TABLE" else raw_type
             if not include_views and obj_type != "TABLE":
                 continue
             cols_list = cached_cols.get(tkey) or []
@@ -446,6 +624,13 @@ def _probe_pg_constraints(
             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = ANY(con.conkey)
             WHERE LOWER(n.nspname) = LOWER(%s) AND con.contype = 'p'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM pg_catalog.pg_inherits inh
+                  JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                  WHERE inh.inhrelid = c.oid
+                    AND p.relkind IN ('r', 'p', 'f')
+              )
             ORDER BY c.relname, pos
             """,
             (schema_name,),
@@ -476,6 +661,13 @@ def _probe_pg_constraints(
             WHERE LOWER(n.nspname) = LOWER(%s)
               AND NOT ix.indisprimary
               AND ix.indisvalid
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM pg_catalog.pg_inherits inh
+                  JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                  WHERE inh.inhrelid = t.oid
+                    AND p.relkind IN ('r', 'p', 'f')
+              )
             ORDER BY t.relname, ix_cls.relname, pos
             """,
             (schema_name,),
@@ -522,6 +714,13 @@ def _probe_pg_constraints(
             JOIN pg_catalog.pg_attribute ca ON ca.attrelid = con.conrelid AND ca.attnum = ord.c_att
             JOIN pg_catalog.pg_attribute pa ON pa.attrelid = con.confrelid AND pa.attnum = ord.p_att
             WHERE LOWER(cn.nspname) = LOWER(%s) AND con.contype = 'f'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM pg_catalog.pg_inherits inh
+                  JOIN pg_catalog.pg_class p ON p.oid = inh.inhparent
+                  WHERE inh.inhrelid = cc.oid
+                    AND p.relkind IN ('r', 'p', 'f')
+              )
             ORDER BY cc.relname, con.conname, ord.nr
             """,
             (schema_name,),

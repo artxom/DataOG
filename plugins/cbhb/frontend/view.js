@@ -6,11 +6,12 @@
  */
 
 import { badge, clearEl, el } from "/js/core/dom.js";
+import { isAbortError } from "/js/core/http.js";
 import { platformApi } from "/js/core/platform_api.js";
 import { store } from "/js/core/state.js";
 import { DatabaseTree, openIgnoredSchemasModal } from "/js/ui/database_tree.js";
 import { SidebarResizer } from "/js/ui/sidebar_resizer.js";
-import { createTaskId, TaskActivityBar } from "/js/ui/task_activity_bar.js";
+import { TaskActivityBar } from "/js/ui/task_activity_bar.js";
 import { Toast } from "/js/ui/toast.js";
 import { cbhbApi } from "./api.js";
 import { CatalogPanel } from "./views/catalog_panel.js";
@@ -97,11 +98,14 @@ export class PluginView {
       getSelectedTables: () => this.selectedTables,
       setSelectedTables: (nextSet) => {
         this.selectedTables = nextSet;
-        this._renderCommandBar();
       },
       onOpenTableColumns: (tableName) => this._openTableColumns(tableName),
       onOpenAiInfer: (tables) => this._openAiModal(tables),
       onReloadWorkspace: (opts) => this._reloadCurrentWorkspace(opts),
+      onSummaryChanged: () => {
+        this._renderCommandBar();
+        this.refreshHeader?.();
+      },
     });
 
     this.columnsPanel = new ColumnsPanel({
@@ -117,6 +121,7 @@ export class PluginView {
     this.settingsPanel = new SettingsPanel({
       getWorkspace: () => this.workspace,
       onReloadWorkspace: (opts) => this._reloadCurrentWorkspace(opts),
+      onOpenDdmImport: () => this._openImportModal(),
     });
 
     this._unsubStore = store.subscribe((_state, reason) => {
@@ -230,7 +235,19 @@ export class PluginView {
     }
   }
 
-  async _loadSchemaWorkspace(connectionId, schemaName, { silent = false } = {}) {
+  async _flushCatalogIfDirty() {
+    if (this.catalogPanel?.hasUnsavedChanges?.()) {
+      await this.catalogPanel.saveDirtyChanges({ silent: true });
+    }
+  }
+
+  async _loadSchemaWorkspace(connectionId, schemaName, { silent = false, skipRemount = false } = {}) {
+    if (
+      this.workspace &&
+      (this.workspace.connection_id !== connectionId || this.workspace.schema_name !== schemaName)
+    ) {
+      await this._flushCatalogIfDirty();
+    }
     this.selectedConnId = connectionId;
     this.selectedSchema = schemaName;
     try {
@@ -238,8 +255,11 @@ export class PluginView {
       this.workspace = ws;
       const validNames = new Set((ws.tables || []).map((t) => t.table_name));
       this.selectedTables = new Set(Array.from(this.selectedTables).filter((n) => validNames.has(n)));
+      this.catalogPanel.resetForWorkspace(ws);
       this._renderCommandBar();
-      this._mountActivePanel();
+      if (!skipRemount) {
+        this._mountActivePanel();
+      }
       this.refreshHeader?.();
     } catch (err) {
       if (!silent) Toast.error(err.message || "加载 Schema 工作区失败");
@@ -257,7 +277,8 @@ export class PluginView {
     this.refreshHeader?.();
   }
 
-  _openTableColumns(tableName) {
+  async _openTableColumns(tableName) {
+    await this._flushCatalogIfDirty();
     this.activeTab = "columns";
     this.columnsPanel.mount(this.panelHost, tableName);
     this.refreshHeader?.();
@@ -301,33 +322,40 @@ export class PluginView {
 
   async _handleSyncSchema() {
     if (!this.workspace || this.syncing) return;
+    await this._flushCatalogIfDirty();
     this.syncing = true;
     this._renderCommandBar();
-    const taskId = createTaskId("cbhb_sync");
-    this.activityBar.track(taskId, "同步库表元数据与约束");
     try {
-      const res = await cbhbApi.syncSchema(
-        {
-          connection_id: this.workspace.connection_id,
-          schema_name: this.workspace.schema_name,
-          force_refresh: false,
-          include_views: Boolean(this.workspace.schema_settings?.include_views),
-        },
-        { taskId }
+      const res = await this.activityBar.track(
+        "同步库表元数据与约束",
+        ({ taskId, signal }) =>
+          cbhbApi.syncSchema(
+            {
+              connection_id: this.workspace.connection_id,
+              schema_name: this.workspace.schema_name,
+              force_refresh: false,
+              include_views: Boolean(this.workspace.schema_settings?.include_views),
+            },
+            { taskId, signal }
+          ),
+        { prefix: "cbhb_sync", cancellable: true }
       );
       Toast.success(res.message || "库表元数据与物理约束同步完成");
       if (res.warning) Toast.warn(res.warning);
       await this._reloadCurrentWorkspace();
     } catch (err) {
-      Toast.error(err.message || "同步元数据失败");
+      if (!isAbortError(err)) {
+        Toast.error(err.message || "同步元数据失败");
+      }
     } finally {
       this.syncing = false;
       this._renderCommandBar();
     }
   }
 
-  _openAiModal(tables = []) {
+  async _openAiModal(tables = []) {
     if (!this.workspace) return;
+    await this._flushCatalogIfDirty();
     openAiInferModal({
       workspace: this.workspace,
       llmModels: this.llmModels,
@@ -337,23 +365,25 @@ export class PluginView {
     });
   }
 
-  _openImportModal() {
+  async _openImportModal() {
     if (!this.workspace) return;
+    await this._flushCatalogIfDirty();
     openHistoryImportModal({
       workspace: this.workspace,
       onImported: () => this._reloadCurrentWorkspace(),
     });
   }
 
-  _openExportModal() {
+  async _openExportModal() {
     if (!this.workspace) return;
+    await this._flushCatalogIfDirty();
     openExportPreflightModal({
       workspace: this.workspace,
       selectedTables: Array.from(this.selectedTables),
       activityBar: this.activityBar,
       onJumpToFix: () => {
         this.activeTab = "catalog";
-        this.catalogPanel.statusFilter = "INCOMPLETE";
+        this.catalogPanel.setStatusFilter("INCOMPLETE");
         this._mountActivePanel();
         this.refreshHeader?.();
       },
@@ -398,8 +428,9 @@ export class PluginView {
       }),
       el("button", {
         type: "button",
-        className: "mac-btn mac-btn-sm mac-btn-ghost",
-        text: "历史模板回导",
+        className: "mac-btn mac-btn-sm",
+        title: "上传现有 DDM Excel (Model_4_PG / Model_4_DWS)，覆盖更新或补齐当前 Schema 配置",
+        text: "上传现有 DDM",
         onClick: () => this._openImportModal(),
       }),
       el("button", {

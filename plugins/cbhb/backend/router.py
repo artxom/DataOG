@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import json
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from core.platform.context import PlatformContext, get_platform_context
 from core.platform.http_utils import (
@@ -19,6 +21,7 @@ from .schemas import (
     AiAdoptPayload,
     AiInferPreviewPayload,
     BatchTableUpdatePayload,
+    BulkTableSavePayload,
     ExportExcelPayload,
     ExportPreflightPayload,
     RelationUpsertPayload,
@@ -116,6 +119,21 @@ def api_batch_update_tables(
             payload.table_names,
             payload.updates,
             mode=payload.mode,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/tables-bulk-save")
+def api_bulk_save_tables(
+    payload: BulkTableSavePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        return CbhbExportService(ctx).bulk_save_tables(
+            payload.connection_id,
+            payload.schema_name,
+            [item.model_dump() for item in payload.items],
         )
     except Exception as exc:
         return json_error(str(exc), 400)
@@ -253,25 +271,90 @@ def api_save_schema_settings(
         return json_error(str(exc), 400)
 
 
+_MAX_DDM_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
+@router.post("/import-ddm-preview")
+async def api_import_ddm_preview(
+    file: UploadFile = File(...),
+    connection_id: str = Form(...),
+    schema_name: str = Form(...),
+    merge_mode: str = Form(default="overwrite"),
+    source_schema: str = Form(default=""),
+    match_scope: str = Form(default="matched_only"),
+    sync_column_overrides: bool = Form(default=True),
+    sync_relations: bool = Form(default=True),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    content = await file.read()
+    if not content:
+        return json_error("上传的 DDM 文件为空", 400)
+    if len(content) > _MAX_DDM_UPLOAD_BYTES:
+        return json_error("上传的 DDM 文件过大（上限 50MB）", 400)
+    filename = str(file.filename or "ddm_template.xlsx")
+    svc = CbhbExportService(ctx)
+    try:
+        return await run_in_threadpool(
+            svc.preview_ddm_import,
+            connection_id,
+            schema_name,
+            filename,
+            content,
+            merge_mode=merge_mode,
+            source_schema=source_schema,
+            match_scope=match_scope,
+            sync_column_overrides=sync_column_overrides,
+            sync_relations=sync_relations,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
 @router.post("/import-history")
 async def api_import_history(
     file: UploadFile = File(...),
     connection_id: str = Form(...),
     schema_name: str = Form(...),
     merge_mode: str = Form(default="fill_empty"),
+    source_schema: str = Form(default=""),
+    match_scope: str = Form(default="all"),
+    selected_tables_json: str = Form(default=""),
+    sync_column_overrides: bool = Form(default=True),
+    sync_relations: bool = Form(default=True),
+    sync_vocab: bool = Form(default=True),
     progress_id: str = Form(default=""),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
     content = await file.read()
+    if not content:
+        return json_error("上传的 DDM 文件为空", 400)
+    if len(content) > _MAX_DDM_UPLOAD_BYTES:
+        return json_error("上传的 DDM 文件过大（上限 50MB）", 400)
     filename = str(file.filename or "history_template.xlsx")
+    selected_tables: Optional[List[str]] = None
+    if selected_tables_json and selected_tables_json.strip():
+        try:
+            parsed_sel = json.loads(selected_tables_json)
+            if isinstance(parsed_sel, list):
+                selected_tables = [str(x).strip() for x in parsed_sel if str(x or "").strip()]
+        except Exception:
+            return json_error("selected_tables_json 格式非法", 400)
     svc = CbhbExportService(ctx)
     return await run_tracked_upload(
         ctx=ctx,
         progress_id=progress_id,
-        title="历史模板 Excel 回导",
+        title="现有 DDM 模板导入与更新",
         fn=svc.import_history_excel,
         args=(connection_id, schema_name, filename, content),
-        kwargs={"merge_mode": merge_mode},
+        kwargs={
+            "merge_mode": merge_mode,
+            "source_schema": source_schema,
+            "match_scope": match_scope,
+            "selected_tables": selected_tables,
+            "sync_column_overrides": sync_column_overrides,
+            "sync_relations": sync_relations,
+            "sync_vocab": sync_vocab,
+        },
         count_fn=lambda r: (int(r.get("imported_tables") or 0), int(r.get("imported_tables") or 0)),
     )
 

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+import re
+from typing import Any, Dict, List, Tuple
 
 SHEET_NAMES: Tuple[str, ...] = ("目录", "所有字段", "索引", "关系", "主题域")
 
@@ -204,7 +205,7 @@ DEFAULT_VOCAB: Dict[str, List[str]] = {
         "账户-贷款账户信息-对公贷款账户信息",
         "风险管理-风险管控信息-风险监测信息",
     ],
-    "storage_mode": ["A1"],
+    "storage_mode": ["A1", "A2", "A3", "A4", "A5"],
     "retention_period": ["永久", "3年", "30天", "1天"],
     "cleanup_method": ["手工清理", "定期自动删除"],
     "table_type": [
@@ -322,7 +323,7 @@ def resolve_template_profile(requested: str, db_type: str = "") -> str:
 
 
 def normalize_vocab_value(vocab_key: str, raw: str) -> str:
-    """规范化常见空白差异（如 '3 年' -> '3年'、'30 天' -> '30天'）."""
+    """规范化常见空白差异与存储方式定义别名（如 '3 年' -> '3年'、'A5 · 主表装载' -> 'A5'）."""
     val = str(raw or "").strip()
     if not val:
         return ""
@@ -330,4 +331,84 @@ def normalize_vocab_value(vocab_key: str, raw: str) -> str:
         compact = val.replace(" ", "")
         if compact in ("3年", "30天", "1天", "永久"):
             return compact
+    elif vocab_key == "storage_mode":
+        for code, label in STORAGE_MODE_DEFINITIONS.items():
+            if val == label:
+                return code
+        m = re.match(r"^(A[1-5])(?:\s*[\-·:：/（(].*)?$", val, re.IGNORECASE)
+        if m:
+            return m.group(1).upper()
     return val
+
+
+STORAGE_MODE_DEFINITIONS: Dict[str, str] = {
+    "A1": "全量切片",
+    "A2": "增量切片",
+    "A3": "全量拉链",
+    "A4": "增量拉链",
+    "A5": "主表装载",
+}
+PERMANENT_RETENTION_STORAGE_MODE = "A5"
+
+_NATIONAL_CHAR_BASES = frozenset(
+    {
+        "nvarchar2",
+        "nvarchar",
+        "nchar",
+        "national character varying",
+        "national char varying",
+        "national character",
+        "national char",
+    }
+)
+
+
+def check_storage_retention_violation(
+    storage_mode: str,
+    retention_period: str,
+    retention_policy: str = "",
+) -> str:
+    """校验「仅 A5（主表装载）可使用永久保存策略」；合规返回空字符串，违规返回中文原因."""
+    period = normalize_vocab_value("retention_period", retention_period)
+    policy = str(retention_policy or "").strip()
+    if period != "永久" and "永久" not in policy:
+        return ""
+    mode = normalize_vocab_value("storage_mode", storage_mode)
+    if mode != PERMANENT_RETENTION_STORAGE_MODE:
+        mode_label = (
+            f"{mode}（{STORAGE_MODE_DEFINITIONS[mode]}）"
+            if mode in STORAGE_MODE_DEFINITIONS
+            else (mode or "未设置")
+        )
+        return f"仅 A5（主表装载）可使用「永久」保存策略，当前存储方式为 {mode_label}"
+    return ""
+
+
+def format_column_data_type(
+    raw_data_type: Any,
+    normalized_type: Any = "",
+    *,
+    template_profile: str = "PG",
+) -> str:
+    """格式化输出给前端与 Excel 的字段物理类型.
+
+    - DWS 模板保留库内真实物理类型（如 nvarchar2(100)、character(1)、timestamp without time zone）；
+    - 所有模板均强制保留国家字符类型（nvarchar2 / nvarchar / nchar），绝不降级为 varchar。
+    """
+    raw = str(raw_data_type or "").strip()
+    norm = str(normalized_type or "").strip()
+    raw_clean = ""
+    if raw:
+        raw_clean = re.sub(r"^pg_catalog\.", "", raw, flags=re.IGNORECASE).strip()
+        raw_clean = re.sub(r'^"([^"]+)"', r"\1", raw_clean)
+        raw_clean = re.sub(r"\(\s*", "(", raw_clean)
+        raw_clean = re.sub(r"\s*,\s*", ",", raw_clean)
+        raw_clean = re.sub(r"\s*\)", ")", raw_clean)
+
+    base_low = " ".join(re.sub(r"\([^)]*\)", "", raw_clean).strip().lower().split())
+    is_national_char = base_low in _NATIONAL_CHAR_BASES
+    profile = "DWS" if str(template_profile or "").upper() == "DWS" else "PG"
+
+    if raw_clean and (profile == "DWS" or is_national_char):
+        return raw_clean.lower()
+    return norm or raw_clean

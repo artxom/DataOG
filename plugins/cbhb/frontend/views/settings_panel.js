@@ -7,6 +7,21 @@ import { Modal } from "/js/ui/modal.js";
 import { Toast } from "/js/ui/toast.js";
 import { cbhbApi } from "../api.js";
 
+const DEFAULT_STORAGE_MODE_DEFS = {
+  A1: "全量切片",
+  A2: "增量切片",
+  A3: "全量拉链",
+  A4: "增量拉链",
+  A5: "主表装载",
+};
+
+function fmtStorageMode(code, defs = null) {
+  const c = String(code || "").trim();
+  if (!c) return "";
+  const map = defs || DEFAULT_STORAGE_MODE_DEFS;
+  return map[c] ? `${c} · ${map[c]}` : c;
+}
+
 const VOCAB_ORDER = [
   ["asset_catalog", "资产目录（三级分类）"],
   ["table_type", "表类型"],
@@ -20,12 +35,14 @@ const VOCAB_ORDER = [
 ];
 
 export class SettingsPanel {
-  constructor({ getWorkspace, onReloadWorkspace }) {
+  constructor({ getWorkspace, onReloadWorkspace, onOpenDdmImport = null }) {
     this.getWorkspace = getWorkspace;
     this.onReloadWorkspace = onReloadWorkspace;
+    this.onOpenDdmImport = onOpenDdmImport;
     this.root = el("div", { className: "cbhb-panel cbhb-settings-scroll" });
     this.savingSettings = false;
     this.savingVocab = false;
+    this._lastSchemaKey = "";
   }
 
   destroy() {}
@@ -92,6 +109,10 @@ export class SettingsPanel {
 
   render() {
     const ws = this.getWorkspace();
+    const schemaKey = ws ? `${ws.connection_id}::${ws.schema_name}` : "";
+    const prevScroll = schemaKey && schemaKey === this._lastSchemaKey ? this.root.scrollTop : 0;
+    this._lastSchemaKey = schemaKey;
+
     if (!ws) {
       clearEl(this.root, el("div", { className: "cbhb-empty", text: "请先在左侧选择 Schema。" }));
       return;
@@ -108,6 +129,31 @@ export class SettingsPanel {
       include_non_pk_indexes: Boolean(s.include_non_pk_indexes),
       fill_extended_std_cols: Boolean(s.fill_extended_std_cols),
     };
+
+    const ddmImportCard = el(
+      "section",
+      { className: "mac-group-box cbhb-card cbhb-ddm-banner-card" },
+      el(
+        "div",
+        { className: "cbhb-card-head" },
+        el(
+          "div",
+          { className: "cbhb-ddm-banner-copy" },
+          el("h3", { className: "mac-section-title", text: `现有 DDM 模型覆盖更新（${ws.schema_name}）` }),
+          el("div", {
+            className: "muted",
+            style: { fontSize: "12px", marginTop: "2px" },
+            text: "上传已维护的 DDM Excel（PG / DWS），预览前后差异后覆盖更新表治理属性、主键/业务主键、字段覆写与外键关系。",
+          })
+        ),
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-sm mac-btn-primary",
+          text: "上传现有 DDM (.xlsx)",
+          onClick: () => this.onOpenDdmImport?.(),
+        })
+      )
+    );
 
     const settingsCard = el(
       "section",
@@ -182,13 +228,29 @@ export class SettingsPanel {
           "label",
           { className: "cbhb-form-field" },
           el("span", { className: "cbhb-form-label", text: "默认数据存储方式" }),
-          el("input", {
-            className: "mac-input mac-input-sm",
-            value: draft.default_storage_mode,
-            onInput: (e) => {
-              draft.default_storage_mode = e.target.value;
+          el(
+            "select",
+            {
+              className: "mac-input mac-input-sm",
+              onChange: (e) => {
+                draft.default_storage_mode = e.target.value;
+              },
             },
-          })
+            Array.from(
+              new Set([
+                ...(ws.vocab?.storage_mode || ["A1", "A2", "A3", "A4", "A5"]),
+                draft.default_storage_mode,
+              ])
+            )
+              .filter(Boolean)
+              .map((v) =>
+                el("option", {
+                  value: v,
+                  selected: draft.default_storage_mode === v,
+                  text: fmtStorageMode(v, ws.storage_mode_definitions),
+                })
+              )
+          )
         ),
         el(
           "label",
@@ -286,6 +348,13 @@ export class SettingsPanel {
               "div",
               { className: "cbhb-vocab-head" },
               el("strong", { text: `${label} (${items.length})` }),
+              vkey === "storage_mode"
+                ? el("span", {
+                    className: "muted",
+                    style: { fontSize: "11px" },
+                    text: "A1 全量切片 · A2 增量切片 · A3 全量拉链 · A4 增量拉链 · A5 主表装载（仅 A5 可用永久）",
+                  })
+                : null,
               el(
                 "div",
                 { className: "cbhb-vocab-add" },
@@ -305,7 +374,12 @@ export class SettingsPanel {
                 el(
                   "span",
                   { className: "cbhb-vocab-tag" },
-                  el("span", { text: item }),
+                  el("span", {
+                    text:
+                      vkey === "storage_mode"
+                        ? fmtStorageMode(item, ws.storage_mode_definitions)
+                        : item,
+                  }),
                   el("button", {
                     type: "button",
                     className: "cbhb-tag-del",
@@ -321,6 +395,9 @@ export class SettingsPanel {
       )
     );
 
-    clearEl(this.root, settingsCard, vocabCard);
+    clearEl(this.root, ddmImportCard, settingsCard, vocabCard);
+    if (prevScroll > 0) {
+      this.root.scrollTop = prevScroll;
+    }
   }
 }

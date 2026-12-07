@@ -579,6 +579,131 @@ class CbhbStorage:
             )
         return self.get_table_config(connection_id, sch, tbl) or merged
 
+    def bulk_upsert_table_configs(
+        self,
+        connection_id: str,
+        schema_name: str,
+        items: List[Tuple[str, Dict[str, Any]]],
+        *,
+        mode: str = "overwrite",
+        config_source: str = "MANUAL",
+    ) -> int:
+        """在单个 SQLite 事务内批量保存多张表的治理配置，供手动保存/自动保存与批量更新高速复用."""
+        if not items:
+            return 0
+        sch = _norm_key(schema_name)
+        eff_mode = "fill_empty" if str(mode or "").lower() == "fill_empty" else "overwrite"
+        now = _now_str()
+        src = str(config_source or "MANUAL").upper()
+
+        with self.store.module_db(scope="workspace") as conn:
+            existing_rows = conn.execute(
+                f"SELECT * FROM {TBL_TABLE_CONFIGS} WHERE connection_id = ? AND schema_name = ?",
+                (connection_id, sch),
+            ).fetchall()
+            existing_map: Dict[str, Dict[str, Any]] = {}
+            for r in existing_rows:
+                cfg = self._row_to_table_config(r)
+                existing_map[_norm_key(cfg["table_name"])] = cfg
+
+            params_batch: List[Tuple[Any, ...]] = []
+            for raw_tname, updates in items:
+                tbl = _norm_key(raw_tname)
+                if not tbl or not isinstance(updates, dict) or not updates:
+                    continue
+                cur = existing_map.get(tbl)
+                if cur is None:
+                    merged: Dict[str, Any] = {f: "" for f in GOVERNANCE_FIELDS}
+                    merged["logical_pk"] = []
+                    merged["business_pk"] = []
+                else:
+                    merged = dict(cur)
+                    merged["logical_pk"] = list(cur.get("logical_pk") or [])
+                    merged["business_pk"] = list(cur.get("business_pk") or [])
+
+                for f in GOVERNANCE_FIELDS:
+                    if f not in updates or updates[f] is None:
+                        continue
+                    new_val = normalize_vocab_value(f, str(updates[f]).strip())
+                    if eff_mode == "fill_empty":
+                        if not str(merged.get(f) or "").strip() and new_val:
+                            merged[f] = new_val
+                    else:
+                        merged[f] = new_val
+
+                for pk_field in ("logical_pk", "business_pk"):
+                    if pk_field in updates and updates[pk_field] is not None:
+                        new_cols = _dedup_str_list(updates[pk_field])
+                        if eff_mode == "fill_empty":
+                            if not merged.get(pk_field) and new_cols:
+                                merged[pk_field] = new_cols
+                        else:
+                            merged[pk_field] = new_cols
+
+                existing_map[tbl] = merged
+                params_batch.append(
+                    (
+                        connection_id,
+                        sch,
+                        tbl,
+                        merged.get("table_cn_name", ""),
+                        merged.get("table_definition", ""),
+                        merged.get("asset_catalog", ""),
+                        merged.get("model_designer", ""),
+                        merged.get("storage_mode", ""),
+                        merged.get("retention_period", ""),
+                        merged.get("cleanup_method", ""),
+                        merged.get("table_type", ""),
+                        merged.get("master_replica_flag", ""),
+                        merged.get("replica_source_system", ""),
+                        merged.get("replica_source_table", ""),
+                        merged.get("is_trade_log", ""),
+                        merged.get("retention_policy", ""),
+                        merged.get("trade_log_note", ""),
+                        json.dumps(merged.get("logical_pk", []), ensure_ascii=False),
+                        json.dumps(merged.get("business_pk", []), ensure_ascii=False),
+                        src,
+                        now,
+                    )
+                )
+
+            if not params_batch:
+                return 0
+
+            conn.executemany(
+                f"""
+                INSERT INTO {TBL_TABLE_CONFIGS} (
+                    connection_id, schema_name, table_name,
+                    table_cn_name, table_definition, asset_catalog, model_designer,
+                    storage_mode, retention_period, cleanup_method, table_type,
+                    master_replica_flag, replica_source_system, replica_source_table,
+                    is_trade_log, retention_policy, trade_log_note,
+                    logical_pk_json, business_pk_json, config_source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(connection_id, schema_name, table_name) DO UPDATE SET
+                    table_cn_name = excluded.table_cn_name,
+                    table_definition = excluded.table_definition,
+                    asset_catalog = excluded.asset_catalog,
+                    model_designer = excluded.model_designer,
+                    storage_mode = excluded.storage_mode,
+                    retention_period = excluded.retention_period,
+                    cleanup_method = excluded.cleanup_method,
+                    table_type = excluded.table_type,
+                    master_replica_flag = excluded.master_replica_flag,
+                    replica_source_system = excluded.replica_source_system,
+                    replica_source_table = excluded.replica_source_table,
+                    is_trade_log = excluded.is_trade_log,
+                    retention_policy = excluded.retention_policy,
+                    trade_log_note = excluded.trade_log_note,
+                    logical_pk_json = excluded.logical_pk_json,
+                    business_pk_json = excluded.business_pk_json,
+                    config_source = excluded.config_source,
+                    updated_at = excluded.updated_at
+                """,
+                params_batch,
+            )
+            return len(params_batch)
+
     # ------------------------------------------------------------------
     # Column overrides
     # ------------------------------------------------------------------

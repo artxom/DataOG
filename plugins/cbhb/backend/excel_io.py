@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+from decimal import Decimal
 import io
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -17,6 +19,7 @@ from .constants import (
     DWS_HEADERS,
     PG_HEADERS,
     SHEET_NAMES,
+    format_column_data_type,
     normalize_vocab_value,
 )
 
@@ -30,6 +33,28 @@ _HEADER_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=True
 _BODY_ALIGN = Alignment(horizontal="left", vertical="center", wrap_text=False)
 _CENTER_ALIGN = Alignment(horizontal="center", vertical="center", wrap_text=False)
 
+# XML 1.0 / openpyxl 禁止写入工作表的控制字符、孤立 UTF-16 代理项及 BOM 非字符（保留合法的 \t、\n、\r）
+_EXCEL_ILLEGAL_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]"
+)
+
+
+def sanitize_excel_cell(val: Any) -> Any:
+    """清洗写入 Excel 单元格的值：剔除 XML 1.0 非法控制字符，保留数值/日期标量与合法换行."""
+    if val is None or isinstance(val, (bool, int, float, Decimal)):
+        return val
+    if isinstance(val, datetime.datetime):
+        if val.tzinfo is not None:
+            return _EXCEL_ILLEGAL_CHARS_RE.sub("", val.isoformat(sep=" "))
+        return val
+    if isinstance(val, (datetime.date, datetime.time, datetime.timedelta)):
+        return val
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        val = bytes(val).decode("utf-8", errors="replace")
+    elif not isinstance(val, str):
+        val = str(val)
+    return _EXCEL_ILLEGAL_CHARS_RE.sub("", val)
+
 
 def _norm_header(raw: Any) -> str:
     s = str(raw or "").strip()
@@ -39,14 +64,38 @@ def _norm_header(raw: Any) -> str:
 def _clean_str(val: Any) -> str:
     if val is None:
         return ""
-    s = str(val).strip()
-    return "" if s.lower() == "none" and not s else s
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        s = bytes(val).decode("utf-8", errors="replace")
+    else:
+        s = str(val)
+    return _EXCEL_ILLEGAL_CHARS_RE.sub("", s).strip()
+
+
+def _write_cell(
+    ws: Any,
+    row: int,
+    column: int,
+    value: Any,
+    *,
+    allow_formula: bool = False,
+) -> Any:
+    cleaned = sanitize_excel_cell(value)
+    cell = ws.cell(row=row, column=column, value=cleaned)
+    if (
+        not allow_formula
+        and isinstance(cleaned, str)
+        and len(cleaned) > 1
+        and cleaned.startswith("=")
+    ):
+        # 非公式单元格若以 '=' 开头（如注释 "=1表示有效"），显式标记为纯文本避免误当公式
+        cell.data_type = "s"
+    return cell
 
 
 def _apply_header_style(ws: Any, headers: List[str], *, row_height: float = 34.0) -> None:
     ws.row_dimensions[1].height = row_height
     for col_idx, text in enumerate(headers, 1):
-        cell = ws.cell(row=1, column=col_idx, value=text)
+        cell = _write_cell(ws, 1, col_idx, text)
         cell.font = _HEADER_FONT
         cell.fill = _HEADER_FILL
         cell.alignment = _HEADER_ALIGN
@@ -81,9 +130,9 @@ def build_cbhb_workbook_bytes(
     headers_map = DWS_HEADERS if profile == "DWS" else PG_HEADERS
     include_non_pk = bool(schema_settings.get("include_non_pk_indexes"))
     fill_ext_std = bool(schema_settings.get("fill_extended_std_cols"))
-    default_designer = str(schema_settings.get("default_designer") or "").strip()
-    default_storage_mode = str(schema_settings.get("default_storage_mode") or "A1").strip() or "A1"
-    default_sec_level = str(schema_settings.get("default_security_level") or "4").strip() or "4"
+    default_designer = _clean_str(schema_settings.get("default_designer"))
+    default_storage_mode = _clean_str(schema_settings.get("default_storage_mode")) or "A1"
+    default_sec_level = _clean_str(schema_settings.get("default_security_level")) or "4"
 
     # 预处理子表外键列集合 (table_lower, col_lower)
     fk_col_set: Set[Tuple[str, str]] = set()
@@ -125,10 +174,10 @@ def build_cbhb_workbook_bytes(
     for idx_t, rec in enumerate(table_records, 1):
         row_num = idx_t + 2
         cfg = rec.get("config") or {}
-        t_cn = str(cfg.get("table_cn_name") or rec.get("table_comment") or "").strip()
-        t_def = str(cfg.get("table_definition") or t_cn).strip()
-        t_name = str(rec.get("table_name") or "").strip()
-        t_sch = str(rec.get("schema_name") or schema_name).strip()
+        t_cn = _clean_str(cfg.get("table_cn_name")) or _clean_str(rec.get("table_comment"))
+        t_def = _clean_str(cfg.get("table_definition")) or t_cn
+        t_name = _clean_str(rec.get("table_name"))
+        t_sch = _clean_str(rec.get("schema_name")) or _clean_str(schema_name)
         id_val: Any = "=ROW()-2" if profile == "DWS" else idx_t
 
         row_vals = [
@@ -138,21 +187,27 @@ def build_cbhb_workbook_bytes(
             t_name,
             t_sch,
             t_def,
-            str(cfg.get("asset_catalog") or "").strip(),
-            str(cfg.get("model_designer") or default_designer).strip(),
-            str(cfg.get("storage_mode") or default_storage_mode).strip(),
-            str(cfg.get("retention_period") or "").strip(),
-            str(cfg.get("cleanup_method") or "").strip(),
-            str(cfg.get("table_type") or "").strip(),
-            str(cfg.get("master_replica_flag") or "").strip(),
-            str(cfg.get("replica_source_system") or "").strip() or None,
-            str(cfg.get("replica_source_table") or "").strip() or None,
-            str(cfg.get("is_trade_log") or "否").strip(),
-            str(cfg.get("retention_policy") or "").strip(),
-            str(cfg.get("trade_log_note") or "").strip() or None,
+            _clean_str(cfg.get("asset_catalog")),
+            _clean_str(cfg.get("model_designer")) or default_designer,
+            _clean_str(cfg.get("storage_mode")) or default_storage_mode,
+            _clean_str(cfg.get("retention_period")),
+            _clean_str(cfg.get("cleanup_method")),
+            _clean_str(cfg.get("table_type")),
+            _clean_str(cfg.get("master_replica_flag")),
+            _clean_str(cfg.get("replica_source_system")) or None,
+            _clean_str(cfg.get("replica_source_table")) or None,
+            _clean_str(cfg.get("is_trade_log")) or "否",
+            _clean_str(cfg.get("retention_policy")),
+            _clean_str(cfg.get("trade_log_note")) or None,
         ]
         for ci, val in enumerate(row_vals, 1):
-            cell = ws_cat.cell(row=row_num, column=ci, value=val)
+            cell = _write_cell(
+                ws_cat,
+                row_num,
+                ci,
+                val,
+                allow_formula=(profile == "DWS" and ci == 2),
+            )
             cell.font = _BODY_FONT
             cell.alignment = _CENTER_ALIGN if ci in (1, 2, 9, 13, 16) else _BODY_ALIGN
             cell.border = _CELL_BORDER
@@ -180,10 +235,10 @@ def build_cbhb_workbook_bytes(
     field_row_idx = 1
     for rec in table_records:
         cfg = rec.get("config") or {}
-        t_name = str(rec.get("table_name") or "").strip()
+        t_name = _clean_str(rec.get("table_name"))
         t_low = t_name.lower()
-        t_sch = str(rec.get("schema_name") or schema_name).strip()
-        t_cn = str(cfg.get("table_cn_name") or rec.get("table_comment") or "").strip()
+        t_sch = _clean_str(rec.get("schema_name")) or _clean_str(schema_name)
+        t_cn = _clean_str(cfg.get("table_cn_name")) or _clean_str(rec.get("table_comment"))
 
         eff_pk_set = {str(c).lower() for c in (rec.get("effective_pk") or [])}
         eff_bpk_set = {str(c).lower() for c in (rec.get("effective_bpk") or [])}
@@ -194,46 +249,52 @@ def build_cbhb_workbook_bytes(
 
         for col in rec.get("columns") or []:
             field_row_idx += 1
-            cname = str(col.get("column_name") or "").strip()
+            cname = _clean_str(col.get("column_name"))
             clow = cname.lower()
             ov = col.get("override") or {}
             std_item = col.get("std_item") or {}
-            std_code = str(col.get("std_code") or "").strip()
+            std_code = _clean_str(col.get("std_code"))
 
             col_cn = (
-                str(ov.get("col_cn_name") or "").strip()
-                or str(col.get("column_comment") or "").strip()
-                or str(col.get("cross_comment") or "").strip()
-                or str(std_item.get("cn_name") or "").strip()
+                _clean_str(ov.get("col_cn_name"))
+                or _clean_str(col.get("column_comment"))
+                or _clean_str(col.get("cross_comment"))
+                or _clean_str(std_item.get("cn_name"))
             )
             if profile == "PG":
-                col_en = str(ov.get("col_en_name") or "").strip() or cname
+                col_en = _clean_str(ov.get("col_en_name")) or cname
             else:
-                col_en = str(ov.get("col_en_name") or "").strip() or (
-                    str(std_item.get("en_name") or "").strip() if fill_ext_std else ""
+                col_en = _clean_str(ov.get("col_en_name")) or (
+                    _clean_str(std_item.get("en_name")) if fill_ext_std else ""
                 )
-            data_type = str(col.get("normalized_type") or col.get("data_type") or "").strip()
+            data_type = _clean_str(
+                format_column_data_type(
+                    col.get("data_type"),
+                    col.get("normalized_type"),
+                    template_profile=profile,
+                )
+            )
             is_pk = clow in eff_pk_set
-            ov_nn = str(ov.get("is_not_null_override") or "").strip().upper()
+            ov_nn = _clean_str(ov.get("is_not_null_override")).upper()
             is_nn = (ov_nn == "Y") if ov_nn in ("Y", "N") else (bool(col.get("is_not_null")) or is_pk)
-            ov_uq = str(ov.get("is_unique_override") or "").strip().upper()
+            ov_uq = _clean_str(ov.get("is_unique_override")).upper()
             is_uq = (ov_uq == "Y") if ov_uq in ("Y", "N") else (is_pk or clow in single_uk_cols)
             is_fk = (t_low, clow) in fk_col_set
             is_ai = _is_auto_increment_default(col.get("column_default"))
-            default_v = col.get("column_default")
-            if default_v is not None and str(default_v).strip() == "":
+            default_v = sanitize_excel_cell(col.get("column_default"))
+            if isinstance(default_v, str) and default_v.strip() == "":
                 default_v = None
 
             col_def = (
-                str(ov.get("col_definition") or "").strip()
-                or str(std_item.get("biz_definition") or "").strip()
-                or str(col.get("column_comment") or "").strip()
+                _clean_str(ov.get("col_definition"))
+                or _clean_str(std_item.get("biz_definition"))
+                or _clean_str(col.get("column_comment"))
                 or col_cn
             )
-            code_ref_type = str(ov.get("code_ref_type") or "").strip() or "None"
+            code_ref_type = _clean_str(ov.get("code_ref_type")) or "None"
             sec_level = (
-                str(ov.get("security_level") or "").strip()
-                or str(std_item.get("security_level") or "").strip()
+                _clean_str(ov.get("security_level"))
+                or _clean_str(std_item.get("security_level"))
                 or default_sec_level
             )
 
@@ -246,14 +307,14 @@ def build_cbhb_workbook_bytes(
                 bpk_val = None
 
             # 扩展数标列（默认留空，按 fill_extended_std_cols 开关填充）
-            std_name = str(std_item.get("cn_name") or "").strip() or None if (fill_ext_std and std_code) else None
-            std_ver = str(std_item.get("version_no") or "").strip() or None if (fill_ext_std and std_code) else None
-            enum_code = str(std_item.get("ref_code_no") or "").strip() or None if (fill_ext_std and std_code) else None
-            domain_nm = str(std_item.get("domain_name") or "").strip() or None if (fill_ext_std and std_code) else None
-            cat_l1 = str(std_item.get("cat_l1") or "").strip() or None if (fill_ext_std and std_code) else None
-            cat_l2 = str(std_item.get("cat_l2") or "").strip() or None if (fill_ext_std and std_code) else None
-            cat_l3 = str(std_item.get("cat_l3") or "").strip() or None if (fill_ext_std and std_code) else None
-            data_fmt = str(std_item.get("data_format") or "").strip() or None if (fill_ext_std and std_code) else None
+            std_name = _clean_str(std_item.get("cn_name")) or None if (fill_ext_std and std_code) else None
+            std_ver = _clean_str(std_item.get("version_no")) or None if (fill_ext_std and std_code) else None
+            enum_code = _clean_str(std_item.get("ref_code_no")) or None if (fill_ext_std and std_code) else None
+            domain_nm = _clean_str(std_item.get("domain_name")) or None if (fill_ext_std and std_code) else None
+            cat_l1 = _clean_str(std_item.get("cat_l1")) or None if (fill_ext_std and std_code) else None
+            cat_l2 = _clean_str(std_item.get("cat_l2")) or None if (fill_ext_std and std_code) else None
+            cat_l3 = _clean_str(std_item.get("cat_l3")) or None if (fill_ext_std and std_code) else None
+            data_fmt = _clean_str(std_item.get("data_format")) or None if (fill_ext_std and std_code) else None
 
             if profile == "PG":
                 row_vals = [
@@ -320,7 +381,13 @@ def build_cbhb_workbook_bytes(
                 ]
 
             for ci, val in enumerate(row_vals, 1):
-                cell = ws_cols.cell(row=field_row_idx, column=ci, value=val)
+                cell = _write_cell(
+                    ws_cols,
+                    field_row_idx,
+                    ci,
+                    val,
+                    allow_formula=(profile == "DWS" and ci == 1),
+                )
                 cell.font = _BODY_FONT
                 cell.border = _CELL_BORDER
 
@@ -343,13 +410,13 @@ def build_cbhb_workbook_bytes(
     idx_seq = 0
     for rec in table_records:
         cfg = rec.get("config") or {}
-        t_name = str(rec.get("table_name") or "").strip()
-        t_sch = str(rec.get("schema_name") or schema_name).strip()
-        t_cn = str(cfg.get("table_cn_name") or rec.get("table_comment") or "").strip()
-        eff_pk = list(rec.get("effective_pk") or [])
+        t_name = _clean_str(rec.get("table_name"))
+        t_sch = _clean_str(rec.get("schema_name")) or _clean_str(schema_name)
+        t_cn = _clean_str(cfg.get("table_cn_name")) or _clean_str(rec.get("table_comment"))
+        eff_pk = [_clean_str(c) for c in (rec.get("effective_pk") or []) if _clean_str(c)]
         if eff_pk:
             idx_seq += 1
-            pk_name = str(rec.get("pk_index_name") or "").strip() or f"{t_name}_pkey"
+            pk_name = _clean_str(rec.get("pk_index_name")) or f"{t_name}_pkey"
             row_vals = [
                 idx_seq,
                 t_sch,
@@ -364,13 +431,13 @@ def build_cbhb_workbook_bytes(
                 "表",
             ]
             for ci, val in enumerate(row_vals, 1):
-                cell = ws_idx.cell(row=idx_seq + 1, column=ci, value=val)
+                cell = _write_cell(ws_idx, idx_seq + 1, ci, val)
                 cell.font = _BODY_FONT
                 cell.border = _CELL_BORDER
 
         if include_non_pk:
             for extra_idx in rec.get("extra_indexes") or []:
-                cols = [str(c).strip() for c in (extra_idx.get("columns") or []) if str(c).strip()]
+                cols = [_clean_str(c) for c in (extra_idx.get("columns") or []) if _clean_str(c)]
                 if not cols:
                     continue
                 idx_seq += 1
@@ -380,8 +447,8 @@ def build_cbhb_workbook_bytes(
                     t_sch,
                     t_cn,
                     t_name,
-                    str(extra_idx.get("index_name") or f"idx_{t_name}_{idx_seq}"),
-                    str(extra_idx.get("index_type") or ("UniqueKey" if is_u else "NonUniqueKey")),
+                    _clean_str(extra_idx.get("index_name")) or f"idx_{t_name}_{idx_seq}",
+                    _clean_str(extra_idx.get("index_type")) or ("UniqueKey" if is_u else "NonUniqueKey"),
                     ",".join(cols),
                     None,
                     "Y" if is_u else "N",
@@ -389,7 +456,7 @@ def build_cbhb_workbook_bytes(
                     "表",
                 ]
                 for ci, val in enumerate(row_vals, 1):
-                    cell = ws_idx.cell(row=idx_seq + 1, column=ci, value=val)
+                    cell = _write_cell(ws_idx, idx_seq + 1, ci, val)
                     cell.font = _BODY_FONT
                     cell.border = _CELL_BORDER
 
@@ -403,49 +470,50 @@ def build_cbhb_workbook_bytes(
     _apply_header_style(ws_rel, rel_headers, row_height=34.0 if profile == "DWS" else 28.0)
     ws_rel.freeze_panes = "A2"
     for r_idx, rel in enumerate(active_relations, 1):
+        clean_schema = _clean_str(schema_name)
         if profile == "DWS":
             row_vals = [
                 r_idx,
-                rel.get("relation_name") or "",
-                rel.get("relation_definition") or None,
-                rel.get("relation_desc") or None,
-                rel.get("assoc_type") or "NonIdentifying",
-                rel.get("parent_schema") or schema_name,
-                rel.get("parent_table") or "",
-                rel.get("parent_key") or "",
-                rel.get("parent_key_type") or "PrimaryKey",
-                rel.get("parent_key_members") or "",
-                rel.get("child_schema") or schema_name,
-                rel.get("child_table") or "",
-                rel.get("child_key_name") or "",
-                rel.get("child_key_members") or "",
-                rel.get("cardinality") or "1:N",
-                rel.get("uml_relation_type") or None,
-                rel.get("relation_type") or "NonIdentifying",
-                rel.get("sub_type") or None,
+                _clean_str(rel.get("relation_name")),
+                _clean_str(rel.get("relation_definition")) or None,
+                _clean_str(rel.get("relation_desc")) or None,
+                _clean_str(rel.get("assoc_type")) or "NonIdentifying",
+                _clean_str(rel.get("parent_schema")) or clean_schema,
+                _clean_str(rel.get("parent_table")),
+                _clean_str(rel.get("parent_key")),
+                _clean_str(rel.get("parent_key_type")) or "PrimaryKey",
+                _clean_str(rel.get("parent_key_members")),
+                _clean_str(rel.get("child_schema")) or clean_schema,
+                _clean_str(rel.get("child_table")),
+                _clean_str(rel.get("child_key_name")),
+                _clean_str(rel.get("child_key_members")),
+                _clean_str(rel.get("cardinality")) or "1:N",
+                _clean_str(rel.get("uml_relation_type")) or None,
+                _clean_str(rel.get("relation_type")) or "NonIdentifying",
+                _clean_str(rel.get("sub_type")) or None,
             ]
         else:
             row_vals = [
                 r_idx,
-                rel.get("relation_name") or "",
-                rel.get("relation_definition") or None,
-                rel.get("relation_desc") or None,
-                rel.get("assoc_type") or "NonIdentifying",
-                rel.get("parent_schema") or schema_name,
-                rel.get("parent_table") or "",
-                rel.get("parent_key") or "",
-                rel.get("parent_key_type") or "PrimaryKey",
-                rel.get("parent_key_members") or "",
-                rel.get("child_schema") or schema_name,
-                rel.get("child_table") or "",
-                rel.get("child_key_name") or "",
-                rel.get("child_key_members") or "",
-                rel.get("cardinality") or "1:N",
-                rel.get("relation_type") or "NonIdentifying",
-                rel.get("sub_type") or None,
+                _clean_str(rel.get("relation_name")),
+                _clean_str(rel.get("relation_definition")) or None,
+                _clean_str(rel.get("relation_desc")) or None,
+                _clean_str(rel.get("assoc_type")) or "NonIdentifying",
+                _clean_str(rel.get("parent_schema")) or clean_schema,
+                _clean_str(rel.get("parent_table")),
+                _clean_str(rel.get("parent_key")),
+                _clean_str(rel.get("parent_key_type")) or "PrimaryKey",
+                _clean_str(rel.get("parent_key_members")),
+                _clean_str(rel.get("child_schema")) or clean_schema,
+                _clean_str(rel.get("child_table")),
+                _clean_str(rel.get("child_key_name")),
+                _clean_str(rel.get("child_key_members")),
+                _clean_str(rel.get("cardinality")) or "1:N",
+                _clean_str(rel.get("relation_type")) or "NonIdentifying",
+                _clean_str(rel.get("sub_type")) or None,
             ]
         for ci, val in enumerate(row_vals, 1):
-            cell = ws_rel.cell(row=r_idx + 1, column=ci, value=val)
+            cell = _write_cell(ws_rel, r_idx + 1, ci, val)
             cell.font = _BODY_FONT
             cell.border = _CELL_BORDER
 
@@ -490,15 +558,27 @@ def _find_col(hmap: Dict[str, int], candidates: Tuple[str, ...]) -> Optional[int
 
 
 def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str, Any]:
-    """解析历史填写的 Model_4_PG.xlsx / Model_4_DWS.xlsx，提取治理配置、主键/业务主键、关系与新词条."""
+    """解析现有 DDM Excel (Model_4_PG.xlsx / Model_4_DWS.xlsx)，提取治理配置、主键/业务主键、字段覆写、关系与新词条."""
     wb = openpyxl.load_workbook(io.BytesIO(content), data_only=True, read_only=True)
     try:
+        recognized_sheets = {"目录", "所有字段", "索引", "关系"}
+        if not any(s in recognized_sheets for s in wb.sheetnames):
+            raise ValueError(
+                "未识别到渤海银行 DDM 模板工作表（需包含「目录」「所有字段」「索引」或「关系」Sheet）"
+            )
+
         table_configs: Dict[str, Dict[str, Any]] = {}
+        catalog_tkeys: Set[str] = set()
+        detected_schemas: Set[str] = set()
+        schema_by_table: Dict[str, str] = {}
         pk_from_fields: Dict[str, List[str]] = {}
         bpk_from_fields: Dict[str, List[str]] = {}
         pk_from_indexes: Dict[str, List[str]] = {}
         column_overrides: Dict[str, List[Dict[str, Any]]] = {}
+        column_details: Dict[str, List[Dict[str, Any]]] = {}
+        column_details_seen: Dict[str, Dict[str, int]] = {}
         relations: List[Dict[str, Any]] = []
+        detected_profile = "UNKNOWN"
         vocab_additions: Dict[str, Set[str]] = {
             "asset_catalog": set(),
             "storage_mode": set(),
@@ -522,28 +602,32 @@ def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str
                 for c in cands:
                     ci = hmap.get(_norm_header(c))
                     if ci is not None and ci < len(row_vals):
-                        v = row_vals[ci]
-                        return "" if v is None else str(v).strip()
+                        return _clean_str(row_vals[ci])
                 return ""
 
             for row_vals in rows_iter:
                 if not row_vals:
                     continue
                 row_type = _g(row_vals, "类型")
-                if row_type != "表":
+                if row_type not in ("表", "视图", "Table", "View"):
                     continue
                 tname = _g(row_vals, "名称")
                 if not tname:
                     continue
                 tkey = tname.lower()
+                sch = _g(row_vals, "Schema")
+                if sch:
+                    detected_schemas.add(sch)
+                    schema_by_table[tkey] = sch
                 cfg: Dict[str, Any] = {
                     "table_name": tname,
-                    "schema_name": _g(row_vals, "Schema"),
+                    "schema_name": sch,
+                    "in_catalog": True,
                     "table_cn_name": _g(row_vals, "中文名"),
                     "table_definition": _g(row_vals, "定义(Definition)", "定义"),
                     "asset_catalog": _g(row_vals, "资产目录"),
                     "model_designer": _g(row_vals, "模型设计师"),
-                    "storage_mode": _g(row_vals, "数据存储方式"),
+                    "storage_mode": normalize_vocab_value("storage_mode", _g(row_vals, "数据存储方式")),
                     "retention_period": normalize_vocab_value("retention_period", _g(row_vals, "数据存储期限")),
                     "cleanup_method": _g(row_vals, "数据清理方式"),
                     "table_type": _g(row_vals, "表类型"),
@@ -555,17 +639,27 @@ def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str
                     "trade_log_note": _g(row_vals, "交易日志"),
                 }
                 table_configs[tkey] = cfg
+                catalog_tkeys.add(tkey)
                 for vk in vocab_additions:
                     val = cfg.get(vk, "")
                     if val:
                         vocab_additions[vk].add(val)
 
-        # 2. 所有字段 Sheet（提取主键、业务主键与非默认安全等级）
+        # 2. 所有字段 Sheet（提取主键、业务主键与字段级明细）
         if "所有字段" in wb.sheetnames:
             ws_f = wb["所有字段"]
             rows_iter = ws_f.iter_rows(values_only=True)
             header_row = next(rows_iter, None) or ()
             hmap = {_norm_header(v): idx for idx, v in enumerate(header_row) if _norm_header(v)}
+
+            if _norm_header("数据格式(Data Format)") in hmap or _norm_header("数据格式") in hmap:
+                detected_profile = "DWS"
+            elif _norm_header("非空(NOT [NULL])") in hmap and len(header_row) >= 29:
+                detected_profile = "PG"
+            elif len(header_row) == 28:
+                detected_profile = "DWS"
+            elif len(header_row) >= 29:
+                detected_profile = "PG"
 
             def _idx_f(*cands: str) -> Optional[int]:
                 for c in cands:
@@ -574,37 +668,66 @@ def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str
                         return ci
                 return None
 
+            def _cell_f(row_vals: Tuple[Any, ...], idx: Optional[int]) -> str:
+                if idx is None or idx >= len(row_vals) or row_vals[idx] is None:
+                    return ""
+                return _clean_str(row_vals[idx])
+
+            i_sch = _idx_f("Schema")
             i_tbl = _idx_f("表名(TablePhysicalName)", "表名")
             i_col = _idx_f("字段名(ColumnPhysicalName)", "字段名")
+            i_col_cn = _idx_f("字段中文名(ColumnLogicalName)", "字段中文名")
+            i_col_en = _idx_f("字段英文名(ColumnEnglishName)", "字段英文名")
+            i_col_def = _idx_f("定义(Definition)", "定义")
             i_pk = _idx_f("主键(PK)", "主键")
             i_bpk = _idx_f("业务主键")
             i_sec = _idx_f("安全等级")
+            i_code_ref = _idx_f("代码引用类型")
 
             if i_tbl is not None and i_col is not None:
                 for row_vals in rows_iter:
                     if not row_vals or i_tbl >= len(row_vals) or i_col >= len(row_vals):
                         continue
-                    tname = str(row_vals[i_tbl] or "").strip()
-                    cname = str(row_vals[i_col] or "").strip()
+                    tname = _cell_f(row_vals, i_tbl)
+                    cname = _cell_f(row_vals, i_col)
                     if not tname or not cname:
                         continue
                     tkey = tname.lower()
-                    if i_pk is not None and i_pk < len(row_vals):
-                        if str(row_vals[i_pk] or "").strip().upper() == "Y":
-                            lst = pk_from_fields.setdefault(tkey, [])
-                            if cname not in lst:
-                                lst.append(cname)
-                    if i_bpk is not None and i_bpk < len(row_vals):
-                        if str(row_vals[i_bpk] or "").strip().upper() == "Y":
-                            lst = bpk_from_fields.setdefault(tkey, [])
-                            if cname not in lst:
-                                lst.append(cname)
-                    if i_sec is not None and i_sec < len(row_vals):
-                        sec = str(row_vals[i_sec] or "").strip()
-                        if sec and sec != "4":
-                            column_overrides.setdefault(tkey, []).append(
-                                {"column_name": cname, "security_level": sec}
-                            )
+                    sch = _cell_f(row_vals, i_sch)
+                    if sch:
+                        detected_schemas.add(sch)
+                        schema_by_table.setdefault(tkey, sch)
+                    if _cell_f(row_vals, i_pk).upper() == "Y":
+                        lst = pk_from_fields.setdefault(tkey, [])
+                        if cname not in lst:
+                            lst.append(cname)
+                    if _cell_f(row_vals, i_bpk).upper() == "Y":
+                        lst = bpk_from_fields.setdefault(tkey, [])
+                        if cname not in lst:
+                            lst.append(cname)
+                    sec = _cell_f(row_vals, i_sec)
+                    code_ref = _cell_f(row_vals, i_code_ref)
+                    if sec and sec != "4":
+                        column_overrides.setdefault(tkey, []).append(
+                            {"column_name": cname, "security_level": sec}
+                        )
+
+                    col_detail = {
+                        "column_name": cname,
+                        "col_cn_name": _cell_f(row_vals, i_col_cn),
+                        "col_en_name": _cell_f(row_vals, i_col_en),
+                        "col_definition": _cell_f(row_vals, i_col_def),
+                        "security_level": sec,
+                        "code_ref_type": code_ref,
+                    }
+                    ckey = cname.lower()
+                    seen_map = column_details_seen.setdefault(tkey, {})
+                    detail_list = column_details.setdefault(tkey, [])
+                    if ckey in seen_map:
+                        detail_list[seen_map[ckey]] = col_detail
+                    else:
+                        seen_map[ckey] = len(detail_list)
+                        detail_list.append(col_detail)
 
         # 3. 索引 Sheet（补充 PrimaryKey 成员，兼容 DWS 模板所有字段未填 PK 的情况）
         if "索引" in wb.sheetnames:
@@ -612,6 +735,7 @@ def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str
             rows_iter = ws_i.iter_rows(values_only=True)
             header_row = next(rows_iter, None) or ()
             hmap = {_norm_header(v): idx for idx, v in enumerate(header_row) if _norm_header(v)}
+            i_sch = hmap.get(_norm_header("Schema"))
             i_tbl = hmap.get(_norm_header("表名"))
             i_type = hmap.get(_norm_header("索引类型"))
             i_mem = hmap.get(_norm_header("索引成员"))
@@ -619,13 +743,19 @@ def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str
                 for row_vals in rows_iter:
                     if not row_vals or i_tbl >= len(row_vals) or i_mem >= len(row_vals):
                         continue
-                    itype = str(row_vals[i_type] or "").strip() if (i_type is not None and i_type < len(row_vals)) else ""
+                    itype = _clean_str(row_vals[i_type]) if (i_type is not None and i_type < len(row_vals)) else ""
                     if itype and itype.lower() != "primarykey":
                         continue
-                    tname = str(row_vals[i_tbl] or "").strip()
-                    members = [c.strip() for c in str(row_vals[i_mem] or "").split(",") if c.strip()]
+                    tname = _clean_str(row_vals[i_tbl])
+                    members = [_clean_str(c) for c in _clean_str(row_vals[i_mem]).split(",") if _clean_str(c)]
                     if tname and members:
-                        pk_from_indexes[tname.lower()] = members
+                        tkey = tname.lower()
+                        pk_from_indexes[tkey] = members
+                        if i_sch is not None and i_sch < len(row_vals):
+                            sch = _clean_str(row_vals[i_sch])
+                            if sch:
+                                detected_schemas.add(sch)
+                                schema_by_table.setdefault(tkey, sch)
 
         # 4. 关系 Sheet
         if "关系" in wb.sheetnames:
@@ -633,11 +763,16 @@ def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str
             rows_iter = ws_r.iter_rows(values_only=True)
             header_row = next(rows_iter, None) or ()
             hmap = {_norm_header(v): idx for idx, v in enumerate(header_row) if _norm_header(v)}
+            if detected_profile == "UNKNOWN" and header_row:
+                if _norm_header("UML关系类型") in hmap:
+                    detected_profile = "DWS"
+                elif len(header_row) >= 17:
+                    detected_profile = "PG"
 
             def _gr(row_vals: Tuple[Any, ...], name: str) -> str:
                 ci = hmap.get(_norm_header(name))
                 if ci is not None and ci < len(row_vals) and row_vals[ci] is not None:
-                    return str(row_vals[ci]).strip()
+                    return _clean_str(row_vals[ci])
                 return ""
 
             for row_vals in rows_iter:
@@ -673,9 +808,23 @@ def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str
                 )
 
         # 合并主键与业务主键到 table_configs
-        all_tkeys = set(table_configs.keys()) | set(pk_from_fields.keys()) | set(bpk_from_fields.keys()) | set(pk_from_indexes.keys())
+        all_tkeys = (
+            set(table_configs.keys())
+            | set(pk_from_fields.keys())
+            | set(bpk_from_fields.keys())
+            | set(pk_from_indexes.keys())
+        )
         for tkey in all_tkeys:
-            cfg = table_configs.setdefault(tkey, {"table_name": tkey})
+            cfg = table_configs.setdefault(
+                tkey,
+                {
+                    "table_name": tkey,
+                    "schema_name": schema_by_table.get(tkey, ""),
+                    "in_catalog": False,
+                },
+            )
+            if not cfg.get("schema_name") and tkey in schema_by_table:
+                cfg["schema_name"] = schema_by_table[tkey]
             lpk = pk_from_fields.get(tkey) or pk_from_indexes.get(tkey) or []
             bpk = bpk_from_fields.get(tkey) or []
             if lpk:
@@ -685,8 +834,12 @@ def parse_history_template_excel(content: bytes, filename: str = "") -> Dict[str
 
         return {
             "filename": filename,
+            "detected_profile": detected_profile,
+            "detected_schemas": sorted(detected_schemas),
+            "catalog_table_count": len(catalog_tkeys),
             "table_configs": table_configs,
             "column_overrides": column_overrides,
+            "column_details": column_details,
             "relations": relations,
             "vocab_additions": {k: sorted(v) for k, v in vocab_additions.items() if v},
         }

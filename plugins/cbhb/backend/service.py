@@ -11,7 +11,11 @@ from .ai_infer import infer_tables_preview
 from .constants import (
     CORE_REQUIRED_GOVERNANCE_FIELDS,
     GOVERNANCE_FIELDS,
+    STORAGE_MODE_DEFINITIONS,
     VOCAB_LABELS,
+    check_storage_retention_violation,
+    format_column_data_type,
+    normalize_vocab_value,
     resolve_template_profile,
 )
 from .db_inspector import (
@@ -68,6 +72,7 @@ class CbhbExportService:
             "llm_models": llm_models,
             "vocab": self.storage.get_vocab(),
             "vocab_labels": VOCAB_LABELS,
+            "storage_mode_definitions": STORAGE_MODE_DEFINITIONS,
             "last_conn_id": str(self.ctx.store.get_meta(META_KEY_LAST_CONN, "") or ""),
             "last_schema": str(self.ctx.store.get_meta(META_KEY_LAST_SCHEMA, "") or ""),
             "last_template_profile": str(self.ctx.store.get_meta(META_KEY_LAST_TEMPLATE, "AUTO") or "AUTO"),
@@ -166,7 +171,13 @@ class CbhbExportService:
             ]
             if effective_gov.get("master_replica_flag") == "副本" and not effective_gov.get("replica_source_system"):
                 missing_gov.append("replica_source_system")
-            is_complete = len(missing_gov) == 0
+            rule_err = check_storage_retention_violation(
+                effective_gov.get("storage_mode", ""),
+                effective_gov.get("retention_period", ""),
+                effective_gov.get("retention_policy", ""),
+            )
+            gov_issues = [rule_err] if rule_err else []
+            is_complete = len(missing_gov) == 0 and len(gov_issues) == 0
             if is_complete:
                 gov_complete_tables += 1
 
@@ -190,6 +201,7 @@ class CbhbExportService:
                     "config": effective_gov,
                     "config_source": str(cfg.get("config_source") or ""),
                     "missing_gov_fields": missing_gov,
+                    "governance_issues": gov_issues,
                     "is_gov_complete": is_complete,
                     "updated_at": str(cfg.get("updated_at") or ""),
                 }
@@ -207,6 +219,7 @@ class CbhbExportService:
             "resolved_template_profile": resolved_profile,
             "schema_settings": settings,
             "vocab": self.storage.get_vocab(),
+            "storage_mode_definitions": STORAGE_MODE_DEFINITIONS,
             "relations": relations,
             "summary": {
                 "total_tables": len(rows),
@@ -236,8 +249,17 @@ class CbhbExportService:
     ) -> Dict[str, Any]:
         if progress_cb:
             progress_cb(5, "准备同步", f"正在读取 {schema_name} 目录清单...", 0, 1)
+        if force_refresh and hasattr(self.ctx.metadata_hub, "refresh_catalog"):
+            try:
+                self.ctx.metadata_hub.refresh_catalog(connection_id, schema_name)
+            except Exception:
+                pass
         objects = list_schema_objects(
-            self.ctx, connection_id, schema_name, include_views=include_views
+            self.ctx,
+            connection_id,
+            schema_name,
+            include_views=include_views,
+            force_refresh_partitions=True,
         )
         all_names = [o["table_name"] for o in objects]
         target_names = [t for t in (table_names or []) if t] or all_names
@@ -290,7 +312,11 @@ class CbhbExportService:
         *,
         force_refresh: bool = False,
     ) -> Dict[str, Any]:
+        profile = self._get_connection_profile(connection_id)
         settings = self.storage.get_schema_settings(connection_id, schema_name)
+        eff_profile = resolve_template_profile(
+            settings.get("template_profile", "AUTO"), str(profile.get("db_type") or "")
+        )
         meta_map, warnings = load_tables_metadata(
             self.ctx,
             connection_id,
@@ -346,7 +372,11 @@ class CbhbExportService:
                 {
                     "ordinal_position": col.get("ordinal_position", 0),
                     "column_name": cname,
-                    "data_type": str(col.get("normalized_type") or col.get("data_type") or ""),
+                    "data_type": format_column_data_type(
+                        col.get("data_type"),
+                        col.get("normalized_type"),
+                        template_profile=eff_profile,
+                    ),
                     "raw_data_type": str(col.get("data_type") or ""),
                     "is_not_null": bool(col.get("is_not_null")),
                     "column_default": col.get("column_default"),
@@ -386,6 +416,47 @@ class CbhbExportService:
             "warnings": warnings,
         }
 
+    @staticmethod
+    def _validate_governance_update(
+        table_name: str,
+        existing_cfg: Dict[str, Any],
+        updates: Dict[str, Any],
+        default_storage: str,
+        *,
+        mode: str = "overwrite",
+    ) -> None:
+        eff_mode = "fill_empty" if str(mode or "").lower() == "fill_empty" else "overwrite"
+        cur = existing_cfg or {}
+
+        def _resolve_val(field: str) -> str:
+            old_v = str(cur.get(field) or "").strip()
+            if field in updates and updates[field] is not None:
+                new_v = normalize_vocab_value(field, str(updates[field]).strip())
+                if eff_mode == "fill_empty":
+                    return old_v if old_v else new_v
+                return new_v
+            return old_v
+
+        eff_storage = _resolve_val("storage_mode") or default_storage
+        eff_period = _resolve_val("retention_period")
+        eff_policy = _resolve_val("retention_policy")
+
+        changed_relevant = any(
+            (field in updates and updates[field] is not None)
+            and (
+                (not str(cur.get(field) or "").strip())
+                if eff_mode == "fill_empty"
+                else True
+            )
+            and normalize_vocab_value(field, str(updates[field]).strip()) != str(cur.get(field) or "").strip()
+            for field in ("storage_mode", "retention_period", "retention_policy")
+        )
+        if not changed_relevant and cur:
+            return
+        err = check_storage_retention_violation(eff_storage, eff_period, eff_policy)
+        if err:
+            raise ValueError(f"表 {table_name}：{err}")
+
     def save_table_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         conn_id = payload["connection_id"]
         sch = payload["schema_name"]
@@ -395,6 +466,10 @@ class CbhbExportService:
             updates["logical_pk"] = payload["logical_pk"]
         if "business_pk" in payload and payload["business_pk"] is not None:
             updates["business_pk"] = payload["business_pk"]
+        settings = self.storage.get_schema_settings(conn_id, sch)
+        default_storage = str(settings.get("default_storage_mode") or "A1").strip() or "A1"
+        existing = self.storage.get_table_config(conn_id, sch, tbl) or {}
+        self._validate_governance_update(tbl, existing, updates, default_storage, mode="overwrite")
         saved_cfg = self.storage.upsert_table_config(
             conn_id, sch, tbl, updates, mode="overwrite", config_source="MANUAL"
         )
@@ -420,20 +495,76 @@ class CbhbExportService:
         if not allowed_updates:
             raise ValueError("请至少指定一个要批量修改的治理属性")
         eff_mode = "fill_empty" if str(mode).lower() == "fill_empty" else "overwrite"
-        updated_count = 0
-        for tname in table_names:
-            if not str(tname or "").strip():
+        settings = self.storage.get_schema_settings(connection_id, schema_name)
+        default_storage = str(settings.get("default_storage_mode") or "A1").strip() or "A1"
+        existing_map = self.storage.get_table_configs_for_schema(connection_id, schema_name)
+        pairs: List[Tuple[str, Dict[str, Any]]] = []
+        for raw_tname in table_names:
+            tname = str(raw_tname or "").strip()
+            if not tname:
                 continue
-            self.storage.upsert_table_config(
-                connection_id,
-                schema_name,
+            self._validate_governance_update(
                 tname,
+                existing_map.get(_norm(tname)) or {},
                 allowed_updates,
+                default_storage,
                 mode=eff_mode,
-                config_source="MANUAL",
             )
-            updated_count += 1
+            pairs.append((tname, allowed_updates))
+        updated_count = self.storage.bulk_upsert_table_configs(
+            connection_id,
+            schema_name,
+            pairs,
+            mode=eff_mode,
+            config_source="MANUAL",
+        )
         return {"ok": True, "updated_count": updated_count, "mode": eff_mode}
+
+    def bulk_save_tables(
+        self,
+        connection_id: str,
+        schema_name: str,
+        items: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """单事务保存多张表的治理属性修改（供表目录页手动保存与 60s 自动保存调用）."""
+        settings = self.storage.get_schema_settings(connection_id, schema_name)
+        default_storage = str(settings.get("default_storage_mode") or "A1").strip() or "A1"
+        existing_map = self.storage.get_table_configs_for_schema(connection_id, schema_name)
+        pairs: List[Tuple[str, Dict[str, Any]]] = []
+        for item in items or []:
+            tname = str(item.get("table_name") or "").strip()
+            raw_updates = item.get("updates") or {}
+            if not tname or not isinstance(raw_updates, dict):
+                continue
+            cleaned: Dict[str, Any] = {
+                k: v for k, v in raw_updates.items() if k in GOVERNANCE_FIELDS and v is not None
+            }
+            for pk_f in ("logical_pk", "business_pk"):
+                if pk_f in raw_updates and raw_updates[pk_f] is not None:
+                    cleaned[pk_f] = raw_updates[pk_f]
+            if cleaned:
+                self._validate_governance_update(
+                    tname,
+                    existing_map.get(_norm(tname)) or {},
+                    cleaned,
+                    default_storage,
+                    mode="overwrite",
+                )
+                pairs.append((tname, cleaned))
+        saved_count = self.storage.bulk_upsert_table_configs(
+            connection_id,
+            schema_name,
+            pairs,
+            mode="overwrite",
+            config_source="MANUAL",
+        )
+        saved_at = datetime.datetime.now().strftime("%H:%M:%S")
+        return {
+            "ok": True,
+            "saved_count": saved_count,
+            "saved_at": saved_at,
+            "message": f"已保存 {saved_count} 张表的治理配置",
+        }
 
     # ------------------------------------------------------------------
     # AI batch inference (preview ONLY, then explicit adopt)
@@ -457,7 +588,11 @@ class CbhbExportService:
             self.storage.save_local_pref("last_ai_model", model)
 
         vocab = self.storage.get_vocab()
+        profile = self._get_connection_profile(connection_id)
         settings = self.storage.get_schema_settings(connection_id, schema_name)
+        eff_profile = resolve_template_profile(
+            settings.get("template_profile", "AUTO"), str(profile.get("db_type") or "")
+        )
         configs_map = self.storage.get_table_configs_for_schema(connection_id, schema_name)
         meta_map, _w = load_tables_metadata(
             self.ctx, connection_id, schema_name, table_names, force_refresh=False, allow_live_fetch=True
@@ -485,7 +620,11 @@ class CbhbExportService:
                 cols_info.append(
                     {
                         "column_name": cname,
-                        "data_type": str(c.get("normalized_type") or c.get("data_type") or ""),
+                        "data_type": format_column_data_type(
+                            c.get("data_type"),
+                            c.get("normalized_type"),
+                            template_profile=eff_profile,
+                        ),
                         "column_comment": str(c.get("column_comment") or ""),
                         "is_not_null": bool(c.get("is_not_null")),
                         "is_physical_pk": _norm(cname) in phys_pk_set,
@@ -524,12 +663,23 @@ class CbhbExportService:
         mode: str = "fill_empty",
     ) -> Dict[str, Any]:
         eff_mode = "overwrite" if str(mode).lower() == "overwrite" else "fill_empty"
+        settings = self.storage.get_schema_settings(connection_id, schema_name)
+        default_storage = str(settings.get("default_storage_mode") or "A1").strip() or "A1"
+        existing_map = self.storage.get_table_configs_for_schema(connection_id, schema_name)
         adopted = 0
         for item in items or []:
             tname = str(item.get("table_name") or "").strip()
-            suggested = item.get("suggested") or {}
+            suggested = dict(item.get("suggested") or {})
             if not tname or not isinstance(suggested, dict) or not suggested:
                 continue
+            cur = existing_map.get(_norm(tname)) or {}
+            if eff_mode == "fill_empty":
+                cur_mode = str(cur.get("storage_mode") or "").strip()
+                if cur_mode and cur_mode != "A5" and str(suggested.get("retention_period") or "").strip() == "永久":
+                    suggested.pop("retention_period", None)
+            if not suggested:
+                continue
+            self._validate_governance_update(tname, cur, suggested, default_storage, mode=eff_mode)
             self.storage.upsert_table_config(
                 connection_id,
                 schema_name,
@@ -547,8 +697,282 @@ class CbhbExportService:
         }
 
     # ------------------------------------------------------------------
-    # History Excel import
+    # Existing DDM Excel preview & import (overwrite / fill_empty)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _filter_ddm_tables(
+        parsed: Dict[str, Any],
+        *,
+        source_schema: str = "",
+        match_scope: str = "all",
+        selected_tables: Optional[List[str]] = None,
+        existing_table_keys: Optional[Set[str]] = None,
+    ) -> Tuple[List[Tuple[str, Dict[str, Any]]], int]:
+        """按 DDM Schema、当前 Schema 命中范围及勾选表集合过滤待处理表."""
+        src_sch = _norm(source_schema)
+        scope = "matched_only" if _norm(match_scope) == "matched_only" else "all"
+        sel_set = {_norm(t) for t in (selected_tables or []) if _norm(t)} if selected_tables is not None else None
+        exist_set = existing_table_keys or set()
+
+        t_cfgs = parsed.get("table_configs") or {}
+        kept: List[Tuple[str, Dict[str, Any]]] = []
+        skipped = 0
+        for tkey, cfg in t_cfgs.items():
+            cfg_sch = _norm(cfg.get("schema_name"))
+            if src_sch and cfg_sch and cfg_sch != src_sch:
+                skipped += 1
+                continue
+            if src_sch and not cfg_sch and tkey not in exist_set:
+                skipped += 1
+                continue
+            if scope == "matched_only" and exist_set and tkey not in exist_set:
+                skipped += 1
+                continue
+            if sel_set is not None and tkey not in sel_set:
+                skipped += 1
+                continue
+            kept.append((tkey, cfg))
+        return kept, skipped
+
+    @staticmethod
+    def _compute_smart_column_overrides(
+        parsed_details: List[Dict[str, Any]],
+        db_cols_by_name: Dict[str, Dict[str, Any]],
+        existing_overrides: Dict[str, Dict[str, Any]],
+        default_sec: str,
+        merge_mode: str,
+    ) -> List[Dict[str, Any]]:
+        """将 DDM 所有字段与库表注释/默认值/现有覆写比对，仅生成真实差异或需清理旧覆写的记录."""
+        eff_mode = "overwrite" if _norm(merge_mode) == "overwrite" else "fill_empty"
+        out: List[Dict[str, Any]] = []
+        for det in parsed_details or []:
+            cname = str(det.get("column_name") or "").strip()
+            if not cname:
+                continue
+            ckey = _norm(cname)
+            db_col = db_cols_by_name.get(ckey) or {}
+            cur_ov = existing_overrides.get(ckey) or {}
+            db_comment = str(db_col.get("column_comment") or "").strip()
+
+            ddm_cn = str(det.get("col_cn_name") or "").strip()
+            ddm_en = str(det.get("col_en_name") or "").strip()
+            ddm_def = str(det.get("col_definition") or "").strip()
+            ddm_sec = str(det.get("security_level") or "").strip()
+            ddm_ref = str(det.get("code_ref_type") or "").strip()
+
+            eff_cn = ddm_cn if (ddm_cn and (not db_col or ddm_cn != db_comment)) else ""
+            eff_en = ddm_en if (ddm_en and ddm_en.lower() != ckey) else ""
+            eff_def = (
+                ddm_def
+                if (ddm_def and ddm_def != ddm_cn and (not db_col or ddm_def != db_comment))
+                else ""
+            )
+            eff_sec = ddm_sec if (ddm_sec and ddm_sec != default_sec) else ""
+            eff_ref = ddm_ref if (ddm_ref and ddm_ref.lower() != "none") else ""
+
+            candidate = {
+                "column_name": cname,
+                "col_cn_name": eff_cn,
+                "col_en_name": eff_en,
+                "col_definition": eff_def,
+                "security_level": eff_sec,
+                "code_ref_type": eff_ref,
+            }
+            if eff_mode == "fill_empty":
+                # 仅当至少有一个空缺项可补齐时产出
+                has_fill = any(
+                    candidate[f] and not str(cur_ov.get(f) or "").strip()
+                    for f in ("col_cn_name", "col_en_name", "col_definition", "security_level", "code_ref_type")
+                )
+                if has_fill:
+                    out.append(candidate)
+            else:
+                has_any_new = any(
+                    candidate[f]
+                    for f in ("col_cn_name", "col_en_name", "col_definition", "security_level", "code_ref_type")
+                )
+                has_diff_from_cur = any(
+                    candidate[f] != str(cur_ov.get(f) or "").strip()
+                    for f in ("col_cn_name", "col_en_name", "col_definition", "security_level", "code_ref_type")
+                )
+                if has_diff_from_cur and (has_any_new or bool(cur_ov)):
+                    out.append(candidate)
+        return out
+
+    def preview_ddm_import(
+        self,
+        connection_id: str,
+        schema_name: str,
+        filename: str,
+        content: bytes,
+        *,
+        merge_mode: str = "overwrite",
+        source_schema: str = "",
+        match_scope: str = "matched_only",
+        sync_column_overrides: bool = True,
+        sync_relations: bool = True,
+    ) -> Dict[str, Any]:
+        """只读解析现有 DDM Excel 并与当前 Schema 配置对比，返回前后差异预览（绝不写库）."""
+        parsed = parse_history_template_excel(content, filename)
+        eff_mode = "overwrite" if _norm(merge_mode) == "overwrite" else "fill_empty"
+        eff_scope = "matched_only" if _norm(match_scope) == "matched_only" else "all"
+
+        settings = self.storage.get_schema_settings(connection_id, schema_name)
+        default_sec = str(settings.get("default_security_level") or "4").strip() or "4"
+        try:
+            objects = list_schema_objects(
+                self.ctx, connection_id, schema_name, include_views=bool(settings.get("include_views"))
+            )
+        except Exception:
+            objects = []
+        existing_table_keys = {_norm(o["table_name"]) for o in objects}
+        existing_table_names = [o["table_name"] for o in objects]
+        configs_map = self.storage.get_table_configs_for_schema(connection_id, schema_name)
+        overrides_map = self.storage.get_column_overrides_for_schema(connection_id, schema_name)
+        try:
+            meta_map, _w = (
+                load_tables_metadata(
+                    self.ctx,
+                    connection_id,
+                    schema_name,
+                    existing_table_names,
+                    force_refresh=False,
+                    allow_live_fetch=False,
+                )
+                if existing_table_names
+                else ({}, [])
+            )
+        except Exception:
+            meta_map = {}
+
+        # 统计全量 DDM 命中情况（按 source_schema 过滤但不按 matched_only 过滤）
+        schema_filtered, _ = self._filter_ddm_tables(
+            parsed,
+            source_schema=source_schema,
+            match_scope="all",
+            existing_table_keys=existing_table_keys,
+        )
+        total_ddm_tables = len(schema_filtered)
+        matched_total = sum(1 for tk, _ in schema_filtered if tk in existing_table_keys)
+        unmatched_total = total_ddm_tables - matched_total
+
+        effective_entries, _ = self._filter_ddm_tables(
+            parsed,
+            source_schema=source_schema,
+            match_scope=eff_scope if existing_table_keys else "all",
+            existing_table_keys=existing_table_keys,
+        )
+
+        col_details_map = parsed.get("column_details") or {}
+        table_previews: List[Dict[str, Any]] = []
+        will_update_tables = 0
+        total_col_overrides = 0
+
+        for tkey, cfg in effective_entries:
+            tname = str(cfg.get("table_name") or tkey).strip()
+            cur_cfg = configs_map.get(tkey) or {}
+            in_catalog = bool(cfg.get("in_catalog", True))
+            diffs: Dict[str, Dict[str, Any]] = {}
+            changed_fields: List[str] = []
+
+            if in_catalog:
+                for f in GOVERNANCE_FIELDS:
+                    if f not in cfg or cfg[f] is None:
+                        continue
+                    old_val = str(cur_cfg.get(f) or "").strip()
+                    new_val = normalize_vocab_value(f, str(cfg[f]).strip())
+                    eff_after = (old_val or new_val) if eff_mode == "fill_empty" else new_val
+                    if eff_after != old_val:
+                        changed_fields.append(f)
+                        diffs[f] = {"before": old_val, "after": eff_after}
+
+            for pk_f in ("logical_pk", "business_pk"):
+                if pk_f in cfg and cfg[pk_f]:
+                    old_list = list(cur_cfg.get(pk_f) or [])
+                    new_list = list(cfg.get(pk_f) or [])
+                    eff_list = (old_list if old_list else new_list) if eff_mode == "fill_empty" else new_list
+                    if eff_list != old_list:
+                        changed_fields.append(pk_f)
+                        diffs[pk_f] = {"before": old_list, "after": eff_list}
+
+            col_ov_count = 0
+            if sync_column_overrides and col_details_map.get(tkey):
+                tmeta = meta_map.get(tkey) or {}
+                db_cols = {_norm(c.get("column_name")): c for c in (tmeta.get("columns") or [])}
+                smart_ovs = self._compute_smart_column_overrides(
+                    col_details_map.get(tkey) or [],
+                    db_cols,
+                    overrides_map.get(tkey) or {},
+                    default_sec,
+                    eff_mode,
+                )
+                col_ov_count = len(smart_ovs)
+                total_col_overrides += col_ov_count
+
+            if changed_fields or col_ov_count > 0:
+                will_update_tables += 1
+
+            table_previews.append(
+                {
+                    "table_name": tname,
+                    "ddm_schema": str(cfg.get("schema_name") or ""),
+                    "table_cn_name": str(cfg.get("table_cn_name") or cur_cfg.get("table_cn_name") or ""),
+                    "matched_in_schema": tkey in existing_table_keys,
+                    "in_catalog": in_catalog,
+                    "has_existing_config": bool(cur_cfg),
+                    "changed_fields": changed_fields,
+                    "diffs": diffs,
+                    "column_override_count": col_ov_count,
+                    "logical_pk": list(cfg.get("logical_pk") or []),
+                    "business_pk": list(cfg.get("business_pk") or []),
+                }
+            )
+
+        table_previews.sort(
+            key=lambda x: (
+                0 if (x["changed_fields"] or x["column_override_count"] > 0) else 1,
+                0 if x["matched_in_schema"] else 1,
+                x["table_name"].lower(),
+            )
+        )
+
+        # 计算真正新增的治理词条（与当前词表差集）
+        cur_vocab = self.storage.get_vocab()
+        vocab_new_items: Dict[str, List[str]] = {}
+        vocab_new_count = 0
+        for vk, vals in (parsed.get("vocab_additions") or {}).items():
+            if vk not in cur_vocab:
+                continue
+            cur_set = set(cur_vocab[vk])
+            new_vals = [v for v in vals if v and v not in cur_set]
+            if new_vals:
+                vocab_new_items[vk] = new_vals
+                vocab_new_count += len(new_vals)
+
+        rels = list(parsed.get("relations") or []) if sync_relations else []
+        return {
+            "ok": True,
+            "summary": {
+                "filename": filename,
+                "detected_profile": parsed.get("detected_profile", "UNKNOWN"),
+                "detected_schemas": parsed.get("detected_schemas") or [],
+                "merge_mode": eff_mode,
+                "match_scope": eff_scope if existing_table_keys else "all",
+                "source_schema": source_schema,
+                "schema_has_tables": bool(existing_table_keys),
+                "total_ddm_tables": total_ddm_tables,
+                "matched_tables": matched_total,
+                "unmatched_tables": unmatched_total,
+                "will_update_tables": will_update_tables,
+                "total_column_overrides": total_col_overrides,
+                "relation_count": len(rels),
+                "vocab_new_count": vocab_new_count,
+            },
+            "tables": table_previews,
+            "relations_preview": rels[:50],
+            "vocab_new_items": vocab_new_items,
+        }
+
     def import_history_excel(
         self,
         connection_id: str,
@@ -557,17 +981,59 @@ class CbhbExportService:
         content: bytes,
         *,
         merge_mode: str = "fill_empty",
+        source_schema: str = "",
+        match_scope: str = "all",
+        selected_tables: Optional[List[str]] = None,
+        sync_column_overrides: bool = True,
+        sync_relations: bool = True,
+        sync_vocab: bool = True,
         progress_cb: Optional[Callable[..., None]] = None,
     ) -> Dict[str, Any]:
         if progress_cb:
-            progress_cb(15, "解析历史模板", f"正在读取 {filename}...", 0, 1)
+            progress_cb(15, "解析 DDM 模板", f"正在读取 {filename}...", 0, 1)
         parsed = parse_history_template_excel(content, filename)
         eff_mode = "overwrite" if str(merge_mode).lower() == "overwrite" else "fill_empty"
+        eff_scope = "matched_only" if _norm(match_scope) == "matched_only" else "all"
 
-        t_cfgs = parsed.get("table_configs") or {}
-        total_t = len(t_cfgs)
+        settings = self.storage.get_schema_settings(connection_id, schema_name)
+        default_sec = str(settings.get("default_security_level") or "4").strip() or "4"
+        try:
+            objects = list_schema_objects(
+                self.ctx, connection_id, schema_name, include_views=bool(settings.get("include_views"))
+            )
+        except Exception:
+            objects = []
+        existing_table_keys = {_norm(o["table_name"]) for o in objects}
+        existing_table_names = [o["table_name"] for o in objects]
+        overrides_map = self.storage.get_column_overrides_for_schema(connection_id, schema_name)
+        try:
+            meta_map, _w = (
+                load_tables_metadata(
+                    self.ctx,
+                    connection_id,
+                    schema_name,
+                    existing_table_names,
+                    force_refresh=False,
+                    allow_live_fetch=False,
+                )
+                if existing_table_names
+                else ({}, [])
+            )
+        except Exception:
+            meta_map = {}
+
+        entries, skipped_tables = self._filter_ddm_tables(
+            parsed,
+            source_schema=source_schema,
+            match_scope=eff_scope if existing_table_keys else "all",
+            selected_tables=selected_tables,
+            existing_table_keys=existing_table_keys,
+        )
+        kept_tkeys = {tk for tk, _ in entries}
+        total_t = len(entries)
         imported_tables = 0
-        for idx, (tkey, cfg) in enumerate(t_cfgs.items(), 1):
+        matched_tables = 0
+        for idx, (tkey, cfg) in enumerate(entries, 1):
             tname = str(cfg.get("table_name") or tkey).strip()
             self.storage.upsert_table_config(
                 connection_id,
@@ -578,36 +1044,79 @@ class CbhbExportService:
                 config_source="IMPORTED",
             )
             imported_tables += 1
+            if tkey in existing_table_keys:
+                matched_tables += 1
             if progress_cb and (idx == total_t or idx % 40 == 0):
                 pct = 20 + int(55 * idx / max(1, total_t))
-                progress_cb(pct, "回填表配置", f"已回填 {idx}/{total_t} 张表", idx, total_t)
+                progress_cb(pct, "更新表配置", f"已更新 {idx}/{total_t} 张表", idx, total_t)
 
         ov_saved = 0
-        for tkey, ov_list in (parsed.get("column_overrides") or {}).items():
-            ov_saved += self.storage.save_column_overrides(
-                connection_id, schema_name, tkey, ov_list, mode=eff_mode
-            )
+        if sync_column_overrides:
+            col_details_map = parsed.get("column_details") or {}
+            if col_details_map:
+                for tkey in kept_tkeys:
+                    details = col_details_map.get(tkey)
+                    if not details:
+                        continue
+                    tmeta = meta_map.get(tkey) or {}
+                    db_cols = {_norm(c.get("column_name")): c for c in (tmeta.get("columns") or [])}
+                    smart_ovs = self._compute_smart_column_overrides(
+                        details,
+                        db_cols,
+                        overrides_map.get(tkey) or {},
+                        default_sec,
+                        eff_mode,
+                    )
+                    if smart_ovs:
+                        ov_saved += self.storage.save_column_overrides(
+                            connection_id, schema_name, tkey, smart_ovs, mode=eff_mode
+                        )
+            else:
+                for tkey, ov_list in (parsed.get("column_overrides") or {}).items():
+                    if kept_tkeys and tkey not in kept_tkeys:
+                        continue
+                    ov_saved += self.storage.save_column_overrides(
+                        connection_id, schema_name, tkey, ov_list, mode=eff_mode
+                    )
 
         rel_saved = 0
-        for rel in parsed.get("relations") or []:
-            rel_copy = dict(rel)
-            rel_copy["source_type"] = "IMPORTED"
-            sig = f"IMP-{connection_id[:8]}-{_norm(schema_name)}-{_norm(rel_copy.get('child_table'))}-{rel_copy.get('relation_name')}"
-            self.storage.upsert_relation(connection_id, schema_name, rel_copy, relation_id=sig[:64])
-            rel_saved += 1
+        if sync_relations:
+            for rel in parsed.get("relations") or []:
+                rel_copy = dict(rel)
+                rel_copy["source_type"] = "IMPORTED"
+                sig = f"IMP-{connection_id[:8]}-{_norm(schema_name)}-{_norm(rel_copy.get('child_table'))}-{rel_copy.get('relation_name')}"
+                self.storage.upsert_relation(connection_id, schema_name, rel_copy, relation_id=sig[:64])
+                rel_saved += 1
 
-        vocab_added = self.storage.merge_vocab_values(parsed.get("vocab_additions") or {})
+        vocab_added = (
+            self.storage.merge_vocab_values(parsed.get("vocab_additions") or {})
+            if sync_vocab
+            else {}
+        )
+        vocab_added_count = sum(int(v or 0) for v in vocab_added.values())
+        action_label = "覆盖更新" if eff_mode == "overwrite" else "补齐回导"
         if progress_cb:
-            progress_cb(100, "回导完成", f"已回填 {imported_tables} 张表，外键 {rel_saved} 条", imported_tables, max(1, imported_tables))
+            progress_cb(
+                100,
+                "导入完成",
+                f"已{action_label} {imported_tables} 张表，字段覆写 {ov_saved} 条，外键 {rel_saved} 条",
+                imported_tables,
+                max(1, imported_tables),
+            )
         return {
             "ok": True,
             "filename": filename,
+            "detected_profile": parsed.get("detected_profile", "UNKNOWN"),
             "merge_mode": eff_mode,
+            "match_scope": eff_scope if existing_table_keys else "all",
             "imported_tables": imported_tables,
+            "matched_tables": matched_tables,
+            "skipped_tables": skipped_tables,
             "column_overrides_saved": ov_saved,
             "imported_relations": rel_saved,
             "vocab_added": vocab_added,
-            "message": f"历史模板回导成功：回填 {imported_tables} 张表、{rel_saved} 条关系",
+            "vocab_added_count": vocab_added_count,
+            "message": f"DDM 模板{action_label}成功：更新 {imported_tables} 张表、{ov_saved} 条字段覆写、{rel_saved} 条关系",
         }
 
     # ------------------------------------------------------------------
@@ -789,7 +1298,9 @@ class CbhbExportService:
         missing_designer = 0
         missing_pk = 0
         missing_bpk = 0
+        storage_retention_conflict = 0
         issues: List[Dict[str, Any]] = []
+        default_storage = str(settings.get("default_storage_mode") or "A1").strip() or "A1"
 
         for rec in records:
             cfg = rec.get("config") or {}
@@ -812,6 +1323,13 @@ class CbhbExportService:
             if not (str(cfg.get("model_designer") or "").strip() or default_designer):
                 missing_designer += 1
                 t_issues.append("缺模型设计师")
+            if check_storage_retention_violation(
+                str(cfg.get("storage_mode") or default_storage).strip(),
+                str(cfg.get("retention_period") or "").strip(),
+                str(cfg.get("retention_policy") or "").strip(),
+            ):
+                storage_retention_conflict += 1
+                t_issues.append("非A5不可设永久")
             if not rec.get("effective_pk"):
                 missing_pk += 1
                 t_issues.append("无主键")
@@ -847,6 +1365,7 @@ class CbhbExportService:
                 "missing_designer_count": missing_designer,
                 "missing_pk_count": missing_pk,
                 "missing_bpk_count": missing_bpk,
+                "storage_retention_conflict_count": storage_retention_conflict,
                 "relation_count": len(ds["relations"]),
             },
             "issue_tables": issues[:100],
