@@ -45,7 +45,7 @@ const VCS_STARTUP_CATCHUP_MAX_POLLS = 2;
 const VCS_BUSY_CATCHUP_MAX_POLLS = 30;
 const VCS_BOOTSTRAP_RETRY_MAX = 5;
 
-const appInstances = new Map();
+const appWindows = new Map();
 let activeWindowDom = null;
 let activeWindowAppId = null;
 let windowMountSeq = 0;
@@ -211,7 +211,7 @@ function renderMacDock() {
     const isRunning =
       isActive ||
       minimizedSet.has(appItem.id) ||
-      appInstances.has(appItem.id);
+      appWindows.has(appItem.id);
 
     return el(
       "button",
@@ -231,10 +231,11 @@ function renderMacDock() {
     );
   });
 
+  const visibleMinimized = minimizedList.filter((appId) => Boolean(getDesktopApp(appId)));
   const minimizedNodes = [];
-  if (minimizedList.length > 0) {
+  if (visibleMinimized.length > 0) {
     minimizedNodes.push(el("span", { className: "dock-separator", role: "separator" }));
-    for (const appId of minimizedList) {
+    for (const appId of visibleMinimized) {
       const appManifest = getDesktopApp(appId);
       const sub = store.state.appSummaries[appId] || getDefaultAppSummary(appId) || "";
       const tip = sub ? `${getAppTitle(appId)} · ${sub}` : getAppTitle(appId);
@@ -262,6 +263,7 @@ function renderMacDock() {
     }
   }
 
+  dockEl.classList.toggle("is-compact", appNodes.length + visibleMinimized.length >= 11);
   clearEl(dockEl, ...appNodes, ...minimizedNodes);
   syncDockVisibility();
 }
@@ -346,65 +348,77 @@ function syncMenubarIndicators() {
 }
 
 /* =========================================================================
-   3. macOS 应用窗口宿主
+   3. macOS 应用窗口宿主（持久化窗口会话与全插件原生 Dock 最小化）
    ========================================================================= */
 
-async function syncWindowHost() {
-  const hostEl = document.getElementById("window-host");
-  if (!hostEl) return;
-
-  const appId = store.state.activeApp;
-  if (!appId) {
-    windowMountSeq += 1;
-    hostEl.hidden = true;
-    // 清空宿主但绝不销毁 appInstances 里的实例引用，确保最小化窗口 DOM 状态完整保留在内存中
-    clearEl(hostEl);
-    activeWindowDom = null;
-    activeWindowAppId = null;
-    return;
-  }
-
-  hostEl.hidden = false;
-  const isMax = store.state.maximizedApps.has(appId);
-  const ctx = store.consumeModuleContext();
-
-  // 若当前已是同一窗口挂载态且仅切换最大化/还原（无新上下文），仅原地切换 CSS 类以触发平滑过渡动画
-  if (activeWindowDom && activeWindowAppId === appId && !ctx && hostEl.contains(activeWindowDom)) {
-    activeWindowDom.className = `app-window ${isMax ? "maximized" : "normal"}`;
-    return;
-  }
-
-  const reqSeq = ++windowMountSeq;
-  let inst = appInstances.get(appId);
-  const isFreshInstance = !inst;
-  if (!inst) {
-    let loadedInst = null;
-    try {
-      loadedInst = await loadAppInstance(appId);
-    } catch (err) {
-      Toast.error(`加载模块「${getAppTitle(appId)}」失败: ${err.message}`);
-      if (reqSeq === windowMountSeq && store.state.activeApp === appId) {
-        store.closeApp(appId);
+function captureScrollSnapshots(rootEl) {
+  const snapshots = [];
+  if (!rootEl) return snapshots;
+  const stack = [rootEl];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    const top = Number(node.scrollTop || 0);
+    const left = Number(node.scrollLeft || 0);
+    if (top !== 0 || left !== 0) {
+      snapshots.push({ node, top, left });
+    }
+    const children = node.children;
+    if (children && typeof children[Symbol.iterator] === "function") {
+      for (const child of children) {
+        if (child) stack.push(child);
       }
-      return;
     }
-    // 防止用户快速切换 Dock / 关闭 / 锁定时异步懒加载竞态污染缓存或覆盖新窗口
-    if (reqSeq !== windowMountSeq || store.state.activeApp !== appId) {
-      loadedInst?.destroy?.();
-      return;
-    }
-    inst = loadedInst;
-    appInstances.set(appId, inst);
   }
+  return snapshots;
+}
 
+function restoreScrollSnapshots(snapshots = []) {
+  if (!Array.isArray(snapshots) || !snapshots.length) return;
+  const apply = () => {
+    for (const item of snapshots) {
+      if (!item?.node) continue;
+      item.node.scrollTop = item.top;
+      item.node.scrollLeft = item.left;
+    }
+  };
+  apply();
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(apply);
+  }
+}
+
+function safeInvokePluginHook(inst, hookName) {
+  try {
+    if (typeof inst?.[hookName] === "function") {
+      inst[hookName]();
+    }
+  } catch (_err) {
+    // 忽略可选生命周期钩子异常
+  }
+}
+
+function createWindowSession(appId, inst, isMax) {
   const centerSlot = el("div", { className: "win-titlebar-center" });
   const rightSlot = el("div", { className: "win-titlebar-right" });
 
   const refreshHeader = () => {
-    const parts = inst.getHeaderParts ? inst.getHeaderParts() : { center: null, right: null };
+    if (appWindows.get(appId)?.inst !== inst) return;
+    let parts = { center: null, right: null };
+    try {
+      parts = inst?.getHeaderParts ? inst.getHeaderParts() : { center: null, right: null };
+    } catch (_err) {
+      parts = { center: null, right: null };
+    }
     clearEl(centerSlot, parts?.center || null);
     clearEl(rightSlot, parts?.right || null);
   };
+
+  try {
+    inst.refreshHeader = refreshHeader;
+  } catch (_err) {
+    // 忽略冻结实例不可写属性
+  }
 
   const trafficLights = el(
     "div",
@@ -423,8 +437,8 @@ async function syncWindowHost() {
     el("button", {
       type: "button",
       className: "tl-btn tl-min",
-      title: "最小化至右下角小抽屉（保留当前工作状态）",
-      "aria-label": "最小化至抽屉",
+      title: "最小化至 Dock 右侧（保留当前工作状态）",
+      "aria-label": "最小化至 Dock 右侧",
       text: "−",
       onClick: (e) => {
         e.stopPropagation();
@@ -474,32 +488,175 @@ async function syncWindowHost() {
     winBody
   );
 
-  activeWindowDom = winEl;
-  activeWindowAppId = appId;
-  clearEl(hostEl, winEl);
+  return {
+    appId,
+    inst,
+    winEl,
+    winBody,
+    centerSlot,
+    rightSlot,
+    refreshHeader,
+    mountedOnce: false,
+    mountingPromise: null,
+    scrollSnapshots: [],
+    destroyed: false,
+  };
+}
 
-  if (isFreshInstance || !inst._mountedOnce || ctx) {
+function destroyAppSession(appId) {
+  const session = appWindows.get(appId);
+  if (!session) return;
+  appWindows.delete(appId);
+  session.destroyed = true;
+  try {
+    session.inst?.destroy?.();
+  } catch (_err) {
+    // 忽略模块销毁异常
+  }
+  if (activeWindowDom === session.winEl || activeWindowAppId === appId) {
+    activeWindowDom = null;
+    activeWindowAppId = null;
+  }
+}
+
+function detachActiveWindow(hostEl) {
+  if (activeWindowAppId) {
+    const prevSession = appWindows.get(activeWindowAppId);
+    if (prevSession) {
+      prevSession.scrollSnapshots = captureScrollSnapshots(prevSession.winBody);
+      if ((store.state.minimizedApps || []).includes(activeWindowAppId)) {
+        safeInvokePluginHook(prevSession.inst, "onMinimize");
+      }
+    }
+  }
+  if (hostEl) {
+    clearEl(hostEl);
+  }
+  activeWindowDom = null;
+  activeWindowAppId = null;
+}
+
+async function syncWindowHost() {
+  const hostEl = document.getElementById("window-host");
+  if (!hostEl) return;
+
+  const appId = store.state.activeApp;
+  if (!appId) {
+    windowMountSeq += 1;
+    // 从宿主摘除窗口 DOM 但保留 appWindows 中的完整 winBody/container 与内存状态，实现任意插件无损最小化
+    detachActiveWindow(hostEl);
+    hostEl.hidden = true;
+    return;
+  }
+
+  hostEl.hidden = false;
+  const isMax = store.state.maximizedApps.has(appId);
+  const ctx = store.consumeModuleContext();
+
+  // 若当前已是同一窗口挂载态且仅切换最大化/还原（无新上下文），仅原地切换 CSS 类以触发平滑过渡动画
+  if (activeWindowDom && activeWindowAppId === appId && !ctx && hostEl.contains(activeWindowDom)) {
+    activeWindowDom.className = `app-window ${isMax ? "maximized" : "normal"}`;
+    return;
+  }
+
+  if (activeWindowAppId && activeWindowAppId !== appId) {
+    detachActiveWindow(hostEl);
+  }
+
+  const reqSeq = ++windowMountSeq;
+  let session = appWindows.get(appId);
+  const isFreshInstance = !session;
+  if (!session) {
+    let loadedInst = null;
     try {
-      await inst.mount(winBody, ctx, refreshHeader);
-      inst._mountedOnce = true;
+      loadedInst = await loadAppInstance(appId);
     } catch (err) {
+      Toast.error(`加载模块「${getAppTitle(appId)}」失败: ${err.message}`);
+      if (reqSeq === windowMountSeq && store.state.activeApp === appId) {
+        store.closeApp(appId);
+      }
+      return;
+    }
+    // 防止用户快速切换 Dock / 关闭 / 锁定时异步懒加载竞态污染缓存或覆盖新窗口
+    if (reqSeq !== windowMountSeq || store.state.activeApp !== appId) {
+      try {
+        loadedInst?.destroy?.();
+      } catch (_e) {
+        // ignore
+      }
+      if (!appWindows.has(appId) && (store.state.minimizedApps || []).includes(appId)) {
+        store.pruneMinimizedApp(appId);
+      }
+      return;
+    }
+    session = createWindowSession(appId, loadedInst, isMax);
+    appWindows.set(appId, session);
+  }
+
+  session.winEl.className = `app-window ${isMax ? "maximized" : "normal"}`;
+  activeWindowDom = session.winEl;
+  activeWindowAppId = appId;
+  clearEl(hostEl, session.winEl);
+
+  if (isFreshInstance || (!session.mountedOnce && !session.mountingPromise) || ctx) {
+    const mountPromise = Promise.resolve().then(() =>
+      session.inst.mount(session.winBody, ctx, session.refreshHeader)
+    );
+    session.mountingPromise = mountPromise;
+    try {
+      await mountPromise;
+      if (session.mountingPromise === mountPromise) {
+        session.mountingPromise = null;
+      }
+      if (appWindows.get(appId) !== session || session.destroyed) {
+        return;
+      }
+      session.mountedOnce = true;
+      if (session.centerSlot.children.length === 0 && session.rightSlot.children.length === 0) {
+        session.refreshHeader();
+      }
+    } catch (err) {
+      if (session.mountingPromise === mountPromise) {
+        session.mountingPromise = null;
+      }
       Toast.error(`初始化模块「${getAppTitle(appId)}」失败: ${err.message}`);
-      if (!inst._mountedOnce) {
-        inst.destroy?.();
-        if (appInstances.get(appId) === inst) {
-          appInstances.delete(appId);
-        }
+      if (!session.mountedOnce) {
+        destroyAppSession(appId);
         if (reqSeq === windowMountSeq && store.state.activeApp === appId) {
           store.closeApp(appId);
+        } else {
+          store.pruneMinimizedApp(appId);
         }
       }
       return;
     }
+  } else if (session.mountingPromise) {
+    if (session.scrollSnapshots.length) {
+      restoreScrollSnapshots(session.scrollSnapshots);
+      session.scrollSnapshots = [];
+    }
+    session.refreshHeader();
+    try {
+      await session.mountingPromise;
+    } catch (_err) {
+      // 初始挂载路径已统一处理错误与清理
+    }
   } else {
-    // 从右下角最小化小抽屉恢复：原封不动挂回内存中的 inst.root DOM 树，100% 保留未保存输入、光标与滚动位置
-    inst.refreshHeader = refreshHeader;
-    clearEl(winBody, inst.root);
-    refreshHeader();
+    // 从 Dock 右侧恢复：原封不动挂回持久化的 session.winEl / session.winBody，兼容未暴露 inst.root 的任意插件
+    if (session.winBody.children.length === 0 && session.inst?.root instanceof Node) {
+      clearEl(session.winBody, session.inst.root);
+    }
+    try {
+      session.inst.refreshHeader = session.refreshHeader;
+    } catch (_err) {
+      // ignore
+    }
+    session.refreshHeader();
+    if (session.scrollSnapshots.length) {
+      restoreScrollSnapshots(session.scrollSnapshots);
+      session.scrollSnapshots = [];
+    }
+    safeInvokePluginHook(session.inst, "onRestore");
   }
 }
 
@@ -986,14 +1143,12 @@ export async function bootstrapWorkbench() {
     stopVcsWatcher();
     systemMenuController?.close();
     windowMountSeq += 1;
+    detachActiveWindow(winHostEl);
     store.state.activeApp = null;
     if (winHostEl) {
       winHostEl.hidden = true;
-      clearEl(winHostEl);
     }
     if (dockEl) dockEl.hidden = true;
-    activeWindowDom = null;
-    activeWindowAppId = null;
 
     let status = statusPayload;
     if (!status) {
@@ -1064,13 +1219,9 @@ export async function bootstrapWorkbench() {
     authGateController?.openLicenseDetailModal();
   });
 
-  // 红色关闭按钮 (✕) 销毁回调：清理对应模块实例并重置摘要
+  // 红色关闭按钮 (✕) 销毁回调：清理对应模块会话与实例并重置摘要
   store.onAppDestroy((appId) => {
-    const inst = appInstances.get(appId);
-    if (inst) {
-      inst.destroy?.();
-      appInstances.delete(appId);
-    }
+    destroyAppSession(appId);
     const defSummary = getDefaultAppSummary(appId);
     if (defSummary) {
       store.state.appSummaries[appId] = defSummary;
@@ -1085,10 +1236,10 @@ export async function bootstrapWorkbench() {
       syncWindowHost();
       renderMacDock();
       syncMenubarIndicators();
-    } else if (reason === "summary") {
+    } else if (reason === "summary" || reason === "dock") {
       renderMacDock();
     } else if (reason === "workspace_switched") {
-      // 切换或合并工作区后，销毁所有声明为工作区态的已缓存模块实例（自动覆盖全部 2.X / 3.0 业务应用）
+      // 切换或合并工作区后，销毁所有声明为工作区态的已缓存模块实例（自动覆盖全部 2.X / 3.0 / 4.0 业务应用）
       const keptAppIds = new Set();
       for (const appManifest of getDesktopApps()) {
         if (!appManifest.resetOnWorkspaceSwitch) {
@@ -1096,11 +1247,7 @@ export async function bootstrapWorkbench() {
           continue;
         }
         const staleId = appManifest.id;
-        const staleInst = appInstances.get(staleId);
-        if (staleInst) {
-          staleInst.destroy?.();
-          appInstances.delete(staleId);
-        }
+        destroyAppSession(staleId);
         const defSummary = getDefaultAppSummary(staleId);
         if (defSummary) {
           store.state.appSummaries[staleId] = defSummary;

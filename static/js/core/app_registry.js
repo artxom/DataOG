@@ -107,16 +107,30 @@ export function getDesktopApps() {
 }
 
 export function getDesktopApp(appId) {
-  return _appsById.get(String(appId || "").trim()) || null;
+  return _appsById.get(String(appId || "").trim().toLowerCase()) || null;
 }
 
 export function getDefaultAppSummary(appId) {
   return getDesktopApp(appId)?.defaultSummary || "";
 }
 
+export function registerAppAlias(aliasId, targetAppId, defaultCtx = {}) {
+  const alias = String(aliasId || "").trim().toLowerCase();
+  const target = String(targetAppId || "").trim().toLowerCase();
+  if (!alias || !target || alias === target) return false;
+  if (!_appsById.has(target) || _appsById.has(alias)) return false;
+  _legacyRouteMap.set(alias, {
+    appId: target,
+    defaultCtx: defaultCtx && typeof defaultCtx === "object" ? { ...defaultCtx } : {},
+  });
+  return true;
+}
+
 export function resolveAppRoute(targetId, context = null) {
-  const mapped = _legacyRouteMap.get(String(targetId || "").trim());
-  const appId = mapped ? mapped.appId : String(targetId || "").trim();
+  const raw = String(targetId || "").trim();
+  const lower = raw.toLowerCase();
+  const mapped = _legacyRouteMap.get(raw) || _legacyRouteMap.get(lower);
+  const appId = String(mapped ? mapped.appId : lower).trim().toLowerCase();
   const mergedContext = mapped
     ? { ...mapped.defaultCtx, ...(context || {}) }
     : context;
@@ -214,6 +228,26 @@ export async function loadExternalPluginApps(plugins = []) {
     try {
       await import(entryUrl);
       _loadedExternalEntryUrls.add(entryUrl);
+      const normPluginId = pluginId.toLowerCase();
+      const normAppId = String(item?.app_id || "").trim().toLowerCase();
+      if (normAppId && normPluginId && normAppId !== normPluginId && getDesktopApp(normAppId)) {
+        registerAppAlias(normPluginId, normAppId);
+      }
+      const manifest = getDesktopApp(normAppId || normPluginId);
+      if (manifest && Array.isArray(item?.stylesheets)) {
+        for (const rawHref of item.stylesheets) {
+          const href = String(rawHref || "").trim();
+          if (
+            href &&
+            href.startsWith("/plugins/") &&
+            !href.includes("..") &&
+            !href.includes("\\") &&
+            !manifest.stylesheets.includes(href)
+          ) {
+            manifest.stylesheets.push(href);
+          }
+        }
+      }
       loaded.push(pluginId);
     } catch (err) {
       failed.push({
