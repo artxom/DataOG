@@ -249,6 +249,8 @@ class MetadataHub:
         connection_id: str,
         schema_name: Optional[str] = None,
         progress_cb: ProgressCallback = noop_progress,
+        *,
+        invalidate_table_cache: bool = True,
     ) -> Dict[str, Any]:
         with trace_span(
             "metadata",
@@ -308,6 +310,7 @@ class MetadataHub:
                 schemas=schemas,
                 tables=tables,
                 target_schema=clean_schema,
+                invalidate_table_cache=invalidate_table_cache,
             )
             ignored_hint = f"（已跳过 {len(ignored_set)} 个忽略 Schema）" if ignored_set else ""
             self.store.add_log(

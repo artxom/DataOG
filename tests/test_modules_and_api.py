@@ -7725,6 +7725,528 @@ console.log("NODE_MIGRATOR_SORT_AND_IGNORE_OK");
             finally:
                 ctx.close()
 
+    def test_sidebar_refresh_invalidates_table_cache_and_reloads_migrator_view(self) -> None:
+        """验证左侧栏 ↻ 刷新目录时强制失效表列缓存，并驱动前端树列结构与「落标绑定与贯标」工作台真实重读最新表结构."""
+        import shutil
+        import subprocess
+
+        # 1. 后端真库端到端验证：SQLite + FastAPI TestClient
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "live_src.sqlite")
+            with sqlite3.connect(db_path) as sconn:
+                sconn.execute("CREATE TABLE cust_info (cust_no TEXT, old_col TEXT)")
+                sconn.execute("CREATE TABLE order_fact (order_id INTEGER)")
+                sconn.commit()
+
+            ctx = PlatformContext(private_root=tmpdir, legacy_data_dir="")
+            try:
+                app = create_app(ctx=ctx)
+                client = TestClient(app)
+
+                prof = ctx.connection_hub.save_profile(
+                    {
+                        "name": "左侧刷新回归库",
+                        "db_type": "SQLITE",
+                        "host": "localhost",
+                        "port": 0,
+                        "dbname": db_path,
+                        "default_schema": "main",
+                    }
+                )
+                cid = prof.connection_id
+                ctx.standard_catalog.upsert_item(
+                    {
+                        "std_code": "STD_CUST_NO",
+                        "cn_name": "客户号",
+                        "en_abbr": "cust_no",
+                        "type_dws": "VARCHAR(32)",
+                    }
+                )
+                client.post(
+                    "/api/modules/standard_migrator/bindings/save",
+                    json={
+                        "connection_id": cid,
+                        "format_profile": "type_dws",
+                        "active_schema": "main",
+                        "active_table": "cust_info",
+                        "bindings": [
+                            {
+                                "schema_name": "main",
+                                "table_name": "cust_info",
+                                "column_name": "cust_no",
+                                "std_code": "STD_CUST_NO",
+                            }
+                        ],
+                    },
+                )
+
+                # 预热两张表的列结构缓存
+                r_bind_1 = client.get(
+                    f"/api/modules/standard_migrator/bindings/table?connection_id={cid}&schema_name=main&table_name=cust_info&force_refresh=false"
+                )
+                self.assertEqual(r_bind_1.status_code, 200)
+                self.assertEqual(
+                    [c["column_name"] for c in r_bind_1.json()["columns"]],
+                    ["cust_no", "old_col"],
+                )
+                r_meta_1 = client.get(
+                    f"/api/platform/metadata/{cid}/table?schema_name=main&table_name=order_fact&force_refresh=false"
+                )
+                self.assertEqual(r_meta_1.status_code, 200)
+                self.assertEqual(
+                    [c["column_name"] for c in r_meta_1.json()["table"]["columns"]],
+                    ["order_id"],
+                )
+                with ctx.store.module_db() as mdb:
+                    cached_flags = {
+                        r["table_name"]: int(r["columns_cached"])
+                        for r in mdb.execute(
+                            "SELECT table_name, columns_cached FROM meta_tables WHERE connection_id = ?",
+                            (cid,),
+                        ).fetchall()
+                    }
+                self.assertEqual(cached_flags, {"cust_info": 1, "order_fact": 1})
+
+                # 直接修改底层库表结构
+                with sqlite3.connect(db_path) as sconn:
+                    sconn.execute("ALTER TABLE cust_info RENAME COLUMN old_col TO acct_name")
+                    sconn.execute("ALTER TABLE cust_info ADD COLUMN branch_code TEXT")
+                    sconn.execute("ALTER TABLE order_fact ADD COLUMN amt REAL")
+                    sconn.commit()
+
+                # 刷新前 force_refresh=false 仍命中旧缓存
+                r_before = client.get(
+                    f"/api/modules/standard_migrator/bindings/table?connection_id={cid}&schema_name=main&table_name=cust_info&force_refresh=false"
+                )
+                self.assertEqual(
+                    [c["column_name"] for c in r_before.json()["columns"]],
+                    ["cust_no", "old_col"],
+                )
+
+                # 触发左侧栏 ↻ 目录刷新
+                r_ref = client.post(f"/api/platform/metadata/{cid}/refresh", json={})
+                self.assertEqual(r_ref.status_code, 200, r_ref.text)
+
+                with ctx.store.module_db() as mdb:
+                    flags_after_refresh = {
+                        r["table_name"]: int(r["columns_cached"])
+                        for r in mdb.execute(
+                            "SELECT table_name, columns_cached FROM meta_tables WHERE connection_id = ?",
+                            (cid,),
+                        ).fetchall()
+                    }
+                self.assertEqual(flags_after_refresh, {"cust_info": 0, "order_fact": 0})
+
+                # 即便使用 force_refresh=false，也必须真实重读底层最新表结构
+                r_bind_2 = client.get(
+                    f"/api/modules/standard_migrator/bindings/table?connection_id={cid}&schema_name=main&table_name=cust_info&force_refresh=false"
+                )
+                self.assertEqual(r_bind_2.status_code, 200)
+                cols_after_cust = [c["column_name"] for c in r_bind_2.json()["columns"]]
+                self.assertEqual(cols_after_cust, ["cust_no", "acct_name", "branch_code"])
+                self.assertNotIn("old_col", cols_after_cust)
+
+                r_meta_2 = client.get(
+                    f"/api/platform/metadata/{cid}/table?schema_name=main&table_name=order_fact&force_refresh=false"
+                )
+                self.assertEqual(r_meta_2.status_code, 200)
+                self.assertEqual(
+                    [c["column_name"] for c in r_meta_2.json()["table"]["columns"]],
+                    ["order_id", "amt"],
+                )
+
+                with ctx.store.module_db() as mdb:
+                    flags_repopulated = {
+                        r["table_name"]: int(r["columns_cached"])
+                        for r in mdb.execute(
+                            "SELECT table_name, columns_cached FROM meta_tables WHERE connection_id = ?",
+                            (cid,),
+                        ).fetchall()
+                    }
+                self.assertEqual(flags_repopulated, {"cust_info": 1, "order_fact": 1})
+            finally:
+                ctx.close()
+
+        # 2. 前端 Node.js 真实执行验证：DatabaseTree + StandardMigratorView
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("Node.js unavailable")
+
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class MockNode {
+  constructor(tag) {
+    this.nodeType = 1;
+    this.tagName = String(tag || "DIV").toUpperCase();
+    this.children = [];
+    this.style = {};
+    this.dataset = {};
+    this._attrs = {};
+    this._listeners = {};
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.selected = false;
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.classList = {
+      add: (...cls) => {
+        const set = new Set(String(this.className || "").split(/\s+/).filter(Boolean));
+        cls.forEach((c) => set.add(c));
+        this.className = [...set].join(" ");
+      },
+      remove: (...cls) => {
+        const drop = new Set(cls);
+        this.className = String(this.className || "").split(/\s+/).filter((c) => c && !drop.has(c)).join(" ");
+      },
+      toggle: (c, force) => {
+        const has = this.classList.contains(c);
+        const next = force === undefined ? !has : Boolean(force);
+        if (next) this.classList.add(c);
+        else this.classList.remove(c);
+        return next;
+      },
+      contains: (c) => String(this.className || "").split(/\s+/).includes(c),
+    };
+  }
+  appendChild(ch) {
+    if (!ch) return ch;
+    if (ch.tagName === "#FRAGMENT") {
+      for (const sub of ch.children) this.appendChild(sub);
+      ch.children = [];
+      return ch;
+    }
+    this.children.push(ch);
+    ch.parentNode = this;
+    return ch;
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    for (const n of nodes) {
+      if (n !== null && n !== undefined) this.appendChild(n);
+    }
+  }
+  remove() {
+    if (this.parentNode && Array.isArray(this.parentNode.children)) {
+      this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+      this.parentNode = null;
+    }
+  }
+  setAttribute(k, v) {
+    this._attrs[k] = String(v);
+    if (k === "class") this.className = String(v);
+    if (k === "title") this.title = String(v);
+  }
+  getAttribute(k) {
+    if (k === "class") return this.className;
+    return this._attrs[k] ?? null;
+  }
+  addEventListener(type, fn) {
+    if (!this._listeners[type]) this._listeners[type] = [];
+    this._listeners[type].push(fn);
+  }
+  removeEventListener(type, fn) {
+    if (!this._listeners[type]) return;
+    this._listeners[type] = this._listeners[type].filter((f) => f !== fn);
+  }
+  dispatchEvent(ev = {}) {
+    ev.target = ev.target || this;
+    ev.stopPropagation = ev.stopPropagation || (() => {});
+    ev.preventDefault = ev.preventDefault || (() => {});
+    const list = this._listeners[ev.type] || [];
+    for (const fn of [...list]) {
+      fn.call(this, ev);
+    }
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const match = (n) => {
+      if (sel.startsWith("[data-table-key=")) {
+        const val = sel.slice(17, -2);
+        return n.dataset?.tableKey === val;
+      }
+      if (sel === "[data-table-key]") return Boolean(n.dataset?.tableKey);
+      if (sel === "[data-schema-key]") return Boolean(n.dataset?.schemaKey);
+      if (sel === "button") return n.tagName === "BUTTON";
+      return false;
+    };
+    const walk = (node) => {
+      for (const ch of node.children || []) {
+        if (match(ch)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] || null;
+  }
+  contains(n) { return this === n || this.children.some((c) => c.contains?.(n)); }
+}
+
+const byId = new Map();
+for (const id of [
+  "global-modal", "global-modal-title", "global-modal-body", "global-modal-footer", "global-modal-close", "toast-root",
+]) {
+  const n = new MockNode(id === "global-modal" ? "dialog" : "div");
+  n.id = id;
+  byId.set(id, n);
+}
+
+const storageMap = new Map();
+globalThis.Node = MockNode;
+globalThis.HTMLDialogElement = class HTMLDialogElement {};
+globalThis.localStorage = {
+  getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+  setItem: (k, v) => storageMap.set(k, String(v)),
+};
+globalThis.window = { innerWidth: 1440, innerHeight: 900, addEventListener() {}, removeEventListener() {} };
+globalThis.document = {
+  head: new MockNode("head"),
+  body: new MockNode("body"),
+  activeElement: null,
+  createElement: (tag) => new MockNode(tag),
+  createElementNS: (_ns, tag) => new MockNode(tag),
+  createTextNode: (t) => Object.assign(new MockNode("#text"), { textContent: String(t) }),
+  createDocumentFragment: () => new MockNode("#FRAGMENT"),
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener() {},
+  removeEventListener() {},
+};
+
+const apiCalls = [];
+let refreshCount = 0;
+
+globalThis.fetch = async (url, opts = {}) => {
+  const u = String(url || "");
+  const method = String(opts?.method || "GET").toUpperCase();
+  apiCalls.push({ method, url: u });
+
+  if (u.includes("/api/platform/metadata/c1/refresh")) {
+    refreshCount += 1;
+    const colCnt = refreshCount === 1 ? 2 : 3;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map([["content-type", "application/json"]]),
+      json: async () => ({
+        ok: true,
+        schemas: [{ schema_name: "dwd" }],
+        tables: [
+          { schema_name: "dwd", table_name: "t_cust", object_type: "TABLE", col_count: 0 },
+          { schema_name: "dwd", table_name: "t_other", object_type: "TABLE", col_count: colCnt },
+        ],
+        message: "元数据已刷新",
+      }),
+    };
+  }
+  if (u.includes("/api/platform/metadata/c1/table")) {
+    const cols =
+      refreshCount === 1
+        ? [
+            { ordinal_position: 1, column_name: "cust_id", data_type: "VARCHAR(32)" },
+            { ordinal_position: 2, column_name: "cust_name_new", data_type: "VARCHAR(64)" },
+          ]
+        : [
+            { ordinal_position: 1, column_name: "cust_id", data_type: "VARCHAR(32)" },
+            { ordinal_position: 2, column_name: "cust_name_new", data_type: "VARCHAR(64)" },
+            { ordinal_position: 3, column_name: "branch_id", data_type: "VARCHAR(16)" },
+          ];
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map([["content-type", "application/json"]]),
+      json: async () => ({
+        ok: true,
+        table: {
+          schema_name: "dwd",
+          table_name: "t_cust",
+          exists: true,
+          columns: cols,
+          distribute_keys: [],
+          partition_keys: [],
+        },
+      }),
+    };
+  }
+  if (u.includes("/api/modules/standard_migrator/bindings/table")) {
+    const cols =
+      refreshCount === 1
+        ? [
+            { ordinal_position: 1, column_name: "cust_id", data_type: "VARCHAR(32)", std_code: "S1", compliance_status: "COMPLIANT" },
+            { ordinal_position: 2, column_name: "cust_name_new", data_type: "VARCHAR(64)", std_code: "", compliance_status: "UNBOUND" },
+          ]
+        : [
+            { ordinal_position: 1, column_name: "cust_id", data_type: "VARCHAR(32)", std_code: "S1", compliance_status: "COMPLIANT" },
+            { ordinal_position: 2, column_name: "cust_name_new", data_type: "VARCHAR(64)", std_code: "", compliance_status: "UNBOUND" },
+            { ordinal_position: 3, column_name: "branch_id", data_type: "VARCHAR(16)", std_code: "", compliance_status: "UNBOUND" },
+          ];
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map([["content-type", "application/json"]]),
+      json: async () => ({
+        ok: true,
+        table: { schema_name: "dwd", table_name: "t_cust", exists: true, table_comment: "客户表" },
+        summary: {
+          total_cols: cols.length,
+          bound_cols: 1,
+          compliant_cols: 1,
+          partial_compliant_cols: 0,
+          comment_only_cols: 0,
+          non_compliant_cols: 0,
+          unbound_cols: cols.length - 1,
+          coverage_pct: Math.round((1000 / cols.length)) / 10,
+        },
+        columns: cols,
+        table_stats: {
+          "dwd.t_cust": {
+            bound_count: 1,
+            compliant_count: 1,
+            partial_compliant_count: 0,
+            comment_only_count: 0,
+            non_compliant_count: 0,
+            total_cols: cols.length,
+          },
+        },
+      }),
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    headers: new Map([["content-type", "application/json"]]),
+    json: async () => ({ ok: true, items: [], summary: {} }),
+  };
+};
+
+const root = process.argv[1];
+const imp = (rel) => import(pathToFileURL(path.join(root, rel)).href);
+const { store } = await imp("static/js/core/state.js");
+const { StandardMigratorView } = await imp("static/js/views/standard_migrator_view.js");
+
+store.updateConnections([
+  { connection_id: "c1", name: "测试数仓", db_type: "DWS", default_schema: "dwd", effective_default_schema: "dwd" },
+]);
+store.updateCatalogTree("c1", {
+  schemas: [{ schema_name: "dwd" }],
+  tables: [
+    { schema_name: "dwd", table_name: "t_cust", object_type: "TABLE", col_count: 3 },
+    { schema_name: "dwd", table_name: "t_other", object_type: "TABLE", col_count: 4 },
+  ],
+});
+
+const mv = new StandardMigratorView();
+mv.ignoreUnbound = false;
+mv.activeConnId = "c1";
+mv.activeSchema = "dwd";
+mv.selectedSchema = "dwd";
+mv.activeTable = "t_cust";
+mv.tableStats = {
+  "dwd.t_cust": { bound_count: 1, compliant_count: 1, partial_compliant_count: 0, comment_only_count: 0, non_compliant_count: 0, total_cols: 3 },
+};
+mv._knownTableColCounts.set("c1::dwd.t_cust", 3);
+mv.tree.expandedTables.add("c1::dwd::t_cust");
+mv.tree.tableColumnsCache.set("c1::dwd::t_cust", [
+  { column_name: "cust_id", data_type: "VARCHAR(32)" },
+  { column_name: "old_col_1", data_type: "VARCHAR(32)" },
+  { column_name: "old_col_2", data_type: "VARCHAR(32)" },
+]);
+mv.tree.tableColumnsCache.set("c1::dwd::t_other", [
+  { column_name: "other_col", data_type: "INT" },
+]);
+await mv.tree.setActiveConnection("c1", { expand: true });
+mv.render();
+
+const textOf = (n) => (n ? (n.textContent || "") + (n.children || []).map(textOf).join(" ") : "");
+const findRefreshBtn = () =>
+  mv.tree.treeBody.querySelectorAll("button").find((b) => b.textContent === "↻");
+
+const refBtn1 = findRefreshBtn();
+if (!refBtn1) throw new Error("Missing sidebar refresh button");
+refBtn1.dispatchEvent({ type: "click" });
+
+// 等待异步刷新回调完成
+for (let i = 0; i < 40; i += 1) {
+  await new Promise((r) => setTimeout(r, 10));
+  if (mv.tableCheck?.columns?.length === 2) break;
+}
+
+if (!apiCalls.some((c) => c.method === "POST" && c.url.includes("/api/platform/metadata/c1/refresh"))) {
+  throw new Error("Expected POST /api/platform/metadata/c1/refresh call");
+}
+if (mv.tree.tableColumnsCache.has("c1::dwd::t_other")) {
+  throw new Error("Expected unexpanded table t_other cache to be invalidated");
+}
+if (!apiCalls.some((c) => c.url.includes("/api/platform/metadata/c1/table") && c.url.includes("force_refresh=true"))) {
+  throw new Error("Expected expanded table t_cust to fetch detail with force_refresh=true");
+}
+if (!apiCalls.some((c) => c.url.includes("/api/modules/standard_migrator/bindings/table") && c.url.includes("force_refresh=true"))) {
+  throw new Error("Expected active table t_cust to reload bindings with force_refresh=true");
+}
+const treeTextAfter1 = textOf(mv.tree.treeBody);
+if (!treeTextAfter1.includes("cust_name_new") || treeTextAfter1.includes("old_col_1")) {
+  throw new Error(`Tree expanded columns did not update: ${treeTextAfter1}`);
+}
+if (mv.tableCheck?.columns?.map((c) => c.column_name).join(",") !== "cust_id,cust_name_new") {
+  throw new Error(`Active tableCheck did not update: ${JSON.stringify(mv.tableCheck?.columns)}`);
+}
+const row1 = mv.tree.treeBody.querySelector('[data-table-key="c1::dwd::t_cust"]');
+const badge1 = row1?.children?.find((ch) => ch.classList?.contains?.("badge"));
+if (!badge1 || badge1.textContent !== "1/2") {
+  throw new Error(`Expected badge denominator to shrink to 1/2, got ${badge1?.textContent}`);
+}
+
+// 验证在 queue 页签点击 ↻ 后切回 bindings 页签时自动以 force_refresh=true 重载
+mv.subMode = "queue";
+mv.render();
+const refBtn2 = findRefreshBtn();
+refBtn2.dispatchEvent({ type: "click" });
+for (let i = 0; i < 40; i += 1) {
+  await new Promise((r) => setTimeout(r, 10));
+  if (mv._bindingsForceRefreshOnReturn === true) break;
+}
+if (!mv._bindingsForceRefreshOnReturn) {
+  throw new Error("Expected _bindingsForceRefreshOnReturn to be marked when refreshing in queue subMode");
+}
+const bindingsTab = mv.tablistMount.querySelectorAll("button").find((b) => b.textContent === "字段落标绑定与核验");
+if (!bindingsTab) throw new Error("Missing bindings tab button");
+bindingsTab.dispatchEvent({ type: "click" });
+for (let i = 0; i < 40; i += 1) {
+  await new Promise((r) => setTimeout(r, 10));
+  if (mv.tableCheck?.columns?.length === 3) break;
+}
+if (mv.tableCheck?.columns?.length !== 3) {
+  throw new Error(`Expected returning to bindings tab to reload 3 columns, got ${mv.tableCheck?.columns?.length}`);
+}
+
+mv.destroy();
+console.log("SIDEBAR_REFRESH_SYNC_OK");
+process.exit(0);
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", node_script, project_root],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node 前端左侧栏刷新联动验证失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("SIDEBAR_REFRESH_SYNC_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

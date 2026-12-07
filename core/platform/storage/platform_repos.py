@@ -493,6 +493,8 @@ class _PlatformReposMixin:
         schemas: List[SchemaMeta],
         tables: List[Dict[str, Any]],
         target_schema: Optional[str] = None,
+        *,
+        invalidate_table_cache: bool = False,
     ) -> None:
         """增量或全量持久化指定连接的 Schema 与库表目录."""
         now = self._now_str()
@@ -543,7 +545,11 @@ class _PlatformReposMixin:
                 obj_type = str(t.get("object_type") or (prev["object_type"] if prev else "TABLE")).upper()
                 t_comm = str(t.get("table_comment") or (prev["table_comment"] if prev else ""))
                 orient = str(t.get("orientation") or (prev["orientation"] if prev else "ROW"))
-                cols_cached = int(prev["columns_cached"]) if prev else 0
+                cols_cached = (
+                    0
+                    if invalidate_table_cache
+                    else (int(prev["columns_cached"]) if prev else 0)
+                )
                 table_rows.append(
                     (
                         connection_id,
