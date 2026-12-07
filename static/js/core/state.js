@@ -10,6 +10,7 @@ import "../apps/index.js";
 import {
   DESKTOP_APPS,
   getDefaultAppSummary,
+  getDesktopApp,
   getDesktopApps,
   onDesktopAppsChanged,
   resolveAppRoute,
@@ -261,10 +262,18 @@ class WorkbenchStore {
     this.emit("logs");
   }
 
+  _normalizeAppId(targetId) {
+    return (
+      resolveAppRoute(targetId)?.appId ||
+      String(targetId || "").trim().toLowerCase()
+    );
+  }
+
   setAppSummary(appId, summaryText) {
-    if (!appId || !summaryText) return;
-    if (this.state.appSummaries[appId] === summaryText) return;
-    this.state.appSummaries[appId] = summaryText;
+    const normId = this._normalizeAppId(appId);
+    if (!normId || !summaryText) return;
+    if (this.state.appSummaries[normId] === summaryText) return;
+    this.state.appSummaries[normId] = summaryText;
     this.emit("summary");
   }
 
@@ -300,21 +309,29 @@ class WorkbenchStore {
   }
 
   /**
-   * 黄色最小化按钮 (−)：保留当前工作状态，缩略进屏幕右下角毛玻璃小抽屉并返回桌面
+   * 黄色最小化按钮 (−)：保留当前工作状态，缩略进 Dock 分隔线右侧收纳区并返回桌面
    */
   minimizeApp(appId = this.state.activeApp) {
-    if (!appId) return;
-    if (!this.state.minimizedApps.includes(appId)) {
-      this.state.minimizedApps = [...this.state.minimizedApps, appId];
+    const normId = this._normalizeAppId(appId);
+    if (!normId || !getDesktopApp(normId)) return;
+    if (!this.state.minimizedApps.includes(normId)) {
+      this.state.minimizedApps = [...this.state.minimizedApps, normId];
     }
-    if (this.state.activeApp === appId) {
+    if (this.state.activeApp === normId) {
       this.state.activeApp = null;
     }
     this.emit("window");
   }
 
+  pruneMinimizedApp(targetId) {
+    const normId = this._normalizeAppId(targetId);
+    if (!normId || !this.state.minimizedApps.includes(normId)) return;
+    this.state.minimizedApps = this.state.minimizedApps.filter((id) => id !== normId);
+    this.emit("dock");
+  }
+
   /**
-   * 点击左上角 Data.O.G 显示桌面（若有打开窗口则挂起进右下角抽屉）
+   * 点击左上角 Data.O.G 显示桌面（若有打开窗口则挂起进 Dock 右侧收纳区）
    */
   showDesktop() {
     if (this.state.activeApp) {
@@ -328,15 +345,16 @@ class WorkbenchStore {
    * 红色关闭按钮 (✕)：回到桌面并彻底销毁重置当前工具的运行时状态
    */
   closeApp(appId = this.state.activeApp) {
-    if (!appId) return;
-    this.state.minimizedApps = this.state.minimizedApps.filter((id) => id !== appId);
-    this.state.maximizedApps.delete(appId);
-    if (this.state.activeApp === appId) {
+    const normId = this._normalizeAppId(appId);
+    if (!normId) return;
+    this.state.minimizedApps = this.state.minimizedApps.filter((id) => id !== normId);
+    this.state.maximizedApps.delete(normId);
+    if (this.state.activeApp === normId) {
       this.state.activeApp = null;
     }
     for (const fn of this.destroyHandlers) {
       try {
-        fn(appId);
+        fn(normId);
       } catch (_e) {
         // ignore
       }
@@ -348,11 +366,12 @@ class WorkbenchStore {
    * 绿色最大化按钮 (+)：切换窗口常规留白态 / 沉浸铺满态
    */
   toggleMaximize(appId = this.state.activeApp) {
-    if (!appId) return;
-    if (this.state.maximizedApps.has(appId)) {
-      this.state.maximizedApps.delete(appId);
+    const normId = this._normalizeAppId(appId);
+    if (!normId) return;
+    if (this.state.maximizedApps.has(normId)) {
+      this.state.maximizedApps.delete(normId);
     } else {
-      this.state.maximizedApps.add(appId);
+      this.state.maximizedApps.add(normId);
     }
     this.emit("window");
   }

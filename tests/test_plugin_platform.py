@@ -1122,6 +1122,421 @@ console.log("APPLE_MENU_WIZARD_OK");
 
             app.state.platform_ctx.close()
 
+    def test_10_external_plugin_native_dock_minimization_and_restore_via_node(self) -> None:
+        """Node.js 运行时验证：任意外置插件（含无 this.root 直接渲染、异步挂载中最小化、别名与紧凑 Dock）原生最小化与无损恢复."""
+        if getattr(sys, "frozen", False) or not shutil.which("node"):
+            return
+
+        project_root = os.path.dirname(resolve_static_dir())
+        node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class MockNode {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.style = {};
+    this.dataset = {};
+    this.className = "";
+    this.value = "";
+    this.textContent = "";
+    this.title = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = false;
+    this.open = false;
+    this.returnValue = "";
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.parentNode = null;
+    const self = this;
+    this.classList = {
+      add(...cs) { self.className = [...new Set([...(self.className||"").split(/\s+/).filter(Boolean), ...cs])].join(" "); },
+      remove(...cs) { const s = new Set(cs); self.className = (self.className||"").split(/\s+/).filter(x => x && !s.has(x)).join(" "); },
+      toggle(c, f) { const has = (self.className||"").split(/\s+/).includes(c); const on = f === undefined ? !has : Boolean(f); if (on) this.add(c); else this.remove(c); },
+      contains(c) { return (self.className||"").split(/\s+/).includes(c); },
+    };
+  }
+  appendChild(c) { if (c) { c.parentNode = this; this.children.push(c); } return c; }
+  replaceChildren(...ns) { this.children = ns.filter(Boolean); this.children.forEach(c => c.parentNode = this); }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === "id") this.id = String(v); }
+  getAttribute(k) { return this.attributes.get(k) ?? null; }
+  addEventListener(e, fn) { (this.listeners.get(e) || this.listeners.set(e, []).get(e)).push(fn); }
+  removeEventListener() {}
+  dispatchEvent(ev) {
+    const fns = this.listeners.get(ev.type) || [];
+    for (const fn of fns) fn(ev);
+  }
+  click() {
+    this.dispatchEvent({ type: "click", target: this, stopPropagation() {}, preventDefault() {} });
+  }
+  findOne(pred) {
+    if (pred(this)) return this;
+    for (const c of this.children) {
+      const hit = c?.findOne?.(pred);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  findAll(pred, out = []) {
+    if (pred(this)) out.push(this);
+    for (const c of this.children) c?.findAll?.(pred, out);
+    return out;
+  }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  closest() { return null; }
+  contains(n) { return this === n || this.children.some(c => c.contains?.(n)); }
+  focus() {}
+  blur() {}
+  select() {}
+  showModal() { this.open = true; }
+  close(v) { this.open = false; this.returnValue = v || ""; }
+  remove() {}
+  getBoundingClientRect() { return { top: 50, bottom: 100, left: 0, right: 800, width: 800, height: 50 }; }
+}
+
+const byId = new Map();
+for (const id of [
+  "os-root", "os-dock", "dock-hover-zone", "window-host", "os-login-gate",
+  "menubar-active-app", "btn-menubar-workspace", "menubar-workspace-label",
+  "btn-menubar-license", "menubar-license-dot", "menubar-license-label",
+  "menubar-ai-dot", "menubar-ai-label", "menubar-log-badge", "menubar-clock",
+  "menubar-theme-label", "dynamic-favicon", "menubar-brand-icon",
+  "btn-menubar-home", "menubar-apple-menu", "btn-menubar-reload", "toast-root",
+  "global-modal", "global-modal-title", "global-modal-body", "global-modal-footer", "global-modal-close",
+]) {
+  const n = new MockNode(id.includes("modal") ? "dialog" : "div");
+  n.id = id;
+  byId.set(id, n);
+}
+
+const headNode = new MockNode("head");
+const colorSchemeMeta = new MockNode("meta");
+colorSchemeMeta.setAttribute("content", "light dark");
+
+globalThis.Node = MockNode;
+globalThis.HTMLDialogElement = class HTMLDialogElement {};
+globalThis.CustomEvent = class CustomEvent { constructor(t, d) { this.type = t; this.detail = d?.detail; } };
+globalThis.localStorage = { getItem: () => null, setItem() {} };
+globalThis.window = {
+  location: { href: "http://127.0.0.1:18080/", replace() {} },
+  history: { replaceState() {} },
+  addEventListener() {},
+  removeEventListener() {},
+  dispatchEvent() {},
+  innerWidth: 1440,
+  innerHeight: 900,
+};
+globalThis.document = {
+  head: headNode,
+  body: new MockNode("body"),
+  activeElement: null,
+  createElement: (tag) => new MockNode(tag),
+  createElementNS: (_ns, tag) => new MockNode(tag),
+  createTextNode: (t) => Object.assign(new MockNode("#text"), { textContent: String(t) }),
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: (sel) => (sel.includes("color-scheme") ? colorSchemeMeta : null),
+  querySelectorAll: () => [],
+  addEventListener() {},
+  removeEventListener() {},
+};
+globalThis.fetch = async (url) => ({
+  ok: true,
+  status: 200,
+  headers: new Map([["content-type", "application/json"]]),
+  json: async () => {
+    const u = String(url);
+    if (u.includes("/auth/status")) {
+      return { ok: true, authorized: true, license: { authorized: true, days_remaining: 30, expires_date: "2027-01-01" } };
+    }
+    return {
+      ok: true, brand_name: "Data.O.G", version: "4.7.2", connections: [], catalog_trees: {}, drivers: [],
+      driver_templates: [], java_runtime: {}, appearance: {}, llm_providers: [], llm_models: [],
+      standard_dict_summary: {}, modules: [], logs: [], workspaces: [], active_workspace: { name: "默认" },
+      plugins: [],
+    };
+  },
+  text: async () => "{}",
+});
+
+const root = process.argv[1];
+const imp = (rel) => import(pathToFileURL(path.join(root, rel)).href);
+const { registerDesktopApp, registerAppAlias, getDesktopApp } = await imp("static/js/core/app_registry.js");
+const { clearEl, el } = await imp("static/js/core/dom.js");
+const { store } = await imp("static/js/core/state.js");
+
+// 1. 无 this.root、直接向 container 追加多节点并缓存 this.container 的外置插件
+let directMountCount = 0;
+let directDestroyCount = 0;
+let directInst = null;
+registerDesktopApp({
+  id: "plugin_direct",
+  title: "无Root直渲插件",
+  defaultSummary: "直接挂载容器",
+  order: 70,
+  loader: async () => {
+    directInst = {
+      container: null,
+      inputEl: null,
+      scrollEl: null,
+      statusBadge: null,
+      mount(container) {
+        directMountCount += 1;
+        this.container = container;
+        this.inputEl = el("input", { value: "initial" });
+        this.scrollEl = el("div", { className: "direct-scroll" }, el("div", { text: "row-1" }));
+        this.statusBadge = el("span", { text: "v1" });
+        clearEl(container, this.inputEl, this.scrollEl, this.statusBadge);
+      },
+      updateStatus(text) {
+        this.statusBadge.textContent = text;
+        this.container.appendChild(el("div", { text: `live:${text}` }));
+      },
+      destroy() { directDestroyCount += 1; },
+      getHeaderParts() { return { center: el("span", { text: "DirectCenter" }), right: el("span", { text: "DirectRight" }) }; },
+    };
+    return directInst;
+  },
+});
+
+// 2. 带 this.root 与可选 onMinimize / onRestore 钩子及动态摘要的外置插件
+let hooksState = { min: 0, res: 0, mounts: 0 };
+registerDesktopApp({
+  id: "plugin_hooks",
+  title: "钩子插件",
+  defaultSummary: "默认摘要",
+  order: 71,
+  loader: async () => ({
+    root: el("div", { className: "hooks-root", text: "HOOKS_BODY" }),
+    mount(container) {
+      hooksState.mounts += 1;
+      clearEl(container, this.root);
+      store.setAppSummary("plugin_hooks", "运行摘要: 已加载");
+    },
+    onMinimize() { hooksState.min += 1; },
+    onRestore() { hooksState.res += 1; },
+    destroy() {},
+    getHeaderParts() { return { center: el("span", { text: "HooksCenter" }), right: null }; },
+  }),
+});
+
+// 3. 异步挂载中最小化/恢复竞态验证插件
+let slowMountResolve = null;
+let slowMountCount = 0;
+registerDesktopApp({
+  id: "plugin_slow_mount",
+  title: "慢挂载插件",
+  order: 72,
+  loader: async () => ({
+    mount(container) {
+      slowMountCount += 1;
+      return new Promise((resolve) => {
+        slowMountResolve = () => {
+          clearEl(container, el("div", { text: "SLOW_MOUNT_DONE" }));
+          resolve();
+        };
+      });
+    },
+    destroy() {},
+    getHeaderParts() { return { center: el("span", { text: "SlowMounted" }), right: null }; },
+  }),
+});
+
+// 4. 后台最小化期间挂载失败自动清理僵尸 Dock 项
+let failMountReject = null;
+let failDestroyCount = 0;
+registerDesktopApp({
+  id: "plugin_fail_bg",
+  title: "后台失败插件",
+  order: 73,
+  loader: async () => ({
+    mount() {
+      return new Promise((_resolve, reject) => {
+        failMountReject = () => reject(new Error("async bg mount failed"));
+      });
+    },
+    destroy() { failDestroyCount += 1; },
+    getHeaderParts() { return { center: null, right: null }; },
+  }),
+});
+
+// 5. plugin_id != app_id 别名 + 额外插件填充以验证 Dock .is-compact
+registerDesktopApp({
+  id: "custom_alias_app",
+  title: "别名插件",
+  defaultSummary: "别名摘要",
+  order: 74,
+  loader: async () => ({
+    mount(container) { clearEl(container, el("div", { text: "ALIAS_BODY" })); },
+    destroy() {},
+    getHeaderParts() { return { center: null, right: null }; },
+  }),
+});
+if (!registerAppAlias("plugin_alias_pkg", "custom_alias_app")) {
+  throw new Error("registerAppAlias should register alias -> target app_id");
+}
+for (let i = 0; i < 3; i += 1) {
+  registerDesktopApp({
+    id: `extra_plg_${i}`,
+    title: `扩展${i}`,
+    order: 80 + i,
+    loader: async () => ({ mount(c) { clearEl(c, el("div", { text: `E${i}` })); }, getHeaderParts: () => ({}) }),
+  });
+}
+
+await imp("static/js/main.js");
+await new Promise((r) => setTimeout(r, 30));
+
+const winHost = byId.get("window-host");
+const dockEl = byId.get("os-dock");
+const findTile = (appId) => dockEl.findOne((n) => n.dataset?.drawerApp === appId);
+const findMinBtn = () => winHost.findOne((n) => n.className?.includes("tl-min"));
+const findCloseBtn = () => winHost.findOne((n) => n.className?.includes("tl-close"));
+
+// --- 场景 1: 无 this.root 插件最小化与无损恢复 ---
+store.openApp("plugin_direct");
+await new Promise((r) => setTimeout(r, 20));
+if (directMountCount !== 1 || winHost.hidden) throw new Error("plugin_direct should open");
+const origWinBody = winHost.children[0]?.children?.[1];
+directInst.inputEl.value = "unsaved_user_edit";
+directInst.scrollEl.scrollTop = 240;
+directInst.scrollEl.scrollLeft = 18;
+
+findMinBtn().click();
+await new Promise((r) => setTimeout(r, 15));
+if (!winHost.hidden || store.state.activeApp !== null) {
+  throw new Error("Minimizing plugin_direct should return to desktop");
+}
+if (!store.state.minimizedApps.includes("plugin_direct") || !findTile("plugin_direct")) {
+  throw new Error("plugin_direct minimized tile should appear in Dock");
+}
+if (!dockEl.findOne((n) => n.className === "dock-separator")) {
+  throw new Error("Dock separator should appear when plugin is minimized");
+}
+// 模拟浏览器从 DOM 摘除后 scrollTop/scrollLeft 被重置为 0
+directInst.scrollEl.scrollTop = 0;
+directInst.scrollEl.scrollLeft = 0;
+
+findTile("plugin_direct").click();
+await new Promise((r) => setTimeout(r, 20));
+const restoredWinBody = winHost.children[0]?.children?.[1];
+if (restoredWinBody !== origWinBody) {
+  throw new Error("Restored plugin should reuse the exact persistent winBody container");
+}
+if (directMountCount !== 1 || directInst.inputEl.value !== "unsaved_user_edit") {
+  throw new Error("Restored plugin must not re-mount and must keep unsaved input");
+}
+if (directInst.scrollEl.scrollTop !== 240 || directInst.scrollEl.scrollLeft !== 18) {
+  throw new Error(`Scroll position not restored: top=${directInst.scrollEl.scrollTop}, left=${directInst.scrollEl.scrollLeft}`);
+}
+directInst.updateStatus("after_restore");
+if (!restoredWinBody.findOne((n) => n.textContent === "live:after_restore")) {
+  throw new Error("Cached container reference must continue updating the restored window");
+}
+
+// --- 场景 2 & 3: 切换自动最小化、钩子触发与多最小化图标 ---
+store.openApp("plugin_hooks");
+await new Promise((r) => setTimeout(r, 20));
+if (!findTile("plugin_direct")) {
+  throw new Error("Opening plugin_hooks should auto-minimize plugin_direct into Dock");
+}
+store.openApp("settings");
+await new Promise((r) => setTimeout(r, 20));
+const hooksTile = findTile("plugin_hooks");
+if (!hooksTile || hooksState.min !== 1) {
+  throw new Error(`Expected plugin_hooks onMinimize=1 and Dock tile, got min=${hooksState.min}`);
+}
+const hooksTooltip = hooksTile.findOne((n) => n.className === "dock-tooltip");
+if (!hooksTooltip?.textContent?.includes("运行摘要: 已加载")) {
+  throw new Error(`Expected dynamic summary in Dock tooltip, got ${hooksTooltip?.textContent}`);
+}
+hooksTile.click();
+await new Promise((r) => setTimeout(r, 20));
+if (hooksState.res !== 1 || hooksState.mounts !== 1 || !findTile("settings")) {
+  throw new Error("Restoring plugin_hooks from Dock failed");
+}
+findCloseBtn().click();
+await new Promise((r) => setTimeout(r, 15));
+if (findTile("plugin_hooks") || store.state.minimizedApps.includes("plugin_hooks")) {
+  throw new Error("Closing plugin_hooks should remove it from Dock");
+}
+
+// --- 场景 4: 异步 mount 进行中最小化并立即恢复，不得重复调用 mount() ---
+store.openApp("plugin_slow_mount");
+await new Promise((r) => setTimeout(r, 15));
+findMinBtn().click();
+await new Promise((r) => setTimeout(r, 15));
+if (!findTile("plugin_slow_mount")) throw new Error("plugin_slow_mount should minimize while mounting");
+findTile("plugin_slow_mount").click();
+await new Promise((r) => setTimeout(r, 15));
+slowMountResolve();
+await new Promise((r) => setTimeout(r, 20));
+if (slowMountCount !== 1 || !winHost.findOne((n) => n.textContent === "SLOW_MOUNT_DONE")) {
+  throw new Error(`Slow mount minimized+restored in-flight should mount once and render cleanly: count=${slowMountCount}`);
+}
+findCloseBtn().click();
+await new Promise((r) => setTimeout(r, 15));
+
+// --- 场景 5: 异步 mount 在后台最小化期间失败，自动清理 Dock 僵尸项 ---
+store.openApp("plugin_fail_bg");
+await new Promise((r) => setTimeout(r, 15));
+findMinBtn().click();
+await new Promise((r) => setTimeout(r, 15));
+if (!findTile("plugin_fail_bg")) throw new Error("plugin_fail_bg should appear in Dock before failing");
+failMountReject();
+await new Promise((r) => setTimeout(r, 25));
+if (failDestroyCount < 1 || findTile("plugin_fail_bg") || store.state.minimizedApps.includes("plugin_fail_bg")) {
+  throw new Error("Failed background mount must destroy session and prune minimized tile");
+}
+
+// --- 场景 6: 别名路由 + 大小写归一化 + 紧凑 Dock (.is-compact) ---
+store.openApp("PLUGIN_ALIAS_PKG");
+await new Promise((r) => setTimeout(r, 20));
+if (store.state.activeApp !== "custom_alias_app") {
+  throw new Error(`Expected alias resolution to custom_alias_app, got ${store.state.activeApp}`);
+}
+store.minimizeApp("PLUGIN_ALIAS_PKG");
+await new Promise((r) => setTimeout(r, 15));
+if (!findTile("custom_alias_app")) {
+  throw new Error("Minimizing via plugin_id alias should render target app_id in Dock");
+}
+if (!getDesktopApp("CUSTOM_ALIAS_APP")) {
+  throw new Error("getDesktopApp should be case-insensitive");
+}
+if (!dockEl.classList.contains("is-compact")) {
+  throw new Error("Dock should enable .is-compact when total items >= 11");
+}
+
+// 清理剩余最小化应用
+for (const id of [...store.state.minimizedApps]) {
+  store.closeApp(id);
+}
+if (directDestroyCount !== 1) {
+  throw new Error(`Expected directInst destroy=1, got ${directDestroyCount}`);
+}
+
+console.log("EXTERNAL_PLUGIN_DOCK_MINIMIZE_OK");
+process.exit(0);
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script, project_root],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=25,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node 外置插件 Dock 最小化回归验证失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("EXTERNAL_PLUGIN_DOCK_MINIMIZE_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

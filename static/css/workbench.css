@@ -670,6 +670,34 @@ html, body {
   transform-origin: bottom right;
 }
 
+.os-dock.is-compact {
+  gap: 5px;
+  padding: 6px 9px 7px 9px;
+  border-radius: 18px;
+}
+
+.os-dock.is-compact .dock-item {
+  width: 42px;
+  height: 46px;
+}
+
+.os-dock.is-compact .dock-icon-box .squircle-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+}
+
+.os-dock.is-compact .dock-minimized-tile {
+  width: 40px;
+  height: 38px;
+  border-radius: 7px;
+}
+
+.os-dock.is-compact .dock-separator {
+  height: 32px;
+  margin: 0 3px 3px 3px;
+}
+
 /* =========================================================================
    6. 通用 macOS 控件体系（Segmented Control / Input / Button / Dot / Tabs）
    ========================================================================= */

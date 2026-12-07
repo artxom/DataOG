@@ -176,7 +176,7 @@ def _detect_platform_version() -> str:
             return ver
     except Exception:
         pass
-    return "4.6.1"
+    return "4.7.2"
 
 
 def get_plugin_sdk_meta(platform_version: str = "") -> Dict[str, Any]:
@@ -507,6 +507,7 @@ def _build_contract_md(platform_version: str, js_exports_summary: Dict[str, List
 
 {js_lines}
 
+- **Dock 右侧原生最小化与无损恢复**：底座持久化托管插件窗口 `container` DOM 树、输入内容、滚动位置与顶栏插槽，插件无需强制暴露 `this.root` 即可原生最小化至 Dock 分隔线右侧并无损恢复现场；可选实现 `onMinimize()` / `onRestore()` 生命周期钩子，并通过 `store.setAppSummary(appId, text)` 更新 Dock 缩略窗口摘要提示。
 - **左侧分栏与目录树铁律**：包含左侧栏时一律复用 `/js/ui/sidebar_resizer.js` (`SidebarResizer`) 挂载 `.mac-split-resizer`；挂载 `DatabaseTree` 时须接入「忽略」「忽略其他」与已忽略 Schema 恢复管理。
 
 ## 4. macOS HIG 语义化 CSS Tokens

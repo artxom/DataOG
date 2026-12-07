@@ -8,6 +8,24 @@
 
 ---
 
+## [4.7.2] - 2026-12-07
+
+> **所有已安装外置插件原生支持 Dock 右侧无损最小化与恢复**：重构桌面窗口宿主为持久化窗口会话 (`appWindows`)，彻底解除对插件 `this.root` 的隐式依赖，全面支持任意外置插件在 Dock 分隔线右侧最小化与无损恢复（完整保留 DOM、输入状态、滚动位置、顶栏插槽与异步挂载现场），并补齐插件别名归一化、僵尸项自动清理与多插件紧凑 Dock 排版。
+
+### Added
+- **持久化窗口会话与原生 Dock 最小化 (`static/js/main.js`, `static/js/core/state.js`, `static/js/core/app_registry.js`, `static/css/workbench.css`)**：
+  - `main.js` 以持久化窗口会话 `appWindows` 托管每个运行中应用的 `winEl` / `winBody` 容器与滚动快照 (`captureScrollSnapshots` / `restoreScrollSnapshots`)，最小化与切出时不再销毁或要求插件暴露 `this.root`，直接向 `container` 渲染或缓存 `container` 引用的任意插件均原生支持无损最小化至 Dock 右侧并一键恢复；
+  - 支持异步 `mount()` 进行中最小化/恢复不重复挂载、后台挂载失败自动调用 `store.pruneMinimizedApp()` 清理 Dock 僵尸项、可选 `onMinimize()` / `onRestore()` 钩子，以及 `registerAppAlias()` 自动映射 `plugin_id ≠ app_id` 与大小写归一化；
+  - `workbench.css` 新增 `.os-dock.is-compact` 响应式紧凑排版（当 Dock 主图标与最小化缩略图总数 `>= 11` 时自动收紧间距与尺寸，同时保持悬停提示不被裁剪）。
+- **SDK 契约同步与 Node.js 回归测试 (`core/platform/plugin_sdk_exporter.py`, `static/js/ui/system_menu.js`, `tests/test_plugin_platform.py`)**：
+  - 更新 `CONTRACT.md` 规范说明 Dock 右侧原生最小化、可选生命周期钩子与摘要更新；在 `tests/test_plugin_platform.py` 新增 `test_10_external_plugin_native_dock_minimization_and_restore_via_node` 覆盖无 `this.root` 直渲插件、滚动/输入保持、异步挂载竞态、失败自动清理与别名紧凑 Dock（全量 **180 项**自动化单元测试全绿）。
+
+### Changed
+- **版本号同步发布 (`v4.7.2`)**：
+  - 同步升级 `4.7.1 -> 4.7.2` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变）。
+
+---
+
 ## [4.7.1] - 2026-12-07
 
 > **合并同事版本与 Git / SVN 同步全面纳入落标变更日志与还原点**：将单库落标贯标「变更日志与回滚」(`migration_change_logs`) 及「Checkpoint 还原点」(`migration_checkpoints`) 完整接入团队工作区增量合并引擎、三步合并向导与 Git / SVN 并发智能合并流水线，自动重映射数据源连接与全部整数外键关系，并严格保持因果时间线与跨同事改名链顺序。
