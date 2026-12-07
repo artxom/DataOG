@@ -442,6 +442,9 @@ _SINGLE_DB_APP_JS = r"""
         el("h1", { className: "title-main", text: (CONN.name || "数据源") + " · 库级落标与贯标离线报告" }),
         badge(CONN.db_type || "DB", "info"),
         badge("格式: " + (DATA.format_profile_label || DATA.format_profile || "AUTO")),
+        DATA.adaptation_summary && DATA.adaptation_summary.enabled
+          ? badge("适配: " + (DATA.adaptation_summary.name || DATA.adaptation_summary.short_badge || "已启用"), "lav")
+          : null,
         SCOPE.scope_label ? badge("范围: " + SCOPE.scope_label, "lav") : null,
         badge("生成: " + (DATA.generated_at || ""))
       ),
@@ -511,6 +514,17 @@ _SINGLE_DB_APP_JS = r"""
             altProfiles.length > 2 ? badge("+" + (altProfiles.length - 2) + " 项") : null
           )
         : null;
+      const adaptSubNode = c.adaptation_applied && c.std_raw_target_type
+        ? el("div", {
+            style: { fontSize: "10.5px", color: "var(--muted)", marginTop: "2px" },
+            text: "原 " + c.std_raw_target_type + (c.adaptation_reason ? " · " + c.adaptation_reason : ""),
+          })
+        : (c.anti_shrink_pass
+          ? el("div", {
+              style: { fontSize: "10.5px", color: "var(--warn)", marginTop: "2px" },
+              text: "防缩水保留 " + (c.data_type || ""),
+            })
+          : null);
       cells.push(
         el("td", { className: "mono", style: { fontWeight: "600" }, text: c.column_name || "" }),
         el("td", { className: "mono", text: c.data_type || "" }),
@@ -519,7 +533,7 @@ _SINGLE_DB_APP_JS = r"""
         el("td", { className: "mono", text: c.std_code || "-" }),
         el("td", { text: c.std_cn_name || "-" }),
         el("td", { className: "mono", text: c.std_en_abbr || "-" }),
-        el("td", { className: "mono", text: c.std_target_type || "-" }),
+        el("td", { className: "mono" }, el("div", { text: c.std_target_type || "-" }), adaptSubNode),
         el("td", {}, badge(c.compliance_label || c.compliance_status, statusTone(c.compliance_status)), altNode),
         el("td", { style: { maxWidth: "280px" }, text: c.compliance_detail || "-" }),
         el("td", {}, c.queue_status ? badge(qTxt, c.queue_status === "COMPLETED" ? "ok" : "warn") : el("span", { style: { color: "var(--muted)" }, text: "-" }))

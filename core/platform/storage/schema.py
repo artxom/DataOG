@@ -43,6 +43,7 @@ WORKSPACE_BUSINESS_TABLES: Tuple[str, ...] = (
     "workspace_meta",
     "connection_topology",
     "standard_dictionary",
+    "standard_adaptation_policies",
     "field_standard_bindings",
     "cross_table_bindings",
     "cross_column_bindings",
@@ -153,6 +154,7 @@ CREATE TABLE IF NOT EXISTS connection_topology (
     extra_props_json TEXT NOT NULL DEFAULT '{}',
     standard_format TEXT NOT NULL DEFAULT 'AUTO',
     ignored_schemas_json TEXT NOT NULL DEFAULT '[]',
+    adaptation_policy_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
@@ -327,6 +329,14 @@ CREATE INDEX IF NOT EXISTS idx_std_dict_reg
     ON standard_dictionary (reg_category);
 CREATE INDEX IF NOT EXISTS idx_std_dict_data_cat
     ON standard_dictionary (data_category);
+
+CREATE TABLE IF NOT EXISTS standard_adaptation_policies (
+    policy_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    policy_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 
 CREATE TABLE IF NOT EXISTS field_standard_bindings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -528,7 +538,14 @@ class _SchemaColumnMixin:
                 ("extra_props_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("standard_format", "TEXT NOT NULL DEFAULT 'AUTO'"),
                 ("ignored_schemas_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("adaptation_policy_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("created_at", "TEXT NOT NULL DEFAULT ''"),
+                ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+            ],
+            "standard_adaptation_policies": [
+                ("name", "TEXT NOT NULL DEFAULT ''"),
+                ("description", "TEXT NOT NULL DEFAULT ''"),
+                ("policy_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("updated_at", "TEXT NOT NULL DEFAULT ''"),
             ],
             "meta_tables": [

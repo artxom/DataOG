@@ -275,6 +275,19 @@ def export_sqlite_conn_to_shards(
         b_rows = std_buckets[b]
         _put_shard(f"standards/std_{b}.jsonl", _encode_jsonl_rows(b_rows), len(b_rows))
 
+    # 3b. standard_adaptation_policies：团队共享自定义动态落标适配策略模板
+    adapt_rows = _query_table_dicts(
+        "standard_adaptation_policies",
+        skip_auto_id=True,
+        order_cols=("policy_id",),
+    )
+    if adapt_rows:
+        _put_shard(
+            "standards/adaptation_policies.jsonl",
+            _encode_jsonl_rows(adapt_rows),
+            len(adapt_rows),
+        )
+
     # 4. field_standard_bindings：按 (connection_id, schema_name) 拆分小文件
     fsb_rows = _query_table_dicts(
         "field_standard_bindings",
@@ -649,6 +662,7 @@ def reconstruct_workspace_bytes_from_shards(
                             "extra_props_json": _sanitize_extra_props_json(r.get("extra_props_json") or "{}"),
                             "standard_format": str(r.get("standard_format") or "AUTO"),
                             "ignored_schemas_json": str(r.get("ignored_schemas_json") or "[]"),
+                            "adaptation_policy_json": str(r.get("adaptation_policy_json") or "{}"),
                             "created_at": str(r.get("created_at") or ""),
                             "updated_at": str(r.get("updated_at") or ""),
                         }
@@ -661,8 +675,8 @@ def reconstruct_workspace_bytes_from_shards(
                                 host, port, dbname, default_schema,
                                 sslmode, auth_mode, sqlite_path,
                                 jdbc_driver_id, jdbc_url, jdbc_driver_class,
-                                extra_props_json, standard_format, ignored_schemas_json, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                extra_props_json, standard_format, ignored_schemas_json, adaptation_policy_json, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             safe_rows,
                         )
@@ -706,7 +720,9 @@ def reconstruct_workspace_bytes_from_shards(
                 raw_b = files_map[rel_path]
                 if not raw_b:
                     continue
-                if norm_rel.startswith("standards/"):
+                if norm_rel == "standards/adaptation_policies.jsonl":
+                    _insert_jsonl("standard_adaptation_policies", raw_b, skip_auto_id=True)
+                elif norm_rel.startswith("standards/"):
                     _insert_jsonl("standard_dictionary", raw_b, skip_auto_id=True)
                 elif norm_rel.startswith("bindings/"):
                     _insert_jsonl("field_standard_bindings", raw_b, skip_auto_id=True)

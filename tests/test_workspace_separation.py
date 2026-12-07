@@ -1920,6 +1920,141 @@ console.log("NODE_WORKSPACE_UI_OK");
                 )
                 self.assertEqual(merged_prof.password, "MyOwnPassword!99")
 
+    def test_adaptation_policy_workspace_export_import_merge_and_vcs_shards(self) -> None:
+        """验证连接动态落标适配策略与自定义模板完整随 .dataog.db 导出/导入、增量合并与 VCS 分片无损流转."""
+        from core.platform.dialects import get_builtin_adaptation_preset
+        from core.platform.vcs_sync.sharded_bundle import (
+            export_sqlite_conn_to_shards,
+            reconstruct_workspace_bytes_from_shards,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_src = create_app(private_root=os.path.join(tmp, "adapt_src"))
+            cli_src = TestClient(app_src)
+            ctx_src: PlatformContext = app_src.state.platform_ctx
+            try:
+                pol_nv = get_builtin_adaptation_preset("dws_nvarchar2")["policy"]
+                ctx_src.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-adapt-dws",
+                        "name": "共享DWS",
+                        "db_type": "DWS",
+                        "host": "10.88.1.2",
+                        "port": 8000,
+                        "dbname": "shared_dw",
+                        "user": "u1",
+                        "password": "SecretPassword!",
+                        "standard_format": "type_ob_mysql",
+                        "adaptation_policy": pol_nv,
+                    }
+                )
+                saved_tpl = ctx_src.standard_catalog.save_adaptation_policy(
+                    {
+                        "name": "团队自定义DWS策略",
+                        "description": "团队共享模板",
+                        "policy": pol_nv,
+                    }
+                )
+                ws_bytes = cli_src.get("/api/platform/workspaces/export").content
+
+                # 1. 导入为新工作区：连接策略与自定义模板均完整保留且零凭据泄露
+                app_imp = create_app(private_root=os.path.join(tmp, "adapt_imp"))
+                cli_imp = TestClient(app_imp)
+                ctx_imp: PlatformContext = app_imp.state.platform_ctx
+                try:
+                    r_imp = cli_imp.post(
+                        "/api/platform/workspaces/import",
+                        data={"name": "导入适配工作区", "switch_immediately": "true"},
+                        files={"file": ("shared_adapt.dataog.db", ws_bytes, "application/octet-stream")},
+                    )
+                    self.assertEqual(r_imp.status_code, 200)
+                    imp_prof = ctx_imp.connection_hub.require_profile("conn-adapt-dws")
+                    self.assertTrue(imp_prof.adaptation_policy["enabled"])
+                    self.assertEqual(imp_prof.adaptation_policy["preset_id"], "dws_nvarchar2")
+                    self.assertEqual(imp_prof.password, "")
+                    imp_tpls = ctx_imp.standard_catalog.list_adaptation_policies()
+                    self.assertTrue(any(t["policy_id"] == saved_tpl["policy_id"] for t in imp_tpls))
+                finally:
+                    ctx_imp.close()
+
+                # 2. 增量合并 (supplement)：本地未启用策略的连接自动补全对方策略与自定义模板
+                app_m = create_app(private_root=os.path.join(tmp, "adapt_merge"))
+                cli_m = TestClient(app_m)
+                ctx_m: PlatformContext = app_m.state.platform_ctx
+                try:
+                    ctx_m.connection_hub.save_profile(
+                        {
+                            "connection_id": "conn-local-dws",
+                            "name": "本机DWS",
+                            "db_type": "DWS",
+                            "host": "10.88.1.2",
+                            "port": 8000,
+                            "dbname": "shared_dw",
+                            "user": "my_u",
+                            "password": "MySecretPassword!",
+                        }
+                    )
+                    insp = cli_m.post(
+                        "/api/platform/workspaces/merge/inspect",
+                        files={"file": ("shared_adapt.dataog.db", ws_bytes, "application/octet-stream")},
+                    ).json()
+                    res_m = cli_m.post(
+                        "/api/platform/workspaces/merge/execute",
+                        json={
+                            "merge_token": insp["merge_token"],
+                            "selected_modules": ["connection_topology"],
+                            "strategy": "supplement",
+                        },
+                    ).json()
+                    self.assertTrue(res_m["ok"])
+                    merged_prof = ctx_m.connection_hub.require_profile("conn-local-dws")
+                    self.assertTrue(merged_prof.adaptation_policy["enabled"])
+                    self.assertEqual(merged_prof.adaptation_policy["preset_id"], "dws_nvarchar2")
+                    self.assertEqual(merged_prof.password, "MySecretPassword!")
+                    self.assertTrue(
+                        any(
+                            t["policy_id"] == saved_tpl["policy_id"]
+                            for t in ctx_m.standard_catalog.list_adaptation_policies()
+                        )
+                    )
+                finally:
+                    ctx_m.close()
+
+                # 3. VCS 分片导出与还原无损保留 adaptation_policy_json 与 standards/adaptation_policies.jsonl
+                with ctx_src.store.module_db("workspace") as wconn:
+                    files_map, manifest = export_sqlite_conn_to_shards(
+                        wconn,
+                        branch_name="main",
+                        bundle_name="main",
+                        workspace_name="测试工作区",
+                        workspace_description="",
+                        include_metadata_cache=False,
+                        content_digest="testdigest",
+                        stats={},
+                        committed_at="2026-12-07 10:00:00",
+                    )
+                self.assertIn("standards/adaptation_policies.jsonl", files_map)
+                rebuilt_bytes = reconstruct_workspace_bytes_from_shards(
+                    files_map, manifest, tmp_dir=tmp
+                )
+                rebuilt_path = os.path.join(tmp, "rebuilt_adapt.dataog.db")
+                with open(rebuilt_path, "wb") as fh:
+                    fh.write(rebuilt_bytes)
+                with contextlib.closing(sqlite3.connect(rebuilt_path)) as rconn:
+                    rconn.row_factory = sqlite3.Row
+                    topo_r = rconn.execute(
+                        "SELECT adaptation_policy_json FROM connection_topology WHERE connection_id = 'conn-adapt-dws'"
+                    ).fetchone()
+                    self.assertIn("dws_nvarchar2", topo_r["adaptation_policy_json"])
+                    tpl_r = rconn.execute(
+                        "SELECT name FROM standard_adaptation_policies WHERE policy_id = ?",
+                        (saved_tpl["policy_id"],),
+                    ).fetchone()
+                    self.assertIsNotNone(tpl_r)
+                    self.assertEqual(tpl_r["name"], "团队自定义DWS策略")
+            finally:
+                ctx_src.close()
+
 
 if __name__ == "__main__":
     unittest.main()

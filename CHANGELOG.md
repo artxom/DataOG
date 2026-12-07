@@ -8,6 +8,29 @@
 
 ---
 
+## [4.7.0] - 2026-12-07
+
+> **库级动态落标适配引擎、原长直转 `NVARCHAR2` 与防缩水贯标工作流**：彻底解耦「1. 官方标准字典」与「特定目标库物理类型特性」，保持官方 46 列标准字典 100% 原样可无损重导，同时为每个数据源连接独立挂接动态落标适配策略（内置 4 套开箱预设 + 团队共享自定义模板），贯通落标核验、贯标队列生成与 DDL 执行、单库离线报告、`.dataog.db` 工作区导出/合并与 Git/SVN 分片同步。
+
+### Added
+- **库级动态落标适配规则引擎 (`core/platform/dialects/adaptation.py`, `core/platform/dialects/types.py`)**：
+  - 内置 4 套开箱预设：`原样直通（官方标准，存量默认零改动）`、`UTF-8 字节库 1:3 扩容`（`VARCHAR` ×3、超 `4000` 转 `TEXT`、`CHAR(1)` 与编码/指示器类例外保持原长、开启防缩水）、`UTF-8MB4 1:4 宽容扩容` 与 `字符语义直转（NVARCHAR2）`（`VARCHAR`/`VARCHAR2` 按原长度直转 `NVARCHAR2(n)`、`DATETIME → TIMESTAMP(0)`、严格区分 `NVARCHAR` 与 `VARCHAR`）；
+  - 新增 `is_national_char_type` 与 `preserve_national_char` 归一化通道，使 `VARCHAR(30) → NVARCHAR2(30)` 在落标核验、贯标入队、SQL 预览、风险分级与 `DWSMigratorEngine` 在线 DDL 执行全链路精准生效，同时 100% 兼容存量原样模式；
+  - 支持跨方言基础类型改写（可勾选保原长）、字符长度精确倍率 `ceil(n × factor)` 与上限溢出转换、有序条件细分例外（按原类型 / 长度区间 / 字典数据类别 / 引用域 / 名称关键字自上而下命中首条）与防缩水容量包络判定。
+- **动态落标核验口径、模板库与实时试算接口 (`core/platform/standard_catalog.py`, `core/platform/routes/data_sources.py`, `core/platform/routes/standards.py`)**：
+  - `StandardCatalog.evaluate_column_compliance` 全面接入库级动态适配策略：实库容量不足动态目标（如 `VARCHAR(30) < VARCHAR(90)` 或 `VARCHAR(30)` vs `NVARCHAR2(30)`）一律严判 `NON_COMPLIANT` 严防溢出误放行；开启防缩水时，实库更宽类型（含无界 `TEXT`/`CLOB` 宽于定长 `VARCHAR`/`NVARCHAR2`）判为 `PARTIAL_COMPLIANT` 并标注防缩水放行，纳入贯标队列时纯偏宽字段自动跳过、需改名/补注释字段保留现网类型不缩窄；
+  - 新增 `PUT /api/platform/connections/{id}/adaptation-policy`、`GET/POST/DELETE /api/platform/standards/adaptation-policies` 及 `POST /api/platform/standards/adaptation-preview`（优先抽取当前打开表的真实已绑标字段，回退标准字典多样样例或典型金融样例实时试算）；
+  - 幂等扩展 Layer 3 `connection_topology.adaptation_policy_json` 与共享模板表 `standard_adaptation_policies`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变），完整贯通 `.dataog.db` 导出/导入、三步增量合并、内容摘要与 Git/SVN 分片同步 (`standards/adaptation_policies.jsonl`)。
+- **Apple HIG 规则配置与实时试算双栏弹窗及核验溯源 (`static/js/views/standard_migrator/adaptation_modal.js`, `static/js/views/standard_migrator_view.js`, `core/platform/offline_report/single_db.py`)**：
+  - 在 Step 2「对标设置」抽屉紧邻格式档位新增「动态落标适配」卡片（一键下拉切换预设/自定义模板、精简规则摘要、`配置规则与试算…` 双栏实时预览弹窗及一键重算本库已绑标表）；
+  - 落标核验表格与单库离线 HTML 报告统一以动态适配目标类型为主展示，并在发生改写或防缩水放行时附轻量原标准溯源角标；对纯防缩水偏宽列直接显示「防缩水免改」。
+
+### Changed
+- **版本号同步发布 (`v4.7.0`)**：
+  - 同步升级 `4.6.1 -> 4.7.0` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；在 `tests/test_platform.py`、`tests/test_modules_and_api.py` 与 `tests/test_workspace_separation.py` 增补动态适配引擎、落标口径、NVARCHAR2 贯标入队与 SQL 预览、离线报告及工作区/VCS 分片流转全链路回归测试，全量 **176 项**自动化单元测试全绿）。
+
+---
+
 ## [4.6.1] - 2026-12-07
 
 > **外置插件单仓托管规范固化与「开发新工具」直接创建 `plugins/<plugin_id>/` 工作区向导升级**：全面对齐主仓 `plugins/<plugin_id>/` 统一托管与本地子目录隔离开发标准（方式 A）及 `plugin/<plugin_id>/v<semver>` 独立 CI 发版流水线；源码态「开发新工具…」默认直接在主仓 `plugins/<plugin_id>/` 创建插件工作区并原位展示 Apple HIG 成功回执与一键复制命令，冻结态 `DataOG.exe` 自动回退为 ZIP 下载。

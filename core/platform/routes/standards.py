@@ -8,8 +8,13 @@ from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
 from starlette.concurrency import run_in_threadpool
 
 from core.platform.context import PlatformContext, get_platform_context
+from core.platform.dialects import clean_identifier_input
 from core.platform.http_utils import json_error as _err
-from core.platform.schemas import StandardDictItemPayload
+from core.platform.schemas import (
+    AdaptationPolicyTemplatePayload,
+    AdaptationPreviewPayload,
+    StandardDictItemPayload,
+)
 
 router = APIRouter()
 
@@ -187,5 +192,121 @@ def api_clear_standard_dict(ctx: PlatformContext = Depends(get_platform_context)
         "summary": ctx.standard_catalog.get_summary(),
         "message": "已清空标准字典",
     }
+
+
+@router.get("/standards/adaptation-policies")
+def api_list_adaptation_policies(ctx: PlatformContext = Depends(get_platform_context)):
+    return {
+        "ok": True,
+        "policies": ctx.standard_catalog.list_adaptation_policies(),
+    }
+
+
+@router.post("/standards/adaptation-policies")
+def api_save_adaptation_policy(
+    payload: AdaptationPolicyTemplatePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        saved = ctx.standard_catalog.save_adaptation_policy(payload.model_dump())
+        return {
+            "ok": True,
+            "policy": saved,
+            "policies": ctx.standard_catalog.list_adaptation_policies(),
+            "message": f"已保存动态适配策略模板 [{saved['name']}]",
+        }
+    except Exception as exc:
+        return _err(str(exc), 400)
+
+
+@router.delete("/standards/adaptation-policies/{policy_id}")
+def api_delete_adaptation_policy(
+    policy_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        ok = ctx.standard_catalog.delete_adaptation_policy(policy_id)
+        if not ok:
+            return _err(f"未找到策略模板 [{policy_id}]", 404)
+        return {
+            "ok": True,
+            "policies": ctx.standard_catalog.list_adaptation_policies(),
+            "message": "已删除自定义适配策略模板",
+        }
+    except Exception as exc:
+        return _err(str(exc), 400)
+
+
+@router.post("/standards/adaptation-preview")
+def api_preview_adaptation_policy(
+    payload: AdaptationPreviewPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        eff_db_type = (payload.db_type or "DWS").strip().upper() or "DWS"
+        eff_fmt = (payload.format_profile or "AUTO").strip() or "AUTO"
+        sample_entries = []
+        source_mode = "dictionary"
+        source_label = "标准字典样例"
+
+        cid = (payload.connection_id or "").strip()
+        prof = ctx.connection_hub.get_profile(cid) if cid else None
+        if prof is not None:
+            eff_db_type = prof.db_type or eff_db_type
+            if eff_fmt == "AUTO" and getattr(prof, "standard_format", ""):
+                eff_fmt = prof.standard_format
+
+        tbl_clean = clean_identifier_input(payload.table_name or "")
+        sch_clean = clean_identifier_input(payload.schema_name or "") or (
+            prof.effective_default_schema() if prof else "public"
+        )
+        if prof is not None and tbl_clean:
+            cached_meta = ctx.store.get_cached_table_meta(
+                prof.connection_id, sch_clean, tbl_clean
+            )
+            binds = ctx.standard_catalog.get_table_field_bindings(
+                prof.connection_id, sch_clean, tbl_clean
+            )
+            if cached_meta and cached_meta.columns and binds:
+                codes = [
+                    str(b.get("std_code") or "").strip()
+                    for b in binds.values()
+                    if str(b.get("std_code") or "").strip()
+                ]
+                std_map = ctx.standard_catalog.get_items_by_codes(codes)
+                for c in cached_meta.columns:
+                    ck = (clean_identifier_input(c.column_name) or c.column_name).lower()
+                    b = binds.get(ck)
+                    if not b:
+                        continue
+                    sc = str(b.get("std_code") or "").strip()
+                    s_item = std_map.get(sc)
+                    if not s_item:
+                        continue
+                    sample_entries.append(
+                        {
+                            "column_name": c.column_name,
+                            "col_type": c.data_type,
+                            "col_comment": c.column_comment,
+                            "std_code": sc,
+                            "std_item": s_item,
+                        }
+                    )
+                if sample_entries:
+                    source_mode = "table"
+                    source_label = f"当前表 {sch_clean}.{tbl_clean}"
+
+        res = ctx.standard_catalog.preview_adaptation_policy(
+            policy=payload.policy,
+            db_type=eff_db_type,
+            format_profile=eff_fmt,
+            sample_entries=sample_entries or None,
+            source_mode=source_mode,
+            source_label=source_label,
+            limit=payload.limit,
+        )
+        return {"ok": True, **res}
+    except Exception as exc:
+        return _err(str(exc), 400)
 
 

@@ -18,6 +18,7 @@ import { openStandardPickerModal } from "../ui/standard_picker_modal.js";
 import { TaskActivityBar } from "../ui/task_activity_bar.js";
 import { Toast } from "../ui/toast.js";
 import { ChangelogPanel, createRiskBadge } from "./standard_migrator/changelog_panel.js";
+import { openAdaptationPolicyModal } from "./standard_migrator/adaptation_modal.js";
 import { StandardMigratorModalsMixin } from "./standard_migrator/modals.js";
 
 function makeAbortError() {
@@ -147,6 +148,10 @@ export class StandardMigratorView {
     this.activeTable = "";
     this.formatProfile = "AUTO";
     this.formatProfiles = DEFAULT_FORMAT_PROFILES;
+    this.adaptationPolicy = null;
+    this.adaptationSummary = { enabled: false, preset_id: "passthrough", name: "原样直通（官方标准）", short_badge: "原样", summary_text: "按官方字典原样对标" };
+    this.adaptationPolicies = [];
+    this._adaptationDirtyForTree = false;
     this.tableStats = {};
     this.ignorePartial = this._loadBoolPref(SIDEBAR_IGNORE_PARTIAL_STORAGE_KEY, true);
     this.ignoreUnbound = this._loadBoolPref(SIDEBAR_IGNORE_UNBOUND_STORAGE_KEY, true);
@@ -506,7 +511,81 @@ export class StandardMigratorView {
   _syncFormatFromConnection(connId = this.activeConnId) {
     const conn = this._findConnection(connId);
     this.formatProfile = conn?.standard_format || "AUTO";
+    this.adaptationPolicy = conn?.adaptation_policy || null;
+    this.adaptationSummary = conn?.adaptation_summary || {
+      enabled: false,
+      preset_id: "passthrough",
+      name: "原样直通（官方标准）",
+      short_badge: "原样",
+      summary_text: "按官方字典原样对标",
+    };
     return this.formatProfile;
+  }
+
+  _drawerToggleTagText() {
+    const fmtShort = SHORT_FORMAT_LABELS[this.formatProfile] || this.formatProfile || "自动";
+    if (this.adaptationSummary?.enabled && this.adaptationSummary?.short_badge) {
+      return `${fmtShort} · ${this.adaptationSummary.short_badge}`;
+    }
+    return fmtShort;
+  }
+
+  async _updateActiveConnectionAdaptationPolicy(nextPolicy) {
+    if (!this.activeConnId) {
+      Toast.warn("请先选择一个数据源连接");
+      return;
+    }
+    const prevPol = this.adaptationPolicy;
+    const prevSum = this.adaptationSummary;
+    try {
+      const res = await platformApi.updateConnectionAdaptationPolicy(
+        this.activeConnId,
+        nextPolicy || {}
+      );
+      if (Array.isArray(res.connections)) {
+        store.updateConnections(res.connections);
+        if (this.ws) this.ws.connections = res.connections;
+      }
+      this.adaptationPolicy = res.adaptation_policy || res.connection?.adaptation_policy || null;
+      this.adaptationSummary = res.adaptation_summary || res.connection?.adaptation_summary || prevSum;
+      this._adaptationDirtyForTree = Object.keys(this.tableStats || {}).length > 0;
+      Toast.success(res.message || "动态落标适配策略已保存");
+      await this.loadBindingsOverview({ skipRender: Boolean(this.activeTable) });
+      if (this.activeTable) {
+        await this.loadTableCompliance(false);
+      }
+    } catch (err) {
+      this.adaptationPolicy = prevPol;
+      this.adaptationSummary = prevSum;
+      this._renderSettingsDrawer();
+      this._syncDrawerToggleButton();
+      Toast.error(err.message);
+      throw err;
+    }
+  }
+
+  async _openAdaptationModal() {
+    const conn = this._findConnection(this.activeConnId);
+    if (!conn) {
+      Toast.warn("请先选择一个数据源连接");
+      return;
+    }
+    await openAdaptationPolicyModal({
+      connection: conn,
+      formatProfile: this.formatProfile,
+      schemaName: this.activeSchema,
+      tableName: this.activeTable,
+      policies: this.adaptationPolicies,
+      onPoliciesChanged: (nextList) => {
+        if (Array.isArray(nextList)) {
+          this.adaptationPolicies = nextList;
+          this._renderSettingsDrawer();
+        }
+      },
+      onSave: async (nextPolicy) => {
+        await this._updateActiveConnectionAdaptationPolicy(nextPolicy);
+      },
+    });
   }
 
   async _updateActiveConnectionFormat(nextFormat) {
@@ -823,8 +902,7 @@ export class StandardMigratorView {
     this._drawerToggleBtn.classList?.toggle?.("is-active", Boolean(this.drawerOpen));
     this._drawerToggleBtn.setAttribute?.("aria-expanded", String(Boolean(this.drawerOpen)));
     if (this._drawerToggleTag) {
-      this._drawerToggleTag.textContent =
-        SHORT_FORMAT_LABELS[this.formatProfile] || this.formatProfile || "自动";
+      this._drawerToggleTag.textContent = this._drawerToggleTagText();
     }
   }
 
@@ -1049,6 +1127,84 @@ export class StandardMigratorView {
             fmtSelect,
           ],
         }),
+        (() => {
+          const adaptSum = this.adaptationSummary || {};
+          const activePid = adaptSum.enabled ? (adaptSum.preset_id || "custom") : "passthrough";
+          const policyOpts = Array.isArray(this.adaptationPolicies) && this.adaptationPolicies.length
+            ? this.adaptationPolicies
+            : [
+                { policy_id: "passthrough", name: "原样直通（官方标准）", policy: { enabled: false, preset_id: "passthrough" } },
+                { policy_id: "utf8_byte_3x", name: "UTF-8 字节库 1:3 扩容", policy: { preset_id: "utf8_byte_3x" } },
+                { policy_id: "utf8mb4_byte_4x", name: "UTF-8MB4 1:4 宽容扩容", policy: { preset_id: "utf8mb4_byte_4x" } },
+                { policy_id: "dws_nvarchar2", name: "字符语义直转（NVARCHAR2）", policy: { preset_id: "dws_nvarchar2" } },
+              ];
+          const hasMatchingOpt = policyOpts.some((p) => p.policy_id === activePid);
+          const adaptSelect = el(
+            "select",
+            {
+              className: "mac-input mac-input-sm",
+              "aria-label": "动态落标适配策略",
+              dataset: { adaptationSelect: "true" },
+              disabled: !conn,
+              style: { width: "100%" },
+              onChange: (e) => {
+                const pickedId = e.target.value;
+                const hit = policyOpts.find((p) => p.policy_id === pickedId);
+                if (hit?.policy) {
+                  this._updateActiveConnectionAdaptationPolicy(hit.policy).catch(() => {});
+                }
+              },
+            },
+            policyOpts.map((p) => {
+              const o = el("option", {
+                value: p.policy_id,
+                text: p.is_builtin === false ? `★ ${p.name}` : p.name,
+              });
+              if (p.policy_id === activePid) o.selected = true;
+              return o;
+            }),
+            !hasMatchingOpt
+              ? el("option", { value: activePid, selected: true, text: adaptSum.name || "自定义适配策略" })
+              : null
+          );
+          return this._buildDrawerSection({
+            key: "adaptation",
+            title: "动态落标适配",
+            badgeEl: badge(
+              adaptSum.short_badge || (adaptSum.enabled ? "已启用" : "原样"),
+              adaptSum.enabled ? "info" : "neutral"
+            ),
+            desc: adaptSum.summary_text || "按官方字典原样对标",
+            children: [
+              adaptSelect,
+              el(
+                "div",
+                { style: { display: "flex", gap: "6px" } },
+                el("button", {
+                  type: "button",
+                  className: "mac-btn mac-btn-sm migrator-drawer-full-btn",
+                  dataset: { action: "open_adaptation_modal" },
+                  disabled: !conn,
+                  text: "配置规则与试算…",
+                  onClick: () => this._openAdaptationModal(),
+                })
+              ),
+              this._adaptationDirtyForTree
+                ? el("button", {
+                    type: "button",
+                    className: "btn btn-xs mac-btn-primary migrator-drawer-full-btn",
+                    dataset: { action: "recheck_after_adaptation" },
+                    text: "重算本库已绑标表统计",
+                    onClick: async () => {
+                      this._adaptationDirtyForTree = false;
+                      this._renderSettingsDrawer();
+                      await this.runCheckCompliance();
+                    },
+                  })
+                : null,
+            ],
+          });
+        })(),
         this._buildDrawerSection({
           key: "tree_stats",
           title: "目录树统计口径",
@@ -1243,6 +1399,9 @@ export class StandardMigratorView {
         store.state.connections[0]?.connection_id ||
         "";
       this.formatProfile = ovRes.active_connection?.standard_format || ovRes.format_profile || this._syncFormatFromConnection(this.activeConnId);
+      if (ovRes.adaptation_policy) this.adaptationPolicy = ovRes.adaptation_policy;
+      if (ovRes.adaptation_summary) this.adaptationSummary = ovRes.adaptation_summary;
+      if (Array.isArray(ovRes.adaptation_policies)) this.adaptationPolicies = ovRes.adaptation_policies;
       this.tableStats = ovRes.table_stats || {};
       if (ovRes.format_profiles?.length) this.formatProfiles = ovRes.format_profiles;
       if (this.activeConnId) {
@@ -1265,6 +1424,9 @@ export class StandardMigratorView {
       if (Array.isArray(ovRes.connections)) store.updateConnections(ovRes.connections);
       this.activeConnId = ovRes.active_connection_id || this.activeConnId;
       this.formatProfile = ovRes.active_connection?.standard_format || ovRes.format_profile || this._syncFormatFromConnection(this.activeConnId);
+      if (ovRes.adaptation_policy) this.adaptationPolicy = ovRes.adaptation_policy;
+      if (ovRes.adaptation_summary) this.adaptationSummary = ovRes.adaptation_summary;
+      if (Array.isArray(ovRes.adaptation_policies)) this.adaptationPolicies = ovRes.adaptation_policies;
       this.tableStats = ovRes.table_stats || {};
       if (ovRes.format_profiles?.length) this.formatProfiles = ovRes.format_profiles;
       this.tree.renderTreeBody();
@@ -2450,10 +2612,9 @@ export class StandardMigratorView {
       })
     );
 
-    const fmtShort = SHORT_FORMAT_LABELS[this.formatProfile] || this.formatProfile || "自动";
     this._drawerToggleTag = el("span", {
       className: "migrator-drawer-toggle-tag",
-      text: fmtShort,
+      text: this._drawerToggleTagText(),
     });
     this._drawerToggleBtn = el(
       "button",
@@ -2773,11 +2934,33 @@ export class StandardMigratorView {
                   : null
               ),
               r.std_target_type
-                ? el("div", {
-                    className: "mono",
-                    style: { fontSize: "11px", color: "var(--os-muted)" },
-                    text: `标准类型: ${r.std_target_type}${r.std_domain_name ? " · " + r.std_domain_name : ""}`,
-                  })
+                ? el(
+                    "div",
+                    {
+                      className: "mono",
+                      style: {
+                        fontSize: "11px",
+                        color: "var(--os-muted)",
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "5px",
+                        flexWrap: "wrap",
+                      },
+                    },
+                    el("span", {
+                      text: `标准类型: ${r.std_target_type}${r.std_domain_name ? " · " + r.std_domain_name : ""}`,
+                    }),
+                    r.adaptation_applied && r.std_raw_target_type
+                      ? el("span", {
+                          className: "adapt-trace-tag",
+                          title: `官方原标准 ${r.std_raw_target_type} → 适配后 ${r.std_target_type}`,
+                          text: `原 ${r.std_raw_target_type}${r.adaptation_reason ? " · " + r.adaptation_reason : ""}`,
+                        })
+                      : null,
+                    r.anti_shrink_pass
+                      ? badge(`防缩水保留 ${r.data_type || ""}`, "warn")
+                      : null
+                  )
                 : null
             );
           },
@@ -2803,6 +2986,7 @@ export class StandardMigratorView {
             const meta = COMP_STATUS_META[r.compliance_status] || { label: r.compliance_status, tone: "muted" };
             const altProfiles = Array.isArray(r.matched_alt_profiles) ? r.matched_alt_profiles : [];
             const isPartial = r.compliance_status === "PARTIAL_COMPLIANT" && altProfiles.length > 0;
+            const isAntiShrinkPartial = r.compliance_status === "PARTIAL_COMPLIANT" && Boolean(r.anti_shrink_pass);
             const altTitle = isPartial
               ? `符合其他落标：${altProfiles
                   .map((p) => `${p.label || p.value}${p.target_type ? ` (${p.target_type})` : ""}`)
@@ -2813,6 +2997,13 @@ export class StandardMigratorView {
               "div",
               {},
               statusDot(meta.label, meta.tone),
+              isAntiShrinkPartial
+                ? el(
+                    "div",
+                    { style: { marginTop: "3px" } },
+                    badge("防缩水放行 · 实库偏宽", "warn")
+                  )
+                : null,
               isPartial
                 ? el(
                     "div",
@@ -2847,8 +3038,12 @@ export class StandardMigratorView {
           label: "操作",
           sortable: false,
           render: (r) => {
+            const antiShrinkNoOp = Boolean(r.anti_shrink_pass && r.name_ok && r.comment_ok);
             const canStage = Boolean(
-              r.std_code && r.compliance_status !== "COMPLIANT" && r.compliance_status !== "STD_MISSING"
+              r.std_code &&
+                r.compliance_status !== "COMPLIANT" &&
+                r.compliance_status !== "STD_MISSING" &&
+                !antiShrinkNoOp
             );
             const inQueue = canStage
               ? this._isColumnInQueue(
@@ -2870,6 +3065,8 @@ export class StandardMigratorView {
                     this.stageSelectedToQueue([r.column_name]);
                   },
                 })
+              : antiShrinkNoOp
+              ? badge("防缩水免改", "neutral")
               : null;
             if (stageBtn) {
               this._stageBtnByCol.set(String(r.column_name || "").trim().toLowerCase(), stageBtn);

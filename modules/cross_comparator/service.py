@@ -1372,6 +1372,14 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
             "type_conversion": 0,
         }
 
+        tgt_cid_adapt = str(self.ctx.store.get_meta("cross_target_connection_id", "") or "")
+        tgt_prof_adapt = (
+            self.ctx.connection_hub.get_profile(tgt_cid_adapt) if tgt_cid_adapt else None
+        )
+        tgt_adapt_policy = (
+            getattr(tgt_prof_adapt, "adaptation_policy", None) if tgt_prof_adapt else None
+        )
+
         for idx, rp in enumerate(raw_pairs, start=1):
             src_name = rp["src_name"]
             tgt_name = rp["tgt_name"]
@@ -1454,6 +1462,7 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                     std_code=t_code,
                     db_type=tgt_db_type,
                     format_profile=eff_tgt_fmt,
+                    adaptation_policy=tgt_adapt_policy,
                 )
                 if target_compliance["status"] in ("NON_COMPLIANT", "PARTIAL_COMPLIANT", "COMMENT_ONLY", "STD_MISSING"):
                     target_needs_migration = True

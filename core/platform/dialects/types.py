@@ -37,7 +37,30 @@ def validate_sql_type(sql_type: str) -> str:
     return cleaned
 
 
-def normalize_dws_type(raw_type: str) -> str:
+_NATIONAL_CHAR_BASES = frozenset(
+    {
+        "nvarchar",
+        "nvarchar2",
+        "nchar",
+        "national character varying",
+        "national char varying",
+        "national character",
+        "national char",
+    }
+)
+
+
+def is_national_char_type(raw_type: str) -> bool:
+    """判断物理数据类型是否为按字符语义计数的国家字符类型 (NVARCHAR / NVARCHAR2 / NCHAR)."""
+    if not raw_type:
+        return False
+    t = clean_sql_type_input(raw_type).lower()
+    base = re.sub(r"\([^)]*\)", "", t)
+    base = " ".join(base.split()).strip()
+    return base in _NATIONAL_CHAR_BASES
+
+
+def normalize_dws_type(raw_type: str, *, preserve_national_char: bool = False) -> str:
     """将华为 DWS / PostgreSQL / Oracle 兼容模式的各种数据类型同义写法归一化."""
     if not raw_type:
         return ""
@@ -47,13 +70,26 @@ def normalize_dws_type(raw_type: str) -> str:
     t = re.sub(r"\s+(?:byte|char)\s*\)", ")", t)
     t = re.sub(r"\s*\)", ")", t)
 
-    t = re.sub(r"^character varying\b", "varchar", t)
-    t = re.sub(r"^varchar2\b", "varchar", t)
-    t = re.sub(r"^nvarchar2\b", "varchar", t)
-    t = re.sub(r"^nvarchar\b", "varchar", t)
-    t = re.sub(r"^character\b", "char", t)
-    t = re.sub(r"^bpchar\b", "char", t)
-    t = re.sub(r"^nchar\b", "char", t)
+    if preserve_national_char:
+        t = re.sub(r"^national\s+char(?:acter)?\s+varying\b", "nvarchar", t)
+        t = re.sub(r"^nvarchar2\b", "nvarchar", t)
+        t = re.sub(r"^nvarchar\b", "nvarchar", t)
+        t = re.sub(r"^national\s+char(?:acter)?\b", "nchar", t)
+        t = re.sub(r"^nchar\b", "nchar", t)
+        t = re.sub(r"^character varying\b", "varchar", t)
+        t = re.sub(r"^varchar2\b", "varchar", t)
+        t = re.sub(r"^character\b", "char", t)
+        t = re.sub(r"^bpchar\b", "char", t)
+    else:
+        t = re.sub(r"^national\s+char(?:acter)?\s+varying\b", "varchar", t)
+        t = re.sub(r"^character varying\b", "varchar", t)
+        t = re.sub(r"^varchar2\b", "varchar", t)
+        t = re.sub(r"^nvarchar2\b", "varchar", t)
+        t = re.sub(r"^nvarchar\b", "varchar", t)
+        t = re.sub(r"^national\s+char(?:acter)?\b", "char", t)
+        t = re.sub(r"^character\b", "char", t)
+        t = re.sub(r"^bpchar\b", "char", t)
+        t = re.sub(r"^nchar\b", "char", t)
     t = re.sub(r"^decimal\b", "numeric", t)
     t = re.sub(r"^dec\b", "numeric", t)
     t = re.sub(r"^number\b", "numeric", t)
@@ -81,14 +117,15 @@ def normalize_dws_type(raw_type: str) -> str:
     return t
 
 
-def normalize_cross_type(raw_type: str) -> str:
+def normalize_cross_type(raw_type: str, *, preserve_national_char: bool = False) -> str:
     """跨异构库 (PGSQL / DWS / Inceptor / MySQL / DM8 / Oracle / SQLite) 的通用数据类型归一化."""
-    t = normalize_dws_type(raw_type)
+    t = normalize_dws_type(raw_type, preserve_national_char=preserve_national_char)
     if not t:
         return ""
     t = re.sub(r"^varchar2(\(\d+\))?$", r"varchar\1", t)
-    t = re.sub(r"^nvarchar2(\(\d+\))?$", r"varchar\1", t)
-    t = re.sub(r"^nvarchar(\(\d+\))?$", r"varchar\1", t)
+    if not preserve_national_char:
+        t = re.sub(r"^nvarchar2(\(\d+\))?$", r"varchar\1", t)
+        t = re.sub(r"^nvarchar(\(\d+\))?$", r"varchar\1", t)
     t = re.sub(r"^number(\(\d+(?:,\d+)?\))?$", r"numeric\1", t)
     if t == "string":
         return "varchar"
@@ -101,13 +138,18 @@ def normalize_cross_type(raw_type: str) -> str:
     return t
 
 
-def is_cross_type_compatible(actual_type: str, std_type: str) -> Tuple[bool, bool]:
+def is_cross_type_compatible(
+    actual_type: str,
+    std_type: str,
+    *,
+    preserve_national_char: bool = False,
+) -> Tuple[bool, bool]:
     """判断库内实际类型与数据标准类型是否一致或兼容.
 
     返回: (exact_match, base_compatible)
     """
-    norm_actual = normalize_cross_type(actual_type)
-    norm_std = normalize_cross_type(std_type)
+    norm_actual = normalize_cross_type(actual_type, preserve_national_char=preserve_national_char)
+    norm_std = normalize_cross_type(std_type, preserve_national_char=preserve_national_char)
     if not norm_std:
         return True, True
     if not norm_actual:
@@ -118,7 +160,7 @@ def is_cross_type_compatible(actual_type: str, std_type: str) -> Tuple[bool, boo
     base_std = re.sub(r"\(.*\)$", "", norm_std).strip()
     if base_actual == base_std:
         return False, True
-    if {base_actual, base_std} <= {"varchar", "text", "char"}:
+    if {base_actual, base_std} <= {"varchar", "nvarchar", "text", "char", "nchar"}:
         return False, True
     return False, False
 
@@ -471,6 +513,7 @@ def parse_sql_type_spec(raw_type: str, db_type: str = "") -> Dict[str, Any]:
         "unsigned": unsigned,
         "args": args,
         "unit": unit,
+        "is_national": False,
         "char_len": None,
         "byte_len": None,
         "bits": None,
@@ -483,20 +526,35 @@ def parse_sql_type_spec(raw_type: str, db_type: str = "") -> Dict[str, Any]:
     }
 
     # 1. 字符族
-    if base in ("varchar", "varchar2", "nvarchar", "nvarchar2", "character varying"):
+    if base in (
+        "varchar",
+        "varchar2",
+        "nvarchar",
+        "nvarchar2",
+        "character varying",
+        "national character varying",
+        "national char varying",
+    ):
         spec["family"] = "STRING"
         spec["sub"] = "VARCHAR"
         spec["family_cn"] = "字符"
+        spec["is_national"] = base in (
+            "nvarchar",
+            "nvarchar2",
+            "national character varying",
+            "national char varying",
+        )
         if arg1 is not None:
             spec["char_len"] = max(0, arg1)
             spec["unbounded"] = False
         else:
             spec["unbounded"] = True
         return spec
-    if base in ("char", "nchar", "character", "bpchar"):
+    if base in ("char", "nchar", "character", "bpchar", "national character", "national char"):
         spec["family"] = "STRING"
         spec["sub"] = "CHAR"
         spec["family_cn"] = "字符"
+        spec["is_national"] = base in ("nchar", "national character", "national char")
         spec["char_len"] = max(0, arg1) if arg1 is not None else 1
         spec["unbounded"] = False
         return spec
@@ -719,6 +777,13 @@ def _string_capacity(src: Dict[str, Any], tgt: Dict[str, Any]) -> Tuple[str, str
             f"需核验 ({s_len} CHAR→{t_len} BYTE)",
             "需核验 CHAR→BYTE",
             f"来源为字符长度 {s_len} CHAR，目标为字节长度 {t_len} BYTE（多字节中文约需 3×{s_len} 字节）",
+        )
+    if src.get("is_national") and not tgt.get("is_national") and t_len < s_len * 3:
+        return (
+            "RISK",
+            f"需核验 ({src['raw']}→{tgt['raw']} 字节长)",
+            "需核验 NVARCHAR→VARCHAR",
+            f"来源为按字符计数的 {src['raw']}，目标为 {tgt['raw']}（UTF-8 字节库存储中文约需 3×{s_len} 字节）",
         )
     detail = f"双侧位长一致 ({s_len})" if t_len == s_len else f"目标位长 {t_len} 大于来源 {s_len}"
     return ("CONTAINED", "可包住", "可包住", detail)
@@ -1452,6 +1517,8 @@ def analyze_item_changes(
     item: Dict[str, Any],
     matched_col: Optional[Any] = None,
     table_meta: Optional[Any] = None,
+    *,
+    preserve_national_char: bool = False,
 ) -> Dict[str, Any]:
     """统一判定单个贯标任务在列名、物理类型与注释三维度上的真实差异."""
     del table_meta  # 保留参数签名一致性
@@ -1492,7 +1559,8 @@ def analyze_item_changes(
     cur_name_clean = clean_identifier_input(cur_name)
     name_changed = (cur_name.lower() != new_name.lower()) or (cur_name != cur_name_clean)
     type_changed = bool(new_type) and (
-        normalize_dws_type(cur_type) != normalize_dws_type(new_type)
+        normalize_dws_type(cur_type, preserve_national_char=preserve_national_char)
+        != normalize_dws_type(new_type, preserve_national_char=preserve_national_char)
     )
     comment_changed = (new_comment != "") and (cur_comment != new_comment)
     is_comment_only = (not name_changed) and (not type_changed) and comment_changed
@@ -1517,12 +1585,19 @@ def item_requires_table_rebuild(
     item: Dict[str, Any],
     matched_col: Optional[Any] = None,
     table_meta: Optional[Any] = None,
+    *,
+    preserve_national_char: bool = False,
 ) -> bool:
     """严格判定字段贯标是否必须采用整表保序重建 (TABLE_REBUILD).
 
     铁律：若仅差注释（列名与物理类型均未变更）或无任何结构变化，绝不触发整表重建。
     """
-    changes = analyze_item_changes(item, matched_col=matched_col, table_meta=table_meta)
+    changes = analyze_item_changes(
+        item,
+        matched_col=matched_col,
+        table_meta=table_meta,
+        preserve_national_char=preserve_national_char,
+    )
     if not changes["name_changed"] and not changes["type_changed"]:
         return False
 
@@ -1603,6 +1678,8 @@ def classify_migration_risk(
     matched_col: Optional[Any] = None,
     table_meta: Optional[Any] = None,
     dialect: str = "DWS",
+    *,
+    preserve_national_char: bool = False,
 ) -> Dict[str, Any]:
     """对单条落标变更按四级危险程度统一分级（多因素取最高危）.
 
@@ -1612,9 +1689,17 @@ def classify_migration_risk(
     - L3 (中危): 字段精度缩略或长度缩减（同语义域内长度/整数位/小数位/整型位宽缩减，可能截断或溢出）
     - L4 (安全): 同族无损扩容、仅更新注释或无结构差异
     """
-    changes = analyze_item_changes(item, matched_col=matched_col, table_meta=table_meta)
+    changes = analyze_item_changes(
+        item,
+        matched_col=matched_col,
+        table_meta=table_meta,
+        preserve_national_char=preserve_national_char,
+    )
     requires_rebuild = item_requires_table_rebuild(
-        item, matched_col=matched_col, table_meta=table_meta
+        item,
+        matched_col=matched_col,
+        table_meta=table_meta,
+        preserve_national_char=preserve_national_char,
     )
 
     has_rename = bool(changes["name_changed"])
