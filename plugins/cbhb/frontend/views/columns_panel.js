@@ -13,6 +13,8 @@ export class ColumnsPanel {
     this.root = el("div", { className: "cbhb-panel" });
 
     this.activeTable = "";
+    this._lastScrollTable = "";
+    this._tableWrapEl = null;
     this.detail = null;
     this.loading = false;
     this.saving = false;
@@ -36,16 +38,22 @@ export class ColumnsPanel {
     }
   }
 
-  async loadTable(tableName, forceRefresh = false) {
+  async loadTable(tableName, forceRefresh = false, { preserveScroll = false } = {}) {
     const ws = this.getWorkspace();
     if (!ws || !tableName) {
       this.detail = null;
       this.render();
       return;
     }
+    const savedScroll =
+      preserveScroll && this.activeTable === tableName && this._tableWrapEl
+        ? this._tableWrapEl.scrollTop
+        : 0;
     this.activeTable = tableName;
-    this.loading = true;
-    this.render();
+    if (!preserveScroll) {
+      this.loading = true;
+      this.render();
+    }
     try {
       const res = await cbhbApi.tableDetail(ws.connection_id, ws.schema_name, tableName, forceRefresh);
       this.detail = res;
@@ -79,15 +87,16 @@ export class ColumnsPanel {
       Toast.error(err.message || "加载表字段详情失败");
     } finally {
       this.loading = false;
-      this.render();
+      this.render({ preserveScrollTop: savedScroll });
     }
   }
 
   async _handleSave() {
     const ws = this.getWorkspace();
     if (!ws || !this.detail) return;
+    const prevScroll = this._tableWrapEl ? this._tableWrapEl.scrollTop : 0;
     this.saving = true;
-    this.render();
+    this.render({ preserveScrollTop: prevScroll });
     try {
       const overrides = [];
       for (const item of this.draftOverrides.values()) {
@@ -105,8 +114,8 @@ export class ColumnsPanel {
         column_overrides: overrides,
       });
       Toast.success(`已保存表 ${this.detail.table_name} 的主键与字段配置`);
-      await this.onReloadWorkspace({ silent: true });
-      await this.loadTable(this.detail.table_name);
+      await this.onReloadWorkspace({ silent: true, skipRemount: true });
+      await this.loadTable(this.detail.table_name, false, { preserveScroll: true });
     } catch (err) {
       Toast.error(err.message || "保存表配置失败");
     } finally {
@@ -115,7 +124,15 @@ export class ColumnsPanel {
     }
   }
 
-  render() {
+  render({ preserveScrollTop = null } = {}) {
+    const prevScroll =
+      preserveScrollTop !== null
+        ? preserveScrollTop
+        : this._lastScrollTable === this.activeTable && this._tableWrapEl
+        ? this._tableWrapEl.scrollTop
+        : 0;
+    this._lastScrollTable = this.activeTable;
+
     const ws = this.getWorkspace();
     if (!ws) {
       clearEl(this.root, el("div", { className: "cbhb-empty", text: "请先在左侧选择 Schema。" }));
@@ -340,6 +357,10 @@ export class ColumnsPanel {
       )
     );
 
+    this._tableWrapEl = tableWrap;
     clearEl(this.root, topBar, pkSummary, tableWrap);
+    if (prevScroll > 0) {
+      tableWrap.scrollTop = prevScroll;
+    }
   }
 }

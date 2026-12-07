@@ -6,7 +6,11 @@ import json
 import re
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from .constants import normalize_vocab_value
+from .constants import (
+    STORAGE_MODE_DEFINITIONS,
+    check_storage_retention_violation,
+    normalize_vocab_value,
+)
 
 _AI_GOV_FIELDS = (
     "asset_catalog",
@@ -104,9 +108,11 @@ def _build_batch_prompt(
         "1. 严禁猜测或输出任何外键/表间关系。\n"
         "2. 所有治理属性字段必须严格从给定词表 vocab 中选择完全一致的字符串；若某字段不适用（例如主本表的 replica_source_system），输出空字符串 \"\"。\n"
         "3. 遵循银行业务联动规律：\n"
-        "   - 系统框架/配置/菜单/权限/流程类表（如 a3bs_*, awe_*, wf_*, code_library 等）多为「技术表-参数配置」「主本」「永久」「手工清理」「长期保留历史数据」。\n"
+        "   - 数据存储方式定义：A1=全量切片、A2=增量切片、A3=全量拉链、A4=增量拉链、A5=主表装载。\n"
+        "   - 硬性约束：仅 A5（主表装载）允许将 retention_period 设为「永久」；A1/A2/A3/A4 严禁将 retention_period 设为「永久」，必须根据实际保留策略选择「3年」「30天」或「1天」。\n"
+        "   - 系统框架/配置/菜单/权限/流程类表（如 a3bs_*, awe_*, wf_*, code_library 等）及永久留存的业务主表多为「A5」「永久」「手工清理」「长期保留历史数据」（其中配置类多为「技术表-参数配置」「主本」）。\n"
         "   - 运行日志/错误日志/审计记录表多为「技术表-操作记录」。\n"
-        "   - 外部集市同步/快照副本表（如 rdam_api_*, *_rd_s, *_md_s, yq_* 等含 dw_snsh_dt/dw_srcsys_cd）多为「冗余表」「副本」「风险领域集市」「定期自动删除」及对应保留策略（近 30 天 / 近30天 及 近3年月末 / 仅保留跑批当天）。\n"
+        "   - 外部集市同步/快照副本表（如 rdam_api_*, *_rd_s, *_md_s, yq_* 等含 dw_snsh_dt/dw_srcsys_cd）多为「冗余表」「副本」「风险领域集市」「A1」（全量切片）「定期自动删除」及有限存储期限（近 30 天->30天 / 近30天 及 近3年月末->3年 / 仅保留跑批当天->1天）。\n"
         "   - 业务核心明细/预警结果/客户名单表（如 dp_*, rdam_biz_* 等）多为「业务表」「主本」。\n"
         "   - 代理键（如 serialno, sid, id, uuid）作为物理主键时，业务主键 (business_pk) 应识别真正的自然业务唯一组合列（如 data_dt + cust_no / cardtype + roleid 等）；若物理主键本身已是自然业务键，则 business_pk 与物理主键一致。\n"
         "   - logical_pk 仅在 has_physical_pk=false 时推断；若已有物理主键请返回空数组 []。\n"
@@ -123,6 +129,8 @@ def _build_batch_prompt(
         "schema_defaults": {
             "storage_mode": schema_settings.get("default_storage_mode") or "A1",
         },
+        "storage_mode_definitions": STORAGE_MODE_DEFINITIONS,
+        "storage_retention_rule": "仅 A5（主表装载）允许将 retention_period 设为「永久」，A1/A2/A3/A4 严禁使用「永久」",
         "vocab": vocab_block,
         "output_item_schema": {
             "table_name": "string (原表名)",
@@ -181,6 +189,34 @@ def _validate_and_diff_item(
         # 主本表清空副本来源系统
         if suggested.get("master_replica_flag") == "主本":
             suggested["replica_source_system"] = ""
+
+        # 硬性规则纠偏：仅 A5（主表装载）可使用「永久」保存策略
+        eff_mode = str(suggested.get("storage_mode") or current_cfg.get("storage_mode") or "").strip()
+        eff_period = str(suggested.get("retention_period") or "").strip()
+        eff_policy = str(suggested.get("retention_policy") or "").strip()
+        if eff_period == "永久" or "永久" in eff_policy:
+            if check_storage_retention_violation(eff_mode, eff_period or "永久", eff_policy):
+                if suggested.get("storage_mode") in ("A1", "A2", "A3", "A4") and eff_policy in (
+                    "仅保留跑批当天",
+                    "近 30 天",
+                    "近30天 及 近3年月末",
+                ):
+                    policy_to_period = {
+                        "仅保留跑批当天": "1天",
+                        "近 30 天": "30天",
+                        "近30天 及 近3年月末": "3年",
+                    }
+                    suggested["retention_period"] = policy_to_period[eff_policy]
+                    warnings.append("非 A5 存储方式不可使用「永久」，已按保留策略自动调整存储期限")
+                else:
+                    suggested["storage_mode"] = "A5"
+                    warnings.append("仅 A5（主表装载）可使用「永久」保存策略，已自动将存储方式调整为 A5")
+        elif (
+            suggested.get("storage_mode") in ("A1", "A2", "A3", "A4")
+            and "retention_period" not in suggested
+            and str(current_cfg.get("retention_period") or "").strip() == "永久"
+        ):
+            warnings.append("该表当前存储期限为「永久」，与非 A5 存储方式冲突，请同步调整存储期限")
 
     if "logical_pk" in targets and not phys_pk:
         raw_lpk = raw_item.get("logical_pk")

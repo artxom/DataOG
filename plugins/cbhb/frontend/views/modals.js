@@ -5,30 +5,57 @@
  * 3. 导出前自动补拉体检摘要与确认导出弹窗
  */
 
-import { badge, clearEl, el } from "/js/core/dom.js";
+import { badge, clearEl, el, formatBytes } from "/js/core/dom.js";
+import { isAbortError } from "/js/core/http.js";
 import { Modal } from "/js/ui/modal.js";
 import { createTaskId } from "/js/ui/task_activity_bar.js";
 import { Toast } from "/js/ui/toast.js";
 import { cbhbApi } from "../api.js";
 
 const FIELD_LABELS = {
+  table_cn_name: "表中文名",
+  table_definition: "表定义",
   asset_catalog: "资产目录",
+  model_designer: "模型设计师",
   table_type: "表类型",
   master_replica_flag: "主副本",
   replica_source_system: "副本来源",
+  replica_source_table: "副本来源表",
   storage_mode: "存储方式",
   retention_period: "存储期限",
   cleanup_method: "清理方式",
   retention_policy: "保留策略",
   is_trade_log: "交易日志表",
+  trade_log_note: "交易日志备注",
   logical_pk: "逻辑主键",
   business_pk: "业务主键",
 };
 
-function fmtVal(val) {
+async function runWithActivity(activityBar, title, asyncFn, prefix = "cbhb") {
+  if (activityBar && typeof activityBar.track === "function") {
+    return activityBar.track(title, asyncFn, { prefix, cancellable: true });
+  }
+  const controller = new AbortController();
+  return asyncFn({ taskId: createTaskId(prefix), signal: controller.signal });
+}
+
+const DEFAULT_STORAGE_MODE_DEFS = {
+  A1: "全量切片",
+  A2: "增量切片",
+  A3: "全量拉链",
+  A4: "增量拉链",
+  A5: "主表装载",
+};
+
+function fmtVal(val, fieldKey = "", storageDefs = null) {
   if (Array.isArray(val)) return val.length ? val.join(", ") : "（空）";
   const s = String(val ?? "").trim();
-  return s || "（空）";
+  if (!s) return "（空）";
+  if (fieldKey === "storage_mode") {
+    const defs = storageDefs || DEFAULT_STORAGE_MODE_DEFS;
+    return defs[s] ? `${s} (${defs[s]})` : s;
+  }
+  return s;
 }
 
 /**
@@ -186,20 +213,24 @@ export function openAiInferModal({
             }
             running = true;
             renderContent();
-            const taskId = createTaskId("cbhb_ai");
-            activityBar?.track?.(taskId, "AI 批量推断元数据（预览）");
             try {
-              const res = await cbhbApi.aiInferPreview(
-                {
-                  connection_id: workspace.connection_id,
-                  schema_name: workspace.schema_name,
-                  table_names: targetList,
-                  targets: Array.from(targets),
-                  provider_id: selectedProviderId,
-                  model: selectedModel,
-                  batch_size: 12,
-                },
-                { taskId }
+              const res = await runWithActivity(
+                activityBar,
+                "AI 批量推断元数据（预览）",
+                ({ taskId, signal }) =>
+                  cbhbApi.aiInferPreview(
+                    {
+                      connection_id: workspace.connection_id,
+                      schema_name: workspace.schema_name,
+                      table_names: targetList,
+                      targets: Array.from(targets),
+                      provider_id: selectedProviderId,
+                      model: selectedModel,
+                      batch_size: 12,
+                    },
+                    { taskId, signal }
+                  ),
+                "cbhb_ai"
               );
               previewData = res;
               checkedTables.clear();
@@ -209,7 +240,9 @@ export function openAiInferModal({
                 }
               }
             } catch (err) {
-              Toast.error(err.message || "AI 推断失败");
+              if (!isAbortError(err)) {
+                Toast.error(err.message || "AI 推断失败");
+              }
             } finally {
               running = false;
               renderContent();
@@ -285,9 +318,9 @@ export function openAiInferModal({
                   "div",
                   { className: `cbhb-diff-line ${isChanged ? "is-changed" : ""}`.trim() },
                   el("span", { className: "cbhb-diff-key", text: `${FIELD_LABELS[k] || k}: ` }),
-                  el("span", { className: "muted", text: fmtVal(cval) }),
+                  el("span", { className: "muted", text: fmtVal(cval, k, workspace.storage_mode_definitions) }),
                   el("span", { text: " → " }),
-                  el("strong", { text: fmtVal(sval) })
+                  el("strong", { text: fmtVal(sval, k, workspace.storage_mode_definitions) })
                 )
               );
             }
@@ -406,110 +439,627 @@ export function openAiInferModal({
 }
 
 /**
- * 2. 历史模板 Excel 回导弹窗
+ * 2. 上传现有 DDM 模板覆盖更新弹窗（三步式 Apple HIG 流程）
  */
 export function openHistoryImportModal({ workspace, onImported = null }) {
   if (!workspace) return;
-  let chosenFile = null;
-  let mergeMode = "fill_empty";
-  let uploading = false;
-  let resultBox = el("div");
+  const schemaHasTables = Array.isArray(workspace.tables) && workspace.tables.length > 0;
 
-  const fileInput = el("input", {
+  let step = "select"; // select | preview | receipt
+  let chosenFile = null;
+  let mergeMode = "overwrite"; // overwrite | fill_empty
+  let matchScope = schemaHasTables ? "matched_only" : "all";
+  let sourceSchema = "";
+  let syncColumnOverrides = true;
+  let syncRelationsAndVocab = true;
+  let tableFilter = "changed"; // changed | all
+  let busy = false;
+  let dragOver = false;
+  let previewData = null;
+  let receiptData = null;
+  const checkedTables = new Set();
+
+  const body = el("div", { className: "cbhb-modal-body" });
+  const footerWrap = el("div", { className: "cbhb-modal-footer-inline" });
+
+  const hiddenFileInput = el("input", {
     type: "file",
     accept: ".xlsx,.xls",
-    className: "mac-input mac-input-sm",
+    style: { display: "none" },
     onChange: (e) => {
-      chosenFile = e.target.files?.[0] || null;
-      syncBtn();
-    },
-  });
-
-  const submitBtn = el("button", {
-    type: "button",
-    className: "mac-btn mac-btn-primary",
-    disabled: true,
-    text: "开始回导",
-    onClick: async () => {
-      if (!chosenFile || uploading) return;
-      uploading = true;
-      syncBtn();
-      try {
-        const res = await cbhbApi.importHistory(chosenFile, {
-          connectionId: workspace.connection_id,
-          schemaName: workspace.schema_name,
-          mergeMode,
-          progressId: createTaskId("cbhb_imp"),
-        });
-        Toast.success(res.message || "历史模板回导成功");
-        clearEl(
-          resultBox,
-          el(
-            "div",
-            { className: "cbhb-preflight-ok" },
-            el("strong", { text: `回导完成：${res.filename}` }),
-            el("div", {
-              text: `回填表配置 ${res.imported_tables} 张 · 外键关系 ${res.imported_relations} 条 · 字段覆写 ${res.column_overrides_saved} 条`,
-            })
-          )
-        );
-        await onImported?.();
-      } catch (err) {
-        Toast.error(err.message || "回导历史模板失败");
-      } finally {
-        uploading = false;
-        syncBtn();
+      const f = e.target.files?.[0] || null;
+      if (f) {
+        chosenFile = f;
+        previewData = null;
+        receiptData = null;
+        render();
       }
+      e.target.value = "";
     },
   });
 
-  const syncBtn = () => {
-    submitBtn.disabled = !chosenFile || uploading;
-    submitBtn.textContent = uploading ? "解析回填中..." : "开始回导";
+  const runPreview = async ({ resetChecked = true } = {}) => {
+    if (!chosenFile || busy) return;
+    busy = true;
+    render();
+    try {
+      const res = await cbhbApi.previewDdmImport(chosenFile, {
+        connectionId: workspace.connection_id,
+        schemaName: workspace.schema_name,
+        mergeMode,
+        sourceSchema,
+        matchScope,
+        syncColumnOverrides,
+        syncRelations: syncRelationsAndVocab,
+      });
+      previewData = res;
+      step = "preview";
+      if (resetChecked) {
+        checkedTables.clear();
+        for (const t of res.tables || []) {
+          if ((t.changed_fields || []).length > 0 || (t.column_override_count || 0) > 0) {
+            checkedTables.add(t.table_name);
+          }
+        }
+        const hasAnyChanged = checkedTables.size > 0;
+        tableFilter = hasAnyChanged ? "changed" : "all";
+      }
+    } catch (err) {
+      Toast.error(err.message || "解析现有 DDM 失败");
+    } finally {
+      busy = false;
+      render();
+    }
   };
 
-  const body = el(
-    "div",
-    { className: "cbhb-modal-body" },
-    el("div", {
-      className: "muted",
-      style: { fontSize: "12.5px", lineHeight: "1.5" },
-      text: "上传已填写的历史 Model_4_PG.xlsx 或 Model_4_DWS.xlsx，系统将自动提取「目录」治理属性、「所有字段/索引」主键与业务主键、「关系」外键以及新出现的资产目录词条，回填至当前 Schema 工作区。",
-    }),
-    el(
-      "div",
-      { className: "cbhb-form-grid" },
-      el("label", { className: "cbhb-form-field" }, el("span", { className: "cbhb-form-label", text: "选择历史模板文件 (.xlsx)" }), fileInput),
-      el(
-        "label",
-        { className: "cbhb-form-field" },
-        el("span", { className: "cbhb-form-label", text: "合并策略" }),
+  const runCommit = async () => {
+    if (!chosenFile || busy) return;
+    busy = true;
+    render();
+    try {
+      const res = await cbhbApi.importHistory(chosenFile, {
+        connectionId: workspace.connection_id,
+        schemaName: workspace.schema_name,
+        mergeMode,
+        sourceSchema,
+        matchScope,
+        selectedTables: Array.from(checkedTables),
+        syncColumnOverrides,
+        syncRelations: syncRelationsAndVocab,
+        syncVocab: syncRelationsAndVocab,
+        progressId: createTaskId("cbhb_ddm"),
+      });
+      receiptData = res;
+      step = "receipt";
+      Toast.success(res.message || "DDM 配置已更新");
+      await onImported?.();
+    } catch (err) {
+      Toast.error(err.message || "导入现有 DDM 失败");
+    } finally {
+      busy = false;
+      render();
+    }
+  };
+
+  const renderStepper = () => {
+    const order = [
+      ["select", "1. 选择 DDM"],
+      ["preview", "2. 核对覆盖"],
+      ["receipt", "3. 完成回执"],
+    ];
+    const curIdx = order.findIndex(([k]) => k === step);
+    const nodes = [];
+    order.forEach(([k, label], idx) => {
+      const cls =
+        idx < curIdx ? "cbhb-step-item is-done" : idx === curIdx ? "cbhb-step-item is-active" : "cbhb-step-item";
+      nodes.push(el("span", { className: cls, text: idx < curIdx ? `✓ ${label.slice(3)}` : label }));
+      if (idx < order.length - 1) {
+        nodes.push(el("span", { className: "cbhb-step-sep", text: "→" }));
+      }
+    });
+    return el("div", { className: "cbhb-stepper" }, nodes);
+  };
+
+  const render = () => {
+    clearEl(body);
+    clearEl(footerWrap);
+    body.appendChild(hiddenFileInput);
+    body.appendChild(renderStepper());
+
+    if (step === "select") {
+      const dropzone = el(
+        "div",
+        {
+          className: `cbhb-dropzone ${dragOver ? "is-dragover" : ""} ${chosenFile ? "has-file" : ""}`.trim(),
+          role: "button",
+          tabindex: "0",
+          onClick: () => {
+            if (!busy) hiddenFileInput.click();
+          },
+          onKeydown: (e) => {
+            if ((e.key === "Enter" || e.key === " ") && !busy) {
+              e.preventDefault();
+              hiddenFileInput.click();
+            }
+          },
+          onDragover: (e) => {
+            e.preventDefault();
+            if (!dragOver) {
+              dragOver = true;
+              dropzone.classList.add("is-dragover");
+            }
+          },
+          onDragleave: () => {
+            dragOver = false;
+            dropzone.classList.remove("is-dragover");
+          },
+          onDrop: (e) => {
+            e.preventDefault();
+            dragOver = false;
+            dropzone.classList.remove("is-dragover");
+            const f = e.dataTransfer?.files?.[0] || null;
+            if (f) {
+              chosenFile = f;
+              previewData = null;
+              render();
+            }
+          },
+        },
+        chosenFile
+          ? [
+              el("div", { className: "cbhb-dropzone-title", text: chosenFile.name }),
+              el("div", {
+                className: "cbhb-dropzone-sub",
+                text: `${formatBytes(chosenFile.size || 0)} · 点击或拖入新文件可更换`,
+              }),
+            ]
+          : [
+              el("div", { className: "cbhb-dropzone-title", text: "拖入或点击选择现有 DDM 文件 (.xlsx)" }),
+              el("div", {
+                className: "cbhb-dropzone-sub",
+                text: "支持渤海银行 DDM 导出的 PG / DWS 模板（如 Model_4_PG.xlsx、Model_4_DWS.xlsx）",
+              }),
+            ]
+      );
+      body.appendChild(dropzone);
+
+      const modeCards = el(
+        "div",
+        { className: "cbhb-mode-cards" },
+        [
+          [
+            "overwrite",
+            "覆盖更新当前配置",
+            "以现有 DDM 为准，覆盖当前 Schema 的表治理属性、主键/业务主键与字段覆写",
+          ],
+          [
+            "fill_empty",
+            "仅补齐空缺项",
+            "保留已手动配置项，仅使用 DDM 填充尚未填写的空缺属性",
+          ],
+        ].map(([val, title, desc]) =>
+          el(
+            "button",
+            {
+              type: "button",
+              className: `cbhb-mode-card ${mergeMode === val ? "is-selected" : ""}`.trim(),
+              onClick: () => {
+                mergeMode = val;
+                render();
+              },
+            },
+            el("div", { className: "cbhb-mode-card-title", text: title }),
+            el("div", { className: "cbhb-mode-card-desc", text: desc })
+          )
+        )
+      );
+      body.appendChild(modeCards);
+
+      const optGroup = el(
+        "div",
+        { className: "cbhb-inset-group" },
+        el(
+          "label",
+          { className: "cbhb-check-line" },
+          el("input", {
+            type: "checkbox",
+            checked: matchScope === "matched_only",
+            disabled: !schemaHasTables,
+            onChange: (e) => {
+              matchScope = e.target.checked ? "matched_only" : "all";
+            },
+          }),
+          el("span", {
+            text: schemaHasTables
+              ? `仅更新当前 Schema 已存在的表（共 ${workspace.tables.length} 张）`
+              : "当前 Schema 暂无已加载表，将导入 DDM 中全部表",
+          })
+        ),
+        el(
+          "label",
+          { className: "cbhb-check-line" },
+          el("input", {
+            type: "checkbox",
+            checked: syncColumnOverrides,
+            onChange: (e) => {
+              syncColumnOverrides = e.target.checked;
+            },
+          }),
+          el("span", { text: "同步字段覆写（字段中文名 / 英文名 / 定义 / 安全等级）" })
+        ),
+        el(
+          "label",
+          { className: "cbhb-check-line" },
+          el("input", {
+            type: "checkbox",
+            checked: syncRelationsAndVocab,
+            onChange: (e) => {
+              syncRelationsAndVocab = e.target.checked;
+            },
+          }),
+          el("span", { text: "同步外键关系并自动补充新治理词条" })
+        )
+      );
+      body.appendChild(optGroup);
+
+      footerWrap.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-ghost",
+          disabled: busy,
+          text: "取消",
+          onClick: () => Modal.close("cancel"),
+        })
+      );
+      footerWrap.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          disabled: !chosenFile || busy,
+          text: busy ? "解析中..." : "解析并预览变更",
+          onClick: () => runPreview({ resetChecked: true }),
+        })
+      );
+      return;
+    }
+
+    if (step === "preview" && previewData) {
+      const sum = previewData.summary || {};
+      const tables = previewData.tables || [];
+      const changedTables = tables.filter(
+        (t) => (t.changed_fields || []).length > 0 || (t.column_override_count || 0) > 0
+      );
+      const visibleTables = tableFilter === "changed" ? changedTables : tables;
+
+      body.appendChild(
+        el(
+          "div",
+          { className: "cbhb-receipt-kpis" },
+          [
+            ["识别格式", sum.detected_profile === "UNKNOWN" ? "通用" : sum.detected_profile, "info"],
+            ["命中当前表", `${sum.matched_tables ?? 0} / ${sum.total_ddm_tables ?? 0}`, sum.matched_tables ? "ok" : "warn"],
+            ["预计更新表", String(sum.will_update_tables ?? 0), "info"],
+            [
+              "字段/外键/词条",
+              `${sum.total_column_overrides ?? 0} / ${sum.relation_count ?? 0} / ${sum.vocab_new_count ?? 0}`,
+              "info",
+            ],
+          ].map(([label, val, tone]) =>
+            el(
+              "div",
+              { className: `cbhb-metric-card tone-${tone}` },
+              el("div", { className: "cbhb-metric-val", text: val }),
+              el("div", { className: "cbhb-metric-label", text: label })
+            )
+          )
+        )
+      );
+
+      const detectedSchemas = sum.detected_schemas || [];
+      const ctrlBar = el(
+        "div",
+        { className: "cbhb-toolbar-row" },
+        el(
+          "select",
+          {
+            className: "mac-input mac-input-sm",
+            disabled: busy,
+            onChange: (e) => {
+              mergeMode = e.target.value;
+              runPreview({ resetChecked: true });
+            },
+          },
+          el("option", { value: "overwrite", selected: mergeMode === "overwrite", text: "策略：覆盖更新当前配置" }),
+          el("option", { value: "fill_empty", selected: mergeMode === "fill_empty", text: "策略：仅补齐空缺项" })
+        ),
+        detectedSchemas.length > 1
+          ? el(
+              "select",
+              {
+                className: "mac-input mac-input-sm",
+                disabled: busy,
+                onChange: (e) => {
+                  sourceSchema = e.target.value;
+                  runPreview({ resetChecked: true });
+                },
+              },
+              [
+                el("option", { value: "", selected: !sourceSchema, text: "DDM 全部 Schema" }),
+                ...detectedSchemas.map((s) =>
+                  el("option", { value: s, selected: sourceSchema === s, text: `Schema: ${s}` })
+                ),
+              ]
+            )
+          : null,
+        schemaHasTables
+          ? el(
+              "select",
+              {
+                className: "mac-input mac-input-sm",
+                disabled: busy,
+                onChange: (e) => {
+                  matchScope = e.target.value;
+                  runPreview({ resetChecked: true });
+                },
+              },
+              el("option", { value: "matched_only", selected: matchScope === "matched_only", text: "仅匹配当前库表" }),
+              el("option", { value: "all", selected: matchScope === "all", text: "包含 DDM 全部表" })
+            )
+          : null,
         el(
           "select",
           {
             className: "mac-input mac-input-sm",
             onChange: (e) => {
-              mergeMode = e.target.value;
+              tableFilter = e.target.value;
+              render();
             },
           },
-          el("option", { value: "fill_empty", selected: true, text: "仅补齐空缺项（保护已手动修改项）" }),
-          el("option", { value: "overwrite", text: "覆盖当前 Schema 已有配置" })
+          el("option", { value: "changed", selected: tableFilter === "changed", text: `仅看有变更 (${changedTables.length})` }),
+          el("option", { value: "all", selected: tableFilter === "all", text: `查看全部 (${tables.length})` })
+        ),
+        el("button", {
+          type: "button",
+          className: "btn btn-xs btn-ghost",
+          text: "全选当前",
+          onClick: () => {
+            for (const t of visibleTables) checkedTables.add(t.table_name);
+            render();
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "btn btn-xs btn-ghost",
+          text: "清空",
+          onClick: () => {
+            checkedTables.clear();
+            render();
+          },
+        })
+      );
+      body.appendChild(ctrlBar);
+
+      if (matchScope === "matched_only" && (sum.matched_tables || 0) === 0 && (sum.total_ddm_tables || 0) > 0) {
+        body.appendChild(
+          el(
+            "div",
+            { className: "cbhb-warn-banner", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+            el("span", {
+              text: `DDM 中共解析到 ${sum.total_ddm_tables} 张表，但与当前 Schema 表名未命中。`,
+            }),
+            el("button", {
+              type: "button",
+              className: "mac-btn mac-btn-sm",
+              text: "切换为显示 DDM 全部表",
+              onClick: () => {
+                matchScope = "all";
+                runPreview({ resetChecked: true });
+              },
+            })
+          )
+        );
+      }
+
+      const tbody = el(
+        "tbody",
+        {},
+        visibleTables.length
+          ? visibleTables.slice(0, 300).map((t) => {
+              const isChecked = checkedTables.has(t.table_name);
+              const diffEntries = Object.entries(t.diffs || {});
+              const diffNodes = diffEntries.slice(0, 6).map(([k, pair]) =>
+                el(
+                  "div",
+                  { className: "cbhb-diff-line is-changed" },
+                  el("span", { className: "cbhb-diff-key", text: `${FIELD_LABELS[k] || k}: ` }),
+                  el("span", { className: "muted", text: fmtVal(pair?.before, k, workspace.storage_mode_definitions) }),
+                  el("span", { text: " → " }),
+                  el("strong", { text: fmtVal(pair?.after, k, workspace.storage_mode_definitions) })
+                )
+              );
+              if (diffEntries.length > 6) {
+                diffNodes.push(
+                  el("div", { className: "muted", style: { fontSize: "11px" }, text: `另有 ${diffEntries.length - 6} 项变更` })
+                );
+              }
+              if ((t.column_override_count || 0) > 0) {
+                diffNodes.push(
+                  el("div", { style: { marginTop: "2px" } }, badge(`字段覆写 ${t.column_override_count} 列`, "info"))
+                );
+              }
+              return el(
+                "tr",
+                {},
+                el(
+                  "td",
+                  { className: "cbhb-col-chk" },
+                  el("input", {
+                    type: "checkbox",
+                    checked: isChecked,
+                    onChange: (e) => {
+                      if (e.target.checked) checkedTables.add(t.table_name);
+                      else checkedTables.delete(t.table_name);
+                      render();
+                    },
+                  })
+                ),
+                el(
+                  "td",
+                  {},
+                  el(
+                    "div",
+                    { className: "cbhb-tag-row" },
+                    el("span", { className: "mono", style: { fontWeight: "600" }, text: t.table_name }),
+                    t.matched_in_schema ? badge("已命中", "ok") : badge("未在当前库", "muted")
+                  ),
+                  t.table_cn_name
+                    ? el("div", { className: "muted", style: { fontSize: "11px" }, text: t.table_cn_name })
+                    : null
+                ),
+                el(
+                  "td",
+                  {},
+                  diffNodes.length ? diffNodes : el("span", { className: "muted", text: "与当前配置一致（无变更）" })
+                )
+              );
+            })
+          : [
+              el(
+                "tr",
+                {},
+                el("td", {
+                  colSpan: "3",
+                  className: "cbhb-empty-cell",
+                  text: "当前筛选范围内没有需要更新的表。",
+                })
+              ),
+            ]
+      );
+
+      body.appendChild(
+        el(
+          "div",
+          { className: "cbhb-table-wrap", style: { maxHeight: "42vh" } },
+          el(
+            "table",
+            { className: "cbhb-table" },
+            el(
+              "thead",
+              {},
+              el(
+                "tr",
+                {},
+                el("th", { className: "cbhb-col-chk", text: "更新" }),
+                el("th", { text: "表名" }),
+                el("th", { text: "前后对比（当前值 → DDM 值）" })
+              )
+            ),
+            tbody
+          )
+        )
+      );
+
+      const canCommit =
+        !busy &&
+        (checkedTables.size > 0 ||
+          (syncRelationsAndVocab && ((sum.relation_count || 0) > 0 || (sum.vocab_new_count || 0) > 0)));
+      const actionText = mergeMode === "overwrite" ? "确认覆盖更新" : "确认补齐空缺";
+
+      footerWrap.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-ghost",
+          disabled: busy,
+          text: "← 重选文件",
+          onClick: () => {
+            step = "select";
+            render();
+          },
+        })
+      );
+      footerWrap.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          disabled: !canCommit,
+          text: busy ? "更新中..." : `${actionText} (${checkedTables.size} 张表)`,
+          onClick: () => runCommit(),
+        })
+      );
+      return;
+    }
+
+    // Step 3: 完成回执
+    const r = receiptData || {};
+    const modeLabel = r.merge_mode === "overwrite" ? "覆盖更新" : "仅补齐空缺";
+    body.appendChild(
+      el(
+        "div",
+        { className: "cbhb-receipt" },
+        el("div", { className: "cbhb-receipt-icon", text: "✓" }),
+        el("div", {
+          className: "cbhb-receipt-title",
+          text: r.merge_mode === "overwrite" ? "DDM 配置覆盖更新完成" : "DDM 配置补齐完成",
+        }),
+        el("div", {
+          className: "cbhb-receipt-meta",
+          text: `${r.filename || chosenFile?.name || ""} · ${workspace.schema_name} · ${modeLabel}`,
+        }),
+        el(
+          "div",
+          { className: "cbhb-receipt-kpis" },
+          [
+            ["更新表数", r.imported_tables ?? 0, "ok"],
+            ["字段覆写", r.column_overrides_saved ?? 0, "info"],
+            ["外键关系", r.imported_relations ?? 0, "info"],
+            ["新增词条", r.vocab_added_count ?? 0, "info"],
+          ].map(([label, val, tone]) =>
+            el(
+              "div",
+              { className: `cbhb-metric-card tone-${tone}` },
+              el("div", { className: "cbhb-metric-val", text: String(val) }),
+              el("div", { className: "cbhb-metric-label", text: label })
+            )
+          )
         )
       )
-    ),
-    resultBox
-  );
+    );
 
+    footerWrap.appendChild(
+      el("button", {
+        type: "button",
+        className: "mac-btn mac-btn-ghost",
+        text: "继续上传其他 DDM",
+        onClick: () => {
+          chosenFile = null;
+          previewData = null;
+          receiptData = null;
+          checkedTables.clear();
+          step = "select";
+          render();
+        },
+      })
+    );
+    footerWrap.appendChild(
+      el("button", {
+        type: "button",
+        className: "mac-btn mac-btn-primary",
+        text: "完成",
+        onClick: () => Modal.close("imported"),
+      })
+    );
+  };
+
+  render();
   Modal.open({
-    title: `历史模板回导（${workspace.schema_name}）`,
-    width: "min(620px, 92vw)",
+    title: `上传现有 DDM 覆盖更新（${workspace.schema_name}）`,
+    width: "min(860px, 94vw)",
     body,
-    footer: [
-      el("button", { type: "button", className: "mac-btn mac-btn-ghost", text: "关闭", onClick: () => Modal.close("close") }),
-      submitBtn,
-    ],
+    footer: [footerWrap],
   });
 }
+
+export const openDdmImportModal = openHistoryImportModal;
 
 /**
  * 3. 导出前自动补拉体检摘要与确认导出弹窗
@@ -549,12 +1099,17 @@ export function openExportPreflightModal({
   const runPreflight = async () => {
     loading = true;
     render();
-    const taskId = createTaskId("cbhb_chk");
-    activityBar?.track?.(taskId, "导出前补拉元数据与体检");
     try {
-      report = await cbhbApi.exportPreflight(buildPayload(), { taskId });
+      report = await runWithActivity(
+        activityBar,
+        "导出前补拉元数据与体检",
+        ({ taskId, signal }) => cbhbApi.exportPreflight(buildPayload(), { taskId, signal }),
+        "cbhb_chk"
+      );
     } catch (err) {
-      Toast.error(err.message || "导出前体检失败");
+      if (!isAbortError(err)) {
+        Toast.error(err.message || "导出前体检失败");
+      }
       report = null;
     } finally {
       loading = false;
@@ -565,18 +1120,21 @@ export function openExportPreflightModal({
   const runExport = async () => {
     exporting = true;
     render();
-    const taskId = createTaskId("cbhb_exp");
-    activityBar?.track?.(taskId, "生成渤海银行元数据模板 Excel");
     try {
       const eff = report?.resolved_template_profile || workspace.resolved_template_profile || "PG";
-      const fname = await cbhbApi.exportExcel(buildPayload(), {
-        taskId,
-        fallbackName: `Model_4_${eff}_${workspace.schema_name}.xlsx`,
-      });
+      const fallbackName = `Model_4_${eff}_${workspace.schema_name}.xlsx`;
+      const fname = await runWithActivity(
+        activityBar,
+        "生成渤海银行元数据模板 Excel",
+        ({ taskId, signal }) => cbhbApi.exportExcel(buildPayload(), { taskId, signal, fallbackName }),
+        "cbhb_exp"
+      );
       Toast.success(`已导出模板文件：${fname}`);
       Modal.close("exported");
     } catch (err) {
-      Toast.error(err.message || "导出模板失败");
+      if (!isAbortError(err)) {
+        Toast.error(err.message || "导出模板失败");
+      }
     } finally {
       exporting = false;
       render();
@@ -661,6 +1219,7 @@ export function openExportPreflightModal({
           ["未落标字段", st.unbound_column_count, st.unbound_column_count ? "warn" : "ok"],
           ["缺资产目录", st.missing_asset_catalog_count, st.missing_asset_catalog_count ? "warn" : "ok"],
           ["缺保留策略", st.missing_retention_policy_count, st.missing_retention_policy_count ? "warn" : "ok"],
+          ["存储期限冲突", st.storage_retention_conflict_count, st.storage_retention_conflict_count ? "warn" : "ok"],
           ["无主键表", st.missing_pk_count, st.missing_pk_count ? "warn" : "ok"],
           ["外键关系数", st.relation_count, "info"],
         ].map(([label, val, tone]) =>
@@ -673,6 +1232,15 @@ export function openExportPreflightModal({
         )
       );
       body.appendChild(metricCards);
+
+      if (st.storage_retention_conflict_count > 0) {
+        body.appendChild(
+          el("div", {
+            className: "cbhb-warn-banner",
+            text: `规则提醒：有 ${st.storage_retention_conflict_count} 张表的存储方式非 A5（主表装载），但存储期限或保留策略使用了「永久」，建议返回表目录调整为 A5 或改为有限期限。`,
+          })
+        );
+      }
 
       if (report.warning) {
         body.appendChild(el("div", { className: "cbhb-warn-banner", text: `提示：${report.warning}` }));

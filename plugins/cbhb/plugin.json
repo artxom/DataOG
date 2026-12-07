@@ -3,7 +3,7 @@
   "api_version": "4.0",
   "plugin_id": "cbhb",
   "name": "渤海银行行内平台对接",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "summary": "按 Schema 融合落标绑定与跨环境对比成果，支持批量治理配置、AI 推断预览采纳及 PG/DWS 双模板导出",
   "author": "artxom",
   "min_platform_version": "4.0.0",

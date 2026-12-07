@@ -13,6 +13,8 @@ export class RelationsPanel {
     this.onReloadWorkspace = onReloadWorkspace;
     this.root = el("div", { className: "cbhb-panel" });
     this.keyword = "";
+    this._tableWrapEl = null;
+    this._lastSchemaKey = "";
   }
 
   destroy() {}
@@ -218,6 +220,13 @@ export class RelationsPanel {
 
   render() {
     const ws = this.getWorkspace();
+    const schemaKey = ws ? `${ws.connection_id}::${ws.schema_name}` : "";
+    const prevScroll =
+      schemaKey && schemaKey === this._lastSchemaKey && this._tableWrapEl
+        ? this._tableWrapEl.scrollTop
+        : 0;
+    this._lastSchemaKey = schemaKey;
+
     if (!ws) {
       clearEl(this.root, el("div", { className: "cbhb-empty", text: "请先在左侧选择 Schema。" }));
       return;
@@ -242,7 +251,7 @@ export class RelationsPanel {
           this.render();
         },
       }),
-      el("span", { className: "muted", text: `共 ${list.length} 条外键关系（来源：物理库探测 / 历史回导 / 人工配置）` }),
+      el("span", { className: "muted", text: `共 ${list.length} 条外键关系（来源：物理库探测 / DDM 导入 / 人工配置）` }),
       el("button", {
         type: "button",
         className: "mac-btn mac-btn-sm mac-btn-primary",
@@ -260,7 +269,7 @@ export class RelationsPanel {
               r.source_type === "PHYSICAL"
                 ? badge("物理外键", "ok")
                 : r.source_type === "IMPORTED"
-                ? badge("历史回导", "info")
+                ? badge("DDM 导入", "info")
                 : badge("人工配置", "warn");
             return el(
               "tr",
@@ -323,6 +332,10 @@ export class RelationsPanel {
       )
     );
 
+    this._tableWrapEl = tableWrap;
     clearEl(this.root, topBar, tableWrap);
+    if (prevScroll > 0) {
+      tableWrap.scrollTop = prevScroll;
+    }
   }
 }

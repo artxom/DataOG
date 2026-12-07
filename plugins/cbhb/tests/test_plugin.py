@@ -263,6 +263,7 @@ class TestCbhbPlugin(unittest.TestCase):
                         "asset_catalog": "客户-客户通用信息-客户基本信息",
                         "table_type": "业务表",
                         "master_replica_flag": "主本",
+                        "storage_mode": "A5",
                         "retention_period": "永久",
                         "cleanup_method": "手工清理",
                         "retention_policy": "长期保留历史数据",
@@ -315,13 +316,13 @@ class TestCbhbPlugin(unittest.TestCase):
             self.assertTrue(rel_d.json()["deleted"])
 
             # 词表新增与重置
-            v_put = client.put("/api/modules/cbhb/vocab", json={"vocab": {"storage_mode": ["A1", "A2"]}})
+            v_put = client.put("/api/modules/cbhb/vocab", json={"vocab": {"storage_mode": ["A1", "A2", "A6"]}})
             self.assertEqual(v_put.status_code, 200)
-            self.assertIn("A2", v_put.json()["vocab"]["storage_mode"])
+            self.assertIn("A6", v_put.json()["vocab"]["storage_mode"])
 
             v_rst = client.post("/api/modules/cbhb/vocab/reset")
             self.assertEqual(v_rst.status_code, 200)
-            self.assertEqual(v_rst.json()["vocab"]["storage_mode"], ["A1"])
+            self.assertEqual(v_rst.json()["vocab"]["storage_mode"], ["A1", "A2", "A3", "A4", "A5"])
 
     def test_ai_infer_preview_no_mutation_and_adopt_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,6 +385,9 @@ class TestCbhbPlugin(unittest.TestCase):
             self.assertTrue(any("不存在的系统" in w for w in prop["warnings"]))
             # 主本表自动清空 replica_source_system
             self.assertEqual(prop["suggested"].get("replica_source_system", ""), "")
+            # 非 A5 存储方式搭配「永久」+「长期保留历史数据」时自动纠偏为 A5
+            self.assertEqual(prop["suggested"].get("storage_mode"), "A5")
+            self.assertTrue(any("A5" in w for w in prop["warnings"]))
 
             # 关键断言：预览接口绝不直接写库！
             detail_before = client.get(
@@ -450,7 +454,7 @@ class TestCbhbPlugin(unittest.TestCase):
                     "table_cn_name": "客户维度表",
                     "asset_catalog": "客户-客户通用信息-客户基本信息",
                     "model_designer": "示例设计师",
-                    "storage_mode": "A1",
+                    "storage_mode": "A5",
                     "retention_period": "永久",
                     "cleanup_method": "手工清理",
                     "table_type": "业务表",
@@ -684,6 +688,886 @@ class TestCbhbPlugin(unittest.TestCase):
             ).json()
             self.assertEqual([c.lower() for c in det_dws["logical_pk"]], ["dw_snsh_dt", "cust_no"])
             self.assertEqual(det_dws["config"]["retention_period"], "3年")
+
+    def test_ddm_preview_readonly_overwrite_scope_and_invalid_workbook(self) -> None:
+        """验证 DDM 只读预览不写库、覆盖更新含字段覆写清理、matched_only/selected_tables 过滤及非法文件拦截."""
+
+        def _build_ddm_for_demo_bytes(col_names: List[str]) -> bytes:
+            wb = openpyxl.Workbook()
+            ws_cat = wb.active
+            ws_cat.title = "目录"
+            ws_cat.append([
+                "类型", "Id\n(Build-In Id)", "中文名", "名称", "Schema", "定义\n(Definition)",
+                "资产目录", "模型设计师", "数据存储方式", "数据存储期限", "数据清理方式",
+                "表类型", "主副本标识", "副本数据来源系统", "副本数据来源数据表",
+                "是否交易日志表", "数据保留策略", "交易日志",
+            ])
+            ws_cat.append(["索引", "目录"])
+            ws_cat.append([
+                "表", 1, "客户主数据表(DDM新)", "dim_customer", "main", "客户主数据定义",
+                "客户-客户通用信息-客户基本信息", "李四", "A1", "永久", "手工清理",
+                "冗余表", "主本", None, None, "否", "长期保留历史数据", None,
+            ])
+            ws_cat.append([
+                "表", 2, "未在当前库表", "ghost_unmatched_table", "main", "未命中表",
+                "业务支撑-科技系统管理信息-DDM新词条", "李四", "A1", "30天", "定期自动删除",
+                "业务表", "主本", None, None, "否", "近 30 天", None,
+            ])
+            ws_cat.append(["列表", "所有字段"])
+
+            ws_f = wb.create_sheet("所有字段")
+            ws_f.append([
+                "Id\n(Build-In Id)", "Schema", "表中文名\n(Table Logical Name)", "表名\n(Table Physical Name)",
+                "字段中文名\n(Column Logical Name)", "字段名\n(Column Physical Name)",
+                "字段英文名\n(Column English Name)", "数据类型\n(Data Type)", "主键\n(PK)",
+                "非空\n(NOT NULL)", "唯一\n(UNIQUE)", "外键\n(FK)", "自增\n(Auto Increment)",
+                "默认值\n(Default Value)", "定义\n(Definition)", "数据标准编码\n(Data Standard Code)",
+                "数据标准\n(Data Standard)", "数据标准版本\n(Data Standard Version)",
+                "枚举代码\n(Standard Code)", "代码引用类型", "引用内建ID", "业务主键",
+                "主题", "一级分类", "二级分类", "三级分类", "安全等级", "交易日志", "非空(NOT [NULL])",
+            ])
+            c0 = col_names[0]
+            c1 = col_names[1]
+            ws_f.append([
+                1, "main", "客户主数据表(DDM新)", "dim_customer", "客户唯一标识(DDM)", c0, c0,
+                "varchar(32)", "Y", "Y", "Y", None, None, None, "DDM自定义客户主键定义",
+                None, None, None, None, "None", None, "Y",
+                None, None, None, None, "4", None, "Y",
+            ])
+            ws_f.append([
+                2, "main", "客户主数据表(DDM新)", "dim_customer", "客户名称(DDM)", c1, "cust_full_name",
+                "varchar(120)", None, None, None, None, None, None, "客户名称(DDM)",
+                None, None, None, None, "None", None, "N",
+                None, None, None, None, "2", None, "Y",
+            ])
+            buf = io.BytesIO()
+            wb.save(buf)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+
+            det0 = client.get(
+                "/api/modules/cbhb/table-detail?connection_id=conn_demo_sqlite&schema_name=main&table_name=dim_customer"
+            ).json()
+            col_names = [c["column_name"] for c in det0["columns"]]
+            self.assertGreaterEqual(len(col_names), 2)
+
+            # 预置旧配置与旧字段安全等级覆写(c0 security_level='3')
+            client.put(
+                "/api/modules/cbhb/table-config",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "table_name": "dim_customer",
+                    "table_type": "业务表",
+                    "model_designer": "张三",
+                    "column_overrides": [
+                        {"column_name": col_names[0], "security_level": "3"}
+                    ],
+                },
+            )
+
+            ddm_bytes = _build_ddm_for_demo_bytes(col_names)
+
+            # 1) 只读预览：应识别 PG、命中 1 张、未命中 1 张，且不修改数据库
+            st_pre, raw_pre = _post_multipart(
+                app,
+                "/api/modules/cbhb/import-ddm-preview",
+                fields={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "merge_mode": "overwrite",
+                    "match_scope": "matched_only",
+                },
+                file_field="file",
+                filename="Model_4_PG_demo.xlsx",
+                file_bytes=ddm_bytes,
+            )
+            self.assertEqual(st_pre, 200)
+            pre_j = json.loads(raw_pre.decode("utf-8"))
+            self.assertTrue(pre_j["ok"])
+            self.assertEqual(pre_j["summary"]["detected_profile"], "PG")
+            self.assertEqual(pre_j["summary"]["total_ddm_tables"], 2)
+            self.assertEqual(pre_j["summary"]["matched_tables"], 1)
+            self.assertEqual(pre_j["summary"]["unmatched_tables"], 1)
+            self.assertEqual(len(pre_j["tables"]), 1)
+            self.assertEqual(pre_j["tables"][0]["table_name"], "dim_customer")
+            self.assertIn("table_type", pre_j["tables"][0]["changed_fields"])
+            self.assertEqual(pre_j["tables"][0]["diffs"]["table_type"], {"before": "业务表", "after": "冗余表"})
+            self.assertGreaterEqual(pre_j["summary"]["vocab_new_count"], 1)
+
+            # 预览绝不写库
+            det_check = client.get(
+                "/api/modules/cbhb/table-detail?connection_id=conn_demo_sqlite&schema_name=main&table_name=dim_customer"
+            ).json()
+            self.assertEqual(det_check["config"]["table_type"], "业务表")
+            self.assertEqual(det_check["config"]["model_designer"], "张三")
+
+            # 2) 执行覆盖更新（matched_only + selected_tables_json）
+            st_imp, raw_imp = _post_multipart(
+                app,
+                "/api/modules/cbhb/import-history",
+                fields={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "merge_mode": "overwrite",
+                    "match_scope": "matched_only",
+                    "selected_tables_json": json.dumps(["dim_customer"]),
+                    "sync_column_overrides": "true",
+                    "sync_relations": "true",
+                    "sync_vocab": "true",
+                },
+                file_field="file",
+                filename="Model_4_PG_demo.xlsx",
+                file_bytes=ddm_bytes,
+            )
+            self.assertEqual(st_imp, 200)
+            imp_j = json.loads(raw_imp.decode("utf-8"))
+            self.assertTrue(imp_j["ok"])
+            self.assertEqual(imp_j["imported_tables"], 1)
+            self.assertEqual(imp_j["skipped_tables"], 1)
+
+            det_after = client.get(
+                "/api/modules/cbhb/table-detail?connection_id=conn_demo_sqlite&schema_name=main&table_name=dim_customer"
+            ).json()
+            self.assertEqual(det_after["config"]["table_type"], "冗余表")
+            self.assertEqual(det_after["config"]["model_designer"], "李四")
+            cols_by_name = {c["column_name"]: c for c in det_after["columns"]}
+            # c0 旧的 security_level='3' 被 DDM 的默认 '4' 覆盖清理，且中文名/定义更新
+            self.assertEqual(cols_by_name[col_names[0]]["security_level"], "4")
+            self.assertEqual(cols_by_name[col_names[0]]["col_cn_name"], "客户唯一标识(DDM)")
+            # c1 安全等级更新为 '2'，英文名更新为 'cust_full_name'
+            self.assertEqual(cols_by_name[col_names[1]]["security_level"], "2")
+            self.assertEqual(cols_by_name[col_names[1]]["col_en_name"], "cust_full_name")
+
+            # 3) 非法工作簿（不含 DDM 工作表）返回 400
+            bad_wb = openpyxl.Workbook()
+            bad_wb.active.title = "Sheet1"
+            bad_wb.active.append(["foo", "bar"])
+            bad_buf = io.BytesIO()
+            bad_wb.save(bad_buf)
+            st_bad, raw_bad = _post_multipart(
+                app,
+                "/api/modules/cbhb/import-ddm-preview",
+                fields={"connection_id": "conn_demo_sqlite", "schema_name": "main"},
+                file_field="file",
+                filename="not_ddm.xlsx",
+                file_bytes=bad_buf.getvalue(),
+            )
+            self.assertEqual(st_bad, 400)
+            self.assertFalse(json.loads(raw_bad.decode("utf-8"))["ok"])
+
+    def test_frontend_activity_bar_track_call_signatures(self) -> None:
+        """静态守卫：确保前端所有 activityBar.track(...) 调用第二参数为异步函数，杜绝 asyncFn is not a function."""
+        import re
+
+        frontend_dir = os.path.join(_ROOT, "frontend")
+        bad_calls: List[str] = []
+        pattern = re.compile(r"activityBar(?:\?\.)?\.track\s*\(([^,]+),([^,)]+)", re.S)
+        for cur_root, _, files in os.walk(frontend_dir):
+            for fname in files:
+                if not fname.endswith(".js"):
+                    continue
+                fpath = os.path.join(cur_root, fname)
+                with open(fpath, "r", encoding="utf-8") as fh:
+                    src = fh.read()
+                for m in pattern.finditer(src):
+                    second_arg = m.group(2).strip()
+                    if second_arg.startswith(('"', "'", "`")):
+                        bad_calls.append(f"{os.path.relpath(fpath, _ROOT)}: {m.group(0)[:80]}")
+        self.assertEqual(bad_calls, [], f"发现错误的 activityBar.track 参数顺序: {bad_calls}")
+
+    def test_bulk_save_tables_single_transaction_and_preserve_unmentioned(self) -> None:
+        """验证 tables-bulk-save 单事务多表独立保存、词汇规范化及保留未提及字段与主键."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+
+            ws = client.get("/api/modules/cbhb/schema-workspace?connection_id=conn_demo_sqlite&schema_name=main").json()
+            t_names = [t["table_name"] for t in ws["tables"]]
+            self.assertGreaterEqual(len(t_names), 2)
+            t0, t1 = t_names[0], t_names[1]
+
+            # 预置 t0 的业务主键与表中文名，确保 bulk_save_tables 仅改指定字段不丢失原有字段
+            client.put(
+                "/api/modules/cbhb/table-config",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "table_name": t0,
+                    "table_cn_name": "保留中文名",
+                    "business_pk": ["cust_id"] if t0 == "dim_customer" else ["id"],
+                },
+            )
+
+            resp = client.post(
+                "/api/modules/cbhb/tables-bulk-save",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "items": [
+                        {
+                            "table_name": t0,
+                            "updates": {
+                                "asset_catalog": "客户-客户通用信息-客户基本信息",
+                                "table_type": "业务表",
+                                "retention_period": "3 年",
+                            },
+                        },
+                        {
+                            "table_name": t1,
+                            "updates": {
+                                "table_type": "冗余表",
+                                "master_replica_flag": "主本",
+                                "model_designer": "王五",
+                            },
+                        },
+                    ],
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            rj = resp.json()
+            self.assertTrue(rj["ok"])
+            self.assertEqual(rj["saved_count"], 2)
+
+            d0 = client.get(
+                f"/api/modules/cbhb/table-detail?connection_id=conn_demo_sqlite&schema_name=main&table_name={t0}"
+            ).json()
+            self.assertEqual(d0["config"]["table_cn_name"], "保留中文名")
+            self.assertEqual(d0["config"]["asset_catalog"], "客户-客户通用信息-客户基本信息")
+            self.assertEqual(d0["config"]["retention_period"], "3年")
+            self.assertTrue(len(d0["business_pk"]) >= 1)
+
+            d1 = client.get(
+                f"/api/modules/cbhb/table-detail?connection_id=conn_demo_sqlite&schema_name=main&table_name={t1}"
+            ).json()
+            self.assertEqual(d1["config"]["table_type"], "冗余表")
+            self.assertEqual(d1["config"]["master_replica_flag"], "主本")
+            self.assertEqual(d1["config"]["model_designer"], "王五")
+
+    def test_pg_partition_child_tables_excluded_keeping_parent(self) -> None:
+        """验证 PGSQL 连接读取表清单、离线缓存回退与导出时自动过滤分区子表，仅保留分区主表与常规表."""
+        from contextlib import contextmanager
+        from dataog_plugins.cbhb.db_inspector import clear_pg_partition_cache
+
+        class _FakePgCursor:
+            def __init__(self) -> None:
+                self._rows: List[Tuple[Any, ...]] = []
+
+            def execute(self, sql: str, params: Any = None) -> None:
+                s = " ".join(sql.split()).lower()
+                if "relispartition" in s and "pg_attribute" in s:
+                    self._rows = [(1,)]
+                elif "from pg_catalog.pg_class c" in s and "pg_inherits" in s:
+                    self._rows = [
+                        ("public", "orders_part_202501"),
+                        ("public", "orders_part_202502"),
+                    ]
+                else:
+                    self._rows = []
+
+            def fetchone(self) -> Any:
+                return self._rows[0] if self._rows else None
+
+            def fetchall(self) -> List[Tuple[Any, ...]]:
+                return list(self._rows)
+
+        class _FakePgConn:
+            def cursor(self) -> _FakePgCursor:
+                return _FakePgCursor()
+
+            def rollback(self) -> None:
+                pass
+
+        clear_pg_partition_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            client = dev_host.DevTestClient(app)
+
+            orig_list_profiles = ctx.connection_hub.list_profiles
+            orig_get_catalog_tree = ctx.metadata_hub.get_catalog_tree
+            orig_readonly_session = ctx.connection_hub.readonly_session
+
+            ctx.connection_hub.list_profiles = lambda: [
+                {"connection_id": "conn_pg_part", "name": "PG主库", "db_type": "PGSQL"},
+                *(orig_list_profiles() or []),
+            ]
+            ctx.metadata_hub.get_catalog_tree = lambda cid, auto_refresh=False: (
+                {
+                    "schemas": [{"schema_name": "public"}],
+                    "tables": [
+                        {"schema_name": "public", "table_name": "orders_part", "object_type": "PARTITIONED TABLE", "table_comment": "订单分区主表"},
+                        {"schema_name": "public", "table_name": "orders_part_202501", "object_type": "TABLE", "table_comment": "1月分区"},
+                        {"schema_name": "public", "table_name": "orders_part_202502", "object_type": "TABLE", "table_comment": "2月分区"},
+                        {"schema_name": "public", "table_name": "dim_customer", "object_type": "TABLE", "table_comment": "客户表"},
+                    ],
+                }
+                if cid == "conn_pg_part"
+                else orig_get_catalog_tree(cid, auto_refresh=auto_refresh)
+            )
+
+            @contextmanager
+            def _fake_ro(cid: str, timeout_sec: int = 12):
+                if cid == "conn_pg_part":
+                    yield _FakePgConn()
+                    return
+                with orig_readonly_session(cid, timeout_sec=timeout_sec) as c:
+                    yield c
+
+            ctx.connection_hub.readonly_session = _fake_ro
+
+            # 1) 在线探测：保留分区主表 orders_part 与 dim_customer，剔除两张分区子表
+            ws1 = client.get("/api/modules/cbhb/schema-workspace?connection_id=conn_pg_part&schema_name=public")
+            self.assertEqual(ws1.status_code, 200)
+            names1 = [t["table_name"] for t in ws1.json()["tables"]]
+            self.assertEqual(names1, ["dim_customer", "orders_part"])
+
+            # 2) 模拟数据库离线 + 清空内存缓存：应自动命中持久化缓存，依然剔除分区子表
+            clear_pg_partition_cache()
+
+            @contextmanager
+            def _offline_ro(cid: str, timeout_sec: int = 12):
+                if cid == "conn_pg_part":
+                    raise RuntimeError("network offline")
+                with orig_readonly_session(cid, timeout_sec=timeout_sec) as c:
+                    yield c
+
+            ctx.connection_hub.readonly_session = _offline_ro
+            ws2 = client.get("/api/modules/cbhb/schema-workspace?connection_id=conn_pg_part&schema_name=public")
+            self.assertEqual(ws2.status_code, 200)
+            names2 = [t["table_name"] for t in ws2.json()["tables"]]
+            self.assertEqual(names2, ["dim_customer", "orders_part"])
+
+            # 3) 导出 Excel 中目录 Sheet 也不包含分区子表
+            exp = client.post(
+                "/api/modules/cbhb/export-excel",
+                json={
+                    "connection_id": "conn_pg_part",
+                    "schema_name": "public",
+                    "template_profile": "PG",
+                    "auto_fetch_uncached": False,
+                },
+            )
+            self.assertEqual(exp.status_code, 200)
+            wb = openpyxl.load_workbook(io.BytesIO(exp.content), data_only=True)
+            cat_tables = [
+                str(r[3]).strip()
+                for r in wb["目录"].iter_rows(min_row=2, values_only=True)
+                if r and r[0] == "表"
+            ]
+            wb.close()
+            self.assertEqual(cat_tables, ["dim_customer", "orders_part"])
+
+    def test_export_sanitizes_illegal_control_chars_and_preserves_dws_formulas(self) -> None:
+        """回归验证：导出 PG/DWS 模板时自动清洗 PK\\x02、PK\\x0b 等非法控制字符，同时保留 DWS 公式与纯文本 '='."""
+        import datetime
+        from decimal import Decimal
+        from dataog_plugins.cbhb.excel_io import build_cbhb_workbook_bytes, sanitize_excel_cell
+
+        # 1) 单元校验 sanitize_excel_cell
+        illegal_sample = "PK" + "".join(chr(c) for c in list(range(0, 9)) + [11, 12] + list(range(14, 32)) + [127])
+        illegal_sample += "\ufffe\uffff\ud800"
+        self.assertEqual(sanitize_excel_cell(illegal_sample), "PK")
+        self.assertEqual(sanitize_excel_cell("PK\x0b"), "PK")
+        self.assertEqual(sanitize_excel_cell("PK\x02\x00"), "PK")
+        self.assertEqual(sanitize_excel_cell("line1\tcol2\nline2\r\n"), "line1\tcol2\nline2\r\n")
+        self.assertIsNone(sanitize_excel_cell(None))
+        self.assertIs(sanitize_excel_cell(True), True)
+        self.assertEqual(sanitize_excel_cell(42), 42)
+        self.assertEqual(sanitize_excel_cell(3.5), 3.5)
+        self.assertEqual(sanitize_excel_cell(Decimal("12.34")), Decimal("12.34"))
+        self.assertEqual(sanitize_excel_cell(b"PK\x0b\xe4\xb8\xad"), "PK中")
+        tz_dt = datetime.datetime(2026, 12, 7, 13, 30, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(sanitize_excel_cell(tz_dt), "2026-12-07 13:30:00+00:00")
+
+        # 2) 构建含全套脏控制字符的 4-Sheet 数据并分别导出 PG / DWS
+        table_records = [
+            {
+                "schema_name": "main\x02",
+                "table_name": "t_dirty_pk",
+                "table_comment": "PK\x0b表",
+                "config": {
+                    "table_cn_name": "PK\x02客户表",
+                    "table_definition": "第一行\n第二行\x00\x0c",
+                    "asset_catalog": "客户-客户通用信息-客户基本信息\x0b",
+                    "model_designer": "设计师\x02",
+                    "trade_log_note": "\x02",
+                },
+                "effective_pk": ["id\x02"],
+                "effective_bpk": ["id\x02"],
+                "pk_index_name": "pk_tbl\x02",
+                "extra_indexes": [
+                    {"index_name": "idx_pk\x0b", "index_type": "NonUniqueKey", "columns": ["code\x03"], "is_unique": False}
+                ],
+                "columns": [
+                    {
+                        "column_name": "id\x02",
+                        "data_type": "VARCHAR(32)",
+                        "is_not_null": True,
+                        "column_default": "PK\x03",
+                        "column_comment": "PK\x02",
+                        "std_code": "STD01\x02",
+                        "std_item": {
+                            "cn_name": "主键编号\x0b",
+                            "en_name": "id_no\x0e",
+                            "biz_definition": "标准定义\x0b",
+                            "data_format": "c..32\x02",
+                            "domain_name": "客户域\x0b",
+                            "cat_l1": "一级\x02",
+                            "cat_l2": "二级\x0b",
+                            "cat_l3": "三级\x0c",
+                            "security_level": "4\x02",
+                            "version_no": "V1.0\x0b",
+                            "ref_code_no": "CD01\x02",
+                        },
+                        "override": {
+                            "col_cn_name": "\x02",  # 纯控制字符应干净回退到 column_comment ("PK")
+                            "col_definition": "=1表示有效",
+                        },
+                    },
+                    {
+                        "column_name": "code\x03",
+                        "data_type": "INTEGER",
+                        "is_not_null": False,
+                        "column_default": "\x02",  # 纯控制字符应变成 None
+                        "column_comment": "状态码\x0b",
+                        "std_code": "",
+                        "std_item": {},
+                        "override": {
+                            "col_definition": "-1",
+                        },
+                    },
+                ],
+            }
+        ]
+        relations = [
+            {
+                "relation_name": "fk_pk\x02",
+                "relation_definition": "外键定义\x0b",
+                "relation_desc": "说明\x00\x0b",
+                "parent_schema": "main\x02",
+                "parent_table": "t_dirty_pk",
+                "parent_key": "pk_tbl\x02",
+                "parent_key_members": "id\x02",
+                "child_schema": "main\x02",
+                "child_table": "t_dirty_pk",
+                "child_key_name": "fk_pk\x02",
+                "child_key_members": "code\x03",
+                "uml_relation_type": "\x02",
+            }
+        ]
+        settings = {"include_non_pk_indexes": True, "fill_extended_std_cols": True}
+
+        pg_bytes = build_cbhb_workbook_bytes(
+            template_profile="PG",
+            schema_name="main\x02",
+            table_records=table_records,
+            relations=relations,
+            schema_settings=settings,
+        )
+        dws_bytes = build_cbhb_workbook_bytes(
+            template_profile="DWS",
+            schema_name="main\x02",
+            table_records=table_records,
+            relations=relations,
+            schema_settings=settings,
+        )
+
+        wb_pg = openpyxl.load_workbook(io.BytesIO(pg_bytes), data_only=False)
+        wb_dws = openpyxl.load_workbook(io.BytesIO(dws_bytes), data_only=False)
+        try:
+            # PG 校验
+            self.assertEqual(wb_pg["目录"].cell(3, 3).value, "PK客户表")
+            self.assertEqual(wb_pg["目录"].cell(3, 6).value, "第一行\n第二行")
+            self.assertIsNone(wb_pg["目录"].cell(3, 18).value)
+            self.assertEqual(wb_pg["所有字段"].cell(1, 1).value, "Id\n(Build-In Id)")
+            self.assertEqual(wb_pg["所有字段"].cell(2, 5).value, "PK")
+            self.assertEqual(wb_pg["所有字段"].cell(2, 14).value, "PK")
+            self.assertEqual(wb_pg["所有字段"].cell(2, 15).data_type, "s")
+            self.assertEqual(wb_pg["所有字段"].cell(2, 15).value, "=1表示有效")
+            self.assertIsNone(wb_pg["所有字段"].cell(3, 14).value)
+            self.assertEqual(wb_pg["所有字段"].cell(3, 15).value, "-1")
+            self.assertEqual(wb_pg["索引"].cell(2, 5).value, "pk_tbl")
+            self.assertEqual(wb_pg["索引"].cell(3, 5).value, "idx_pk")
+            self.assertEqual(wb_pg["关系"].cell(2, 2).value, "fk_pk")
+            self.assertEqual(wb_pg["关系"].cell(2, 4).value, "说明")
+
+            # DWS 校验：公式必须保留为 formula ('f')，且扩展列与多行表头正常
+            self.assertEqual(wb_dws["目录"].cell(1, 2).value, "Id\n\n(Build-In Id)")
+            self.assertEqual(wb_dws["目录"].cell(3, 2).data_type, "f")
+            self.assertEqual(wb_dws["目录"].cell(3, 2).value, "=ROW()-2")
+            self.assertEqual(wb_dws["所有字段"].cell(2, 1).data_type, "f")
+            self.assertEqual(wb_dws["所有字段"].cell(2, 1).value, "=ROW()-1")
+            self.assertEqual(wb_dws["所有字段"].cell(2, 8).value, "c..32")
+            self.assertEqual(wb_dws["所有字段"].cell(2, 16).data_type, "s")
+            self.assertEqual(wb_dws["所有字段"].cell(2, 16).value, "=1表示有效")
+            self.assertIsNone(wb_dws["关系"].cell(2, 16).value)
+        finally:
+            wb_pg.close()
+            wb_dws.close()
+
+        # 3) 端到端 API 测试：写入含 PK\x02 / PK\x0b 的配置与字段覆写后执行 /export-excel
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+
+            det = client.get(
+                "/api/modules/cbhb/table-detail?connection_id=conn_demo_sqlite&schema_name=main&table_name=dim_customer"
+            ).json()
+            col0 = det["columns"][0]["column_name"]
+
+            save_res = client.put(
+                "/api/modules/cbhb/table-config",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "table_name": "dim_customer",
+                    "table_cn_name": "PK\x02客户维度表",
+                    "table_definition": "说明\x0b含控制符",
+                    "column_overrides": [
+                        {
+                            "column_name": col0,
+                            "col_cn_name": "PK\x02",
+                            "col_definition": "PK\x0b主键标识",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(save_res.status_code, 200)
+
+            exp = client.post(
+                "/api/modules/cbhb/export-excel",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "template_profile": "PG",
+                    "export_scope": "SELECTED",
+                    "selected_tables": ["dim_customer"],
+                },
+            )
+            self.assertEqual(exp.status_code, 200)
+            wb_api = openpyxl.load_workbook(io.BytesIO(exp.content), data_only=False)
+            try:
+                self.assertEqual(wb_api["目录"].cell(3, 3).value, "PK客户维度表")
+                self.assertEqual(wb_api["所有字段"].cell(2, 5).value, "PK")
+                self.assertEqual(wb_api["所有字段"].cell(2, 15).value, "PK主键标识")
+            finally:
+                wb_api.close()
+
+    def test_dws_nvarchar2_type_preserved_in_detail_and_export(self) -> None:
+        """验证华为 DWS 库中 nvarchar2 / character(1) / timestamp without time zone 等物理类型不被降级为 varchar."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            client = dev_host.DevTestClient(app)
+
+            orig_list_profiles = ctx.connection_hub.list_profiles
+            orig_get_catalog_tree = ctx.metadata_hub.get_catalog_tree
+            ctx.connection_hub.list_profiles = lambda: [
+                {"connection_id": "conn_dws_nv", "name": "华为DWS库", "db_type": "DWS"},
+                *(orig_list_profiles() or []),
+            ]
+            ctx.metadata_hub.get_catalog_tree = lambda cid, auto_refresh=False: (
+                {
+                    "schemas": [{"schema_name": "dwd"}],
+                    "tables": [
+                        {"schema_name": "dwd", "table_name": "t_dws_types", "object_type": "TABLE", "table_comment": "DWS类型表"}
+                    ],
+                }
+                if cid == "conn_dws_nv"
+                else orig_get_catalog_tree(cid, auto_refresh=auto_refresh)
+            )
+
+            with ctx.store.module_db(scope="workspace") as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS meta_tables (
+                        connection_id TEXT NOT NULL,
+                        schema_name TEXT NOT NULL,
+                        table_name TEXT NOT NULL,
+                        object_type TEXT NOT NULL DEFAULT 'TABLE',
+                        table_comment TEXT NOT NULL DEFAULT '',
+                        primary_keys_json TEXT NOT NULL DEFAULT '[]',
+                        unique_keys_json TEXT NOT NULL DEFAULT '[]',
+                        columns_cached INTEGER NOT NULL DEFAULT 1,
+                        row_count INTEGER NOT NULL DEFAULT 0
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS meta_columns (
+                        connection_id TEXT NOT NULL,
+                        schema_name TEXT NOT NULL,
+                        table_name TEXT NOT NULL,
+                        ordinal_position INTEGER NOT NULL,
+                        column_name TEXT NOT NULL,
+                        data_type TEXT NOT NULL DEFAULT '',
+                        normalized_type TEXT NOT NULL DEFAULT '',
+                        is_not_null INTEGER NOT NULL DEFAULT 0,
+                        column_default TEXT,
+                        column_comment TEXT NOT NULL DEFAULT '',
+                        is_primary_key INTEGER NOT NULL DEFAULT 0,
+                        index_names_json TEXT NOT NULL DEFAULT '[]'
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO meta_tables (connection_id, schema_name, table_name, object_type, table_comment, primary_keys_json, columns_cached)
+                    VALUES ('conn_dws_nv', 'dwd', 't_dws_types', 'TABLE', 'DWS类型表', '["id"]', 1)
+                    """
+                )
+                cols_seed = [
+                    (1, "id", "character varying(32)", "varchar(32)", 1),
+                    (2, "cust_name", "nvarchar2(100)", "varchar(100)", 0),
+                    (3, "ext_note", "nvarchar2", "varchar", 0),
+                    (4, "flag", "character(1)", "char(1)", 0),
+                    (5, "crt_ts", "timestamp without time zone", "timestamp", 0),
+                ]
+                for ord_pos, cname, raw_t, norm_t, is_pk in cols_seed:
+                    conn.execute(
+                        """
+                        INSERT INTO meta_columns (
+                            connection_id, schema_name, table_name, ordinal_position,
+                            column_name, data_type, normalized_type, is_not_null, is_primary_key
+                        ) VALUES ('conn_dws_nv', 'dwd', 't_dws_types', ?, ?, ?, ?, ?, ?)
+                        """,
+                        (ord_pos, cname, raw_t, norm_t, is_pk, is_pk),
+                    )
+
+            det = client.get(
+                "/api/modules/cbhb/table-detail?connection_id=conn_dws_nv&schema_name=dwd&table_name=t_dws_types"
+            )
+            self.assertEqual(det.status_code, 200)
+            det_types = {c["column_name"]: c["data_type"] for c in det.json()["columns"]}
+            self.assertEqual(det_types["cust_name"], "nvarchar2(100)")
+            self.assertEqual(det_types["ext_note"], "nvarchar2")
+            self.assertEqual(det_types["flag"], "character(1)")
+            self.assertEqual(det_types["crt_ts"], "timestamp without time zone")
+
+            # DWS 模板导出：全部保留库内物理类型
+            exp_dws = client.post(
+                "/api/modules/cbhb/export-excel",
+                json={
+                    "connection_id": "conn_dws_nv",
+                    "schema_name": "dwd",
+                    "template_profile": "DWS",
+                    "auto_fetch_uncached": False,
+                },
+            )
+            self.assertEqual(exp_dws.status_code, 200)
+            wb_dws = openpyxl.load_workbook(io.BytesIO(exp_dws.content), data_only=False)
+            try:
+                ws_f = wb_dws["所有字段"]
+                exported_types = {ws_f.cell(r, 6).value: ws_f.cell(r, 9).value for r in range(2, ws_f.max_row + 1)}
+                self.assertEqual(exported_types["cust_name"], "nvarchar2(100)")
+                self.assertEqual(exported_types["ext_note"], "nvarchar2")
+                self.assertEqual(exported_types["flag"], "character(1)")
+                self.assertEqual(exported_types["crt_ts"], "timestamp without time zone")
+            finally:
+                wb_dws.close()
+
+            # PG 模板导出：nvarchar2 仍强制保留，character varying 可正常使用归一化 varchar(32)
+            exp_pg = client.post(
+                "/api/modules/cbhb/export-excel",
+                json={
+                    "connection_id": "conn_dws_nv",
+                    "schema_name": "dwd",
+                    "template_profile": "PG",
+                    "auto_fetch_uncached": False,
+                },
+            )
+            self.assertEqual(exp_pg.status_code, 200)
+            wb_pg = openpyxl.load_workbook(io.BytesIO(exp_pg.content), data_only=False)
+            try:
+                ws_f_pg = wb_pg["所有字段"]
+                exported_pg_types = {ws_f_pg.cell(r, 6).value: ws_f_pg.cell(r, 8).value for r in range(2, ws_f_pg.max_row + 1)}
+                self.assertEqual(exported_pg_types["id"], "varchar(32)")
+                self.assertEqual(exported_pg_types["cust_name"], "nvarchar2(100)")
+                self.assertEqual(exported_pg_types["ext_note"], "nvarchar2")
+            finally:
+                wb_pg.close()
+
+    def test_storage_mode_definitions_and_a5_only_permanent_rule(self) -> None:
+        """验证 A1~A5 存储方式定义、仅 A5 可用「永久」硬性校验、历史遗留冲突体检以及 AI 纠偏."""
+        from dataog_plugins.cbhb.ai_infer import _validate_and_diff_item
+        from dataog_plugins.cbhb.constants import STORAGE_MODE_DEFINITIONS, normalize_vocab_value
+
+        self.assertEqual(
+            STORAGE_MODE_DEFINITIONS,
+            {
+                "A1": "全量切片",
+                "A2": "增量切片",
+                "A3": "全量拉链",
+                "A4": "增量拉链",
+                "A5": "主表装载",
+            },
+        )
+        self.assertEqual(normalize_vocab_value("storage_mode", "A5 · 主表装载"), "A5")
+        self.assertEqual(normalize_vocab_value("storage_mode", "主表装载"), "A5")
+        self.assertEqual(normalize_vocab_value("storage_mode", "a3"), "A3")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+
+            ov = client.get("/api/modules/cbhb/overview").json()
+            self.assertEqual(ov["vocab"]["storage_mode"], ["A1", "A2", "A3", "A4", "A5"])
+            self.assertEqual(ov["storage_mode_definitions"], STORAGE_MODE_DEFINITIONS)
+
+            ws0 = client.get("/api/modules/cbhb/schema-workspace?connection_id=conn_demo_sqlite&schema_name=main").json()
+            self.assertEqual(ws0["storage_mode_definitions"], STORAGE_MODE_DEFINITIONS)
+            tname = ws0["tables"][0]["table_name"]
+
+            # 1) 非 A5 不可设置「永久」：table-config / batch-update / bulk-save 均拦截返回 400
+            for bad_mode in ("A1", "A2", "A3", "A4"):
+                r_bad = client.put(
+                    "/api/modules/cbhb/table-config",
+                    json={
+                        "connection_id": "conn_demo_sqlite",
+                        "schema_name": "main",
+                        "table_name": tname,
+                        "storage_mode": bad_mode,
+                        "retention_period": "永久",
+                    },
+                )
+                self.assertEqual(r_bad.status_code, 400, f"{bad_mode} + 永久 应返回 400")
+                self.assertIn("A5", r_bad.json().get("error", ""))
+
+            r_batch_bad = client.post(
+                "/api/modules/cbhb/tables-batch-update",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "table_names": [tname],
+                    "updates": {"storage_mode": "A2", "retention_period": "永久"},
+                    "mode": "overwrite",
+                },
+            )
+            self.assertEqual(r_batch_bad.status_code, 400)
+
+            r_bulk_bad = client.post(
+                "/api/modules/cbhb/tables-bulk-save",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "items": [{"table_name": tname, "updates": {"storage_mode": "A3", "retention_period": "永久"}}],
+                },
+            )
+            self.assertEqual(r_bulk_bad.status_code, 400)
+
+            # 2) A5 + 永久，以及 A1~A4 + 有限期限（3年/30天/1天）均允许
+            r_ok_a5 = client.put(
+                "/api/modules/cbhb/table-config",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "table_name": tname,
+                    "storage_mode": "A5",
+                    "retention_period": "永久",
+                    "retention_policy": "长期保留历史数据",
+                },
+            )
+            self.assertEqual(r_ok_a5.status_code, 200)
+
+            r_ok_a2 = client.put(
+                "/api/modules/cbhb/table-config",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "table_name": tname,
+                    "storage_mode": "A2",
+                    "retention_period": "30天",
+                    "retention_policy": "近 30 天",
+                },
+            )
+            self.assertEqual(r_ok_a2.status_code, 200)
+
+            # 3) 历史 DDM 导入保留兼容性，但在工作区状态和导出体检中标红提示冲突
+            wb = openpyxl.Workbook()
+            ws_cat = wb.active
+            ws_cat.title = "目录"
+            ws_cat.append([
+                "类型", "Id\n(Build-In Id)", "中文名", "名称", "Schema", "定义\n(Definition)",
+                "资产目录", "模型设计师", "数据存储方式", "数据存储期限", "数据清理方式",
+                "表类型", "主副本标识", "副本数据来源系统", "副本数据来源数据表",
+                "是否交易日志表", "数据保留策略", "交易日志",
+            ])
+            ws_cat.append(["索引", "目录"])
+            ws_cat.append([
+                "表", 1, "历史遗留表", tname, "main", "历史遗留表",
+                "客户-客户通用信息-客户基本信息", "李四", "A1", "永久", "手工清理",
+                "业务表", "主本", None, None, "否", "长期保留历史数据", None,
+            ])
+            ws_cat.append(["列表", "所有字段"])
+            buf = io.BytesIO()
+            wb.save(buf)
+
+            st_imp, _ = _post_multipart(
+                app,
+                "/api/modules/cbhb/import-history",
+                fields={"connection_id": "conn_demo_sqlite", "schema_name": "main", "merge_mode": "overwrite"},
+                file_field="file",
+                filename="legacy_a1_perm.xlsx",
+                file_bytes=buf.getvalue(),
+            )
+            self.assertEqual(st_imp, 200)
+
+            ws1 = client.get("/api/modules/cbhb/schema-workspace?connection_id=conn_demo_sqlite&schema_name=main").json()
+            row_t = next(r for r in ws1["tables"] if r["table_name"] == tname)
+            self.assertFalse(row_t["is_gov_complete"])
+            self.assertTrue(row_t["governance_issues"])
+
+            pre = client.post(
+                "/api/modules/cbhb/export-preflight",
+                json={"connection_id": "conn_demo_sqlite", "schema_name": "main", "export_scope": "SELECTED", "selected_tables": [tname]},
+            ).json()
+            self.assertGreaterEqual(pre["stats"]["storage_retention_conflict_count"], 1)
+            self.assertTrue(any("非A5不可设永久" in it["issues"] for it in pre["issue_tables"]))
+
+            # 不涉及 storage/retention 的常规属性仍可保存（不锁死），随后切回 A5 恢复完整
+            r_other = client.post(
+                "/api/modules/cbhb/tables-bulk-save",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "schema_name": "main",
+                    "items": [{"table_name": tname, "updates": {"model_designer": "赵六"}}],
+                },
+            )
+            self.assertEqual(r_other.status_code, 200)
+
+            # 4) AI 推断校验两条路径：
+            #    (a) A1 + 永久 + 长期保留历史数据 -> 自动改写 storage_mode='A5'
+            res_a = _validate_and_diff_item(
+                {
+                    "table_name": tname,
+                    "storage_mode": "A1",
+                    "retention_period": "永久",
+                    "retention_policy": "长期保留历史数据",
+                },
+                {"table_name": tname, "columns": []},
+                ov["vocab"],
+                {"governance"},
+            )
+            self.assertEqual(res_a["suggested"]["storage_mode"], "A5")
+            #    (b) A1 + 永久 + 近 30 天 -> 自动改写 retention_period='30天'
+            res_b = _validate_and_diff_item(
+                {
+                    "table_name": tname,
+                    "storage_mode": "A1",
+                    "retention_period": "永久",
+                    "retention_policy": "近 30 天",
+                },
+                {"table_name": tname, "columns": []},
+                ov["vocab"],
+                {"governance"},
+            )
+            self.assertEqual(res_b["suggested"]["storage_mode"], "A1")
+            self.assertEqual(res_b["suggested"]["retention_period"], "30天")
 
 
 if __name__ == "__main__":

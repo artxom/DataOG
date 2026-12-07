@@ -57,6 +57,17 @@ class BatchTableUpdatePayload(BaseModel):
     mode: str = Field(default="overwrite")  # overwrite | fill_empty
 
 
+class BulkTableSaveItem(BaseModel):
+    table_name: str = Field(..., min_length=1)
+    updates: Dict[str, Any] = Field(default_factory=dict)
+
+
+class BulkTableSavePayload(BaseModel):
+    connection_id: str = Field(..., min_length=1)
+    schema_name: str = Field(..., min_length=1)
+    items: List[BulkTableSaveItem] = Field(..., min_length=1)
+
+
 class AiInferPreviewPayload(BaseModel):
     connection_id: str = Field(..., min_length=1)
     schema_name: str = Field(..., min_length=1)
