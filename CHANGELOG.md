@@ -8,6 +8,25 @@
 
 ---
 
+## [4.7.1] - 2026-12-07
+
+> **合并同事版本与 Git / SVN 同步全面纳入落标变更日志与还原点**：将单库落标贯标「变更日志与回滚」(`migration_change_logs`) 及「Checkpoint 还原点」(`migration_checkpoints`) 完整接入团队工作区增量合并引擎、三步合并向导与 Git / SVN 并发智能合并流水线，自动重映射数据源连接与全部整数外键关系，并严格保持因果时间线与跨同事改名链顺序。
+
+### Added
+- **工作区增量合并与 Git / SVN 并发合并支持落标变更日志与还原点 (`core/platform/workspace_hub.py`, `core/platform/vcs_sync/hub.py`)**：
+  - 在 `ALL_MERGE_MODULES` 新增 `"migration_change_logs"` 模块（同步纳入 `VcsSyncHub` `merge_newer` 并发合并通道），并在 `WorkspaceManager._collect_db_stats()` 新增 `migration_change_logs_count` 与 `migration_checkpoints_count` 统计；
+  - 新增 `WorkspaceManager._inspect_migration_change_logs()` 与 `_merge_migration_change_logs()`：按确定性 `change_uid` / `checkpoint_uid` 去重合并，自动按端点重映射 `connection_id` 与 `connection_name`，支持 `supplement`、`newer`（单调回滚传播，已回滚状态绝不退回 `APPLIED`）与 `overwrite` 三大策略；
+  - 引入 Lamport 单调因果时间线排序（`ROLLBACK` 审计事件严格排在目标 `MIGRATION` 之后，免疫跨机时钟偏移），合并后在同一事务内重排连续 `id` 并精准重建 `rollback_of_change_id`、`rolled_back_by_id` 与 `migration_checkpoints.anchor_log_id`；
+  - 更新 `VcsSyncHub._format_stats_brief()` 展示变更日志数量摘要；在 `tests/test_workspace_separation.py` 与 `tests/test_vcs_sync.py` 新增合并三大策略/外键重映射/改名链折叠及 Git/SVN 双客户端并发合并回归测试（全量 **179 项**测试全绿）。
+- **前端合并向导与工作区卡片增强 (`static/js/views/workspace_merge_wizard.js`, `static/js/views/workspace_view.js`)**：
+  - 在三步合并向导 `MERGE_MODULE_META` 中新增「落标变更日志与还原点」可勾选模块及 `含 N 还原点` 徽标，并在工作区列表行按需展示变更日志计数。
+
+### Changed
+- **版本号同步发布 (`v4.7.1`)**：
+  - 同步升级 `4.7.0 -> 4.7.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`static/index.html`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变）。
+
+---
+
 ## [4.7.0] - 2026-12-07
 
 > **库级动态落标适配引擎、原长直转 `NVARCHAR2` 与防缩水贯标工作流**：彻底解耦「1. 官方标准字典」与「特定目标库物理类型特性」，保持官方 46 列标准字典 100% 原样可无损重导，同时为每个数据源连接独立挂接动态落标适配策略（内置 4 套开箱预设 + 团队共享自定义模板），贯通落标核验、贯标队列生成与 DDL 执行、单库离线报告、`.dataog.db` 工作区导出/合并与 Git/SVN 分片同步。

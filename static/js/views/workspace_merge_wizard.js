@@ -13,6 +13,11 @@ const MERGE_MODULE_META = [
   { id: "field_standard_bindings", label: "单库字段数标绑定", desc: "自动按数据源端点对齐各表字段的数据标准绑定关系" },
   { id: "cross_mappings", label: "跨环境表对与字段映射", desc: "合并来源库 × 目标库的表配对及字段级绑标映射" },
   { id: "migration_items", label: "单库贯标执行队列", desc: "合并待贯标/已贯标字段改造清单" },
+  {
+    id: "migration_change_logs",
+    label: "落标变更日志与还原点",
+    desc: "合并已执行的字段贯标变更台账、回滚审计与 Checkpoint 还原点（自动对齐数据源并重映射锚点）",
+  },
   { id: "connection_topology", label: "数据源连接拓扑（无密码）", desc: "仅合并地址/端口/库名/落标格式，个人凭据自动按端点匹配" },
   { id: "metadata_cache", label: "库表元数据缓存", desc: "合并离线采集的表结构、字段注释与视图血缘缓存" },
 ];
@@ -196,6 +201,9 @@ export function openWorkspaceMergeWizard(onMerged = null) {
         if (newCnt > 0) badges.push(badge(`新增 +${newCnt}`, "success"));
         if (confCnt > 0) badges.push(badge(`${m.id === "connection_topology" ? "复用现有" : "冲突"} ${confCnt}`, m.id === "connection_topology" ? "info" : "warn"));
         if (sameCnt > 0 && m.id !== "connection_topology") badges.push(badge(`一致 ${sameCnt}`, "neutral"));
+      }
+      if (m.id === "migration_change_logs" && Number(info.source_checkpoints_count || 0) > 0) {
+        badges.push(badge(`含 ${info.source_checkpoints_count} 还原点`, "info"));
       }
       if (m.id === "connection_topology" && Number(info.auto_cred_matched_count || 0) > 0) {
         badges.push(badge(`自动配凭据 ${info.auto_cred_matched_count}`, "info"));

@@ -1725,6 +1725,7 @@ globalThis.fetch = async (url, opts = {}) => {
             field_standard_bindings: { source_count: 0, local_count: 0, new_count: 0, conflict_count: 0, same_count: 0 },
             cross_mappings: { source_tables_count: 2, local_tables_count: 1, new_count: 1, conflict_count: 1, same_count: 0 },
             migration_items: { source_count: 0, local_count: 0, new_count: 0, conflict_count: 0, same_count: 0 },
+            migration_change_logs: { source_count: 3, local_count: 1, source_logs_count: 2, local_logs_count: 1, source_checkpoints_count: 1, local_checkpoints_count: 0, new_count: 2, conflict_count: 0, same_count: 1 },
             connection_topology: { source_count: 1, local_count: 1, new_count: 0, conflict_count: 1, same_count: 1, auto_cred_matched_count: 0, needs_cred_count: 0 },
             metadata_cache: { source_count: 0, local_count: 0, new_count: 0, conflict_count: 0, same_count: 0 },
           },
@@ -1743,6 +1744,9 @@ globalThis.fetch = async (url, opts = {}) => {
   if (url === "/api/platform/workspaces/merge/execute") {
     const parsed = JSON.parse(opts.body || "{}");
     if (parsed.strategy !== "newer") throw new Error("Expected selected strategy 'newer', got: " + parsed.strategy);
+    if (!Array.isArray(parsed.selected_modules) || !parsed.selected_modules.includes("migration_change_logs")) {
+      throw new Error("Expected selected_modules to include migration_change_logs, got: " + JSON.stringify(parsed.selected_modules));
+    }
     return {
       ok: true, status: 200, headers: { get: () => "application/json" },
       async json() {
@@ -1777,6 +1781,9 @@ pickBtn.click();
 await new Promise((r) => setTimeout(r, 30));
 if (!bodyEl.textContent.includes("teammate.dataog.db") || !bodyEl.textContent.includes("t_conflict")) {
   throw new Error("Expected Step 2 diff preview with teammate.dataog.db and t_conflict");
+}
+if (!bodyEl.textContent.includes("落标变更日志与还原点") || !bodyEl.textContent.includes("含 1 还原点")) {
+  throw new Error("Expected Step 2 to render migration_change_logs module and checkpoint badge");
 }
 // Select 'newer' strategy and filter table diffs to 'NEW'
 const newerBtn = findNodes(bodyEl, (n) => n.tagName === "BUTTON" && n.textContent.includes("按更新时间保留较新记录"))[0];
@@ -2054,6 +2061,268 @@ console.log("NODE_WORKSPACE_UI_OK");
                     self.assertEqual(tpl_r["name"], "团队自定义DWS策略")
             finally:
                 ctx_src.close()
+
+    def test_merge_migration_change_logs_and_checkpoints_strategies_and_id_remapping(self) -> None:
+        """端到端验证合并同事版本时落标变更日志与 Checkpoint 的三大策略、连接重映射、因果排序、外键重建与改名链折叠."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. 构造同事工作区并导出 .dataog.db
+            app_mate = create_app(private_root=os.path.join(tmp, "vault_mate"))
+            ctx_mate: PlatformContext = app_mate.state.platform_ctx
+            try:
+                ctx_mate.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-mate-dws",
+                        "name": "同事端DWS",
+                        "db_type": "DWS",
+                        "host": "10.99.1.10",
+                        "port": 8000,
+                        "dbname": "shared_dw",
+                        "default_schema": "dwd",
+                        "user": "mate_u",
+                        "password": "MateSecretPassword!",
+                    }
+                )
+                with ctx_mate.store.module_db("workspace") as mw:
+                    mw.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, execution_group_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, rollback_of_change_id, rolled_back_by_id,
+                            rolled_back_at, note, created_at
+                        ) VALUES
+                        (1, 'chg_skew_target', 'b1', '', 'MIGRATION', 'ROLLED_BACK',
+                         'conn-mate-dws', '同事端DWS', 'DWS', 'dwd', 't_skew',
+                         'old_s', 'varchar(16)', 'new_s', 'varchar(32)',
+                         'L1', 1, 'DIRECT_ALTER', 0, 2, '2026-12-07 08:00:00', '', '2026-12-07 09:30:00'),
+                        (2, 'chg_rb_skew', '', '', 'ROLLBACK', 'APPLIED',
+                         'conn-mate-dws', '同事端DWS', 'DWS', 'dwd', 't_skew',
+                         'new_s', 'varchar(32)', 'old_s', 'varchar(16)',
+                         'L4', 4, 'REVERSE_ALTER', 1, 0, '', '时钟回跳回滚', '2026-12-07 08:00:00'),
+                        (3, 'chg_chain_1', 'b2', '', 'MIGRATION', 'APPLIED',
+                         'conn-mate-dws', '同事端DWS', 'DWS', 'dwd', 't_chain',
+                         'col_v1', 'varchar(32)', 'col_v2', 'varchar(64)',
+                         'L1', 1, 'DIRECT_ALTER', 0, 0, '', '', '2026-12-07 10:00:00'),
+                        (4, 'chg_rb_by_mate', 'b3', '', 'MIGRATION', 'ROLLED_BACK',
+                         'conn-mate-dws', '同事端DWS', 'DWS', 'dwd', 't_shared',
+                         'c_a', 'varchar(10)', 'c_b', 'varchar(20)',
+                         'L1', 1, 'DIRECT_ALTER', 0, 5, '2026-12-07 10:04:00', '同事已回滚', '2026-12-07 09:00:00'),
+                        (5, 'chg_rb_audit_mate', '', '', 'ROLLBACK', 'APPLIED',
+                         'conn-mate-dws', '同事端DWS', 'DWS', 'dwd', 't_shared',
+                         'c_b', 'varchar(20)', 'c_a', 'varchar(10)',
+                         'L4', 4, 'REVERSE_ALTER', 4, 0, '', '同事回滚审计', '2026-12-07 10:04:00'),
+                        (6, 'chg_rb_by_local', 'b4', '', 'MIGRATION', 'APPLIED',
+                         'conn-mate-dws', '同事端DWS', 'DWS', 'dwd', 't_local_rb',
+                         'c_x', 'varchar(10)', 'c_y', 'varchar(20)',
+                         'L1', 1, 'DIRECT_ALTER', 0, 0, '', '', '2026-12-07 09:10:00')
+                        """
+                    )
+                    mw.execute(
+                        """
+                        INSERT INTO migration_checkpoints (
+                            id, checkpoint_uid, name, description, connection_id, connection_name,
+                            anchor_log_id, auto_created, created_at
+                        ) VALUES
+                        (1, 'cp_mate', '同事还原点', '链节点1之后', 'conn-mate-dws', '同事端DWS', 3, 0, '2026-12-07 10:01:00')
+                        """
+                    )
+                mate_bytes, _ = ctx_mate.workspace_hub.export_workspace_bytes()
+            finally:
+                ctx_mate.close()
+
+            def _make_local_env(tag: str):
+                app_loc = create_app(private_root=os.path.join(tmp, f"vault_loc_{tag}"))
+                cli_loc = TestClient(app_loc)
+                ctx_loc: PlatformContext = app_loc.state.platform_ctx
+                ctx_loc.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-local-dws",
+                        "name": "本地生产DWS",
+                        "db_type": "DWS",
+                        "host": "10.99.1.10",
+                        "port": 8000,
+                        "dbname": "shared_dw",
+                        "default_schema": "dwd",
+                        "user": "loc_u",
+                        "password": "LocalSecretPassword!",
+                    }
+                )
+                with ctx_loc.store.module_db("workspace") as lw:
+                    lw.execute(
+                        """
+                        INSERT INTO migration_change_logs (
+                            id, change_uid, batch_id, execution_group_id, event_type, status,
+                            connection_id, connection_name, db_type, schema_name, table_name,
+                            before_col_name, before_col_type, after_col_name, after_col_type,
+                            risk_level, risk_rank, strategy, rollback_of_change_id, rolled_back_by_id,
+                            rolled_back_at, note, created_at
+                        ) VALUES
+                        (1, 'chg_rb_by_mate', 'b3', '', 'MIGRATION', 'APPLIED',
+                         'conn-local-dws', '本地生产DWS', 'DWS', 'dwd', 't_shared',
+                         'c_a', 'varchar(10)', 'c_b', 'varchar(20)',
+                         'L1', 1, 'DIRECT_ALTER', 0, 0, '', '', '2026-12-07 09:00:00'),
+                        (2, 'chg_rb_by_local', 'b4', '', 'MIGRATION', 'ROLLED_BACK',
+                         'conn-local-dws', '本地生产DWS', 'DWS', 'dwd', 't_local_rb',
+                         'c_x', 'varchar(10)', 'c_y', 'varchar(20)',
+                         'L1', 1, 'DIRECT_ALTER', 0, 3, '2026-12-07 10:20:00', '本地已回滚', '2026-12-07 09:10:00'),
+                        (3, 'chg_rb_audit_local', '', '', 'ROLLBACK', 'APPLIED',
+                         'conn-local-dws', '本地生产DWS', 'DWS', 'dwd', 't_local_rb',
+                         'c_y', 'varchar(20)', 'c_x', 'varchar(10)',
+                         'L4', 4, 'REVERSE_ALTER', 2, 0, '', '本地回滚审计', '2026-12-07 10:20:00'),
+                        (4, 'chg_chain_2', 'b5', '', 'MIGRATION', 'APPLIED',
+                         'conn-local-dws', '本地生产DWS', 'DWS', 'dwd', 't_chain',
+                         'col_v2', 'varchar(64)', 'col_v3', 'varchar(128)',
+                         'L1', 1, 'DIRECT_ALTER', 0, 0, '', '', '2026-12-07 11:00:00')
+                        """
+                    )
+                    lw.execute(
+                        """
+                        INSERT INTO migration_checkpoints (
+                            id, checkpoint_uid, name, description, connection_id, connection_name,
+                            anchor_log_id, auto_created, created_at
+                        ) VALUES
+                        (1, 'cp_local', '本地还原点', '链节点2之后', 'conn-local-dws', '本地生产DWS', 4, 0, '2026-12-07 11:05:00')
+                        """
+                    )
+                return cli_loc, ctx_loc
+
+            # --- 策略 A: supplement ---
+            cli_sup, ctx_sup = _make_local_env("sup")
+            try:
+                insp = cli_sup.post(
+                    "/api/platform/workspaces/merge/inspect",
+                    files={"file": ("mate.dataog.db", mate_bytes, "application/octet-stream")},
+                ).json()
+                self.assertTrue(insp["ok"])
+                mcl_mod = insp["modules"]["migration_change_logs"]
+                self.assertEqual(mcl_mod["source_logs_count"], 6)
+                self.assertEqual(mcl_mod["source_checkpoints_count"], 1)
+                self.assertEqual(mcl_mod["new_count"], 5)  # 4 new logs + 1 new cp
+                self.assertEqual(mcl_mod["conflict_count"], 2)  # chg_rb_by_mate + chg_rb_by_local
+                self.assertEqual(mcl_mod["newer_in_source_count"], 1)  # only chg_rb_by_mate
+
+                res_sup = cli_sup.post(
+                    "/api/platform/workspaces/merge/execute",
+                    json={
+                        "merge_token": insp["merge_token"],
+                        "selected_modules": ["connection_topology", "migration_change_logs"],
+                        "strategy": "supplement",
+                    },
+                ).json()
+                self.assertTrue(res_sup["ok"])
+                self.assertEqual(res_sup["details"]["migration_change_logs"], {"added": 5, "updated": 0, "skipped": 2})
+
+                with ctx_sup.store.module_db("workspace") as wc:
+                    rows = {
+                        r["change_uid"]: dict(r)
+                        for r in wc.execute("SELECT * FROM migration_change_logs ORDER BY id ASC").fetchall()
+                    }
+                    cps = {
+                        r["checkpoint_uid"]: dict(r)
+                        for r in wc.execute("SELECT * FROM migration_checkpoints ORDER BY id ASC").fetchall()
+                    }
+                # 连接 ID 与名称重映射
+                self.assertEqual(rows["chg_chain_1"]["connection_id"], "conn-local-dws")
+                self.assertEqual(rows["chg_chain_1"]["connection_name"], "本地生产DWS")
+                self.assertEqual(cps["cp_mate"]["connection_id"], "conn-local-dws")
+                self.assertEqual(cps["cp_mate"]["connection_name"], "本地生产DWS")
+                # 时钟回跳回滚仍排在目标之后且外键精确一致
+                self.assertGreater(rows["chg_rb_skew"]["id"], rows["chg_skew_target"]["id"])
+                self.assertEqual(rows["chg_rb_skew"]["rollback_of_change_id"], rows["chg_skew_target"]["id"])
+                self.assertEqual(rows["chg_skew_target"]["rolled_back_by_id"], rows["chg_rb_skew"]["id"])
+                # supplement 不覆盖冲突行
+                self.assertEqual(rows["chg_rb_by_mate"]["status"], "APPLIED")
+                self.assertEqual(rows["chg_rb_by_local"]["status"], "ROLLED_BACK")
+                self.assertEqual(rows["chg_rb_audit_local"]["rollback_of_change_id"], rows["chg_rb_by_local"]["id"])
+                # Checkpoint 锚点重映射
+                self.assertEqual(cps["cp_mate"]["anchor_log_id"], rows["chg_chain_1"]["id"])
+                self.assertEqual(cps["cp_local"]["anchor_log_id"], rows["chg_chain_2"]["id"])
+                # 跨同事列改名链严格按因果顺序折叠为 col_v1 -> col_v3
+                self.assertLess(rows["chg_chain_1"]["id"], rows["chg_chain_2"]["id"])
+                svc = StandardMigratorService(ctx_sup)
+                st = svc.list_changelog_state()
+                self.assertEqual(len(st["checkpoints"]), 2)
+                logs_asc, _ = svc._load_workspace_applied_logs_asc(connection_id="conn-local-dws")
+                eff_maps = svc._compute_effective_column_mappings(logs_asc)
+                chain_maps = [m for m in eff_maps if m["table_name"] == "t_chain"]
+                self.assertEqual(len(chain_maps), 1)
+                self.assertEqual(chain_maps[0]["original_col_name"], "col_v1")
+                self.assertEqual(chain_maps[0]["current_col_name"], "col_v3")
+
+                # 重复合并幂等性：added=0, updated=0
+                insp_again = cli_sup.post(
+                    "/api/platform/workspaces/merge/inspect",
+                    files={"file": ("mate.dataog.db", mate_bytes, "application/octet-stream")},
+                ).json()
+                res_again = cli_sup.post(
+                    "/api/platform/workspaces/merge/execute",
+                    json={
+                        "merge_token": insp_again["merge_token"],
+                        "selected_modules": ["migration_change_logs"],
+                        "strategy": "supplement",
+                    },
+                ).json()
+                self.assertEqual(res_again["details"]["migration_change_logs"]["added"], 0)
+                self.assertEqual(res_again["details"]["migration_change_logs"]["updated"], 0)
+            finally:
+                ctx_sup.close()
+
+            # --- 策略 B: newer（回滚单调性保护：已回滚传播，绝不退回 APPLIED） ---
+            cli_new, ctx_new = _make_local_env("newer")
+            try:
+                insp_new = cli_new.post(
+                    "/api/platform/workspaces/merge/inspect",
+                    files={"file": ("mate.dataog.db", mate_bytes, "application/octet-stream")},
+                ).json()
+                res_new = cli_new.post(
+                    "/api/platform/workspaces/merge/execute",
+                    json={
+                        "merge_token": insp_new["merge_token"],
+                        "selected_modules": ["connection_topology", "migration_change_logs"],
+                        "strategy": "newer",
+                    },
+                ).json()
+                self.assertTrue(res_new["ok"])
+                self.assertEqual(res_new["details"]["migration_change_logs"], {"added": 5, "updated": 1, "skipped": 1})
+                with ctx_new.store.module_db("workspace") as wc:
+                    rows = {
+                        r["change_uid"]: dict(r)
+                        for r in wc.execute("SELECT * FROM migration_change_logs").fetchall()
+                    }
+                self.assertEqual(rows["chg_rb_by_mate"]["status"], "ROLLED_BACK")
+                self.assertEqual(rows["chg_rb_by_mate"]["rolled_back_by_id"], rows["chg_rb_audit_mate"]["id"])
+                self.assertEqual(rows["chg_rb_by_local"]["status"], "ROLLED_BACK")
+            finally:
+                ctx_new.close()
+
+            # --- 策略 C: overwrite（覆盖冲突） ---
+            cli_ov, ctx_ov = _make_local_env("ov")
+            try:
+                insp_ov = cli_ov.post(
+                    "/api/platform/workspaces/merge/inspect",
+                    files={"file": ("mate.dataog.db", mate_bytes, "application/octet-stream")},
+                ).json()
+                res_ov = cli_ov.post(
+                    "/api/platform/workspaces/merge/execute",
+                    json={
+                        "merge_token": insp_ov["merge_token"],
+                        "selected_modules": ["connection_topology", "migration_change_logs"],
+                        "strategy": "overwrite",
+                    },
+                ).json()
+                self.assertTrue(res_ov["ok"])
+                self.assertEqual(res_ov["details"]["migration_change_logs"], {"added": 5, "updated": 2, "skipped": 0})
+                with ctx_ov.store.module_db("workspace") as wc:
+                    rows = {
+                        r["change_uid"]: dict(r)
+                        for r in wc.execute("SELECT * FROM migration_change_logs").fetchall()
+                    }
+                self.assertEqual(rows["chg_rb_by_mate"]["status"], "ROLLED_BACK")
+                self.assertEqual(rows["chg_rb_by_local"]["status"], "APPLIED")
+                self.assertEqual(rows["chg_rb_by_local"]["rolled_back_by_id"], 0)
+            finally:
+                ctx_ov.close()
 
 
 if __name__ == "__main__":
