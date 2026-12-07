@@ -36,6 +36,7 @@ class ConnectionPayload(BaseModel):
     extra_props: Dict[str, Any] = Field(default_factory=dict)
     standard_format: Optional[str] = None
     ignored_schemas: Optional[Union[List[str], str]] = None
+    adaptation_policy: Optional[Dict[str, Any]] = None
     auto_refresh_metadata: bool = False
 
 
@@ -45,6 +46,27 @@ class ConnectionStandardFormatPayload(BaseModel):
 
 class ConnectionIgnoredSchemasPayload(BaseModel):
     ignored_schemas: Union[List[str], str] = Field(default_factory=list)
+
+
+class ConnectionAdaptationPolicyPayload(BaseModel):
+    adaptation_policy: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AdaptationPolicyTemplatePayload(BaseModel):
+    policy_id: Optional[str] = None
+    name: str = Field(..., min_length=1, max_length=80)
+    description: str = Field(default="", max_length=240)
+    policy: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AdaptationPreviewPayload(BaseModel):
+    connection_id: str = ""
+    format_profile: str = "AUTO"
+    db_type: str = "DWS"
+    schema_name: str = ""
+    table_name: str = ""
+    policy: Dict[str, Any] = Field(default_factory=dict)
+    limit: int = Field(default=20, ge=1, le=60)
 
 
 class MetadataRefreshPayload(BaseModel):

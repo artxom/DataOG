@@ -3836,6 +3836,207 @@ class TestDataOGPlatformFoundation(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_dynamic_adaptation_engine_and_compliance_semantics(self) -> None:
+        """验证库级动态落标适配引擎：1:3/1:4 字节扩容、原长直转 NVARCHAR2、条件例外、防缩水与严防溢出红线."""
+        from core.platform.context import PlatformContext
+        from core.platform.dialects import (
+            apply_adaptation_policy,
+            get_builtin_adaptation_preset,
+            policy_distinguishes_national_char,
+        )
+        from core.platform.standard_catalog import StandardCatalog
+
+        pol_3x = get_builtin_adaptation_preset("utf8_byte_3x")["policy"]
+        pol_4x = get_builtin_adaptation_preset("utf8mb4_byte_4x")["policy"]
+        pol_nv = get_builtin_adaptation_preset("dws_nvarchar2")["policy"]
+
+        self.assertFalse(policy_distinguishes_national_char(pol_3x))
+        self.assertTrue(policy_distinguishes_national_char(pol_nv))
+
+        # 1. 1:3 扩容、超 4000 转 TEXT、CHAR(1)/编码类例外与显式 BYTE 跳过
+        r_name = apply_adaptation_policy(
+            "VARCHAR(30)",
+            std_item={"data_category": "名称类", "en_abbr": "CUST_NAME"},
+            policy=pol_3x,
+        )
+        self.assertEqual(r_name["adapted_type"], "VARCHAR(90)")
+        self.assertTrue(r_name["changed"])
+
+        r_4x = apply_adaptation_policy(
+            "VARCHAR(30)",
+            std_item={"data_category": "名称类", "en_abbr": "CUST_NAME"},
+            policy=pol_4x,
+        )
+        self.assertEqual(r_4x["adapted_type"], "VARCHAR(120)")
+
+        r_overflow = apply_adaptation_policy(
+            "VARCHAR(2000)",
+            std_item={"data_category": "描述类"},
+            policy=pol_3x,
+        )
+        self.assertEqual(r_overflow["adapted_type"], "TEXT")
+        self.assertTrue(r_overflow["overflowed"])
+
+        r_code = apply_adaptation_policy(
+            "VARCHAR(32)",
+            std_item={"data_category": "编码类", "en_abbr": "CUST_ID"},
+            policy=pol_3x,
+        )
+        self.assertEqual(r_code["adapted_type"], "VARCHAR(32)")
+        self.assertFalse(r_code["changed"])
+
+        r_char1 = apply_adaptation_policy(
+            "CHAR(1)",
+            std_item={"data_category": "其他"},
+            policy=pol_3x,
+        )
+        self.assertEqual(r_char1["adapted_type"], "CHAR(1)")
+        self.assertFalse(r_char1["changed"])
+
+        r_byte = apply_adaptation_policy(
+            "VARCHAR2(30 BYTE)",
+            std_item={"data_category": "名称类"},
+            policy=pol_3x,
+        )
+        self.assertEqual(r_byte["adapted_type"], "VARCHAR2(30 BYTE)")
+        self.assertFalse(r_byte["changed"])
+
+        # 2. 原长直转 NVARCHAR2 与 DATETIME -> TIMESTAMP(0)
+        r_nv = apply_adaptation_policy(
+            "VARCHAR(30)",
+            std_item={"data_category": "名称类", "en_abbr": "CUST_NAME"},
+            policy=pol_nv,
+        )
+        self.assertEqual(r_nv["adapted_type"], "NVARCHAR2(30)")
+        self.assertTrue(r_nv["changed"])
+
+        r_nv_dt = apply_adaptation_policy(
+            "DATETIME",
+            std_item={"data_category": "日期时间类"},
+            policy=pol_nv,
+        )
+        self.assertEqual(r_nv_dt["adapted_type"], "TIMESTAMP(0)")
+
+        # 3. 落标核验口径：严防容量不足误降级 + 防缩水偏宽标 PARTIAL_COMPLIANT + NVARCHAR2 严格区分
+        std_item = {
+            "std_code": "STD_ADAPT_001",
+            "cn_name": "客户名称",
+            "en_abbr": "CUST_NAME",
+            "data_category": "名称类",
+            "type_ob_mysql": "VARCHAR(30)",
+            "type_mysql": "VARCHAR(30)",
+            "type_oracle": "VARCHAR2(30)",
+            "type_dws": "VARCHAR(30)",
+        }
+
+        # 3a) 实库 VARCHAR(30) < 动态目标 VARCHAR(90)：即使多列官方字典都是 30，也必须严判 NON_COMPLIANT
+        ev_short = StandardCatalog.evaluate_column_compliance(
+            col_name="cust_name",
+            col_type="VARCHAR(30)",
+            col_comment="客户名称",
+            std_item=std_item,
+            std_code="STD_ADAPT_001",
+            db_type="DWS",
+            format_profile="type_ob_mysql",
+            adaptation_policy=pol_3x,
+        )
+        self.assertEqual(ev_short["status"], "NON_COMPLIANT")
+        self.assertEqual(ev_short["target_type"], "VARCHAR(90)")
+        self.assertEqual(ev_short["raw_target_type"], "VARCHAR(30)")
+        self.assertTrue(ev_short["adaptation_applied"])
+        self.assertTrue(ev_short["capacity_insufficient"])
+        self.assertEqual(ev_short["matched_alt_profiles"], [])
+
+        # 3b) 实库 VARCHAR(90) == 动态目标 VARCHAR(90) -> COMPLIANT
+        ev_exact = StandardCatalog.evaluate_column_compliance(
+            col_name="cust_name",
+            col_type="VARCHAR(90)",
+            col_comment="客户名称",
+            std_item=std_item,
+            std_code="STD_ADAPT_001",
+            db_type="DWS",
+            format_profile="type_ob_mysql",
+            adaptation_policy=pol_3x,
+        )
+        self.assertEqual(ev_exact["status"], "COMPLIANT")
+        self.assertTrue(ev_exact["type_ok"])
+
+        # 3c) 实库 VARCHAR(120) 与无界 TEXT 宽于 VARCHAR(90) -> 防缩水 PARTIAL_COMPLIANT
+        for wider_t in ("VARCHAR(120)", "TEXT"):
+            ev_wide = StandardCatalog.evaluate_column_compliance(
+                col_name="cust_name",
+                col_type=wider_t,
+                col_comment="客户名称",
+                std_item=std_item,
+                std_code="STD_ADAPT_001",
+                db_type="DWS",
+                format_profile="type_ob_mysql",
+                adaptation_policy=pol_3x,
+            )
+            self.assertEqual(ev_wide["status"], "PARTIAL_COMPLIANT", wider_t)
+            self.assertTrue(ev_wide["anti_shrink_pass"], wider_t)
+            self.assertFalse(ev_wide["type_ok"], wider_t)
+
+        # 3d) NVARCHAR2 原长直转策略：实库 VARCHAR(30) 严判 NON_COMPLIANT；NVARCHAR2(30) 判 COMPLIANT；NVARCHAR2(50) 判防缩水 PARTIAL_COMPLIANT
+        ev_nv_bad = StandardCatalog.evaluate_column_compliance(
+            col_name="cust_name",
+            col_type="character varying(30)",
+            col_comment="客户名称",
+            std_item=std_item,
+            std_code="STD_ADAPT_001",
+            db_type="DWS",
+            format_profile="type_ob_mysql",
+            adaptation_policy=pol_nv,
+        )
+        self.assertEqual(ev_nv_bad["status"], "NON_COMPLIANT")
+        self.assertEqual(ev_nv_bad["target_type"], "NVARCHAR2(30)")
+        self.assertTrue(ev_nv_bad["capacity_insufficient"])
+
+        ev_nv_ok = StandardCatalog.evaluate_column_compliance(
+            col_name="cust_name",
+            col_type="nvarchar2(30)",
+            col_comment="客户名称",
+            std_item=std_item,
+            std_code="STD_ADAPT_001",
+            db_type="DWS",
+            format_profile="type_ob_mysql",
+            adaptation_policy=pol_nv,
+        )
+        self.assertEqual(ev_nv_ok["status"], "COMPLIANT")
+
+        ev_nv_wide = StandardCatalog.evaluate_column_compliance(
+            col_name="cust_name",
+            col_type="nvarchar2(50)",
+            col_comment="客户名称",
+            std_item=std_item,
+            std_code="STD_ADAPT_001",
+            db_type="DWS",
+            format_profile="type_ob_mysql",
+            adaptation_policy=pol_nv,
+        )
+        self.assertEqual(ev_nv_wide["status"], "PARTIAL_COMPLIANT")
+        self.assertTrue(ev_nv_wide["anti_shrink_pass"])
+
+        # 4. 模板 CRUD 与内置预设保护
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctx = PlatformContext(private_root=tmpdir, legacy_data_dir="")
+            try:
+                saved = ctx.standard_catalog.save_adaptation_policy(
+                    {
+                        "name": "行内 DWS NVARCHAR2 模板",
+                        "description": "按原长转 NVARCHAR2",
+                        "policy": pol_nv,
+                    }
+                )
+                self.assertFalse(saved["is_builtin"])
+                all_pols = ctx.standard_catalog.list_adaptation_policies()
+                self.assertTrue(any(p["policy_id"] == saved["policy_id"] for p in all_pols))
+                with self.assertRaises(ValueError):
+                    ctx.standard_catalog.delete_adaptation_policy("utf8_byte_3x")
+                self.assertTrue(ctx.standard_catalog.delete_adaptation_policy(saved["policy_id"]))
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

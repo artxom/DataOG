@@ -22,7 +22,10 @@ from core.dws_engine import (
     item_requires_table_rebuild,
 )
 from core.platform.context import PlatformContext
-from core.platform.dialects import clean_identifier_input
+from core.platform.dialects import (
+    clean_identifier_input,
+    policy_distinguishes_national_char,
+)
 from core.platform.excel_io import (
     export_report_excel,
     generate_template_excel,
@@ -79,6 +82,13 @@ class StandardMigratorService(
         prof = self.ctx.connection_hub.get_profile(cid)
         if prof and prof.db_type in ("DWS", "PGSQL", "KINGBASE") and prof.host:
             self.engine._apply_profile_to_conn_config(prof)
+        elif prof is not None:
+            self.engine._preserve_national_char = policy_distinguishes_national_char(
+                getattr(prof, "adaptation_policy", None)
+            )
+            if getattr(self.ctx.store, "is_split_storage", False):
+                with self.engine._conn_lock:
+                    self.engine._conn_config["configured"] = False
         elif getattr(self.ctx.store, "is_split_storage", False):
             with self.engine._conn_lock:
                 self.engine._conn_config["configured"] = False
@@ -102,13 +112,21 @@ class StandardMigratorService(
         if eff_cid == active_cid or not active_cid:
             if prof and prof.db_type in ("DWS", "PGSQL", "KINGBASE") and prof.host:
                 self.engine._apply_profile_to_conn_config(prof)
-            elif getattr(self.ctx.store, "is_split_storage", False):
-                with self.engine._conn_lock:
-                    self.engine._conn_config["configured"] = False
+            else:
+                self.engine._preserve_national_char = policy_distinguishes_national_char(
+                    getattr(prof, "adaptation_policy", None) if prof else None
+                )
+                if getattr(self.ctx.store, "is_split_storage", False):
+                    with self.engine._conn_lock:
+                        self.engine._conn_config["configured"] = False
             return self.engine, prof
         eng = DWSMigratorEngine(self.ctx.store)
         if prof and prof.db_type in ("DWS", "PGSQL", "KINGBASE") and prof.host:
             eng._apply_profile_to_conn_config(prof)
+        elif prof is not None:
+            eng._preserve_national_char = policy_distinguishes_national_char(
+                getattr(prof, "adaptation_policy", None)
+            )
         return eng, prof
 
     @staticmethod
@@ -153,17 +171,28 @@ class StandardMigratorService(
             else {"schemas": [], "tables": []}
         )
         items = self.ctx.store.list_items()
+        all_profiles = self.ctx.connection_hub.list_profiles()
         dialect_by_cid = {
             p["connection_id"]: str(p.get("db_type") or "DWS")
-            for p in self.ctx.connection_hub.list_profiles()
+            for p in all_profiles
+        }
+        pnc_by_cid = {
+            p["connection_id"]: policy_distinguishes_national_char(p.get("adaptation_policy"))
+            for p in all_profiles
         }
         default_dialect = prof.db_type if prof else "DWS"
+        default_pnc = policy_distinguishes_national_char(
+            getattr(prof, "adaptation_policy", None) if prof else None
+        )
         risk_counts = {"L1": 0, "L2": 0, "L3": 0, "L4": 0}
         pending_risk_counts = {"L1": 0, "L2": 0, "L3": 0, "L4": 0}
         for it in items:
             it_cid = str(it.get("connection_id") or cid or "").strip()
             it_dialect = dialect_by_cid.get(it_cid, default_dialect)
-            risk_info = classify_migration_risk(it, dialect=it_dialect)
+            it_pnc = pnc_by_cid.get(it_cid, default_pnc)
+            risk_info = classify_migration_risk(
+                it, dialect=it_dialect, preserve_national_char=it_pnc
+            )
             it.update(risk_info)
             rl = risk_info["risk_level"]
             if rl in risk_counts:
@@ -367,6 +396,9 @@ class StandardMigratorService(
                                 eng_meta,
                                 claimed_old_names=claimed_old_names,
                                 dialect=prof.db_type,
+                                preserve_national_char=policy_distinguishes_national_char(
+                                    getattr(prof, "adaptation_policy", None)
+                                ),
                             )
                             updates.append(upd)
                             done_items += 1
@@ -1340,15 +1372,26 @@ class StandardMigratorService(
                     matched_col = col_by_lower[c_clean]
                     break
 
-        changes = analyze_item_changes(item, matched_col=matched_col, table_meta=eng_meta)
+        pnc = eng._preserve_national_char
+        changes = analyze_item_changes(
+            item, matched_col=matched_col, table_meta=eng_meta, preserve_national_char=pnc
+        )
         needs_rebuild = item_requires_table_rebuild(
-            item, matched_col=matched_col, table_meta=eng_meta
+            item, matched_col=matched_col, table_meta=eng_meta, preserve_national_char=pnc
         )
         risk_info = classify_migration_risk(
-            item, matched_col=matched_col, table_meta=eng_meta, dialect=dialect
+            item,
+            matched_col=matched_col,
+            table_meta=eng_meta,
+            dialect=dialect,
+            preserve_national_char=pnc,
         )
         sql_preview = eng.build_direct_alter_sql_preview(
-            item, matched_col=matched_col, table_meta=eng_meta, dialect=dialect
+            item,
+            matched_col=matched_col,
+            table_meta=eng_meta,
+            dialect=dialect,
+            preserve_national_char=pnc,
         )
         can_execute_online = bool(
             prof

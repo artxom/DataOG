@@ -36,6 +36,7 @@ from core.platform.dialects import (
     normalize_dws_type,
     parse_dws_tabledef,
     partition_clause_has_child_defs as _partition_clause_has_child_defs,
+    policy_distinguishes_national_char,
     quote_backtick_str,
     quote_ident_str,
     quote_literal_str,
@@ -97,6 +98,7 @@ class DWSMigratorEngine:
     def __init__(self, store: StateStore) -> None:
         self.store = store
         self._conn_lock = threading.Lock()
+        self._preserve_national_char: bool = False
         self._conn_config: Dict[str, Any] = {
             "configured": False,
             "host": "",
@@ -132,6 +134,9 @@ class DWSMigratorEngine:
 
     def _apply_profile_to_conn_config(self, prof: Any) -> None:
         with self._conn_lock:
+            self._preserve_national_char = policy_distinguishes_national_char(
+                getattr(prof, "adaptation_policy", None)
+            )
             self._conn_config = {
                 "configured": bool(prof.host and prof.dbname and prof.user),
                 "host": prof.host,
@@ -731,7 +736,13 @@ class DWSMigratorEngine:
         claimed_old_names: Optional[set[str]] = None,
         *,
         dialect: str = "DWS",
+        preserve_national_char: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        eff_pnc = (
+            self._preserve_national_char
+            if preserve_national_char is None
+            else bool(preserve_national_char)
+        )
         item_id = item["id"]
         if not table_meta.exists:
             avail_schemas = self._catalog_cache.get("schemas", [])
@@ -803,8 +814,10 @@ class DWSMigratorEngine:
 
         is_dist = clean_identifier_input(matched_col.column_name).lower() in dist_keys_lower
         effective_new_type = new_type or matched_col.data_type
-        type_matches_new = normalize_dws_type(matched_col.data_type) == normalize_dws_type(
-            effective_new_type
+        type_matches_new = normalize_dws_type(
+            matched_col.data_type, preserve_national_char=eff_pnc
+        ) == normalize_dws_type(
+            effective_new_type, preserve_national_char=eff_pnc
         )
         comment_matches_new = (
             True if new_comment == "" else (matched_col.column_comment == new_comment)
@@ -823,7 +836,10 @@ class DWSMigratorEngine:
         # 先按当前实库现状判定策略（不继承旧滞后 strategy）
         item_with_actual_tbl["strategy"] = "DIRECT_ALTER"
         needs_rebuild = item_requires_table_rebuild(
-            item_with_actual_tbl, matched_col=matched_col, table_meta=table_meta
+            item_with_actual_tbl,
+            matched_col=matched_col,
+            table_meta=table_meta,
+            preserve_national_char=eff_pnc,
         )
         eff_strategy = "TABLE_REBUILD" if needs_rebuild else "DIRECT_ALTER"
 
@@ -832,6 +848,7 @@ class DWSMigratorEngine:
             matched_col=matched_col,
             table_meta=table_meta,
             dialect=dialect,
+            preserve_national_char=eff_pnc,
         )
 
         if name_matches_new and type_matches_new and comment_matches_new:
@@ -910,13 +927,24 @@ class DWSMigratorEngine:
         matched_col: Optional[ColumnMeta] = None,
         table_meta: Optional[TableMeta] = None,
         dialect: str = "DWS",
+        preserve_national_char: Optional[bool] = None,
     ) -> str:
         """生成保证字段顺序不变、按真实变更项与目标方言精准裁剪的原生 DDL 预览语句."""
+        eff_pnc = (
+            self._preserve_national_char
+            if preserve_national_char is None
+            else bool(preserve_national_char)
+        )
         schema_q = quote_ident_str(item["schema_name"])
         table_q = quote_ident_str(item["table_name"])
         full_table = f"{schema_q}.{table_q}"
 
-        changes = analyze_item_changes(item, matched_col=matched_col, table_meta=table_meta)
+        changes = analyze_item_changes(
+            item,
+            matched_col=matched_col,
+            table_meta=table_meta,
+            preserve_national_char=eff_pnc,
+        )
         current_name = changes["cur_name"]
         current_type = changes["cur_type"] or "varchar(64)"
         current_comment = changes["cur_comment"]
@@ -1253,7 +1281,10 @@ class DWSMigratorEngine:
             orig_clean = clean_identifier_input(col.column_name) or col.column_name
             if matched_item:
                 changes = analyze_item_changes(
-                    matched_item, matched_col=col, table_meta=table_meta
+                    matched_item,
+                    matched_col=col,
+                    table_meta=table_meta,
+                    preserve_national_char=self._preserve_national_char,
                 )
                 name_changed = changes["name_changed"]
                 type_changed = changes["type_changed"]
@@ -1579,7 +1610,12 @@ class DWSMigratorEngine:
             self.store.add_log("ERROR", target_label, err)
             return self.store.get_item(item_id)
 
-        changes = analyze_item_changes(item, matched_col=matched_col, table_meta=table_meta)
+        changes = analyze_item_changes(
+            item,
+            matched_col=matched_col,
+            table_meta=table_meta,
+            preserve_national_char=self._preserve_national_char,
+        )
         new_type = validate_sql_type(
             changes["new_type"] or matched_col.data_type
         )
@@ -1720,7 +1756,11 @@ class DWSMigratorEngine:
                             f"ALTER TABLE {full_table} RENAME COLUMN {cur_col_ident} TO {target_col_ident};"
                         )
 
-                    if normalize_dws_type(current_col_type) != normalize_dws_type(new_col_type):
+                    if normalize_dws_type(
+                        current_col_type, preserve_national_char=self._preserve_national_char
+                    ) != normalize_dws_type(
+                        new_col_type, preserve_national_char=self._preserve_national_char
+                    ):
                         safe_type = validate_sql_type(new_col_type)
                         cur.execute(
                             f"ALTER TABLE {full_table} ALTER COLUMN {target_col_ident} TYPE {safe_type} USING {target_col_ident}::{safe_type};"
@@ -2123,7 +2163,10 @@ class DWSMigratorEngine:
                     or (col_map.get(cur_c.lower()) if cur_c else None)
                 )
                 changes = analyze_item_changes(
-                    it, matched_col=matched_col, table_meta=table_meta
+                    it,
+                    matched_col=matched_col,
+                    table_meta=table_meta,
+                    preserve_national_char=self._preserve_national_char,
                 )
                 # 仅差注释或无列名/类型结构变更：绝不触发整表重建（即使位于分布键、分区键或列存表）
                 if not changes["name_changed"] and not changes["type_changed"]:
@@ -2356,7 +2399,12 @@ class DWSMigratorEngine:
             src_col_q = format_existing_db_ident(col.column_name)
             orig_clean = clean_identifier_input(col.column_name) or col.column_name
             if m:
-                changes = analyze_item_changes(m, matched_col=col, table_meta=table_meta)
+                changes = analyze_item_changes(
+                    m,
+                    matched_col=col,
+                    table_meta=table_meta,
+                    preserve_national_char=self._preserve_national_char,
+                )
                 t_name = validate_identifier(
                     changes["new_name"] if changes["name_changed"] else orig_clean,
                     "新字段名",

@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import io
 import json
+import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import openpyxl
@@ -22,9 +23,18 @@ from core.excel_formula import EXCEL_ERROR_TOKENS, ResolvedWorkbook, clean_excel
 from core.excel_handler import sanitize_excel_cell, validate_xlsx_bytes
 from core.platform.diagnostics_hub import trace_span
 from core.platform.dialects import (
+    BUILTIN_PRESET_IDS,
+    apply_adaptation_policy,
     clean_identifier_input,
+    evaluate_capacity_and_anti_shrink,
     is_cross_type_compatible,
+    list_builtin_adaptation_presets,
+    normalize_adaptation_policy,
     normalize_cross_type,
+    policy_distinguishes_national_char,
+    policy_is_active,
+    serialize_adaptation_policy,
+    summarize_adaptation_policy,
 )
 from core.platform.import_progress import ProgressCallback, noop_progress
 from core.platform.storage import PlatformStateStore
@@ -1233,11 +1243,15 @@ class StandardCatalog:
         *,
         col_type: str,
         exclude_profiles: Iterable[str] = (),
+        adaptation_policy: Optional[Dict[str, Any]] = None,
+        db_type: str = "DWS",
     ) -> List[Dict[str, str]]:
-        """检查实际字段物理类型是否符合同一数据标准下其他物理格式档要求."""
+        """检查实际字段物理类型是否符合同一数据标准下其他物理格式档要求（开启库级动态策略时同步按策略换算）."""
         if not std_item:
             return []
-        norm_actual = normalize_cross_type(col_type or "")
+        active_pol = policy_is_active(adaptation_policy)
+        preserve_nc = policy_distinguishes_national_char(adaptation_policy) if active_pol else False
+        norm_actual = normalize_cross_type(col_type or "", preserve_national_char=preserve_nc)
         if not norm_actual:
             return []
         excluded = {
@@ -1248,10 +1262,20 @@ class StandardCatalog:
             pval = prof["value"]
             if pval == "AUTO" or pval in excluded:
                 continue
-            cand_type = _clean_cell(std_item.get(pval), treat_slash_empty=True)
-            if not cand_type:
+            cand_raw = _clean_cell(std_item.get(pval), treat_slash_empty=True)
+            if not cand_raw:
                 continue
-            norm_cand = normalize_cross_type(cand_type)
+            cand_type = (
+                apply_adaptation_policy(
+                    cand_raw,
+                    std_item=std_item,
+                    policy=adaptation_policy,
+                    db_type=db_type,
+                )["adapted_type"]
+                if active_pol
+                else cand_raw
+            )
+            norm_cand = normalize_cross_type(cand_type, preserve_national_char=preserve_nc)
             if norm_cand and norm_actual == norm_cand:
                 matched.append(
                     {
@@ -1274,8 +1298,9 @@ class StandardCatalog:
         std_code: str = "",
         db_type: str = "DWS",
         format_profile: str = "AUTO",
+        adaptation_policy: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """分级落标核验（字段英文名 + 物理类型归一化为硬指标，中文注释包含为次级指标；不符当前标准但命中其他标准时标为部分落标）."""
+        """分级落标核验（字段英文名 + 适配后物理类型归一化为硬指标，中文注释包含为次级指标；支持库级动态适配与防缩水保护）."""
         code = _clean_cell(std_code, treat_slash_empty=True)
         if not code:
             return {
@@ -1284,6 +1309,12 @@ class StandardCatalog:
                 "detail": "尚未绑定数据标准",
                 "current_diff": "",
                 "target_type": "",
+                "raw_target_type": "",
+                "adaptation_applied": False,
+                "adaptation_rule": "",
+                "adaptation_reason": "",
+                "anti_shrink_pass": False,
+                "capacity_insufficient": False,
                 "resolved_format_profile": "",
                 "matched_alt_profiles": [],
                 "name_ok": False,
@@ -1298,6 +1329,12 @@ class StandardCatalog:
                 "detail": missing_msg,
                 "current_diff": missing_msg,
                 "target_type": "",
+                "raw_target_type": "",
+                "adaptation_applied": False,
+                "adaptation_rule": "",
+                "adaptation_reason": "",
+                "anti_shrink_pass": False,
+                "capacity_insufficient": False,
                 "resolved_format_profile": "",
                 "matched_alt_profiles": [],
                 "name_ok": False,
@@ -1305,39 +1342,118 @@ class StandardCatalog:
                 "comment_ok": False,
             }
 
-        target_type, resolved_profile = cls.resolve_physical_type_with_profile(
+        raw_target_type, resolved_profile = cls.resolve_physical_type_with_profile(
             std_item, db_type=db_type, format_profile=format_profile
         )
+        pol_active = policy_is_active(adaptation_policy)
+        pol_norm = normalize_adaptation_policy(adaptation_policy) if pol_active else None
+        adapt = (
+            apply_adaptation_policy(
+                raw_target_type,
+                std_item=std_item,
+                policy=pol_norm,
+                db_type=db_type,
+            )
+            if pol_active
+            else {
+                "adapted_type": raw_target_type,
+                "raw_type": raw_target_type,
+                "changed": False,
+                "rule_name": "",
+                "reason": "",
+                "detail": "",
+                "factor": None,
+                "overflowed": False,
+            }
+        )
+        target_type = adapt["adapted_type"] or raw_target_type
+        adaptation_applied = bool(adapt["changed"])
+        adaptation_rule = str(adapt.get("rule_name") or "")
+        adaptation_reason = str(adapt.get("reason") or "")
+        preserve_nc = policy_distinguishes_national_char(pol_norm) if pol_active else False
+        anti_shrink = bool(pol_active and pol_norm and pol_norm.get("anti_shrink"))
+
         std_en = clean_identifier_input(_clean_cell(std_item.get("en_abbr"), treat_slash_empty=True))
         actual_en = clean_identifier_input(col_name or "")
         name_ok = bool(std_en) and actual_en.lower() == std_en.lower()
 
-        type_exact, type_compat = is_cross_type_compatible(col_type or "", target_type)
+        type_exact, type_compat = is_cross_type_compatible(
+            col_type or "",
+            target_type,
+            preserve_national_char=preserve_nc,
+        )
         type_ok = bool(type_exact)
+
+        cap_info = (
+            {"is_insufficient": False, "anti_shrink_pass": False, "detail": ""}
+            if type_ok
+            else evaluate_capacity_and_anti_shrink(
+                col_type or "",
+                target_type,
+                db_type=db_type,
+                anti_shrink=anti_shrink,
+                preserve_national_char=preserve_nc,
+            )
+        )
+        anti_shrink_pass = bool(cap_info["anti_shrink_pass"])
+        cap_insufficient = bool(cap_info["is_insufficient"])
 
         std_cn = _clean_cell(std_item.get("cn_name"))
         actual_comm = _clean_cell(col_comment)
         comment_ok = (not std_cn) or (std_cn in actual_comm)
 
+        adapt_trace_suffix = (
+            f"（原标准 {raw_target_type} · {adaptation_reason or '动态适配'}）"
+            if adaptation_applied
+            else ""
+        )
+
         diffs: List[str] = []
         if not name_ok:
             diffs.append(f"字段名不符 ({col_name} → {std_en})")
         if not type_ok:
-            if type_compat:
-                diffs.append(f"类型精度差异 ({col_type or '?'} → {target_type})")
+            if anti_shrink_pass:
+                diffs.append(
+                    f"防缩水放行：实库 {col_type or '?'} 宽于适配标准 {target_type}{adapt_trace_suffix}"
+                )
+            elif cap_insufficient:
+                diffs.append(
+                    f"类型容量不足 ({col_type or '?'} → {target_type}){adapt_trace_suffix}"
+                )
+            elif type_compat:
+                diffs.append(
+                    f"类型精度差异 ({col_type or '?'} → {target_type}){adapt_trace_suffix}"
+                )
             else:
-                diffs.append(f"类型不符 ({col_type or '?'} → {target_type})")
+                diffs.append(
+                    f"类型不符 ({col_type or '?'} → {target_type}){adapt_trace_suffix}"
+                )
         if not comment_ok:
             diffs.append(f"注释缺失标准名「{std_cn}」")
 
+        base_meta = {
+            "target_type": target_type,
+            "raw_target_type": raw_target_type,
+            "adaptation_applied": adaptation_applied,
+            "adaptation_rule": adaptation_rule,
+            "adaptation_reason": adaptation_reason,
+            "anti_shrink_pass": anti_shrink_pass,
+            "capacity_insufficient": cap_insufficient,
+            "resolved_format_profile": resolved_profile,
+        }
+
         if name_ok and type_ok and comment_ok:
+            ok_detail = (
+                f"字段名、物理类型与注释均符合适配标准（原标准 {raw_target_type} → {target_type}）"
+                if adaptation_applied
+                else "字段名、物理类型与注释均符合数据标准"
+            )
             return {
+                **base_meta,
                 "status": "COMPLIANT",
                 "label": "已落标",
-                "detail": "字段名、物理类型与注释均符合数据标准",
+                "detail": ok_detail,
                 "current_diff": "",
-                "target_type": target_type,
-                "resolved_format_profile": resolved_profile,
                 "matched_alt_profiles": [],
                 "name_ok": True,
                 "type_ok": True,
@@ -1346,12 +1462,11 @@ class StandardCatalog:
         if name_ok and type_ok and not comment_ok:
             curr_diff = "；".join(diffs)
             return {
+                **base_meta,
                 "status": "COMMENT_ONLY",
                 "label": "仅差注释",
                 "detail": curr_diff,
                 "current_diff": curr_diff,
-                "target_type": target_type,
-                "resolved_format_profile": resolved_profile,
                 "matched_alt_profiles": [],
                 "name_ok": True,
                 "type_ok": True,
@@ -1359,11 +1474,27 @@ class StandardCatalog:
             }
 
         curr_diff = "；".join(diffs)
-        if name_ok and not type_ok:
+        if name_ok and not type_ok and anti_shrink_pass:
+            return {
+                **base_meta,
+                "status": "PARTIAL_COMPLIANT",
+                "label": "部分落标",
+                "detail": curr_diff,
+                "current_diff": curr_diff,
+                "matched_alt_profiles": [],
+                "name_ok": True,
+                "type_ok": False,
+                "comment_ok": comment_ok,
+            }
+
+        # 容量不足动态目标时一律严判 NON_COMPLIANT，禁止因命中其他未扩容官方列而被降级为 PARTIAL_COMPLIANT
+        if name_ok and not type_ok and not (pol_active and cap_insufficient):
             matched_alt = cls.find_matching_alt_profiles(
                 std_item,
                 col_type=col_type or "",
                 exclude_profiles=(format_profile, resolved_profile),
+                adaptation_policy=pol_norm if pol_active else None,
+                db_type=db_type,
             )
             if matched_alt:
                 alt_names = [f"{p['label']}({p['target_type']})" for p in matched_alt]
@@ -1374,12 +1505,11 @@ class StandardCatalog:
                 )
                 detail = f"{curr_diff}；{alt_clause}" if curr_diff else alt_clause
                 return {
+                    **base_meta,
                     "status": "PARTIAL_COMPLIANT",
                     "label": "部分落标",
                     "detail": detail,
                     "current_diff": curr_diff,
-                    "target_type": target_type,
-                    "resolved_format_profile": resolved_profile,
                     "matched_alt_profiles": matched_alt,
                     "name_ok": True,
                     "type_ok": False,
@@ -1387,16 +1517,320 @@ class StandardCatalog:
                 }
 
         return {
+            **base_meta,
             "status": "NON_COMPLIANT",
             "label": "未落标",
             "detail": curr_diff,
             "current_diff": curr_diff,
-            "target_type": target_type,
-            "resolved_format_profile": resolved_profile,
             "matched_alt_profiles": [],
             "name_ok": name_ok,
             "type_ok": type_ok,
             "comment_ok": comment_ok,
+        }
+
+    # =========================================================================
+    # 库级动态落标适配策略模板库 (standard_adaptation_policies) 与试算预览
+    # =========================================================================
+
+    def list_adaptation_policies(self) -> List[Dict[str, Any]]:
+        """返回内置预设与当前工作区保存的自定义动态落标适配策略模板清单."""
+        items: List[Dict[str, Any]] = []
+        for p in list_builtin_adaptation_presets():
+            pol = normalize_adaptation_policy(p.get("policy"))
+            items.append(
+                {
+                    "policy_id": p["policy_id"],
+                    "name": p["name"],
+                    "short_label": p.get("short_label") or summarize_adaptation_policy(pol)["short_badge"],
+                    "description": p.get("description") or "",
+                    "is_builtin": True,
+                    "policy": pol,
+                    "summary": summarize_adaptation_policy(pol),
+                    "updated_at": "",
+                }
+            )
+        try:
+            with self.store.module_db() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT policy_id, name, description, policy_json, updated_at
+                    FROM standard_adaptation_policies
+                    ORDER BY updated_at DESC, name ASC
+                    """
+                ).fetchall()
+        except Exception:
+            rows = []
+        for r in rows:
+            pid = str(r["policy_id"] or "").strip()
+            if not pid or pid in BUILTIN_PRESET_IDS:
+                continue
+            pol = normalize_adaptation_policy(r["policy_json"])
+            pol["preset_id"] = pid
+            if r["name"]:
+                pol["name"] = str(r["name"])
+            sm = summarize_adaptation_policy(pol)
+            items.append(
+                {
+                    "policy_id": pid,
+                    "name": str(r["name"] or pol["name"]),
+                    "short_label": sm["short_badge"],
+                    "description": str(r["description"] or ""),
+                    "is_builtin": False,
+                    "policy": pol,
+                    "summary": sm,
+                    "updated_at": str(r["updated_at"] or ""),
+                }
+            )
+        return items
+
+    def save_adaptation_policy(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """新建或更新工作区共享的自定义动态适配策略模板."""
+        name = str(payload.get("name") or "").strip()[:80]
+        if not name:
+            raise ValueError("策略模板名称不能为空")
+        raw_pid = str(payload.get("policy_id") or "").strip()
+        if raw_pid in BUILTIN_PRESET_IDS:
+            raise ValueError("内置预设模板不可覆盖，请另存为自定义模板")
+        policy_id = raw_pid or f"custom_{uuid.uuid4().hex[:10]}"
+        description = str(payload.get("description") or "").strip()[:240]
+        pol = normalize_adaptation_policy(payload.get("policy"))
+        pol["preset_id"] = policy_id
+        pol["name"] = name
+        pol_json = serialize_adaptation_policy(pol)
+        if pol_json == "{}":
+            pol_json = json.dumps(pol, ensure_ascii=False, separators=(",", ":"))
+        now = self._now_str()
+        with self.store.module_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO standard_adaptation_policies (
+                    policy_id, name, description, policy_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(policy_id) DO UPDATE SET
+                    name = excluded.name,
+                    description = excluded.description,
+                    policy_json = excluded.policy_json,
+                    updated_at = excluded.updated_at
+                """,
+                (policy_id, name, description, pol_json, now),
+            )
+        sm = summarize_adaptation_policy(pol)
+        return {
+            "policy_id": policy_id,
+            "name": name,
+            "short_label": sm["short_badge"],
+            "description": description,
+            "is_builtin": False,
+            "policy": pol,
+            "summary": sm,
+            "updated_at": now,
+        }
+
+    def delete_adaptation_policy(self, policy_id: str) -> bool:
+        pid = str(policy_id or "").strip()
+        if not pid:
+            return False
+        if pid in BUILTIN_PRESET_IDS:
+            raise ValueError("内置预设模板不可删除")
+        with self.store.module_db() as conn:
+            cur = conn.execute(
+                "DELETE FROM standard_adaptation_policies WHERE policy_id = ?",
+                (pid,),
+            )
+            return int(cur.rowcount or 0) > 0
+
+    def preview_adaptation_policy(
+        self,
+        *,
+        policy: Any,
+        db_type: str = "DWS",
+        format_profile: str = "AUTO",
+        sample_entries: Optional[List[Dict[str, Any]]] = None,
+        source_mode: str = "dictionary",
+        source_label: str = "标准字典样例",
+        limit: int = 20,
+    ) -> Dict[str, Any]:
+        """对给定表字段或标准字典典型样例执行实时动态适配试算预览."""
+        pol = normalize_adaptation_policy(policy)
+        summary = summarize_adaptation_policy(pol)
+        eff_limit = max(1, min(60, int(limit or 20)))
+
+        entries: List[Dict[str, Any]] = list(sample_entries or [])
+        eff_mode = source_mode
+        eff_label = source_label
+
+        if not entries:
+            # 从标准字典抽样覆盖多种数据类别与常见类型
+            with self.store.module_db() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM standard_dictionary ORDER BY std_code ASC LIMIT 240"
+                ).fetchall()
+            dict_items = [self._row_to_item(r) for r in rows]
+            if dict_items:
+                picked: List[Dict[str, Any]] = []
+                seen_codes: Set[str] = set()
+                seen_sigs: Set[Tuple[str, str]] = set()
+                # 第一轮：按 (data_category, raw_type) 去重挑选最具代表性的多样样例
+                for it in dict_items:
+                    raw_t, _ = self.resolve_physical_type_with_profile(
+                        it, db_type=db_type, format_profile=format_profile
+                    )
+                    sig = (str(it.get("data_category") or ""), raw_t.upper())
+                    if sig not in seen_sigs:
+                        seen_sigs.add(sig)
+                        seen_codes.add(it["std_code"])
+                        picked.append({"std_item": it})
+                        if len(picked) >= eff_limit:
+                            break
+                if len(picked) < eff_limit:
+                    for it in dict_items:
+                        if it["std_code"] in seen_codes:
+                            continue
+                        picked.append({"std_item": it})
+                        if len(picked) >= eff_limit:
+                            break
+                entries = picked
+                eff_mode = "dictionary"
+                eff_label = "标准字典抽样"
+            else:
+                # 字典为空时提供典型金融字段合成样例，确保随时可直观试算
+                entries = [
+                    {
+                        "std_item": {
+                            "std_code": "DEMO_NAME",
+                            "cn_name": "客户中文姓名",
+                            "en_abbr": "CUST_NAME",
+                            "data_category": "名称类",
+                            "domain_name": "名称类30",
+                            "type_ob_mysql": "VARCHAR(30)",
+                            "type_mysql": "VARCHAR(30)",
+                            "type_dws": "VARCHAR(30)",
+                        }
+                    },
+                    {
+                        "std_item": {
+                            "std_code": "DEMO_ID",
+                            "cn_name": "客户统一编号",
+                            "en_abbr": "CUST_ID",
+                            "data_category": "编码类",
+                            "domain_name": "编码类32",
+                            "type_ob_mysql": "VARCHAR(32)",
+                            "type_mysql": "VARCHAR(32)",
+                            "type_dws": "VARCHAR(32)",
+                        }
+                    },
+                    {
+                        "std_item": {
+                            "std_code": "DEMO_IND",
+                            "cn_name": "有效标志",
+                            "en_abbr": "VALID_IND",
+                            "data_category": "指示器类",
+                            "domain_name": "指示器类",
+                            "type_ob_mysql": "CHAR(1)",
+                            "type_mysql": "CHAR(1)",
+                            "type_dws": "CHAR(1)",
+                        }
+                    },
+                    {
+                        "std_item": {
+                            "std_code": "DEMO_REMARK",
+                            "cn_name": "业务备注说明",
+                            "en_abbr": "BIZ_REMARK",
+                            "data_category": "描述类",
+                            "domain_name": "描述类2000",
+                            "type_ob_mysql": "VARCHAR(2000)",
+                            "type_mysql": "VARCHAR(2000)",
+                            "type_dws": "VARCHAR(2000)",
+                        }
+                    },
+                    {
+                        "std_item": {
+                            "std_code": "DEMO_AMT",
+                            "cn_name": "交易发生金额",
+                            "en_abbr": "TXN_AMT",
+                            "data_category": "金额类",
+                            "domain_name": "金额类(18,2)",
+                            "type_ob_mysql": "DECIMAL(18,2)",
+                            "type_mysql": "DECIMAL(18,2)",
+                            "type_dws": "DECIMAL(18,2)",
+                        }
+                    },
+                    {
+                        "std_item": {
+                            "std_code": "DEMO_TS",
+                            "cn_name": "交易创建时间",
+                            "en_abbr": "CREATE_TM",
+                            "data_category": "日期时间类",
+                            "domain_name": "时间戳类",
+                            "type_ob_mysql": "DATETIME",
+                            "type_mysql": "DATETIME",
+                            "type_dws": "DATETIME",
+                        }
+                    },
+                ]
+                eff_mode = "synthetic"
+                eff_label = "典型金融字段样例"
+
+        preview_rows: List[Dict[str, Any]] = []
+        changed_count = 0
+        for ent in entries[:eff_limit]:
+            std_item = ent.get("std_item") or {}
+            std_code = str(ent.get("std_code") or std_item.get("std_code") or "")
+            raw_t, resolved_prof = self.resolve_physical_type_with_profile(
+                std_item, db_type=db_type, format_profile=format_profile
+            )
+            adapt = apply_adaptation_policy(
+                raw_t, std_item=std_item, policy=pol, db_type=db_type
+            )
+            if adapt["changed"]:
+                changed_count += 1
+
+            col_name = str(ent.get("column_name") or std_item.get("en_abbr") or "")
+            col_type = str(ent.get("col_type") or "")
+            col_comment = str(ent.get("col_comment") or "")
+            comp_ev = None
+            if col_type:
+                comp_ev = self.evaluate_column_compliance(
+                    col_name=col_name,
+                    col_type=col_type,
+                    col_comment=col_comment,
+                    std_item=std_item,
+                    std_code=std_code,
+                    db_type=db_type,
+                    format_profile=format_profile,
+                    adaptation_policy=pol,
+                )
+
+            preview_rows.append(
+                {
+                    "column_name": col_name,
+                    "actual_type": col_type,
+                    "std_code": std_code,
+                    "cn_name": str(std_item.get("cn_name") or ""),
+                    "en_abbr": str(std_item.get("en_abbr") or ""),
+                    "data_category": str(std_item.get("data_category") or ""),
+                    "domain_name": str(std_item.get("domain_name") or ""),
+                    "resolved_format_profile": resolved_prof,
+                    "raw_target_type": raw_t,
+                    "adapted_target_type": adapt["adapted_type"],
+                    "changed": bool(adapt["changed"]),
+                    "rule_name": adapt["rule_name"],
+                    "reason": adapt["reason"],
+                    "compliance_status": comp_ev["status"] if comp_ev else "",
+                    "compliance_label": comp_ev["label"] if comp_ev else "",
+                    "anti_shrink_pass": bool(comp_ev["anti_shrink_pass"]) if comp_ev else False,
+                    "capacity_insufficient": bool(comp_ev["capacity_insufficient"]) if comp_ev else False,
+                }
+            )
+
+        return {
+            "policy": pol,
+            "summary": summary,
+            "source_mode": eff_mode,
+            "source_label": eff_label,
+            "total_samples": len(preview_rows),
+            "changed_count": changed_count,
+            "rows": preview_rows,
         }
 
     # =========================================================================

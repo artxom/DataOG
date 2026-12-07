@@ -31,6 +31,10 @@ import uuid
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from core.platform.connection_hub import ConnectionHub
+from core.platform.dialects.adaptation import (
+    policy_is_active,
+    serialize_adaptation_policy,
+)
 from core.platform.metadata_hub import MetadataHub
 from core.platform.models import (
     compute_connection_fingerprint,
@@ -90,6 +94,7 @@ _TOPOLOGY_SAFE_COLS: Tuple[str, ...] = (
     "extra_props_json",
     "standard_format",
     "ignored_schemas_json",
+    "adaptation_policy_json",
     "created_at",
     "updated_at",
 )
@@ -313,6 +318,9 @@ def _read_safe_topology_rows(conn: sqlite3.Connection, tables: Set[str]) -> List
                 "ignored_schemas_json": _normalize_ignored_schemas_json(
                     r["ignored_schemas_json"] if "ignored_schemas_json" in select_cols else "[]"
                 ),
+                "adaptation_policy_json": serialize_adaptation_policy(
+                    r["adaptation_policy_json"] if "adaptation_policy_json" in select_cols else "{}"
+                ),
                 "created_at": str(r["created_at"] if "created_at" in select_cols else "") or "",
                 "updated_at": str(r["updated_at"] if "updated_at" in select_cols else "") or "",
             }
@@ -372,6 +380,7 @@ def _extract_sanitized_workspace_to_file(
         "connection_topology",
         "connection_profiles",
         "standard_dictionary",
+        "standard_adaptation_policies",
         "field_standard_bindings",
         "cross_table_bindings",
         "cross_column_bindings",
@@ -429,8 +438,8 @@ def _extract_sanitized_workspace_to_file(
                     host, port, dbname, default_schema,
                     sslmode, auth_mode, sqlite_path,
                     jdbc_driver_id, jdbc_url, jdbc_driver_class,
-                    extra_props_json, standard_format, ignored_schemas_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    extra_props_json, standard_format, ignored_schemas_json, adaptation_policy_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     tuple(t[c] for c in _TOPOLOGY_SAFE_COLS)
@@ -442,6 +451,7 @@ def _extract_sanitized_workspace_to_file(
         # 3. 其余白名单业务表
         copy_specs: List[Tuple[str, bool, bool]] = [
             ("standard_dictionary", True, True),
+            ("standard_adaptation_policies", True, True),
             ("field_standard_bindings", True, True),
             ("cross_table_bindings", True, True),
             ("cross_column_bindings", True, True),
@@ -1633,6 +1643,12 @@ class WorkspaceManager:
                                 sconn, lconn, eff_strategy
                             )
 
+                        if (
+                            ("connection_topology" in chosen_set or "standard_dictionary" in chosen_set)
+                            and "standard_adaptation_policies" in src_tables
+                        ):
+                            self._merge_adaptation_policies(sconn, lconn, eff_strategy)
+
                         if "field_standard_bindings" in chosen_set and "field_standard_bindings" in src_tables:
                             details["field_standard_bindings"] = self._merge_field_bindings(
                                 sconn, lconn, conn_id_map, eff_strategy
@@ -1713,8 +1729,8 @@ class WorkspaceManager:
                         host, port, dbname, default_schema,
                         sslmode, auth_mode, sqlite_path,
                         jdbc_driver_id, jdbc_url, jdbc_driver_class,
-                        extra_props_json, standard_format, ignored_schemas_json, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        extra_props_json, standard_format, ignored_schemas_json, adaptation_policy_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mapped_cid,
@@ -1734,6 +1750,7 @@ class WorkspaceManager:
                         src["extra_props_json"],
                         src["standard_format"],
                         _normalize_ignored_schemas_json(src.get("ignored_schemas_json")),
+                        serialize_adaptation_policy(src.get("adaptation_policy_json")),
                         src["created_at"] or now,
                         src["updated_at"] or now,
                     ),
@@ -1749,7 +1766,7 @@ class WorkspaceManager:
                 if str(src.get("updated_at") or "") > str(loc.get("updated_at") or ""):
                     should_update = True
             elif strategy == "supplement":
-                # 温和补全：标准格式仅在本地为 AUTO 时补全；忽略 Schema 清单做大小写不敏感并集合并
+                # 温和补全：标准格式仅在本地为 AUTO 时补全；动态适配策略仅在本地未启用时补全；忽略 Schema 清单做并集合并
                 loc_fmt = loc.get("standard_format") or "AUTO"
                 src_fmt = src.get("standard_format") or "AUTO"
                 next_fmt = src_fmt if (loc_fmt == "AUTO" and src_fmt != "AUTO") else loc_fmt
@@ -1757,25 +1774,35 @@ class WorkspaceManager:
                 src_ignored = _parse_ignored_schemas_json(src.get("ignored_schemas_json"))
                 merged_ignored = normalize_ignored_schemas([*loc_ignored, *src_ignored])
                 ignored_changed = len(merged_ignored) > len(loc_ignored)
+                loc_adapt = serialize_adaptation_policy(loc.get("adaptation_policy_json"))
+                src_adapt = serialize_adaptation_policy(src.get("adaptation_policy_json"))
+                next_adapt = (
+                    src_adapt
+                    if (not policy_is_active(loc_adapt) and policy_is_active(src_adapt))
+                    else loc_adapt
+                )
+                adapt_changed = next_adapt != loc_adapt
                 fmt_changed = next_fmt != loc_fmt
-                if fmt_changed or ignored_changed:
+                if fmt_changed or ignored_changed or adapt_changed:
                     merged_json = json.dumps(merged_ignored, ensure_ascii=False)
                     lconn.execute(
-                        "UPDATE connection_topology SET standard_format = ?, ignored_schemas_json = ?, updated_at = ? WHERE connection_id = ?",
-                        (next_fmt, merged_json, now, mapped_cid),
+                        "UPDATE connection_topology SET standard_format = ?, ignored_schemas_json = ?, adaptation_policy_json = ?, updated_at = ? WHERE connection_id = ?",
+                        (next_fmt, merged_json, next_adapt, now, mapped_cid),
                     )
                     loc["standard_format"] = next_fmt
                     loc["ignored_schemas_json"] = merged_json
+                    loc["adaptation_policy_json"] = next_adapt
                     updated += 1
                     continue
 
             if should_update:
                 src_ignored_json = _normalize_ignored_schemas_json(src.get("ignored_schemas_json"))
+                src_adapt_json = serialize_adaptation_policy(src.get("adaptation_policy_json"))
                 lconn.execute(
                     """
                     UPDATE connection_topology
                     SET name = ?, default_schema = ?, standard_format = ?, ignored_schemas_json = ?,
-                        sslmode = ?, auth_mode = ?, jdbc_driver_class = ?,
+                        adaptation_policy_json = ?, sslmode = ?, auth_mode = ?, jdbc_driver_class = ?,
                         extra_props_json = ?, updated_at = ?
                     WHERE connection_id = ?
                     """,
@@ -1784,6 +1811,7 @@ class WorkspaceManager:
                         src["default_schema"],
                         src["standard_format"],
                         src_ignored_json,
+                        src_adapt_json,
                         src["sslmode"],
                         src["auth_mode"],
                         src["jdbc_driver_class"],
@@ -1791,6 +1819,71 @@ class WorkspaceManager:
                         src["updated_at"] or now,
                         mapped_cid,
                     ),
+                )
+                updated += 1
+            else:
+                skipped += 1
+        return {"added": added, "updated": updated, "skipped": skipped}
+
+    @staticmethod
+    def _merge_adaptation_policies(
+        sconn: sqlite3.Connection, lconn: sqlite3.Connection, strategy: str
+    ) -> Dict[str, int]:
+        added = updated = skipped = 0
+        scols = _get_table_columns(sconn, "standard_adaptation_policies")
+        if "policy_id" not in scols:
+            return {"added": 0, "updated": 0, "skipped": 0}
+        local_map = {
+            str(r["policy_id"]): dict(r)
+            for r in lconn.execute(
+                "SELECT policy_id, updated_at FROM standard_adaptation_policies"
+            ).fetchall()
+        }
+        now = _now_str()
+        src_rows = sconn.execute(
+            "SELECT policy_id, name, description, policy_json, updated_at FROM standard_adaptation_policies"
+        ).fetchall()
+        for r in src_rows:
+            pid = str(r["policy_id"] or "").strip()
+            if not pid:
+                continue
+            loc = local_map.get(pid)
+            pol_json = serialize_adaptation_policy(r["policy_json"])
+            if pol_json == "{}":
+                pol_json = str(r["policy_json"] or "{}")
+            vals = (
+                pid,
+                str(r["name"] or ""),
+                str(r["description"] or ""),
+                pol_json,
+                str(r["updated_at"] or now),
+            )
+            if loc is None:
+                lconn.execute(
+                    """
+                    INSERT OR REPLACE INTO standard_adaptation_policies (
+                        policy_id, name, description, policy_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    vals,
+                )
+                added += 1
+                continue
+            should_update = (
+                strategy == "overwrite"
+                or (
+                    strategy == "newer"
+                    and str(r["updated_at"] or "") > str(loc.get("updated_at") or "")
+                )
+            )
+            if should_update:
+                lconn.execute(
+                    """
+                    UPDATE standard_adaptation_policies
+                    SET name = ?, description = ?, policy_json = ?, updated_at = ?
+                    WHERE policy_id = ?
+                    """,
+                    (vals[1], vals[2], vals[3], vals[4], pid),
                 )
                 updated += 1
             else:
@@ -2646,6 +2739,7 @@ class WorkspaceManager:
         plugin_specs = self.store.get_registered_plugin_workspace_specs()
         digest_specs: List[Tuple[str, bool, bool]] = [
             ("standard_dictionary", True, True),
+            ("standard_adaptation_policies", True, True),
             ("field_standard_bindings", True, True),
             ("cross_table_bindings", True, True),
             ("cross_column_bindings", True, True),

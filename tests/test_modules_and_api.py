@@ -7537,6 +7537,194 @@ console.log("NODE_MIGRATOR_SORT_AND_IGNORE_OK");
         )
         self.assertIn("NODE_MIGRATOR_SORT_AND_IGNORE_OK", proc.stdout)
 
+    def test_dynamic_adaptation_end_to_end_api_staging_and_reports(self) -> None:
+        """端到端验证动态落标适配 API、实时试算、贯标入队防缩水/NVARCHAR2 DDL 生成及离线报告透传."""
+        from core.platform.dialects import get_builtin_adaptation_preset
+        from core.platform.models import ColumnMeta, TableMeta
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = create_app(private_root=tmpdir)
+            ctx: PlatformContext = app.state.platform_ctx
+            try:
+                client = TestClient(app)
+
+                prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-dws-adapt",
+                        "name": "生产DWS库",
+                        "db_type": "DWS",
+                        "host": "10.0.0.88",
+                        "port": 8000,
+                        "dbname": "dw_prod",
+                        "default_schema": "dwd",
+                        "user": "dw",
+                        "password": "pw",
+                        "standard_format": "type_ob_mysql",
+                    }
+                )
+                cid = prof.connection_id
+
+                # 1. 导入官方字典条目（纯 OB-MySQL 概念长度）
+                ctx.standard_catalog.upsert_item(
+                    {
+                        "std_code": "AD001",
+                        "cn_name": "客户姓名",
+                        "en_abbr": "CUST_NAME",
+                        "data_category": "名称类",
+                        "type_ob_mysql": "VARCHAR(30)",
+                        "type_mysql": "VARCHAR(30)",
+                    }
+                )
+                ctx.standard_catalog.upsert_item(
+                    {
+                        "std_code": "AD002",
+                        "cn_name": "客户地址",
+                        "en_abbr": "CUST_ADDR",
+                        "data_category": "描述类",
+                        "type_ob_mysql": "VARCHAR(30)",
+                        "type_mysql": "VARCHAR(30)",
+                    }
+                )
+                ctx.standard_catalog.upsert_item(
+                    {
+                        "std_code": "AD003",
+                        "cn_name": "客户备注",
+                        "en_abbr": "CUST_REMARK",
+                        "data_category": "描述类",
+                        "type_ob_mysql": "VARCHAR(30)",
+                    }
+                )
+
+                # 2. 缓存表结构：cust_name=VARCHAR(30)(不足), cust_addr=VARCHAR(120)(偏宽), old_rmk=VARCHAR(120)(需改名但偏宽)
+                t_meta = TableMeta(
+                    schema_name="dwd",
+                    table_name="t_cust",
+                    exists=True,
+                    orientation="ROW",
+                    columns=[
+                        ColumnMeta(1, "cust_name", "character varying(30)", column_comment="客户姓名"),
+                        ColumnMeta(2, "cust_addr", "character varying(120)", column_comment="客户地址"),
+                        ColumnMeta(3, "old_rmk", "character varying(120)", column_comment="客户备注"),
+                    ],
+                )
+                ctx.store.save_table_meta(cid, t_meta)
+                ctx.standard_catalog.upsert_field_bindings(
+                    cid,
+                    [
+                        {"schema_name": "dwd", "table_name": "t_cust", "column_name": "cust_name", "std_code": "AD001"},
+                        {"schema_name": "dwd", "table_name": "t_cust", "column_name": "cust_addr", "std_code": "AD002"},
+                        {"schema_name": "dwd", "table_name": "t_cust", "column_name": "old_rmk", "std_code": "AD003"},
+                    ],
+                )
+
+                # 3. 绑定 1:3 扩容策略并调用实时试算接口
+                pol_3x = get_builtin_adaptation_preset("utf8_byte_3x")["policy"]
+                r_set = client.put(
+                    f"/api/platform/connections/{cid}/adaptation-policy",
+                    json={"adaptation_policy": pol_3x},
+                )
+                self.assertEqual(r_set.status_code, 200)
+                self.assertTrue(r_set.json()["adaptation_summary"]["enabled"])
+
+                r_prev = client.post(
+                    "/api/platform/standards/adaptation-preview",
+                    json={
+                        "connection_id": cid,
+                        "format_profile": "type_ob_mysql",
+                        "schema_name": "dwd",
+                        "table_name": "t_cust",
+                        "policy": pol_3x,
+                    },
+                )
+                self.assertEqual(r_prev.status_code, 200)
+                prev_body = r_prev.json()
+                self.assertEqual(prev_body["source_mode"], "table")
+                self.assertEqual(prev_body["changed_count"], 3)
+
+                # 4. 核验单表落标：cust_name=NON_COMPLIANT(90), cust_addr=PARTIAL_COMPLIANT(防缩水), old_rmk=NON_COMPLIANT(改名+防缩水)
+                r_tbl = client.get(
+                    f"/api/modules/standard_migrator/bindings/table?connection_id={cid}&schema_name=dwd&table_name=t_cust"
+                )
+                self.assertEqual(r_tbl.status_code, 200)
+                cols_by_name = {c["column_name"]: c for c in r_tbl.json()["columns"]}
+                self.assertEqual(cols_by_name["cust_name"]["compliance_status"], "NON_COMPLIANT")
+                self.assertEqual(cols_by_name["cust_name"]["std_target_type"], "VARCHAR(90)")
+                self.assertEqual(cols_by_name["cust_name"]["std_raw_target_type"], "VARCHAR(30)")
+                self.assertEqual(cols_by_name["cust_addr"]["compliance_status"], "PARTIAL_COMPLIANT")
+                self.assertTrue(cols_by_name["cust_addr"]["anti_shrink_pass"])
+                self.assertEqual(cols_by_name["old_rmk"]["compliance_status"], "NON_COMPLIANT")
+                self.assertTrue(cols_by_name["old_rmk"]["anti_shrink_pass"])
+
+                # 5. 纳入贯标队列：cust_addr 纯偏宽自动跳过；cust_name 扩至 VARCHAR(90)；old_rmk 改名同时保留原 120 不缩窄！
+                r_stage = client.post(
+                    "/api/modules/standard_migrator/bindings/stage-migration",
+                    json={
+                        "connection_id": cid,
+                        "schema_name": "dwd",
+                        "table_name": "t_cust",
+                        "append": False,
+                    },
+                )
+                self.assertEqual(r_stage.status_code, 200)
+                stage_body = r_stage.json()
+                self.assertEqual(stage_body["skipped_anti_shrink_count"], 1)
+                staged_by_old = {it["old_col_name"]: it for it in stage_body["items"]}
+                self.assertNotIn("cust_addr", staged_by_old)
+                self.assertEqual(staged_by_old["cust_name"]["new_col_type"], "VARCHAR(90)")
+                self.assertIn("TYPE VARCHAR(90)", staged_by_old["cust_name"]["generated_sql"])
+                self.assertEqual(staged_by_old["old_rmk"]["new_col_name"], "CUST_REMARK")
+                self.assertEqual(staged_by_old["old_rmk"]["new_col_type"], "character varying(120)")
+                self.assertNotIn("TYPE VARCHAR(90)", staged_by_old["old_rmk"]["generated_sql"])
+
+                # 6. 离线 HTML 与 Excel 报告均体现动态适配策略与目标类型 VARCHAR(90)
+                r_html = client.get(
+                    f"/api/modules/standard_migrator/bindings/report.html?connection_id={cid}"
+                )
+                self.assertEqual(r_html.status_code, 200)
+                self.assertIn("UTF-8 字节库 1:3 扩容", r_html.text)
+                self.assertIn("VARCHAR(90)", r_html.text)
+
+                r_xlsx = client.get(
+                    f"/api/modules/standard_migrator/bindings/report.xlsx?connection_id={cid}"
+                )
+                self.assertEqual(r_xlsx.status_code, 200)
+                wb = openpyxl.load_workbook(io.BytesIO(r_xlsx.content))
+                ws = wb.active
+                excel_types = [ws.cell(row=r, column=14).value for r in range(2, ws.max_row + 1)]
+                self.assertIn("VARCHAR(90)", excel_types)
+
+                # 7. 切换为「字符语义直转 (NVARCHAR2)」：VARCHAR(30) 必须被识别为未落标并生成 ALTER COLUMN TYPE NVARCHAR2(30)
+                pol_nv = get_builtin_adaptation_preset("dws_nvarchar2")["policy"]
+                r_set_nv = client.put(
+                    f"/api/platform/connections/{cid}/adaptation-policy",
+                    json={"adaptation_policy": pol_nv},
+                )
+                self.assertEqual(r_set_nv.status_code, 200)
+                r_stage_nv = client.post(
+                    "/api/modules/standard_migrator/bindings/stage-migration",
+                    json={
+                        "connection_id": cid,
+                        "schema_name": "dwd",
+                        "table_name": "t_cust",
+                        "column_names": ["cust_name"],
+                        "append": False,
+                    },
+                )
+                self.assertEqual(r_stage_nv.status_code, 200)
+                nv_item = r_stage_nv.json()["items"][0]
+                self.assertEqual(nv_item["new_col_type"], "NVARCHAR2(30)")
+                self.assertNotEqual(nv_item["status"], "COMPLETED")
+                self.assertIn("TYPE NVARCHAR2(30)", nv_item["generated_sql"])
+
+                r_sql_nv = client.get(f"/api/modules/standard_migrator/items/{nv_item['id']}/sql")
+                self.assertEqual(r_sql_nv.status_code, 200)
+                sql_nv_body = r_sql_nv.json()
+                self.assertTrue(sql_nv_body["has_any_change"])
+                self.assertTrue(sql_nv_body["changes"]["type_changed"])
+                self.assertIn("TYPE NVARCHAR2(30)", sql_nv_body["sql_preview"])
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

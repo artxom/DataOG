@@ -160,6 +160,11 @@ export const platformApi = {
       method: "PUT",
       body: { ignored_schemas: Array.isArray(ignoredSchemas) ? ignoredSchemas : [] },
     }),
+  updateConnectionAdaptationPolicy: (connId, adaptationPolicy) =>
+    requestJson(`/api/platform/connections/${encodeURIComponent(connId)}/adaptation-policy`, {
+      method: "PUT",
+      body: { adaptation_policy: adaptationPolicy || {} },
+    }),
   deleteConnection: (connId) =>
     requestJson(`/api/platform/connections/${encodeURIComponent(connId)}`, { method: "DELETE" }),
   testUnsavedConnection: (payload) =>
@@ -368,6 +373,22 @@ export const standardsApi = {
       method: "DELETE",
     }),
   clear: () => requestJson("/api/platform/standards/clear", { method: "POST" }),
+  listAdaptationPolicies: () =>
+    requestJson("/api/platform/standards/adaptation-policies", { cache: "no-store" }),
+  saveAdaptationPolicy: (payload) =>
+    requestJson("/api/platform/standards/adaptation-policies", {
+      method: "POST",
+      body: payload,
+    }),
+  deleteAdaptationPolicy: (policyId) =>
+    requestJson(`/api/platform/standards/adaptation-policies/${encodeURIComponent(policyId)}`, {
+      method: "DELETE",
+    }),
+  previewAdaptationPolicy: (payload) =>
+    requestJson("/api/platform/standards/adaptation-preview", {
+      method: "POST",
+      body: payload,
+    }),
 };
 
 export const knowledgeApi = {

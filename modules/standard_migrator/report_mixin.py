@@ -5,7 +5,11 @@ from __future__ import annotations
 from typing import Any, Dict, List, Sequence, Set, Tuple, Union
 
 from core.dws_engine import item_requires_table_rebuild
-from core.platform.dialects import clean_identifier_input
+from core.platform.dialects import (
+    clean_identifier_input,
+    normalize_adaptation_policy,
+    summarize_adaptation_policy,
+)
 from core.platform.import_progress import ProgressCallback, noop_progress
 from core.platform.offline_report import (
     build_single_db_excel_bytes,
@@ -400,6 +404,8 @@ class _StandardReportMixin:
             },
             "format_profile": eff_format,
             "format_profile_label": fmt_label,
+            "adaptation_policy": normalize_adaptation_policy(getattr(prof, "adaptation_policy", None)),
+            "adaptation_summary": summarize_adaptation_policy(getattr(prof, "adaptation_policy", None)),
             "aggregate": {
                 "total_tables": len(enriched_tables),
                 "bound_tables_count": bound_tables_count,

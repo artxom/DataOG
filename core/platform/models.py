@@ -8,6 +8,12 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
+from core.platform.dialects.adaptation import (
+    default_adaptation_policy,
+    normalize_adaptation_policy,
+    summarize_adaptation_policy,
+)
+
 
 _SECRET_PROP_TOKENS = ("password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "credential")
 _JDBC_USER_PARAM_NAMES = frozenset({"user", "username", "uid"})
@@ -308,6 +314,7 @@ class ConnectionProfile:
     extra_props: Dict[str, Any] = field(default_factory=dict)
     standard_format: str = "AUTO"
     ignored_schemas: List[str] = field(default_factory=list)
+    adaptation_policy: Dict[str, Any] = field(default_factory=default_adaptation_policy)
     created_at: str = ""
     updated_at: str = ""
     credential_status: str = "BOUND"  # BOUND | AUTO_MATCHED | MISSING
@@ -372,6 +379,8 @@ class ConnectionProfile:
             "extra_props": public_props,
             "standard_format": self.standard_format or "AUTO",
             "ignored_schemas": normalize_ignored_schemas(self.ignored_schemas),
+            "adaptation_policy": normalize_adaptation_policy(self.adaptation_policy),
+            "adaptation_summary": summarize_adaptation_policy(self.adaptation_policy),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }

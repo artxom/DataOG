@@ -13,6 +13,10 @@ import uuid
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from core.platform.diagnostics_hub import annotate_current_span, trace_span
+from core.platform.dialects.adaptation import (
+    normalize_adaptation_policy,
+    summarize_adaptation_policy,
+)
 from core.platform.driver_manager import DriverManager, JdbcConnectionAdapter
 from core.platform.inceptor_client import InceptorThriftClient
 from core.platform.models import ConnectionProfile, normalize_ignored_schemas
@@ -245,6 +249,15 @@ class ConnectionHub:
                 if "ignored_schemas" in payload
                 else (list(existing.ignored_schemas) if existing else [])
             ),
+            adaptation_policy=(
+                normalize_adaptation_policy(payload.get("adaptation_policy"))
+                if "adaptation_policy" in payload
+                else (
+                    normalize_adaptation_policy(existing.adaptation_policy)
+                    if existing
+                    else normalize_adaptation_policy(None)
+                )
+            ),
             created_at=existing.created_at if existing else "",
         )
 
@@ -291,6 +304,22 @@ class ConnectionHub:
             "INFO",
             "连接中心",
             f"已更新数据源 [{saved.name}] 忽略 Schema 清单（共 {len(saved.ignored_schemas)} 项：{desc}）",
+        )
+        return saved
+
+    def update_adaptation_policy(
+        self, connection_id: str, adaptation_policy: Any
+    ) -> ConnectionProfile:
+        existing = self.get_profile(connection_id)
+        if not existing:
+            raise LookupError(f"未找到数据源连接档案 ({connection_id})")
+        existing.adaptation_policy = normalize_adaptation_policy(adaptation_policy)
+        saved = self.store.upsert_connection_profile(existing)
+        sm = summarize_adaptation_policy(saved.adaptation_policy)
+        self.store.add_log(
+            "INFO",
+            "连接中心",
+            f"已更新数据源 [{saved.name}] 动态落标适配策略为 [{sm['name']}]（{sm['summary_text']}）",
         )
         return saved
 

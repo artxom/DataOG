@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from core.platform.context import PlatformContext, get_platform_context
 from core.platform.http_utils import extract_task_id, json_error as _err
 from core.platform.schemas import (
+    ConnectionAdaptationPolicyPayload,
     ConnectionIgnoredSchemasPayload,
     ConnectionPayload,
     ConnectionStandardFormatPayload,
@@ -193,6 +194,32 @@ def api_update_connection_ignored_schemas(
             "connections": ctx.connection_hub.list_profiles(),
             "catalog_tree": tree,
             "message": msg,
+        }
+    except LookupError as exc:
+        return _err(str(exc), 404)
+    except Exception as exc:
+        return _err(str(exc), 400)
+
+
+@router.put("/connections/{connection_id}/adaptation-policy")
+def api_update_connection_adaptation_policy(
+    connection_id: str,
+    payload: ConnectionAdaptationPolicyPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        saved = ctx.connection_hub.update_adaptation_policy(
+            connection_id, payload.adaptation_policy
+        )
+        pub = saved.to_public_dict()
+        sm = pub.get("adaptation_summary") or {}
+        return {
+            "ok": True,
+            "connection": pub,
+            "connections": ctx.connection_hub.list_profiles(),
+            "adaptation_policy": pub.get("adaptation_policy"),
+            "adaptation_summary": sm,
+            "message": f"数据源 [{saved.name}] 的动态落标适配策略已保存为 [{sm.get('name') or '默认'}]",
         }
     except LookupError as exc:
         return _err(str(exc), 404)

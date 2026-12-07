@@ -9,7 +9,13 @@ import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from core.platform.dialects import clean_identifier_input
+from core.platform.dialects import (
+    clean_identifier_input,
+    default_adaptation_policy,
+    normalize_adaptation_policy,
+    policy_distinguishes_national_char,
+    summarize_adaptation_policy,
+)
 from core.platform.excel_io import (
     ResolvedWorkbook,
     clean_excel_cell_str,
@@ -182,6 +188,11 @@ class _StandardBindingsMixin:
             else {"schemas": [], "tables": []}
         )
         raw_stats = self.ctx.standard_catalog.get_connection_binding_stats(cid) if cid else {}
+        eff_adapt = (
+            normalize_adaptation_policy(getattr(prof, "adaptation_policy", None))
+            if prof
+            else default_adaptation_policy()
+        )
         return {
             "ok": True,
             "active_connection_id": cid,
@@ -191,6 +202,9 @@ class _StandardBindingsMixin:
             "dict_summary": self.ctx.standard_catalog.get_summary(),
             "format_profiles": self.ctx.standard_catalog.list_format_profiles(),
             "format_profile": eff_format,
+            "adaptation_policies": self.ctx.standard_catalog.list_adaptation_policies(),
+            "adaptation_policy": eff_adapt,
+            "adaptation_summary": summarize_adaptation_policy(eff_adapt),
             "table_stats": self._filter_ignored_table_stats(prof, raw_stats),
             "migration_summary": self.ctx.store.get_summary(),
         }
@@ -228,6 +242,7 @@ class _StandardBindingsMixin:
             "unbound_cols": 0,
         }
 
+        adapt_policy = getattr(prof, "adaptation_policy", None)
         for col in t_meta.columns:
             col_clean = clean_identifier_input(col.column_name) or col.column_name
             col_lower = col_clean.lower()
@@ -243,6 +258,7 @@ class _StandardBindingsMixin:
                 std_code=std_code,
                 db_type=prof.db_type,
                 format_profile=format_profile,
+                adaptation_policy=adapt_policy,
             )
 
             st = ev["status"]
@@ -278,10 +294,13 @@ class _StandardBindingsMixin:
             is_dist = col_lower in dist_set
             is_part = col_lower in part_set
             is_pk = bool(col.is_primary_key) or (col_lower in pk_set)
+            anti_shrink_pass = bool(ev.get("anti_shrink_pass"))
+            will_change_type = (not ev["type_ok"]) and (not anti_shrink_pass)
             needs_rebuild = bool(
                 st in ("NON_COMPLIANT", "PARTIAL_COMPLIANT")
+                and (not ev["name_ok"] or will_change_type)
                 and prof.db_type in ("DWS", "PGSQL", "KINGBASE")
-                and ((is_dist or is_part) or (is_col_store and not ev["type_ok"]))
+                and ((is_dist or is_part) or (is_col_store and will_change_type))
             )
 
             columns_out.append(
@@ -302,6 +321,12 @@ class _StandardBindingsMixin:
                     "std_cn_name": std_item.get("cn_name", "") if std_item else "",
                     "std_en_abbr": std_item.get("en_abbr", "") if std_item else "",
                     "std_target_type": ev["target_type"],
+                    "std_raw_target_type": ev.get("raw_target_type", ""),
+                    "adaptation_applied": bool(ev.get("adaptation_applied")),
+                    "adaptation_rule": ev.get("adaptation_rule", ""),
+                    "adaptation_reason": ev.get("adaptation_reason", ""),
+                    "anti_shrink_pass": anti_shrink_pass,
+                    "capacity_insufficient": bool(ev.get("capacity_insufficient")),
                     "std_domain_name": std_item.get("domain_name", "") if std_item else "",
                     "std_biz_definition": std_item.get("biz_definition", "") if std_item else "",
                     "compliance_status": st,
@@ -330,6 +355,7 @@ class _StandardBindingsMixin:
             "connection_name": prof.name,
             "db_type": prof.db_type,
             "format_profile": format_profile or "AUTO",
+            "adaptation_summary": summarize_adaptation_policy(adapt_policy),
             "table": {
                 "schema_name": actual_schema,
                 "table_name": actual_table,
@@ -1736,6 +1762,7 @@ class _StandardBindingsMixin:
         }
         new_items: List[Dict[str, Any]] = []
         skipped_compliant = 0
+        skipped_anti_shrink = 0
         for col in comp["columns"]:
             if not col.get("std_code") or col.get("compliance_status") == "STD_MISSING":
                 continue
@@ -1745,11 +1772,18 @@ class _StandardBindingsMixin:
                 skipped_compliant += 1
                 continue
 
+            anti_shrink_pass = bool(col.get("anti_shrink_pass"))
+            if anti_shrink_pass and col.get("name_ok") and col.get("comment_ok"):
+                skipped_anti_shrink += 1
+                continue
+
             target_name = (
                 col["column_name"] if col.get("name_ok") else (col["std_en_abbr"] or col["column_name"])
             )
             target_type = (
-                col["data_type"] if col.get("type_ok") else (col["std_target_type"] or col["data_type"])
+                col["data_type"]
+                if (col.get("type_ok") or anti_shrink_pass)
+                else (col["std_target_type"] or col["data_type"])
             )
             if col.get("comment_ok") and str(col.get("column_comment") or "").strip():
                 target_comment = col["column_comment"]
@@ -1772,13 +1806,19 @@ class _StandardBindingsMixin:
             )
 
         if not new_items:
-            if skipped_compliant > 0:
+            if skipped_anti_shrink > 0 or skipped_compliant > 0:
+                parts_skip = []
+                if skipped_compliant > 0:
+                    parts_skip.append(f"{skipped_compliant} 个已落标字段")
+                if skipped_anti_shrink > 0:
+                    parts_skip.append(f"{skipped_anti_shrink} 个防缩水保留字段")
                 raise ValueError(
-                    f"已自动跳过 {skipped_compliant} 个已落标字段，暂无需要纳入贯标改造的待改条目"
+                    f"已自动跳过 {'与'.join(parts_skip)}，暂无需要纳入贯标改造的待改条目"
                 )
             raise ValueError("所选字段暂无需要贯标改造的已绑标条目（或均已达标）")
 
         eng, _ = self._get_engine_for_connection(prof.connection_id)
+        preserve_nc = policy_distinguishes_national_char(getattr(prof, "adaptation_policy", None))
         eng_meta = self._to_engine_table_meta(t_meta) if t_meta is not None else None
         if eng_meta is not None:
             claimed_old_names = {
@@ -1794,6 +1834,7 @@ class _StandardBindingsMixin:
                     eng_meta,
                     claimed_old_names=claimed_old_names,
                     dialect=prof.db_type,
+                    preserve_national_char=preserve_nc,
                 )
                 for k in (
                     "status",
@@ -1840,11 +1881,13 @@ class _StandardBindingsMixin:
         state = self.get_workspace_state()
         state["staged_count"] = len(new_items)
         state["skipped_compliant_count"] = skipped_compliant
-        skip_hint = (
-            f"已自动跳过 {skipped_compliant} 个已落标字段，"
-            if skipped_compliant > 0
-            else ""
-        )
+        state["skipped_anti_shrink_count"] = skipped_anti_shrink
+        skip_parts = []
+        if skipped_compliant > 0:
+            skip_parts.append(f"{skipped_compliant} 个已落标字段")
+        if skipped_anti_shrink > 0:
+            skip_parts.append(f"{skipped_anti_shrink} 个防缩水保留字段")
+        skip_hint = f"已自动跳过 {'、'.join(skip_parts)}，" if skip_parts else ""
         state["message"] = (
             f"已将 {actual_sch}.{actual_tbl} 的 {len(new_items)} 个字段纳入全局贯标队列（{skip_hint}当前共 {len(state['items'])} 条）"
         )
