@@ -22,6 +22,7 @@ export class DataGrid {
    *   rowKey?: string | ((row: any, idx: number) => string),
    *   rowClassName?: (row: any, idx: number) => string,
    *   selectable?: boolean,
+   *   isRowSelectable?: (row: any, idx: number) => boolean,
    *   selectedKeys?: Set<string>,
    *   initialSortKey?: string,
    *   initialSortAsc?: boolean,
@@ -40,6 +41,7 @@ export class DataGrid {
     this.rowKey = options.rowKey || "id";
     this.rowClassName = options.rowClassName || null;
     this.selectable = Boolean(options.selectable);
+    this.isRowSelectable = typeof options.isRowSelectable === "function" ? options.isRowSelectable : null;
     this.selectedKeys = options.selectedKeys || new Set();
     this.emptyText = options.emptyText || "暂无数据记录";
     this.maxHeight = options.maxHeight || "";
@@ -53,6 +55,7 @@ export class DataGrid {
     this._masterCb = null;
     this._rowDomMap = new Map();
     this._renderedKeys = [];
+    this._selectableKeys = [];
 
     this.root = el("div", {
       className: "table-wrapper",
@@ -108,8 +111,10 @@ export class DataGrid {
 
   _syncSelectionDom() {
     let selectedCount = 0;
+    const selectableSet = new Set(this._selectableKeys);
     for (const [rk, entry] of this._rowDomMap.entries()) {
-      const checked = this.selectedKeys.has(rk);
+      const canSelect = !this.isRowSelectable || selectableSet.has(rk);
+      const checked = canSelect && this.selectedKeys.has(rk);
       if (checked) selectedCount += 1;
       if (entry.cb && entry.cb.checked !== checked) {
         entry.cb.checked = checked;
@@ -119,7 +124,8 @@ export class DataGrid {
       }
     }
     if (this._masterCb) {
-      const total = this._rowDomMap.size;
+      const total = this._selectableKeys.length;
+      this._masterCb.disabled = total === 0;
       this._masterCb.checked = total > 0 && selectedCount === total;
       this._masterCb.indeterminate = selectedCount > 0 && selectedCount < total;
     }
@@ -129,6 +135,7 @@ export class DataGrid {
     this._masterCb = null;
     this._rowDomMap = new Map();
     this._renderedKeys = [];
+    this._selectableKeys = [];
 
     if (!this.columns.length || !this.rows.length) {
       clearEl(this.root, el("div", { className: "grid-empty", text: this.emptyText }));
@@ -137,21 +144,27 @@ export class DataGrid {
 
     const sortedRows = this._getSortedRows();
     const rowKeys = sortedRows.map((r, i) => this._getKey(r, i));
+    const rowSelectableFlags = sortedRows.map((r, i) =>
+      this.isRowSelectable ? Boolean(this.isRowSelectable(r, i)) : true
+    );
     this._renderedKeys = rowKeys;
+    this._selectableKeys = rowKeys.filter((_, i) => rowSelectableFlags[i]);
     const headerCells = [];
 
     if (this.selectable) {
-      const selectedCount = rowKeys.filter((k) => this.selectedKeys.has(k)).length;
-      const allSelected = rowKeys.length > 0 && selectedCount === rowKeys.length;
-      const partialSelected = selectedCount > 0 && selectedCount < rowKeys.length;
+      const selectableTotal = this._selectableKeys.length;
+      const selectedCount = this._selectableKeys.filter((k) => this.selectedKeys.has(k)).length;
+      const allSelected = selectableTotal > 0 && selectedCount === selectableTotal;
+      const partialSelected = selectedCount > 0 && selectedCount < selectableTotal;
       const masterCb = el("input", {
         type: "checkbox",
         checked: allSelected,
         indeterminate: partialSelected,
-        "aria-label": "全选当前表格行",
+        disabled: selectableTotal === 0,
+        "aria-label": "全选当前可选行",
         onChange: (e) => {
           const checked = e.target.checked;
-          for (const k of this._renderedKeys) {
+          for (const k of this._selectableKeys) {
             if (checked) this.selectedKeys.add(k);
             else this.selectedKeys.delete(k);
           }
@@ -202,7 +215,8 @@ export class DataGrid {
 
     sortedRows.forEach((row, idx) => {
       const rk = rowKeys[idx];
-      const isSel = this.selectedKeys.has(rk);
+      const canSelect = rowSelectableFlags[idx];
+      const isSel = canSelect && this.selectedKeys.has(rk);
       const cells = [];
       let rowCb = null;
 
@@ -210,9 +224,12 @@ export class DataGrid {
         rowCb = el("input", {
           type: "checkbox",
           checked: isSel,
-          "aria-label": `选择第 ${idx + 1} 行`,
+          disabled: !canSelect,
+          "aria-disabled": !canSelect ? "true" : undefined,
+          "aria-label": canSelect ? `选择第 ${idx + 1} 行` : `第 ${idx + 1} 行不可选择`,
           onClick: (e) => e.stopPropagation(),
           onChange: (e) => {
+            if (!canSelect) return;
             if (e.target.checked) this.selectedKeys.add(rk);
             else this.selectedKeys.delete(rk);
             this._syncSelectionDom();

@@ -43,10 +43,20 @@ class CreateCheckpointPayload(BaseModel):
     connection_id: str = ""
 
 
+class UpdateCheckpointPayload(BaseModel):
+    name: str
+    description: str = ""
+
+
+class UpdateChangelogNotePayload(BaseModel):
+    note: str = ""
+
+
 class RollbackRequestPayload(BaseModel):
     checkpoint_id: Optional[int] = None
     change_ids: Optional[List[int]] = None
     prefer_backup_table: bool = True
+    include_blocking: bool = False
 
 
 class DeleteMigrationItemsPayload(BaseModel):

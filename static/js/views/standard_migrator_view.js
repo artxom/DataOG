@@ -2165,62 +2165,7 @@ export class StandardMigratorView {
 
     if (this.subMode === "changelog") {
       this._queueExecBatchBtn = null;
-      const cidFilter = "";
-      return el(
-        "div",
-        { style: { display: "inline-flex", alignItems: "center", gap: "6px" } },
-        el(
-          "button",
-          {
-            type: "button",
-            className: "mac-btn mac-btn-sm mac-btn-primary",
-            onClick: () =>
-              this.changelogPanel.openCreateCheckpointModal(
-                this.ws?.active_connection_id || this.activeConnId || ""
-              ),
-          },
-          svgIcon("plus", 13),
-          el("span", { text: "创建 Checkpoint" })
-        ),
-        el("button", {
-          type: "button",
-          className: "mac-btn mac-btn-sm",
-          text: "刷新日志",
-          onClick: () => this.changelogPanel.load(),
-        }),
-        el("button", {
-          type: "button",
-          className: "mac-btn mac-btn-sm",
-          title: "导出标准结构化 JSON 底座（含生效列净映射，供 SQL 改写使用）",
-          text: "导出 JSON 底座",
-          onClick: () =>
-            this._runExportReportTask(
-              "导出落标变更 JSON 底座",
-              () => migratorApi.exportChangelogJson({ connectionId: cidFilter, onlyApplied: true }),
-              { syncCatalog: false }
-            ),
-        }),
-        el("button", {
-          type: "button",
-          className: "mac-btn mac-btn-sm",
-          title: "跳转至「4. 贯标后代码调整」对 SQL / XML 映射脚本执行智能自动改写",
-          text: "代码调整 →",
-          onClick: async () => {
-            await this.onGoCodeAdjust?.({ tab: "sql", connectionId: cidFilter });
-          },
-        }),
-        el("button", {
-          type: "button",
-          className: "mac-btn mac-btn-sm",
-          text: "导出 Excel",
-          onClick: () =>
-            this._runExportReportTask(
-              "导出落标变更台账 Excel",
-              () => migratorApi.exportChangelogExcel({ connectionId: cidFilter }),
-              { syncCatalog: false }
-            ),
-        })
-      );
+      return this.changelogPanel.renderHeaderActions();
     }
 
     this._queueExecBatchBtn = null;
@@ -2639,12 +2584,23 @@ export class StandardMigratorView {
   }
 
   render() {
-    this.settingsDrawerMount.classList?.toggle?.("is-open", this.drawerOpen);
-    this.settingsDrawerMount.setAttribute?.("aria-hidden", String(!this.drawerOpen));
-    this._renderSettingsDrawer();
+    const isChangelog = this.subMode === "changelog";
+    if (isChangelog && this.drawerOpen) {
+      this.drawerOpen = false;
+    }
+    this.root.classList?.toggle?.("is-changelog-fullwidth", isChangelog);
+    this.settingsDrawerMount.classList?.toggle?.("is-open", !isChangelog && this.drawerOpen);
+    this.settingsDrawerMount.setAttribute?.("aria-hidden", String(isChangelog || !this.drawerOpen));
+    if (!isChangelog) {
+      this._renderSettingsDrawer();
+    }
 
     const queueCount = (this.ws?.items || []).length;
-    const appliedChangelogCount = Number(this.changelogPanel?.state?.summary?.applied_count || 0);
+    const appliedChangelogCount = Number(
+      this.changelogPanel?.state?.summary?.applied_count ??
+        this.ws?.summary?.applied_changelog_count ??
+        0
+    );
     this._queueTabBtn = null;
     const tablist = el(
       "div",
@@ -2714,7 +2670,12 @@ export class StandardMigratorView {
 
     clearEl(
       this.tablistMount,
-      el("div", { className: "migrator-tablist-bar" }, tablist, this._drawerToggleBtn)
+      el(
+        "div",
+        { className: "migrator-tablist-bar" },
+        tablist,
+        isChangelog ? null : this._drawerToggleBtn
+      )
     );
 
     if (this.subMode === "bindings") {

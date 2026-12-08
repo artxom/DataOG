@@ -165,6 +165,7 @@ HEADER_SYNONYMS: Dict[str, List[str]] = {
         "贯标前字段类型",
         "贯标前数据类型",
         "原字段类型",
+        "原物理类型",
         "原类型",
         "原数据类型",
         "旧字段类型",
@@ -270,6 +271,7 @@ HEADER_SYNONYMS: Dict[str, List[str]] = {
         "标准字段类型",
         "标准数据类型",
         "新字段类型",
+        "新物理类型",
         "新类型",
         "新数据类型",
         "目标类型",
@@ -618,10 +620,27 @@ def parse_excel_checklist(
         parsed_items: List[Dict[str, Any]] = []
         clean_default_schema = _clean_ident_value(default_schema) or "public"
         clean_default_table = _clean_ident_value(default_table)
+        has_effective_changelog_sheet = any(
+            (t or "").strip().lower() == "有效变更清单" for t in sheet_titles
+        )
 
         for sheet_title in sheet_titles:
             title_norm = (sheet_title or "").strip().lower()
-            if title_norm in ("填写说明", "填表说明", "使用说明", "说明", "目录", "封面", "readme", "instructions"):
+            if title_norm in (
+                "填写说明",
+                "填表说明",
+                "使用说明",
+                "说明",
+                "目录",
+                "封面",
+                "readme",
+                "instructions",
+                "变更总览",
+                "ddl与回滚脚本",
+                "checkpoint快照",
+            ):
+                continue
+            if has_effective_changelog_sheet and title_norm == "变更日志台账":
                 continue
             probe_rows = rwb.extract_sheet_rows_with_merged(sheet_title, max_rows=30)
             if not probe_rows:

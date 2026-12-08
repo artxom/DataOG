@@ -202,6 +202,17 @@ class StandardMigratorService(
         summary = self.ctx.store.get_summary(items=items)
         summary["risk_counts"] = risk_counts
         summary["pending_risk_counts"] = pending_risk_counts
+        applied_cl_cnt = 0
+        try:
+            with self.ctx.store.module_db(scope="workspace") as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM migration_change_logs WHERE event_type = 'MIGRATION' AND status = 'APPLIED'"
+                ).fetchone()
+                if row:
+                    applied_cl_cnt = int(row["cnt"] or 0)
+        except Exception:
+            applied_cl_cnt = 0
+        summary["applied_changelog_count"] = applied_cl_cnt
         return {
             "ok": True,
             "active_connection_id": cid,

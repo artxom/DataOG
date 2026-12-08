@@ -31,6 +31,8 @@ from modules.standard_migrator.schemas import (
     SqlRewriteExportZipPayload,
     StageMigrationFromBindingsPayload,
     TableRebuildPayload,
+    UpdateChangelogNotePayload,
+    UpdateCheckpointPayload,
     XmlRewriteAnalyzePayload,
     XmlRewriteExportZipPayload,
 )
@@ -628,6 +630,7 @@ def api_bindings_stage_migration(
 @router.get("/changelog")
 def api_migrator_changelog(
     connection_id: str = Query(default=""),
+    since_checkpoint_id: Optional[int] = Query(default=None),
     risk_level: str = Query(default=""),
     status: str = Query(default=""),
     keyword: str = Query(default=""),
@@ -638,6 +641,7 @@ def api_migrator_changelog(
     try:
         return StandardMigratorService(ctx).list_changelog_state(
             connection_id=connection_id,
+            since_checkpoint_id=since_checkpoint_id,
             risk_level=risk_level,
             status=status,
             keyword=keyword,
@@ -667,19 +671,81 @@ def api_migrator_changelog_export_json(
 
 
 @router.get("/changelog/export.xlsx")
-def api_migrator_changelog_export_excel(
+async def api_migrator_changelog_export_excel(
+    request: Request,
     connection_id: str = Query(default=""),
+    since_checkpoint_id: Optional[int] = Query(default=None),
+    change_ids: str = Query(default=""),
+    scope: str = Query(default="all"),
+    risk_level: str = Query(default=""),
+    status: str = Query(default=""),
+    keyword: str = Query(default=""),
+    sheets: str = Query(default=""),
+    include_collab_cols: bool = Query(default=True),
+    task_id: str = Query(default=""),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
-    raw = StandardMigratorService(ctx).export_changelog_excel_bytes(
+    parsed_ids: List[int] = []
+    for piece in str(change_ids or "").split(","):
+        s = piece.strip()
+        if s.isdigit() and int(s) > 0:
+            parsed_ids.append(int(s))
+    svc = StandardMigratorService(ctx)
+    dl_name = svc.build_changelog_excel_filename(
         connection_id=connection_id,
+        since_checkpoint_id=since_checkpoint_id,
+        change_ids=parsed_ids or None,
     )
-    return file_download_response(
-        raw,
-        "DataOG_落标变更台账与Checkpoint.xlsx",
-        media_type=MEDIA_TYPE_XLSX,
-        ascii_fallback="migration_changelog.xlsx",
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title="导出落标变更清单 (.xlsx)",
+        start_detail="正在汇总变更日志并生成美观可编辑 Excel 工作簿...",
+        fn=svc.export_changelog_excel_bytes,
+        kwargs={
+            "connection_id": connection_id,
+            "since_checkpoint_id": since_checkpoint_id,
+            "change_ids": parsed_ids or None,
+            "scope": scope,
+            "risk_level": risk_level,
+            "status": status,
+            "keyword": keyword,
+            "sheets": sheets,
+            "include_collab_cols": include_collab_cols,
+        },
+        finish_stage="导出完成",
+        default_detail="美观可编辑落标变更清单 (.xlsx) 已生成",
+        response_fn=lambda raw: file_download_response(
+            raw,
+            dl_name,
+            media_type=MEDIA_TYPE_XLSX,
+            ascii_fallback="migration_changelog.xlsx",
+        ),
     )
+
+
+@router.get("/changelog/{log_id}")
+def api_migrator_changelog_detail(
+    log_id: int,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        return StandardMigratorService(ctx).get_changelog_detail(log_id)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.patch("/changelog/{log_id}/note")
+def api_migrator_update_changelog_note(
+    log_id: int,
+    payload: UpdateChangelogNotePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        return StandardMigratorService(ctx).update_changelog_note(log_id, payload.note)
+    except Exception as exc:
+        return json_error(str(exc), 400)
 
 
 @router.post("/checkpoints")
@@ -693,6 +759,22 @@ def api_migrator_create_checkpoint(
             description=payload.description,
             connection_id=payload.connection_id,
             auto_created=False,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.patch("/checkpoints/{checkpoint_id}")
+def api_migrator_update_checkpoint(
+    checkpoint_id: int,
+    payload: UpdateCheckpointPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        return StandardMigratorService(ctx).update_checkpoint(
+            checkpoint_id,
+            name=payload.name,
+            description=payload.description,
         )
     except Exception as exc:
         return json_error(str(exc), 400)
@@ -719,6 +801,7 @@ def api_migrator_rollback_preview(
             checkpoint_id=payload.checkpoint_id,
             change_ids=payload.change_ids,
             prefer_backup_table=payload.prefer_backup_table,
+            include_blocking=payload.include_blocking,
         )
     except Exception as exc:
         return json_error(str(exc), 400)
@@ -742,6 +825,7 @@ async def api_migrator_rollback_execute(
             "checkpoint_id": payload.checkpoint_id,
             "change_ids": payload.change_ids,
             "prefer_backup_table": payload.prefer_backup_table,
+            "include_blocking": payload.include_blocking,
         },
         default_detail="落标回滚执行完毕",
         count_fn=lambda r: (

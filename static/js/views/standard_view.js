@@ -53,16 +53,16 @@ export class StandardView {
     if (!this._migratorPane) {
       this._migratorPane = new StandardMigratorView({
         onStateUpdate: () => this.refreshHeader?.(),
-        onGoCodeAdjust: async ({ tab = "sql", connectionId = "" } = {}) => {
+        onGoCodeAdjust: async ({ tab = "sql", connectionId = "", sinceCheckpointId = "" } = {}) => {
           this.mode = "code_adjust";
           const pane = this.codeAdjustPane;
           if (tab === "sql" || tab === "xml") {
             pane.activeTab = tab;
           }
-          if (connectionId) {
-            pane.connectionFilter = connectionId;
-            pane.checkpointFilter = "";
+          if (connectionId !== undefined) {
+            pane.connectionFilter = connectionId || "";
           }
+          pane.checkpointFilter = sinceCheckpointId ? String(sinceCheckpointId) : "";
           this.render();
           this.refreshHeader?.();
           await pane.refreshOnActivate();
