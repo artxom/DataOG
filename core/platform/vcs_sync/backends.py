@@ -22,7 +22,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
-from core.platform.storage_paths import _apply_hidden_dir_attrs, redact_private_storage_paths
+from core.platform.storage_paths import (
+    _apply_hidden_dir_attrs,
+    get_app_install_dir,
+    redact_private_storage_paths,
+)
 from core.platform.vcs_sync.sharded_bundle import (
     SHARDED_MANIFEST_EXT,
     derive_svn_branch_name,
@@ -52,9 +56,12 @@ _URL_EMBEDDED_CRED_RE = re.compile(r"(?i)((?:https?|ssh|git|svn|svn\+ssh)://[^/\
 _SVN_LOCAL_ONLY_SUBCOMMANDS = frozenset({"add", "delete", "revert", "cleanup", "resolve", "resolved", "upgrade"})
 _SVN_TRUST_ALL_FAILURES = "unknown-ca,cn-mismatch,expired,not-yet-valid,other"
 
+BUNDLED_SVN_REL_DIR = os.path.join("vcs_bin", "svn")
+BUNDLED_SVN_ENV_OVERRIDE = "DATAOG_BUNDLED_SVN_DIR"
+
 _TOOLS_CACHE_TTL_SEC = 60.0
 _TOOLS_CACHE_LOCK = threading.Lock()
-_TOOLS_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Dict[str, Any]]]] = {}
+_TOOLS_CACHE: Dict[Tuple[str, str, str], Tuple[float, Dict[str, Dict[str, Any]]]] = {}
 
 
 class VcsBackendError(RuntimeError):
@@ -485,8 +492,56 @@ def _probe_cli_in_directory(kind: str, dir_path: str) -> Optional[str]:
     return None
 
 
-def _resolve_cli_executable_detailed(kind: str, custom_path: str = "") -> Tuple[Optional[str], str]:
-    """解析本机 git / svn 可执行文件路径，兼容完整文件路径、bin 目录、安装根目录及带引号路径，并返回精准诊断信息."""
+def find_bundled_cli_executable(kind: str) -> Optional[str]:
+    """定位程序内置的精简 SVN 命令行工具（_internal/vcs_bin/svn/svn.exe），支持 DATAOG_BUNDLED_SVN_DIR 覆写."""
+    if str(kind or "").strip().lower() != "svn":
+        return None
+
+    candidates: List[str] = []
+    env_override = _normalize_cli_path_input(os.environ.get(BUNDLED_SVN_ENV_OVERRIDE, ""))
+    if env_override:
+        if os.path.isfile(env_override):
+            return os.path.abspath(env_override)
+        if os.path.isdir(env_override):
+            candidates.append(env_override)
+
+    if getattr(sys, "frozen", False):
+        meipass = str(getattr(sys, "_MEIPASS", "") or "").strip()
+        if meipass:
+            candidates.append(os.path.join(meipass, BUNDLED_SVN_REL_DIR))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, "_internal", BUNDLED_SVN_REL_DIR))
+        candidates.append(os.path.join(exe_dir, BUNDLED_SVN_REL_DIR))
+    else:
+        candidates.append(os.path.join(get_app_install_dir(), BUNDLED_SVN_REL_DIR))
+
+    seen: set[str] = set()
+    for cand_dir in candidates:
+        if not cand_dir:
+            continue
+        norm = os.path.normcase(os.path.abspath(cand_dir))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if not os.path.isdir(cand_dir):
+            continue
+        found = _probe_cli_in_directory("svn", cand_dir)
+        if found:
+            return os.path.abspath(found)
+    return None
+
+
+def _append_bundled_svn_hint(kind: str, diag_msg: str) -> str:
+    if kind == "svn" and find_bundled_cli_executable("svn"):
+        return f"{diag_msg}（也可清空路径留空以自动使用程序内置 SVN）"
+    return diag_msg
+
+
+def _resolve_cli_executable_with_source(kind: str, custom_path: str = "") -> Tuple[Optional[str], str, str]:
+    """解析本机或程序内置 git / svn 可执行文件路径，返回 (exe_path, source, diag_msg).
+
+    优先级：用户自定义路径 (custom) -> 系统已安装 (system) -> 程序内置兜底 (bundled)。
+    """
     custom = _normalize_cli_path_input(custom_path)
     if custom:
         if os.path.isfile(custom):
@@ -495,25 +550,29 @@ def _resolve_cli_executable_detailed(kind: str, custom_path: str = "") -> Tuple[
             if kind == "svn" and base_low in ("tortoiseproc.exe", "tortoisemerge.exe", "subwcrev.exe", "tsvncache.exe"):
                 sibling = _probe_cli_in_directory("svn", parent_dir)
                 if sibling:
-                    return sibling, ""
+                    return sibling, "custom", ""
                 return (
                     None,
-                    "所选文件是 TortoiseSVN 图形程序，且同目录中未找到 svn.exe："
-                    "请重新运行 TortoiseSVN 安装包 → Modify → 勾选「command line client tools」，"
-                    "或安装 SlikSvn / Subversion 命令行工具",
+                    "",
+                    _append_bundled_svn_hint(
+                        kind,
+                        "所选文件是 TortoiseSVN 图形程序，且同目录中未找到 svn.exe："
+                        "请重新运行 TortoiseSVN 安装包 → Modify → 勾选「command line client tools」，"
+                        "或安装 SlikSvn / Subversion 命令行工具",
+                    ),
                 )
             if kind == "git" and base_low in ("git-bash.exe", "git-gui.exe", "gitk.exe"):
                 sibling = _probe_cli_in_directory("git", parent_dir) or _probe_cli_in_directory(
                     "git", os.path.dirname(parent_dir)
                 )
                 if sibling:
-                    return sibling, ""
-            return os.path.abspath(custom), ""
+                    return sibling, "custom", ""
+            return os.path.abspath(custom), "custom", ""
 
         if os.path.isdir(custom):
             found_in_dir = _probe_cli_in_directory(kind, custom)
             if found_in_dir:
-                return found_in_dir, ""
+                return found_in_dir, "custom", ""
             if kind == "svn" and (
                 _dir_has_file_ci(custom, "tortoiseproc.exe")
                 or _dir_has_file_ci(os.path.join(custom, "bin"), "tortoiseproc.exe")
@@ -521,30 +580,42 @@ def _resolve_cli_executable_detailed(kind: str, custom_path: str = "") -> Tuple[
             ):
                 return (
                     None,
-                    "该目录中未找到 svn.exe（TortoiseSVN 默认安装不含命令行组件："
-                    "请重新运行 TortoiseSVN 安装包 → Modify → 勾选「command line client tools」，"
-                    "或安装 SlikSvn / VisualSVN 等含 svn.exe 的客户端）",
+                    "",
+                    _append_bundled_svn_hint(
+                        kind,
+                        "该目录中未找到 svn.exe（TortoiseSVN 默认安装不含命令行组件："
+                        "请重新运行 TortoiseSVN 安装包 → Modify → 勾选「command line client tools」，"
+                        "或安装 SlikSvn / VisualSVN 等含 svn.exe 的客户端）",
+                    ),
                 )
             return (
                 None,
-                f"指定目录中未找到 {kind} 命令行程序（需要 {kind}.exe 或 {kind}），"
-                f"请确认该目录是否包含可执行文件或直接填写 {kind}.exe 完整路径",
+                "",
+                _append_bundled_svn_hint(
+                    kind,
+                    f"指定目录中未找到 {kind} 命令行程序（需要 {kind}.exe 或 {kind}），"
+                    f"请确认该目录是否包含可执行文件或直接填写 {kind}.exe 完整路径",
+                ),
             )
 
         if os.path.isfile(custom + ".exe"):
-            return os.path.abspath(custom + ".exe"), ""
+            return os.path.abspath(custom + ".exe"), "custom", ""
 
         found_custom = shutil.which(custom)
         if found_custom:
-            return found_custom, ""
+            return found_custom, "custom", ""
         return (
             None,
-            f"指定的 {kind.upper()} 路径不存在，请检查路径是否正确（支持填写 {kind}.exe 完整路径或所在 bin 目录）",
+            "",
+            _append_bundled_svn_hint(
+                kind,
+                f"指定的 {kind.upper()} 路径不存在，请检查路径是否正确（支持填写 {kind}.exe 完整路径或所在 bin 目录）",
+            ),
         )
 
     found = shutil.which(kind)
     if found:
-        return found, ""
+        return found, "system", ""
 
     if os.name == "nt":
         program_files = [
@@ -581,12 +652,16 @@ def _resolve_cli_executable_detailed(kind: str, custom_path: str = "") -> Tuple[
             )
         for cand in candidates:
             if cand and os.path.isfile(cand):
-                return cand, ""
+                return cand, "system", ""
         if kind == "svn":
+            bundled = find_bundled_cli_executable("svn")
+            if bundled:
+                return bundled, "bundled", ""
             for pf in program_files:
                 if os.path.isfile(os.path.join(pf, "TortoiseSVN", "bin", "TortoiseProc.exe")):
                     return (
                         None,
+                        "",
                         "检测到本机已安装 TortoiseSVN，但缺少命令行工具 svn.exe："
                         "请重新运行 TortoiseSVN 安装包 → Modify → 勾选「command line client tools」，"
                         "或安装 SlikSvn",
@@ -599,12 +674,23 @@ def _resolve_cli_executable_detailed(kind: str, custom_path: str = "") -> Tuple[
             f"/opt/local/bin/{kind}",
         ):
             if os.path.isfile(cand):
-                return cand, ""
+                return cand, "system", ""
+        if kind == "svn":
+            bundled = find_bundled_cli_executable("svn")
+            if bundled:
+                return bundled, "bundled", ""
 
     return (
         None,
+        "",
         f"未检测到本机 {kind.upper()} 命令行工具，请先安装或在高级选项中填写 {kind}.exe 完整路径或所在 bin 目录",
     )
+
+
+def _resolve_cli_executable_detailed(kind: str, custom_path: str = "") -> Tuple[Optional[str], str]:
+    """解析本机 git / svn 可执行文件路径，兼容完整文件路径、bin 目录、安装根目录及带引号路径，并返回精准诊断信息."""
+    exe, _source, diag_msg = _resolve_cli_executable_with_source(kind, custom_path)
+    return exe, diag_msg
 
 
 def _resolve_cli_executable(kind: str, custom_path: str = "") -> Optional[str]:
@@ -618,8 +704,12 @@ def detect_vcs_tools(
     *,
     force_refresh: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
-    """探测本机 Git / SVN 命令行工具可用性与版本（带 60s 缓存避免轮询高频拉起子进程，绝不暴露内部私有路径）."""
-    cache_key = (str(custom_git or "").strip(), str(custom_svn or "").strip())
+    """探测本机或程序内置 Git / SVN 命令行工具可用性与版本（带 60s 缓存避免轮询高频拉起子进程，绝不暴露内部私有路径）."""
+    cache_key = (
+        str(custom_git or "").strip(),
+        str(custom_svn or "").strip(),
+        (os.environ.get(BUNDLED_SVN_ENV_OVERRIDE) or "").strip(),
+    )
     now_mono = time.monotonic()
     if not force_refresh:
         with _TOOLS_CACHE_LOCK:
@@ -629,11 +719,13 @@ def detect_vcs_tools(
 
     result: Dict[str, Dict[str, Any]] = {}
     for kind, custom in (("git", cache_key[0]), ("svn", cache_key[1])):
-        exe, diag_msg = _resolve_cli_executable_detailed(kind, custom)
+        exe, source, diag_msg = _resolve_cli_executable_with_source(kind, custom)
         if not exe:
             result[kind] = {
                 "available": False,
                 "version": "",
+                "source": "",
+                "bundled": False,
                 "message": diag_msg or f"未检测到本机 {kind.upper()} 命令行工具",
             }
             continue
@@ -649,17 +741,36 @@ def detect_vcs_tools(
                 out_txt = _decode_process_output(proc.stdout) or _decode_process_output(proc.stderr)
                 first_line = out_txt.strip().splitlines()
                 ver = first_line[0].strip() if first_line else ""
-                result[kind] = {"available": True, "version": ver, "message": ver or "已就绪"}
+                is_bundled = source == "bundled"
+                if is_bundled:
+                    msg = (
+                        f"程序内置 SVN {ver}（免额外安装命令行工具）"
+                        if ver
+                        else "程序内置 SVN 已就绪（免额外安装命令行工具）"
+                    )
+                else:
+                    msg = ver or "已就绪"
+                result[kind] = {
+                    "available": True,
+                    "version": ver,
+                    "source": source,
+                    "bundled": is_bundled,
+                    "message": msg,
+                }
             else:
                 result[kind] = {
                     "available": False,
                     "version": "",
+                    "source": "",
+                    "bundled": False,
                     "message": f"指定的 {kind.upper()} 文件无法作为命令行工具运行（请确认指向 {kind}.exe 或所在 bin 目录）",
                 }
         except Exception:
             result[kind] = {
                 "available": False,
                 "version": "",
+                "source": "",
+                "bundled": False,
                 "message": f"指定的 {kind.upper()} 文件无法执行（请确认指向 {kind}.exe 或所在 bin 目录）",
             }
 

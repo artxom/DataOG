@@ -32,14 +32,31 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt "pyinstaller>=6.10.0"
 
+      - name: 缓存内置 Apache Subversion 1.15.0 x64 归档
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dataog_svn_cache
+          key: windows-svn-1.15.0-x64-98bb798d
+
       - name: 执行 PyInstaller 打包脚本
+        env:
+          DATAOG_SVN_CACHE_DIR: ${{ runner.temp }}/dataog_svn_cache
         run: python build_exe.py --skip-tests
 
-      - name: 2 秒极速冒烟自检 (冻结态依赖 / 原生护盾 / 静态资源 / 插件与 ASGI)
+      - name: 2 秒极速冒烟自检 (冻结态依赖 / 原生护盾 / 内置 SVN / 静态资源 / 插件与 ASGI)
         shell: pwsh
         run: |
           $env:DATAOG_HOME = Join-Path $env:RUNNER_TEMP "dataog_ci_home"
-          dist\DataOG\DataOG.exe --smoke-test
+          $baseSmokeLines = & dist\DataOG\DataOG.exe --smoke-test
+          $baseSmokeExit = $LASTEXITCODE
+          $baseJoined = ($baseSmokeLines | Out-String)
+          Write-Host $baseJoined
+          if ($baseSmokeExit -ne 0) {
+            throw "基础包冻结态冒烟测试失败 (exit=$baseSmokeExit)"
+          }
+          if ($baseJoined -notmatch "bundled_svn=True") {
+            throw "基础包冻结态冒烟测试未检测到内置 SVN 就绪: $baseJoined"
+          }
 
       - name: 压缩完整客户端与构建签名同系列增量包
         shell: pwsh
@@ -100,6 +117,9 @@ jobs:
           }
           if ($joined -notmatch "patch_active=True") {
             throw "增量包冻结态冒烟测试未能激活增量补丁: $joined"
+          }
+          if ($joined -notmatch "bundled_svn=True") {
+            throw "增量包冻结态冒烟测试未能保留内置 SVN 就绪: $joined"
           }
 
       - name: 上传双构建产物至 GitHub Artifacts

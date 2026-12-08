@@ -1122,6 +1122,31 @@ process.exit(0);
             self.assertIn(mod_id, res["modules"])
         self.assertGreaterEqual(int(res["builtin_kb_docs"]), 1)
 
+        # 验证 --smoke-test 的内置 SVN 强校验分支（缺失报错 / 有效可执行脚本通过）
+        from core.platform.vcs_sync.backends import BUNDLED_SVN_ENV_OVERRIDE
+
+        with tempfile.TemporaryDirectory(prefix="dataog_smoke_svn_") as svn_td:
+            empty_dir = os.path.join(svn_td, "empty")
+            os.makedirs(empty_dir, exist_ok=True)
+            with mock.patch.dict(os.environ, {BUNDLED_SVN_ENV_OVERRIDE: empty_dir}, clear=False):
+                with self.assertRaises(RuntimeError):
+                    run_smoke_test(require_native_shield=False, require_bundled_svn=True)
+
+            good_dir = os.path.join(svn_td, "good")
+            os.makedirs(good_dir, exist_ok=True)
+            fake_svn = os.path.join(good_dir, "svn.cmd" if os.name == "nt" else "svn")
+            with open(fake_svn, "w", encoding="utf-8") as fh:
+                if os.name == "nt":
+                    fh.write("@echo off\r\necho 1.15.0\r\n")
+                else:
+                    fh.write("#!/bin/sh\necho 1.15.0\n")
+            if os.name != "nt":
+                os.chmod(fake_svn, 0o755)
+            with mock.patch.dict(os.environ, {BUNDLED_SVN_ENV_OVERRIDE: good_dir}, clear=False):
+                res_svn = run_smoke_test(require_native_shield=False, require_bundled_svn=True)
+                self.assertTrue(res_svn["bundled_svn"])
+                self.assertEqual(res_svn["bundled_svn_version"], "1.15.0")
+
         if not getattr(sys, "frozen", False):
             project_root = os.path.dirname(resolve_static_dir())
             smoke_env = dict(os.environ)
@@ -1153,6 +1178,8 @@ process.exit(0);
             self.assertIn('"v*"', ci_src)
             self.assertIn("build_exe.py --skip-tests", ci_src)
             self.assertIn("DataOG.exe --smoke-test", ci_src)
+            self.assertIn("DATAOG_SVN_CACHE_DIR", ci_src)
+            self.assertIn("bundled_svn=True", ci_src)
 
 
 if __name__ == "__main__":

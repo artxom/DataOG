@@ -8,6 +8,29 @@
 
 ---
 
+## [4.8.0] - 2026-12-08
+
+> **Windows 发行包内置精简版 Apache Subversion 1.15.0 (x64) 命令行工具并实现无感自动兜底**：彻底解决企业/银行 Windows 终端仅安装 TortoiseSVN 图形化客户端（默认未勾选 `command line client tools`）导致 SVN 团队工作区同步报错的问题；通过 18 文件精确 PE 依赖裁剪与 SHA-256 强校验将完整包增量控制在 ~4.4 MB（ZIP），同时保持增量更新包 0 KB 增长与完整 Apache-2.0 开源合规。
+
+### Added
+- **内置精简 SVN 命令行自动兜底引擎 (`core/platform/vcs_sync/backends.py`)**：
+  - 新增 `find_bundled_cli_executable()` 与 `_resolve_cli_executable_with_source()`，建立 **「用户自定义路径 → 系统已安装 → 程序内置 `_internal/vcs_bin/svn/svn.exe` 无感兜底」** 三级解析优先级（支持 `DATAOG_BUNDLED_SVN_DIR` 覆写与冻结态 `sys._MEIPASS` 定位）；
+  - 留空 `cli_path` 时，即使本机仅安装 TortoiseSVN 图形版（缺 `svn.exe`）或未安装任何 SVN，均可自动无感切换至程序内置 SVN 1.15.0；显式填写无效自定义路径时保留精准诊断并提示「清空路径留空以自动使用程序内置 SVN」；
+  - `detect_vcs_tools()` 返回字段新增 `source` (`"custom"` / `"system"` / `"bundled"`) 与 `bundled` 布尔标识，响应与报错严格零物理路径泄露。
+- **Windows 打包期精简 SVN 裁剪、SHA-256 强校验与 CI 缓存流水线 (`build_exe.py`, `.github/workflows/ci.yml`, `.gitignore`)**：
+  - 在 `build_exe.py` 中新增 `extract_minimal_svn_from_zip_bytes()`、`verify_bundled_svn_dir()` 与 `stage_bundled_svn_runtime()`：构建 Windows 发行包时自动拉取并严格校验 VisualSVN Authenticode 签名的官方纯开源 `Apache-Subversion-1.15.0-x64.zip`（SHA-256 锁定 + Zip-Slip 拦截），按 PE 导入表白名单精简提取 18 个必需二进制与完整 `Licenses/` 开源许可声明，于 PyInstaller 完成后独立落盘至 `dist/DataOG/_internal/vcs_bin/svn/`（避免破坏数字签名或与 Python 运行时 DLL 冲突），并实测执行 `svn.exe --version` 验证 `ra_serf`/`ra_svn`/`ra_local` 全协议加载；
+  - 新增 `--skip-bundle-svn`、`--svn-zip`、`--svn-cache-dir` 参数支持离线/自定义打包；`.github/workflows/ci.yml` 新增 `actions/cache@v4` 归档缓存，并在基础包与增量补丁双冒烟测试中强校验 `bundled_svn=True`。
+- **冻结态启动冒烟自检增强 (`core/app_kernel.py`)**：
+  - `run_smoke_test()` 新增 `require_bundled_svn` 核验（Windows 冻结态默认强制开启），实测运行内置 `svn.exe --version --quiet` 并在 `[SMOKE] OK` 输出中报告 `bundled_svn` 状态与版本号。
+
+### Changed
+- **版本同步前端状态展示优化 (`static/js/views/vcs_sync_view.js`)**：
+  - 命中内置 SVN 时，顶栏状态点与「检测」提示清晰呈现 **`SVN 内置已就绪`**，高级选项 `cli_path` 占位文案同步引导「留空自动使用程序内置 SVN」。
+- **版本号同步发布 (`v4.8.0`)**：
+  - 同步升级 `4.7.5 -> 4.8.0` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；新增 2 项内置 SVN 兜底与打包裁剪单元测试，全量 **187 项**自动化单元测试全绿）。
+
+---
+
 ## [4.7.5] - 2026-12-08
 
 > **全面改良「2. 落标绑定与贯标」变更日志与回滚工作台及 5-Sheet 美观可编辑 Excel 一键导出**：新增高留白「变更总览」首屏（含动态公式 + 初始缓存值 + 按表超链接）与数据区零合并单元格的「有效变更清单」人工协作主编辑页（支持编辑后直接回导 UAT/生产复放），并按 Apple HIG 极简行动线重构全宽变更日志界面、传递闭包冲突一键消解与三态回滚回执单。
