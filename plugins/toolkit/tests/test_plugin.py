@@ -43,6 +43,7 @@ class TestPluginStandalone(unittest.TestCase):
             self.assertTrue(data["ok"])
             self.assertEqual(data["plugin_id"], "toolkit")
             self.assertIn("plg_toolkit_presets", data["tables"]["workspace"])
+            self.assertIn("plg_toolkit_ddl_snapshots", data["tables"]["workspace"])
             self.assertIn("plg_toolkit_audit_runs", data["tables"]["private"])
             self.assertIn("plg_toolkit_audit_items", data["tables"]["private"])
 
@@ -54,6 +55,7 @@ class TestPluginStandalone(unittest.TestCase):
                 "views/receipt_card.js",
                 "views/copy_date_panel.js",
                 "views/kill_lock_panel.js",
+                "views/ddl_sync_panel.js",
                 "views/audit_panel.js",
                 "views/roadmap_panel.js",
             ):
@@ -67,6 +69,10 @@ class TestPluginStandalone(unittest.TestCase):
             kl_prog_miss = client.get("/api/modules/toolkit/tools/kill-lock/progress/nonexistent_task")
             self.assertEqual(kl_prog_miss.status_code, 200)
             self.assertFalse(kl_prog_miss.json()["found"])
+
+            ddl_prog_miss = client.get("/api/modules/toolkit/tools/ddl-sync/progress/nonexistent_task")
+            self.assertEqual(ddl_prog_miss.status_code, 200)
+            self.assertFalse(ddl_prog_miss.json()["found"])
 
     @staticmethod
     def _extract_balanced_braces(src: str, start_brace_idx: int) -> str:
@@ -88,6 +94,7 @@ class TestPluginStandalone(unittest.TestCase):
             "frontend/views/receipt_card.js",
             "frontend/views/copy_date_panel.js",
             "frontend/views/kill_lock_panel.js",
+            "frontend/views/ddl_sync_panel.js",
             "frontend/views/audit_panel.js",
         ):
             with open(os.path.join(_ROOT, rel), "r", encoding="utf-8") as f:
@@ -108,6 +115,7 @@ class TestPluginStandalone(unittest.TestCase):
             "frontend/view.js",
             "frontend/views/copy_date_panel.js",
             "frontend/views/kill_lock_panel.js",
+            "frontend/views/ddl_sync_panel.js",
             "frontend/views/audit_panel.js",
         ):
             with open(os.path.join(_ROOT, rel), "r", encoding="utf-8") as f:
@@ -149,6 +157,8 @@ class TestPluginStandalone(unittest.TestCase):
             copy_src = f.read()
         with open(os.path.join(_ROOT, "frontend/views/kill_lock_panel.js"), "r", encoding="utf-8") as f:
             kill_src = f.read()
+        with open(os.path.join(_ROOT, "frontend/views/ddl_sync_panel.js"), "r", encoding="utf-8") as f:
+            ddl_src = f.read()
         with open(os.path.join(_ROOT, "frontend/views/receipt_card.js"), "r", encoding="utf-8") as f:
             receipt_src = f.read()
         with open(os.path.join(_ROOT, "frontend/views/audit_panel.js"), "r", encoding="utf-8") as f:
@@ -173,6 +183,11 @@ class TestPluginStandalone(unittest.TestCase):
             self.assertIn(stage_label, copy_src)
         for stage_label in ("选定目标", "核对会话", "守护清场", "完成回执"):
             self.assertIn(stage_label, kill_src)
+        for stage_label in ("选定范围", "核对结构", "同步进度", "完成回执"):
+            self.assertIn(stage_label, ddl_src)
+        self.assertIn("tk-ring-svg", ddl_src)
+        self.assertIn("getDdlSyncProgress", ddl_src)
+        self.assertIn("buildReceiptCard", ddl_src)
         self.assertIn("tk-ring-svg", kill_src)
         self.assertIn("getKillLockProgress", kill_src)
         self.assertIn("buildReceiptCard", kill_src)

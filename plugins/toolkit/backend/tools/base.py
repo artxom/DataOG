@@ -126,22 +126,6 @@ class ToolRegistry:
 # 预留的后续核心生产工具路线图契约（复用本工具箱的 DialectAdapter + DbSession + AuditService）
 ROADMAP_TOOLS: tuple[ToolDescriptor, ...] = (
     ToolDescriptor(
-        tool_id="ddl_extract_restore",
-        name="建表语句结构化批量提取与跨库还原",
-        category=ToolCategory.DDL_MIGRATION,
-        version="0.1.0",
-        summary="批量解析源库物理表建表 DDL（列、注释、主键、分布键、分区定义、存储参数），支持方言转换并在目标库可审计还原。",
-        status="planned",
-        supported_dialects=("DWS", "POSTGRESQL", "INCEPTOR", "ARGODB", "DM8", "KINGBASE_ORA", "OCEANBASE"),
-        requires_write_access=True,
-        supports_plan=True,
-        supports_cancel=True,
-        supports_retry=True,
-        supports_ai_assist=True,
-        capabilities=("dual_connection", "ddl_extract", "audit_ledger", "workspace_presets"),
-        roadmap_notes="已预留 AuditService 双连接字段 (target_connection_id) 与 DialectAdapter.extract_table_ddl() 扩展接口",
-    ),
-    ToolDescriptor(
         tool_id="table_physical_tuning",
         name="表物理结构调优（分区 / 索引 / 聚簇 / 分布键）",
         category=ToolCategory.PHYSICAL_TUNING,

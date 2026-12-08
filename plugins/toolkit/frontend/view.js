@@ -16,6 +16,7 @@ import { Toast } from "/js/ui/toast.js";
 import { toolkitApi } from "./api.js";
 import { AuditPanel } from "./views/audit_panel.js";
 import { CopyDatePanel } from "./views/copy_date_panel.js";
+import { DdlSyncPanel } from "./views/ddl_sync_panel.js";
 import { KillLockPanel } from "./views/kill_lock_panel.js";
 import { RoadmapPanel } from "./views/roadmap_panel.js";
 
@@ -34,6 +35,7 @@ export class PluginView {
     this.tools = [];
     this.connections = [];
     this.presets = [];
+    this.ddlSnapshots = [];
     this.totalRuns = 0;
     this.selectedConnId = "";
 
@@ -65,6 +67,7 @@ export class PluginView {
           const nextTables = this.databaseTree.getFocusTables(connId) || [];
           this.copyDatePanel.handleConnectionChanged(connId, nextTables);
           this.killLockPanel.handleConnectionChanged(connId, nextTables);
+          this.ddlSyncPanel.handleConnectionChanged(connId, nextTables);
           this.refreshHeader?.();
         }
       },
@@ -73,9 +76,11 @@ export class PluginView {
           this.selectedConnId = connectionId;
           this.copyDatePanel.handleConnectionChanged(connectionId, focusTables || []);
           this.killLockPanel.handleConnectionChanged(connectionId, focusTables || []);
+          this.ddlSyncPanel.handleConnectionChanged(connectionId, focusTables || []);
         } else {
           this.copyDatePanel.setSelectedTablesFromTree(focusTables || []);
           this.killLockPanel.setSelectedTablesFromTree(focusTables || []);
+          this.ddlSyncPanel.setSelectedTablesFromTree(focusTables || []);
         }
         this.refreshHeader?.();
       },
@@ -141,6 +146,33 @@ export class PluginView {
       },
     });
 
+    this.ddlSyncPanel = new DdlSyncPanel({
+      getConnections: () => this.connections,
+      getActiveConnectionId: () => this.selectedConnId,
+      onSelectConnection: (connId, opts = {}) => this._setSelectedConnection(connId, opts),
+      onSyncTreeSelection: (connId, tables) => {
+        if (connId) this.databaseTree.setFocusTables(connId, tables || []);
+      },
+      getPresets: () => this.presets,
+      onPresetsChanged: () => this._reloadPresets(),
+      getSnapshots: () => this.ddlSnapshots,
+      onSnapshotsChanged: () => this._reloadDdlSnapshots(),
+      onRunCompleted: () => {
+        this._refreshAuditCount();
+      },
+      onOpenAuditDetail: (runId) => {
+        this.activeTab = "audit";
+        this._mountActivePanel();
+        this.auditPanel.loadRuns({ openRunId: runId });
+        this.refreshHeader?.();
+      },
+      onStepChanged: (step) => {
+        if (this.activeTab === "ddl_extract_restore") {
+          this.activityWrap.classList.toggle("is-hidden", step === 3);
+        }
+      },
+    });
+
     this.auditPanel = new AuditPanel({
       getConnections: () => this.connections,
       onTotalChanged: (total) => {
@@ -157,6 +189,13 @@ export class PluginView {
           this.refreshHeader?.();
           return;
         }
+        if (run?.tool_id === "ddl_extract_restore") {
+          this.activeTab = "ddl_extract_restore";
+          this._mountActivePanel();
+          this.ddlSyncPanel.applyPrefillFromRun(run, opts);
+          this.refreshHeader?.();
+          return;
+        }
         this.activeTab = "copy_date";
         this._mountActivePanel();
         this.copyDatePanel.applyPrefillFromRun(run, opts);
@@ -167,7 +206,7 @@ export class PluginView {
     this.roadmapPanel = new RoadmapPanel({
       getTools: () => this.tools,
       onOpenActiveTool: (toolId) => {
-        if (toolId === "copy_date" || toolId === "dws_session_guard") {
+        if (toolId === "copy_date" || toolId === "dws_session_guard" || toolId === "ddl_extract_restore") {
           this.activeTab = toolId;
           this._mountActivePanel();
           this.refreshHeader?.();
@@ -189,6 +228,7 @@ export class PluginView {
     this.activityBar?.destroy?.();
     this.copyDatePanel?.destroy?.();
     this.killLockPanel?.destroy?.();
+    this.ddlSyncPanel?.destroy?.();
     this.auditPanel?.destroy?.();
     this.roadmapPanel?.destroy?.();
   }
@@ -200,6 +240,7 @@ export class PluginView {
     const tabs = [
       ["copy_date", "日期复制"],
       ["dws_session_guard", "表锁清场"],
+      ["ddl_extract_restore", "结构同步"],
       ["audit", `执行回执 (${this.totalRuns})`],
       ["roadmap", "更多工具"],
     ];
@@ -262,6 +303,7 @@ export class PluginView {
       this.tools = res.tools || [];
       this.connections = res.connections || [];
       this.presets = res.presets || [];
+      this.ddlSnapshots = res.ddl_snapshots || [];
       this.totalRuns = Number(res.total_runs || 0);
 
       if (!this.selectedConnId) {
@@ -289,9 +331,11 @@ export class PluginView {
         const nextTables = this.selectedConnId ? this.databaseTree.getFocusTables(this.selectedConnId) || [] : [];
         this.copyDatePanel.handleConnectionChanged(this.selectedConnId, nextTables);
         this.killLockPanel.handleConnectionChanged(this.selectedConnId, nextTables);
+        this.ddlSyncPanel.handleConnectionChanged(this.selectedConnId, nextTables);
       }
       this.copyDatePanel.render();
       this.killLockPanel.render();
+      this.ddlSyncPanel.render();
       this.refreshHeader?.();
     } catch (_err) {
       // ignore background refresh error
@@ -304,8 +348,19 @@ export class PluginView {
       this.presets = res.items || [];
       this.copyDatePanel.render();
       this.killLockPanel.render();
+      this.ddlSyncPanel.render();
     } catch (err) {
       Toast.error(err.message || "刷新模板失败");
+    }
+  }
+
+  async _reloadDdlSnapshots() {
+    try {
+      const res = await toolkitApi.listDdlSnapshots(50);
+      this.ddlSnapshots = res.items || [];
+      this.ddlSyncPanel.render();
+    } catch (err) {
+      Toast.error(err.message || "刷新快照列表失败");
     }
   }
 
@@ -331,9 +386,11 @@ export class PluginView {
       const nextTables = this.databaseTree.getFocusTables(connId) || [];
       this.copyDatePanel.handleConnectionChanged(connId, nextTables);
       this.killLockPanel.handleConnectionChanged(connId, nextTables);
+      this.ddlSyncPanel.handleConnectionChanged(connId, nextTables);
     } else {
       this.copyDatePanel.render();
       this.killLockPanel.render();
+      this.ddlSyncPanel.render();
     }
     this.refreshHeader?.();
   }
@@ -361,6 +418,7 @@ export class PluginView {
         if (connectionId === this.selectedConnId) {
           this.copyDatePanel.setSelectedTablesFromTree(prunedFocus);
           this.killLockPanel.setSelectedTablesFromTree(prunedFocus);
+          this.ddlSyncPanel.setSelectedTablesFromTree(prunedFocus);
         }
       }
 
@@ -383,7 +441,10 @@ export class PluginView {
   }
 
   _mountActivePanel() {
-    const usesTree = this.activeTab === "copy_date" || this.activeTab === "dws_session_guard";
+    const usesTree =
+      this.activeTab === "copy_date" ||
+      this.activeTab === "dws_session_guard" ||
+      this.activeTab === "ddl_extract_restore";
     this.sidebarEl.classList.toggle("is-dimmed", !usesTree);
     if (this.activeTab === "copy_date") {
       this.activityWrap.classList.toggle("is-hidden", this.copyDatePanel.step === 3);
@@ -393,6 +454,10 @@ export class PluginView {
       this.activityWrap.classList.toggle("is-hidden", this.killLockPanel.step === 3);
       clearEl(this.panelHost, this.killLockPanel.root);
       this.killLockPanel.render();
+    } else if (this.activeTab === "ddl_extract_restore") {
+      this.activityWrap.classList.toggle("is-hidden", this.ddlSyncPanel.step === 3);
+      clearEl(this.panelHost, this.ddlSyncPanel.root);
+      this.ddlSyncPanel.render();
     } else if (this.activeTab === "audit") {
       this.activityWrap.classList.remove("is-hidden");
       clearEl(this.panelHost, this.auditPanel.root);

@@ -34,11 +34,12 @@ export function formatDurationCompact(ms) {
 export function statusVisualMeta(status, toolId = "") {
   const s = String(status || "").toUpperCase();
   const isGuard = toolId === "dws_session_guard";
+  const isDdlSync = toolId === "ddl_extract_restore";
   if (s === "SUCCESS") {
     return {
       tone: "success",
       symbol: "✓",
-      title: isGuard ? "目标表已清场释放" : "复制已完成",
+      title: isGuard ? "目标表已清场释放" : isDdlSync ? "结构同步已完成" : "复制已完成",
       label: "成功",
     };
   }
@@ -57,7 +58,7 @@ export function statusVisualMeta(status, toolId = "") {
     return {
       tone: "warning",
       symbol: "■",
-      title: isGuard ? "守护已手动停止" : "任务已中止",
+      title: isGuard ? "守护已手动停止" : isDdlSync ? "同步已中止" : "任务已中止",
       label: "已中止",
     };
   }
@@ -67,7 +68,12 @@ export function statusVisualMeta(status, toolId = "") {
   if (s === "RUNNING") {
     return { tone: "primary", symbol: "◌", title: "执行中", label: "执行中" };
   }
-  return { tone: "error", symbol: "×", title: isGuard ? "清场失败" : "执行失败", label: "失败" };
+  return {
+    tone: "error",
+    symbol: "×",
+    title: isGuard ? "清场失败" : isDdlSync ? "同步失败" : "执行失败",
+    label: "失败",
+  };
 }
 
 export async function openAiDiagnoseModal(runId, cacheMap = null) {
@@ -260,10 +266,12 @@ export function buildReceiptCard({
   onNewJob = null,
   onRerun = null,
   onOpenHistory = null,
+  onRestoreSnapshot = null,
 }) {
   const runId = receipt.run_id || "";
   const toolId = String(receipt.tool_id || "copy_date");
   const isSessionGuard = toolId === "dws_session_guard";
+  const isDdlSync = toolId === "ddl_extract_restore";
   const status = String(receipt.status || "FAILED").toUpperCase();
   const vis = statusVisualMeta(status, toolId);
   const summary = receipt.summary || {};
@@ -362,6 +370,86 @@ export function buildReceiptCard({
               className: "tk-muted-line",
               text: receipt.error || receipt.message || "本次守护期间未发现需终结的阻塞进程",
             })
+          ),
+        ];
+  } else if (isDdlSync) {
+    const tables = receipt.tables || [];
+    const isExtract = receipt.mode === "extract_only";
+    failedTables =
+      receipt.failed_tables ||
+      tables.filter((t) => String(t.status || "").toUpperCase() === "FAILED").map((t) => t.fq_name);
+
+    const succCnt = Number(summary.succeeded_tables ?? tables.filter((t) => t.status === "SUCCESS").length);
+    const totalTables = Number(summary.matched_tables ?? tables.length);
+    if (status === "SUCCESS" && isExtract) {
+      heroTitle = "DDL 快照已提取";
+    } else if (status === "PARTIAL" && failedTables.length) {
+      heroTitle = `部分完成（${failedTables.length} 表失败）`;
+    }
+
+    if (isExtract) {
+      kpiItems = [
+        ["导出表数", `${succCnt} / ${totalTables}`],
+        ["分区 / 外键", `${summary.partitioned_count || 0} / ${summary.fk_total || 0}`],
+        ["源库方言", summary.source_db_type || "-"],
+        ["快照状态", receipt.snapshot_id ? "已存档" : "未存档"],
+      ];
+    } else {
+      const createdCnt = Number(summary.created_count || 0);
+      const rebuiltCnt = Number(summary.rebuilt_count || 0);
+      const restoredRows = Number(summary.total_inserted_rows || summary.restored_rows || 0);
+      const fkTotal = Number(summary.fk_total || 0);
+      const fkSucc = Number(summary.fk_succeeded || 0);
+      kpiItems = [
+        ["成功表数", `${succCnt} / ${totalTables}`],
+        ["新建 / 重建", `新 ${createdCnt} · 建 ${rebuiltCnt}`],
+        ["回插行数", formatCompactCount(restoredRows)],
+        ["延迟外键", fkTotal > 0 ? `${fkSucc} / ${fkTotal}` : "无外键"],
+      ];
+    }
+    footRightText = receipt.dialect_direction || "";
+
+    ledgerRows = tables.length
+      ? tables.map((t) => {
+          const tv = statusVisualMeta(t.status, toolId);
+          const fq = t.fq_name || (t.schema_name ? `${t.schema_name}.${t.table_name}` : t.table_name || "-");
+          const metricText = isExtract
+            ? `${t.col_count || 0} 列`
+            : Number(t.restored_rows || 0) > 0
+            ? `+${formatCompactCount(t.restored_rows)} 行`
+            : formatDurationCompact(t.duration_ms);
+          return el(
+            "div",
+            { className: "tk-inset-row tk-receipt-row" },
+            el(
+              "div",
+              { className: "tk-receipt-row-left" },
+              el("span", { className: `tk-dot is-${tv.tone}` }),
+              el(
+                "div",
+                { className: "tk-receipt-row-meta" },
+                el("div", { className: "tk-receipt-tbl mono", text: fq }),
+                el("div", { className: "tk-receipt-sub", text: t.message || tv.label })
+              )
+            ),
+            el(
+              "div",
+              { className: "tk-receipt-row-right" },
+              el("span", { className: "tk-muted-line tabular-nums", text: metricText }),
+              el("button", {
+                type: "button",
+                className: "mac-btn btn-xs",
+                text: "SQL 存证",
+                onClick: () => openStepSqlModal({ runId, tableFq: fq, preloadedItems }),
+              })
+            )
+          );
+        })
+      : [
+          el(
+            "div",
+            { className: "tk-inset-row tk-receipt-empty" },
+            el("span", { className: "tk-muted-line", text: receipt.error || receipt.message || "本次未处理任何物理表" })
           ),
         ];
   } else {
@@ -529,6 +617,22 @@ export function buildReceiptCard({
               onClick: () => openRawReportModal(runId, receipt.report_text),
             })
           : null,
+        isDdlSync && receipt.snapshot_id
+          ? el("button", {
+              type: "button",
+              className: "mac-btn btn-xs",
+              text: "下载 .sql",
+              onClick: () => toolkitApi.exportDdlSnapshot(receipt.snapshot_id, "sql"),
+            })
+          : null,
+        isDdlSync && receipt.snapshot_id
+          ? el("button", {
+              type: "button",
+              className: "mac-btn btn-xs",
+              text: "下载 meta.csv",
+              onClick: () => toolkitApi.exportDdlSnapshot(receipt.snapshot_id, "csv"),
+            })
+          : null,
         runId && !hasLedgerRows
           ? el("button", {
               type: "button",
@@ -563,6 +667,14 @@ export function buildReceiptCard({
               className: "mac-btn mac-btn-primary",
               text: `重试失败表 (${failedTables.length})`,
               onClick: () => onRetryFailed(failedTables, runId),
+            })
+          : null,
+        isDdlSync && receipt.snapshot_id && onRestoreSnapshot
+          ? el("button", {
+              type: "button",
+              className: "mac-btn",
+              text: "去还原此快照 →",
+              onClick: () => onRestoreSnapshot(receipt.snapshot_id),
             })
           : null,
         mode === "stage" && onNewJob

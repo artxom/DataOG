@@ -10,10 +10,12 @@ from core.platform.context import PlatformContext
 from .ai_assistant import ToolkitAIAssistant
 from .audit import AUDIT_ITEMS_TABLE, AUDIT_RUNS_TABLE, AuditService
 from .db_session import TABLE_LOCK_REGISTRY
+from .ddl_snapshots import DDL_SNAPSHOTS_TABLE, DdlSnapshotService, parse_imported_bundle
 from .dialects import describe_connection_dialect
 from .presets import PRESETS_TABLE, PresetService
 from .tools import get_tool_registry
 from .tools.copy_date import LIVE_PROGRESS_STORE
+from .tools.ddl_sync import DDL_SYNC_PROGRESS_STORE
 from .tools.kill_lock import KILL_LOCK_PROGRESS_STORE
 
 META_KEY_LAST_TOOL = "toolkit_last_tool_id"
@@ -32,6 +34,7 @@ class ToolkitService:
         self.ctx = ctx
         self.audit = AuditService(ctx.store)
         self.presets = PresetService(ctx.store)
+        self.ddl_snapshots = DdlSnapshotService(ctx.store)
         self.ai = ToolkitAIAssistant(ctx)
         self.registry = get_tool_registry()
 
@@ -39,6 +42,7 @@ class ToolkitService:
     def ensure_schema(store: Any) -> None:
         AuditService.ensure_schema(store)
         PresetService.ensure_schema(store)
+        DdlSnapshotService.ensure_schema(store)
 
     @staticmethod
     def on_startup(ctx: Any) -> None:
@@ -55,6 +59,7 @@ class ToolkitService:
 
         recent_runs = self.audit.list_runs(page=1, page_size=12)
         presets = self.presets.list_presets()
+        ddl_snapshots = self.ddl_snapshots.list_snapshots(limit=50)
         llm_models = []
         try:
             llm_models = self.ctx.llm_hub.list_available_models() or []
@@ -65,7 +70,7 @@ class ToolkitService:
             "ok": True,
             "plugin_id": "toolkit",
             "tables": {
-                "workspace": [PRESETS_TABLE],
+                "workspace": [PRESETS_TABLE, DDL_SNAPSHOTS_TABLE],
                 "private": [AUDIT_RUNS_TABLE, AUDIT_ITEMS_TABLE],
             },
             "last_tool_id": self.ctx.store.get_meta(META_KEY_LAST_TOOL, "copy_date") or "copy_date",
@@ -75,6 +80,7 @@ class ToolkitService:
             "recent_runs": recent_runs["items"],
             "total_runs": recent_runs["total"],
             "presets": presets,
+            "ddl_snapshots": ddl_snapshots,
             "active_locks": TABLE_LOCK_REGISTRY.snapshot(),
             "ai_ready": len(llm_models) > 0,
             "ai_models": llm_models[:8],
@@ -213,6 +219,87 @@ class ToolkitService:
         if not snap:
             return {"ok": True, "found": False, "progress": None}
         return {"ok": True, "found": True, "progress": snap}
+
+    def plan_ddl_sync(
+        self,
+        params: Dict[str, Any],
+        *,
+        progress_cb: Optional[Callable[..., None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        conn_id = str(params.get("source_connection_id") or params.get("target_connection_id") or "").strip()
+        if conn_id:
+            try:
+                self.ctx.store.save_meta(META_KEY_LAST_CONN, conn_id)
+                self.ctx.store.save_meta(META_KEY_LAST_TOOL, "ddl_extract_restore")
+            except Exception:
+                pass
+        tool = self.registry.get("ddl_extract_restore")
+        return tool.plan(self.ctx, params, progress_cb=progress_cb, cancel_check=cancel_check)
+
+    def execute_ddl_sync(
+        self,
+        params: Dict[str, Any],
+        *,
+        task_id: str = "",
+        progress_cb: Optional[Callable[..., None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        conn_id = str(params.get("source_connection_id") or params.get("target_connection_id") or "").strip()
+        if conn_id:
+            try:
+                self.ctx.store.save_meta(META_KEY_LAST_CONN, conn_id)
+                self.ctx.store.save_meta(META_KEY_LAST_TOOL, "ddl_extract_restore")
+            except Exception:
+                pass
+        tool = self.registry.get("ddl_extract_restore")
+        return tool.execute(
+            self.ctx, params, task_id=task_id, progress_cb=progress_cb, cancel_check=cancel_check
+        )
+
+    @staticmethod
+    def get_ddl_sync_progress(task_id: str) -> Dict[str, Any]:
+        snap = DDL_SYNC_PROGRESS_STORE.get(str(task_id or "").strip())
+        if not snap:
+            return {"ok": True, "found": False, "progress": None}
+        return {"ok": True, "found": True, "progress": snap}
+
+    def list_ddl_snapshots(self, limit: int = 50) -> List[Dict[str, Any]]:
+        return self.ddl_snapshots.list_snapshots(limit=limit)
+
+    def get_ddl_snapshot(self, snapshot_id: str) -> Dict[str, Any]:
+        return self.ddl_snapshots.get_snapshot(snapshot_id)
+
+    def import_ddl_snapshot(
+        self,
+        *,
+        content: str,
+        filename: str = "",
+        name: str = "",
+        default_schema: str = "public",
+        notes: str = "",
+    ) -> Dict[str, Any]:
+        parsed = parse_imported_bundle(content, filename=filename, default_schema=default_schema)
+        snap_name = (
+            str(name or "").strip()
+            or parsed.get("name")
+            or (re.sub(r"\.(?:json|csv|sql)$", "", str(filename or "").strip(), flags=re.IGNORECASE) if filename else "")
+            or f"导入快照_{len(parsed['items'])}表"
+        )
+        saved = self.ddl_snapshots.save_snapshot(
+            name=snap_name,
+            items=parsed["items"],
+            source_db_type=parsed.get("source_db_type") or "",
+            source_env_label=parsed.get("source_env_label") or f"{parsed['format'].upper()} 导入",
+            notes=notes or f"由 {filename or parsed['format']} 导入",
+        )
+        return {"ok": True, "format": parsed["format"], "snapshot": saved}
+
+    def delete_ddl_snapshot(self, snapshot_id: str) -> bool:
+        return self.ddl_snapshots.delete_snapshot(snapshot_id)
+
+    def export_ddl_snapshot(self, snapshot_id: str, fmt: str = "sql") -> Tuple[bytes, str, str]:
+        return self.ddl_snapshots.export_snapshot(snapshot_id, fmt=fmt)
 
     def list_audit_runs(
         self,

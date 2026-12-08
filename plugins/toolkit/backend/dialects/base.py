@@ -830,8 +830,74 @@ class DialectAdapter(abc.ABC):
     # 后续工具扩展钩子（DDL 结构化批量提取、DWS 会话监听查杀、物理结构调优）
     # ------------------------------------------------------------------
 
-    def extract_table_ddl(self, session: ManagedDbSession, schema_name: str, table_name: str) -> Dict[str, Any]:
+    def probe_ddl_env(self, session: ManagedDbSession) -> Dict[str, Any]:
+        _ = session
+        return {
+            "is_dws": self.capabilities.dialect_id == "DWS",
+            "has_tabledef_func": False,
+            "has_relispartition": False,
+            "has_attidentity": False,
+            "has_attgenerated": False,
+            "has_partkeydef": False,
+            "has_jsonb": False,
+            "pg_version": self.server_version,
+            "pg_ver_num": 0,
+            "env_name": self.capabilities.display_name,
+        }
+
+    def extract_table_ddl(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = (session, schema_name, table_name, env)
         raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现结构化 DDL 提取")
+
+    def inspect_target_table_for_sync(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = (session, schema_name, table_name, env)
+        raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现目标表同步探查")
+
+    def apply_lock_timeout(self, session: ManagedDbSession, seconds: int = 5) -> str:
+        _ = (session, seconds)
+        return ""
+
+    def ensure_schema_exists(self, session: ManagedDbSession, schema_name: str) -> Tuple[str, Optional[str]]:
+        _ = session
+        return (str(schema_name or self.default_schema or ""), None)
+
+    def backup_existing_table(
+        self,
+        session: ManagedDbSession,
+        target_info: Dict[str, Any],
+        bak_suffix: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = (session, target_info, bak_suffix, env)
+        raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现老表安全备份重命名")
+
+    def restore_data_from_backup(
+        self,
+        session: ManagedDbSession,
+        new_schema: str,
+        new_table: str,
+        bak_schema: str,
+        bak_table: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = (session, new_schema, new_table, bak_schema, bak_table, env)
+        raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现备份表数据回插")
 
     def list_active_sessions(self, session: ManagedDbSession, *, filters: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现集群活跃会话监控")

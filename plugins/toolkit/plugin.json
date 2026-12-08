@@ -3,7 +3,7 @@
   "api_version": "4.0",
   "plugin_id": "toolkit",
   "name": "便利工具箱",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "summary": "面向 PostgreSQL / 华为 DWS / 星环 Inceptor(ORC ACID & ArgoDB) 的可审计数仓运维工具箱",
   "author": "artxom",
   "min_platform_version": "4.0.0",
@@ -11,7 +11,7 @@
   "desktop_app": {
     "app_id": "toolkit",
     "title": "便利工具箱",
-    "default_summary": "批量日期复制 · 表锁清场守护 · 不可变审计账本",
+    "default_summary": "批量日期复制 · 表锁清场 · 表结构同步 · 审计账本",
     "entry_js": "register.js",
     "stylesheets": [
       "style.css"
@@ -24,7 +24,8 @@
   },
   "storage": {
     "workspace_tables": [
-      "plg_toolkit_presets"
+      "plg_toolkit_presets",
+      "plg_toolkit_ddl_snapshots"
     ],
     "private_tables": [
       "plg_toolkit_audit_runs",

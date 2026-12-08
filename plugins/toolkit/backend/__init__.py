@@ -5,6 +5,7 @@ from __future__ import annotations
 from core.platform.module_registry import ModuleSpec
 
 from .audit import AUDIT_ITEMS_TABLE, AUDIT_RUNS_TABLE
+from .ddl_snapshots import DDL_SNAPSHOTS_TABLE
 from .presets import PRESETS_TABLE
 from .router import router
 from .service import META_KEY_LAST_CONN, META_KEY_LAST_TOOL, ToolkitService
@@ -21,7 +22,7 @@ MODULE_SPEC = ModuleSpec(
     api_prefix="/api/modules/toolkit",
     router=router,
     desktop_app_id="toolkit",
-    workspace_tables=(PRESETS_TABLE,),
+    workspace_tables=(PRESETS_TABLE, DDL_SNAPSHOTS_TABLE),
     private_tables=(AUDIT_RUNS_TABLE, AUDIT_ITEMS_TABLE),
     workspace_meta_keys=(META_KEY_LAST_TOOL, META_KEY_LAST_CONN),
     init_hook=_init_plugin,

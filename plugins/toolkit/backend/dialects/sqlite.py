@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import datetime
 import re
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..db_session import ManagedDbSession
+from ..ddl_sanitizer import make_safe_backup_name
 from .base import (
     ColumnMeta,
     DateFormatKind,
@@ -250,3 +251,243 @@ class SqliteDialectAdapter(DialectAdapter):
     ) -> List[DayStepAction]:
         _ = (live_part_info, options)
         return self.build_standard_delete_insert_steps(meta, source_date, target_date)
+
+    # ------------------------------------------------------------------
+    # SQLite DDL 提取、目标探查、安全备份与数据回插（供离线沙箱与端到端测试）
+    # ------------------------------------------------------------------
+
+    def probe_ddl_env(self, session: ManagedDbSession) -> Dict[str, Any]:
+        ver = str(session.probe_scalar("SELECT sqlite_version()", default="3") or "3").strip()
+        return {
+            "is_dws": False,
+            "has_tabledef_func": False,
+            "has_relispartition": False,
+            "has_attidentity": False,
+            "has_attgenerated": False,
+            "has_partkeydef": False,
+            "has_jsonb": False,
+            "pg_version": ver,
+            "pg_ver_num": 0,
+            "env_name": f"SQLite {ver} (离线沙箱)",
+        }
+
+    def extract_table_ddl(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = env
+        act_schema = schema_name or self.default_schema or "main"
+        row = session.query_one(
+            "SELECT name, type, sql FROM sqlite_master WHERE lower(name) = lower(?) AND type IN ('table', 'view')",
+            (table_name,),
+        )
+        if not row:
+            raise ValueError(f"物理表 [{table_name}] 不存在")
+        act_table = str(row[0])
+        obj_type = str(row[1] or "table").lower()
+        create_sql = str(row[2] or "").strip()
+        if obj_type != "table" or not create_sql:
+            raise ValueError(f"对象 [{act_table}] 为视图而非物理表，无法提取建表 DDL")
+
+        idx_rows = session.query_all(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' AND lower(tbl_name) = lower(?) AND sql IS NOT NULL ORDER BY name",
+            (act_table,),
+        )
+        ddl_parts = [create_sql.rstrip(";") + ";"]
+        for ir in idx_rows:
+            if ir and ir[0]:
+                ddl_parts.append(str(ir[0]).strip().rstrip(";") + ";")
+
+        try:
+            col_rows = session.query_all(f"PRAGMA table_xinfo({self.quote_ident(act_table)})")
+            col_names = [str(r[1]) for r in col_rows if len(r) <= 6 or int(r[6] or 0) != 1]
+        except Exception:
+            col_rows = session.query_all(f"PRAGMA table_info({self.quote_ident(act_table)})")
+            col_names = [str(r[1]) for r in col_rows]
+
+        return {
+            "schema_name": act_schema,
+            "table_name": act_table,
+            "col_count": len(col_names),
+            "storage_type": "行存(SQLite)",
+            "dist_type": "NONE(单机)",
+            "part_type": "普通表",
+            "ddl_content": "\n".join(ddl_parts) + "\n",
+            "export_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "is_partitioned": False,
+            "has_fk": "foreign key" in create_sql.lower(),
+            "index_count": len(idx_rows),
+            "comment_count": 0,
+            "columns": col_names,
+        }
+
+    def inspect_target_table_for_sync(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = env
+        act_schema = schema_name or self.default_schema or "main"
+        row = session.probe_one(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(?)",
+            (table_name,),
+        )
+        if not row:
+            return {
+                "exists": False,
+                "schema_exists": True,
+                "actual_schema": act_schema,
+                "actual_table": table_name,
+                "oid": None,
+                "relkind": "r",
+                "has_data": False,
+                "columns": [],
+            }
+        act_table = str(row[0])
+        has_data_row = session.probe_one(f"SELECT 1 FROM {self.quote_ident(act_table)} LIMIT 1")
+        try:
+            col_rows = session.query_all(f"PRAGMA table_xinfo({self.quote_ident(act_table)})")
+            cols = [
+                {"name": str(r[1]), "raw_type": str(r[2] or "TEXT")}
+                for r in col_rows
+                if len(r) <= 6 or int(r[6] or 0) != 1
+            ]
+        except Exception:
+            col_rows = session.query_all(f"PRAGMA table_info({self.quote_ident(act_table)})")
+            cols = [{"name": str(r[1]), "raw_type": str(r[2] or "TEXT")} for r in col_rows]
+        return {
+            "exists": True,
+            "schema_exists": True,
+            "actual_schema": act_schema,
+            "actual_table": act_table,
+            "oid": act_table,
+            "relkind": "r",
+            "has_data": has_data_row is not None,
+            "columns": cols,
+        }
+
+    def apply_lock_timeout(self, session: ManagedDbSession, seconds: int = 5) -> str:
+        ms = max(1000, min(300000, int(seconds or 5) * 1000))
+        sql = f"PRAGMA busy_timeout = {ms}"
+        try:
+            session.execute(sql)
+            return sql
+        except Exception:
+            return ""
+
+    def ensure_schema_exists(self, session: ManagedDbSession, schema_name: str) -> Tuple[str, Optional[str]]:
+        _ = session
+        return (str(schema_name or self.default_schema or "main"), None)
+
+    def backup_existing_table(
+        self,
+        session: ManagedDbSession,
+        target_info: Dict[str, Any],
+        bak_suffix: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = env
+        act_schema = str(target_info.get("actual_schema") or "main")
+        act_table = str(target_info["actual_table"])
+        existing_rows = session.query_all("SELECT lower(name) FROM sqlite_master WHERE name IS NOT NULL")
+        existing_low = {str(r[0]) for r in existing_rows if r and r[0]}
+
+        bak_table = make_safe_backup_name(act_table, bak_suffix, existing_low)
+        executed_sqls: List[str] = []
+
+        # SQLite 不支持 ALTER INDEX RENAME：先移除原表上的显式索引以释放索引名，保留备份数据完好无损
+        idx_rows = session.query_all(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND lower(tbl_name) = lower(?) AND sql IS NOT NULL",
+            (act_table,),
+        )
+        dropped_idxs: List[str] = []
+        for ir in idx_rows:
+            iname = str(ir[0])
+            drop_sql = f"DROP INDEX IF EXISTS {self.quote_ident(iname)}"
+            session.execute(drop_sql)
+            executed_sqls.append(drop_sql)
+            dropped_idxs.append(iname)
+
+        ren_sql = f"ALTER TABLE {self.quote_ident(act_table)} RENAME TO {self.quote_ident(bak_table)}"
+        session.execute(ren_sql)
+        executed_sqls.append(ren_sql)
+
+        return {
+            "backup_schema": act_schema,
+            "backup_table_name": bak_table,
+            "backup_full_name": self.quote_ident(bak_table),
+            "backup_oid": bak_table,
+            "executed_sqls": executed_sqls,
+            "renamed_sequences": [],
+            "renamed_indexes": dropped_idxs,
+            "renamed_partitions": [],
+        }
+
+    def restore_data_from_backup(
+        self,
+        session: ManagedDbSession,
+        new_schema: str,
+        new_table: str,
+        bak_schema: str,
+        bak_table: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = (new_schema, bak_schema, env)
+        q_new = self.quote_ident(new_table)
+        q_bak = self.quote_ident(bak_table)
+
+        def _get_cols(qtbl: str) -> List[Tuple[str, bool]]:
+            try:
+                rows = session.query_all(f"PRAGMA table_xinfo({qtbl})")
+                out: List[Tuple[str, bool]] = []
+                for r in rows:
+                    hidden = int(r[6] or 0) if len(r) > 6 else 0
+                    if hidden == 1:
+                        continue
+                    out.append((str(r[1]), hidden in (2, 3)))
+                return out
+            except Exception:
+                rows = session.query_all(f"PRAGMA table_info({qtbl})")
+                return [(str(r[1]), False) for r in rows]
+
+        new_cols = _get_cols(q_new)
+        bak_cols = {c.lower(): c for c, _ in _get_cols(q_bak)}
+
+        ins_cols: List[str] = []
+        sel_cols: List[str] = []
+        for ncol, is_gen in new_cols:
+            if is_gen:
+                continue
+            ocol = bak_cols.get(ncol.lower())
+            if ocol:
+                ins_cols.append(self.quote_ident(ncol))
+                sel_cols.append(self.quote_ident(ocol))
+
+        if not ins_cols:
+            return {
+                "restored_rows": 0,
+                "common_col_count": 0,
+                "type_cast_cols": [],
+                "resynced_sequences": [],
+                "executed_sqls": [],
+            }
+
+        insert_sql = f"INSERT INTO {q_new} ({', '.join(ins_cols)}) SELECT {', '.join(sel_cols)} FROM {q_bak}"
+        res = session.execute(insert_sql)
+        restored_rows = max(0, int(res.rowcount or 0))
+        return {
+            "restored_rows": restored_rows,
+            "common_col_count": len(ins_cols),
+            "type_cast_cols": [],
+            "resynced_sequences": [],
+            "executed_sqls": [insert_sql],
+        }

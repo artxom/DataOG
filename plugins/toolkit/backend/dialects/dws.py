@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..db_session import ManagedDbSession
+from .postgresql import PostgresDialectAdapter
 from .base import (
     SYSTEM_SCHEMAS,
     ColumnMeta,
@@ -1197,3 +1198,165 @@ class DwsDialectAdapter(DialectAdapter):
                 }
             )
         return out
+
+    # ------------------------------------------------------------------
+    # 华为 DWS DDL 结构化提取、目标探查、安全备份与数据回插
+    # ------------------------------------------------------------------
+
+    def _pg_helper(self) -> PostgresDialectAdapter:
+        helper = PostgresDialectAdapter(db_type="POSTGRESQL", default_schema=self.default_schema)
+        helper.server_version = self.server_version
+        return helper
+
+    def probe_ddl_env(self, session: ManagedDbSession) -> Dict[str, Any]:
+        env = self._pg_helper().probe_ddl_env(session)
+        env["is_dws"] = True
+        env["env_name"] = "华为 DWS (分布式)"
+        return env
+
+    def extract_table_ddl(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        eff_env = env or self.probe_ddl_env(session)
+        if not eff_env.get("has_tabledef_func"):
+            return self._pg_helper().extract_table_ddl(session, schema_name, table_name, env=eff_env)
+
+        rel_row = session.query_one(
+            """
+            SELECT c.oid, n.nspname::text, c.relname::text, c.relkind::text, c.reloptions
+            FROM pg_catalog.pg_class c
+            INNER JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE lower(n.nspname) = lower(%s) AND lower(c.relname) = lower(%s)
+            ORDER BY c.oid DESC
+            LIMIT 1
+            """,
+            (schema_name, table_name),
+        )
+        if not rel_row:
+            raise ValueError(f"物理表 [{schema_name}.{table_name}] 不存在或无访问权限")
+
+        table_oid = int(rel_row[0])
+        act_schema = str(rel_row[1] or schema_name)
+        act_table = str(rel_row[2] or table_name)
+        relkind = str(rel_row[3] or "r").lower()
+        relopts = parse_pg_array_text(rel_row[4])
+
+        if relkind in ("v", "m"):
+            raise ValueError(f"对象 [{act_schema}.{act_table}] 为视图而非物理表，无法提取建表 DDL")
+
+        ddl_raw = session.query_scalar("SELECT pg_get_tabledef(%s)", (table_oid,), default="")
+        if not str(ddl_raw or "").strip():
+            return self._pg_helper().extract_table_ddl(session, act_schema, act_table, env=eff_env)
+
+        ddl_text = str(ddl_raw)
+        ddl_text = re.sub(r'\s+TO\s+GROUP\s+("[^"]+"|[a-zA-Z0-9_\'\.]+)', "", ddl_text, flags=re.IGNORECASE)
+        ddl_text = re.sub(r"\s+TO\s+NODE\s*\([^\)]+\)", "", ddl_text, flags=re.IGNORECASE)
+        ddl_text = re.sub(
+            r'\s+USING\s+INDEX\s+TABLESPACE\s+("[^"]+"|[a-zA-Z0-9_\'\.]+)',
+            "",
+            ddl_text,
+            flags=re.IGNORECASE,
+        )
+        ddl_text = re.sub(r'\s+TABLESPACE\s+("[^"]+"|[a-zA-Z0-9_\'\.]+)', "", ddl_text, flags=re.IGNORECASE)
+
+        col_rows = (
+            session.probe_all(
+                """
+                SELECT a.attname::text
+                FROM pg_catalog.pg_attribute a
+                WHERE a.attrelid = %s AND a.attnum > 0 AND NOT a.attisdropped
+                ORDER BY a.attnum
+                """,
+                (table_oid,),
+            )
+            or []
+        )
+        col_names = [str(r[0]) for r in col_rows]
+
+        meta_row = session.probe_one(
+            """
+            SELECT
+                COALESCE(MAX(CASE upper(COALESCE(xc.pclocatortype, ''))
+                    WHEN 'H' THEN 'HASH'
+                    WHEN 'R' THEN 'REPLICATION'
+                    WHEN 'N' THEN 'ROUNDROBIN'
+                    ELSE 'NONE'
+                END), 'NONE'),
+                COALESCE(MAX(CASE lower(COALESCE(c.parttype, 'n'))
+                    WHEN 'p' THEN '分区表'
+                    ELSE '普通表'
+                END), '普通表')
+            FROM pg_catalog.pg_class c
+            LEFT JOIN pg_catalog.pgxc_class xc ON xc.pcrelid = c.oid
+            WHERE c.oid = %s
+            """,
+            (table_oid,),
+        )
+        dist_type = str(meta_row[0]) if meta_row and meta_row[0] else "NONE"
+        part_type = str(meta_row[1]) if meta_row and meta_row[1] else "普通表"
+        storage_type = (
+            "列存(COLUMN)"
+            if any("orientation=column" in opt.lower() for opt in relopts)
+            else "行存(ROW)"
+        )
+        has_fk = bool(re.search(r"\bFOREIGN\s+KEY\b", ddl_text, re.IGNORECASE))
+        return {
+            "schema_name": act_schema,
+            "table_name": act_table,
+            "col_count": len(col_names),
+            "storage_type": storage_type,
+            "dist_type": dist_type,
+            "part_type": part_type,
+            "ddl_content": ddl_text.strip() + "\n",
+            "export_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "is_partitioned": part_type == "分区表",
+            "has_fk": has_fk,
+            "index_count": len(re.findall(r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b", ddl_text, re.IGNORECASE)),
+            "comment_count": len(re.findall(r"\bCOMMENT\s+ON\b", ddl_text, re.IGNORECASE)),
+            "columns": col_names,
+        }
+
+    def inspect_target_table_for_sync(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._pg_helper().inspect_target_table_for_sync(session, schema_name, table_name, env=env)
+
+    def apply_lock_timeout(self, session: ManagedDbSession, seconds: int = 5) -> str:
+        return self._pg_helper().apply_lock_timeout(session, seconds=seconds)
+
+    def ensure_schema_exists(self, session: ManagedDbSession, schema_name: str) -> Tuple[str, Optional[str]]:
+        return self._pg_helper().ensure_schema_exists(session, schema_name)
+
+    def backup_existing_table(
+        self,
+        session: ManagedDbSession,
+        target_info: Dict[str, Any],
+        bak_suffix: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._pg_helper().backup_existing_table(session, target_info, bak_suffix, env=env)
+
+    def restore_data_from_backup(
+        self,
+        session: ManagedDbSession,
+        new_schema: str,
+        new_table: str,
+        bak_schema: str,
+        bak_table: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._pg_helper().restore_data_from_backup(
+            session, new_schema, new_table, bak_schema, bak_table, env=env
+        )
