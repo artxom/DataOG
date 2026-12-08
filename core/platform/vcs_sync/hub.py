@@ -1155,6 +1155,21 @@ class VcsSyncHub:
             all_files,
             write_changes=True,
         )
+        # 防御性校验：任何在磁盘内容一致但尚未纳入 Git/SVN 版本控制的分片，严禁归入 unchanged，强制提升为 added 一并提交
+        untracked_rels = backend.list_untracked_rel_paths(bundle_dir)
+        if untracked_rels and diff.unchanged:
+            still_unchanged: List[str] = []
+            for repo_rel in diff.unchanged:
+                if repo_rel in untracked_rels:
+                    diff.added.append(repo_rel)
+                    full_p = os.path.join(backend.worktree_dir, *repo_rel.split("/"))
+                    try:
+                        diff.transfer_bytes += os.path.getsize(full_p)
+                    except OSError:
+                        pass
+                else:
+                    still_unchanged.append(repo_rel)
+            diff.unchanged = still_unchanged
         self._update_progress(
             stage="shard",
             percent=48,
@@ -1274,10 +1289,10 @@ class VcsSyncHub:
         candidates: List[VcsFileCandidate],
         *,
         include_meta: bool,
-    ) -> Tuple[List[Tuple[VcsFileCandidate, bytes, Dict[str, Any]]], List[str]]:
-        """逐一校验发现的分片清单 (*.dataog.json) 或遗留 .dataog.db 可读性，自动跳过损坏文件."""
+    ) -> Tuple[List[Tuple[VcsFileCandidate, bytes, Dict[str, Any]]], List[Tuple[str, str]]]:
+        """逐一校验发现的分片清单 (*.dataog.json) 或遗留 .dataog.db 可读性，自动跳过损坏文件并保留脱敏根因."""
         valid: List[Tuple[VcsFileCandidate, bytes, Dict[str, Any]]] = []
-        skipped: List[str] = []
+        skipped: List[Tuple[str, str]] = []
         extra_ws_tables = self.store.get_registered_plugin_workspace_specs()
         extra_meta_keys = list(self.store.get_workspace_meta_keys())
         extra_private_tables = list(self.store.get_private_table_names())
@@ -1315,8 +1330,9 @@ class VcsSyncHub:
                         include_metadata_cache=include_meta,
                     )
                 valid.append((cand, raw_bytes, insp))
-            except Exception:
-                skipped.append(cand.rel_path)
+            except Exception as exc:
+                reason = self._redact(str(exc or "格式无效"))
+                skipped.append((cand.rel_path, reason))
         return valid, skipped
 
     def _perform_sync_with_retry(
@@ -1390,9 +1406,16 @@ class VcsSyncHub:
         valid_entries, skipped_corrupt = self._validate_discovered_candidates(
             backend, raw_candidates, include_meta=include_meta
         )
-        if raw_candidates and not valid_entries:
+        if raw_candidates and not valid_entries and not force_commit:
+            detail_parts = [f"{rel}: {reason}" for rel, reason in skipped_corrupt[:3] if reason]
+            detail_suffix = (
+                f"（已跳过 {len(skipped_corrupt)} 个文件；{'; '.join(detail_parts)}）"
+                if detail_parts
+                else f"（已跳过 {len(skipped_corrupt)} 个文件）"
+            )
             raise ValueError(
-                f"仓库中发现的工作区文件均已损坏或非有效 Data.O.G 格式（已跳过 {len(skipped_corrupt)} 个文件）"
+                f"仓库中发现的工作区文件均已损坏或非有效 Data.O.G 格式{detail_suffix}。"
+                f"若因上次提交分片不完整导致，请上传者在本地执行「立即强制提交」自动修复"
             )
         candidates = [entry[0] for entry in valid_entries]
         entry_by_path: Dict[str, Tuple[VcsFileCandidate, bytes, Dict[str, Any]]] = {
