@@ -356,8 +356,19 @@ def ensure_first_launch_desktop_shortcut(
 
 
 # =========================================================================
-# 2. 工作区全屏应用窗口启动器（保留底部 Windows 任务栏或 macOS Dock 栏）
+# 2. 工作区全屏应用窗口启动器（优先 Firefox，次选 Chromium，保留任务栏/Dock）
 # =========================================================================
+
+_WIN_HICON_REFS: List[int] = []
+_IMAGE_ICON = 1
+_LR_LOADFROMFILE = 0x0010
+_SM_CXICON = 11
+_SM_CYICON = 12
+_SM_CXSMICON = 49
+_SM_CYSMICON = 50
+_WM_SETICON = 0x0080
+_ICON_SMALL = 0
+_ICON_BIG = 1
 
 
 class _WinRect(ctypes.Structure):
@@ -367,6 +378,32 @@ class _WinRect(ctypes.Structure):
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
     ]
+
+
+def _enable_windows_dpi_awareness() -> None:
+    """在 Windows 上启用 PerMonitorV2 DPI 感知，确保读取真实物理工作区尺寸而非 96-DPI 虚拟缩放坐标."""
+    if os.name != "nt":
+        return
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        set_ctx = getattr(user32, "SetProcessDpiAwarenessContext", None)
+        if set_ctx is not None:
+            set_ctx.argtypes = [ctypes.c_void_p]
+            set_ctx.restype = ctypes.c_bool
+            if set_ctx(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                return
+    except Exception:
+        pass
+    try:
+        shcore = ctypes.windll.shcore  # type: ignore[attr-defined]
+        shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
+    except Exception:
+        pass
 
 
 def get_screen_work_area(
@@ -379,6 +416,7 @@ def get_screen_work_area(
     eff_plat = sys.platform if platform_name is None else platform_name
 
     if eff_os == "nt":
+        _enable_windows_dpi_awareness()
         try:
             rect = _WinRect()
             ok = ctypes.windll.user32.SystemParametersInfoW(  # type: ignore[attr-defined]
@@ -439,6 +477,207 @@ def _windows_default_browser_progid() -> str:
             return str(val or "")
     except Exception:
         return ""
+
+
+def _windows_reg_app_path(exe_name: str) -> str:
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, "")
+                    cand = str(val or "").strip().strip('"')
+                    if cand and os.path.isfile(cand):
+                        return cand
+            except OSError:
+                continue
+    except Exception:
+        return ""
+    return ""
+
+
+def find_firefox_browser(
+    *,
+    os_name: Optional[str] = None,
+    platform_name: Optional[str] = None,
+) -> Optional[str]:
+    """探测本机已安装的 Mozilla Firefox 浏览器可执行路径（跨平台第一优先级）."""
+    eff_os = os.name if os_name is None else os_name
+    eff_plat = sys.platform if platform_name is None else platform_name
+
+    if eff_os == "nt":
+        pf = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        pf86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+
+        cands = [
+            _windows_reg_app_path("firefox.exe"),
+            os.path.join(pf, "Mozilla Firefox", "firefox.exe"),
+            os.path.join(pf86, "Mozilla Firefox", "firefox.exe"),
+            os.path.join(local_app, "Mozilla Firefox", "firefox.exe") if local_app else "",
+            os.path.join(pf, "Firefox Developer Edition", "firefox.exe"),
+            shutil.which("firefox") or "",
+        ]
+        for cand in cands:
+            if cand and os.path.isfile(cand):
+                return cand
+        return None
+
+    if eff_plat == "darwin":
+        home_apps = os.path.join(os.path.expanduser("~"), "Applications")
+        app_rel_paths = (
+            os.path.join("Firefox.app", "Contents", "MacOS", "firefox"),
+            os.path.join("Firefox Developer Edition.app", "Contents", "MacOS", "firefox"),
+        )
+        for base in ("/Applications", home_apps):
+            for rel in app_rel_paths:
+                cand = os.path.join(base, rel)
+                if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                    return cand
+        return shutil.which("firefox")
+
+    for bin_name in ("firefox", "firefox-esr"):
+        found = shutil.which(bin_name)
+        if found:
+            return found
+    return None
+
+
+def _is_firefox_profile_locked(
+    profile_dir: str,
+    *,
+    os_name: Optional[str] = None,
+) -> bool:
+    """检查 Firefox 独立工作台 Profile 是否正被活动进程占用，避免弹出『Firefox 已在运行』冲突提示."""
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return False
+    eff_os = os.name if os_name is None else os_name
+
+    if eff_os == "nt":
+        lock_file = os.path.join(profile_dir, "parent.lock")
+        if not os.path.exists(lock_file):
+            return False
+        try:
+            os.remove(lock_file)
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return True
+
+    lock_link = os.path.join(profile_dir, "lock")
+    if os.path.islink(lock_link):
+        try:
+            target = os.readlink(lock_link)
+            if ":+" in target:
+                pid = int(target.rsplit(":+", 1)[1])
+                os.kill(pid, 0)
+                return True
+        except (ValueError, ProcessLookupError, OSError):
+            return False
+    return False
+
+
+def _prepare_firefox_profile(
+    profile_dir: str,
+    work_area: Optional[Tuple[int, int, int, int]],
+    *,
+    os_name: Optional[str] = None,
+    platform_name: Optional[str] = None,
+) -> None:
+    """为 Firefox 独立工作台 Profile 写入 user.js、精简外壳 userChrome.css 与最大化 xulstore.json."""
+    eff_os = os.name if os_name is None else os_name
+    eff_plat = sys.platform if platform_name is None else platform_name
+
+    os.makedirs(profile_dir, exist_ok=True)
+    _apply_hidden_dir_attrs(profile_dir)
+    chrome_dir = os.path.join(profile_dir, "chrome")
+    os.makedirs(chrome_dir, exist_ok=True)
+
+    user_js = (
+        '// Data.O.G 独立工作台 Firefox 配置\n'
+        'user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);\n'
+        'user_pref("browser.tabs.inTitlebar", 0);\n'
+        'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+        'user_pref("browser.startup.homepage_override.mstone", "ignore");\n'
+        'user_pref("browser.startup.page", 0);\n'
+        'user_pref("datareporting.policy.firstRunURL", "");\n'
+        'user_pref("trailhead.firstrun.didSeeAboutWelcome", true);\n'
+        'user_pref("browser.aboutwelcome.enabled", false);\n'
+        'user_pref("browser.tabs.warnOnClose", false);\n'
+        'user_pref("browser.sessionstore.resume_from_crash", false);\n'
+        'user_pref("browser.toolbars.bookmarks.visibility", "never");\n'
+    )
+    with open(os.path.join(profile_dir, "user.js"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(user_js)
+
+    user_chrome_css = (
+        "/* Data.O.G 独立工作台窗口精简外壳（隐藏标签栏、地址栏与书签栏，保留原生窗口标题栏） */\n"
+        "#TabsToolbar,\n"
+        "#nav-bar,\n"
+        "#PersonalToolbar,\n"
+        "#toolbar-menubar,\n"
+        "#sidebar-box,\n"
+        "#sidebar-splitter {\n"
+        "  visibility: collapse !important;\n"
+        "  display: none !important;\n"
+        "}\n"
+    )
+    with open(
+        os.path.join(chrome_dir, "userChrome.css"),
+        "w",
+        encoding="utf-8",
+        newline="\n",
+    ) as fh:
+        fh.write(user_chrome_css)
+
+    x, y, w, h = work_area if (work_area and work_area[2] > 0 and work_area[3] > 0) else (0, 0, 1440, 900)
+    sizemode = "normal" if eff_plat == "darwin" else "maximized"
+    xulstore_path = os.path.join(profile_dir, "xulstore.json")
+    xul_data: Dict[str, Any] = {}
+    if os.path.isfile(xulstore_path):
+        try:
+            with open(xulstore_path, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                xul_data = parsed
+        except Exception:
+            xul_data = {}
+
+    browser_xhtml = xul_data.setdefault("chrome://browser/content/browser.xhtml", {})
+    if isinstance(browser_xhtml, dict):
+        browser_xhtml["main-window"] = {
+            "screenX": str(int(x)),
+            "screenY": str(int(y)),
+            "width": str(int(w)),
+            "height": str(int(h)),
+            "sizemode": sizemode,
+        }
+    tmp_path = f"{xulstore_path}.tmp_{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(xul_data, fh, ensure_ascii=False)
+    os.replace(tmp_path, xulstore_path)
+
+
+def build_firefox_launch_command(
+    url: str,
+    *,
+    browser_exe: str,
+    profile_dir: str,
+) -> List[str]:
+    """构造 Firefox 独立工作台窗口启动命令."""
+    return [
+        browser_exe,
+        "-no-remote",
+        "-profile",
+        profile_dir,
+        "-new-window",
+        url,
+    ]
 
 
 def find_chromium_app_browser(
@@ -570,7 +809,7 @@ def build_browser_launch_command(
     os_name: Optional[str] = None,
     platform_name: Optional[str] = None,
 ) -> List[str]:
-    """构造 Chromium 独立工作区全屏应用窗口启动命令."""
+    """构造 Chromium 独立工作区全屏应用窗口启动命令（Windows 启用高 DPI 支持并交由系统原生最大化）."""
     eff_os = os.name if os_name is None else os_name
     eff_plat = sys.platform if platform_name is None else platform_name
 
@@ -582,9 +821,17 @@ def build_browser_launch_command(
         "--no-default-browser-check",
         "--disable-session-crashed-bubble",
     ]
-    if eff_os == "nt" or eff_plat.startswith("linux"):
+    if eff_os == "nt":
+        cmd.append("--high-dpi-support=1")
         cmd.append("--start-maximized")
-    if work_area:
+    elif eff_plat.startswith("linux"):
+        cmd.append("--start-maximized")
+        if work_area:
+            x, y, w, h = work_area
+            if w > 0 and h > 0:
+                cmd.append(f"--window-position={x},{y}")
+                cmd.append(f"--window-size={w},{h}")
+    elif work_area:
         x, y, w, h = work_area
         if w > 0 and h > 0:
             cmd.append(f"--window-position={x},{y}")
@@ -592,41 +839,148 @@ def build_browser_launch_command(
     return cmd
 
 
+def _apply_windows_app_window_icon_async(root_pid: int, ico_path: str) -> None:
+    """在 Windows 上异步为启动后的 Firefox/Chromium 独立窗口注入原生多尺寸高清图标 (WM_SETICON)."""
+    if os.name != "nt" or not ico_path or not os.path.isfile(ico_path):
+        return
+
+    def _worker() -> None:
+        try:
+            _enable_windows_dpi_awareness()
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            cx_big = max(32, int(user32.GetSystemMetrics(_SM_CXICON) or 32))
+            cy_big = max(32, int(user32.GetSystemMetrics(_SM_CYICON) or 32))
+            cx_sm = max(16, int(user32.GetSystemMetrics(_SM_CXSMICON) or 16))
+            cy_sm = max(16, int(user32.GetSystemMetrics(_SM_CYSMICON) or 16))
+
+            load_image = user32.LoadImageW
+            load_image.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            load_image.restype = ctypes.c_void_p
+
+            h_big = load_image(None, str(ico_path), _IMAGE_ICON, cx_big, cy_big, _LR_LOADFROMFILE)
+            h_sm = load_image(None, str(ico_path), _IMAGE_ICON, cx_sm, cy_sm, _LR_LOADFROMFILE)
+            if not h_big and not h_sm:
+                return
+            for h in (h_big, h_sm):
+                if h:
+                    _WIN_HICON_REFS.append(int(h))
+
+            send_msg = user32.SendMessageW
+            send_msg.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+            send_msg.restype = ctypes.c_ssize_t
+
+            enum_proc_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            applied_hwnds: set[int] = set()
+            deadline = time.monotonic() + 8.0
+
+            def _scan_and_apply() -> bool:
+                found_any = False
+
+                def _cb(hwnd: int, _lparam: int) -> bool:
+                    nonlocal found_any
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    pid_val = ctypes.c_ulong(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+                    buf = ctypes.create_unicode_buffer(256)
+                    user32.GetWindowTextW(hwnd, buf, 256)
+                    title = buf.value or ""
+                    if int(pid_val.value) == int(root_pid) or "Data.O.G" in title:
+                        if h_big:
+                            send_msg(hwnd, _WM_SETICON, _ICON_BIG, h_big)
+                        if h_sm:
+                            send_msg(hwnd, _WM_SETICON, _ICON_SMALL, h_sm)
+                        applied_hwnds.add(int(hwnd))
+                        found_any = True
+                    return True
+
+                user32.EnumWindows(enum_proc_type(_cb), 0)
+                return found_any
+
+            while time.monotonic() < deadline:
+                if _scan_and_apply():
+                    # 页面标题与图标加载完成后再补发一次，防止浏览器晚到 favicon 覆盖高清图标
+                    time.sleep(1.2)
+                    _scan_and_apply()
+                    break
+                time.sleep(0.35)
+        except Exception:
+            pass
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+
+
 def open_workbench_maximized(
     url: str,
     *,
     profile_dir: str = "",
+    icon_path: str = "",
 ) -> Dict[str, Any]:
-    """以工作区全屏独立窗口打开工作台（仅保留底部 Windows 任务栏或 macOS Dock 栏），失败则平稳回退 webbrowser."""
+    """以工作区全屏独立窗口打开工作台：优先本机 Firefox，其次 Chromium，最后回退系统默认浏览器."""
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        si = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
+        si.dwFlags |= _STARTF_USESHOWWINDOW
+        si.wShowWindow = _SW_MAXIMIZE
+        popen_kwargs["startupinfo"] = si
+
+    # 1. 第一优先：本机 Mozilla Firefox（Gecko/WebRender 原生高分屏清晰渲染）
+    ff_exe = find_firefox_browser()
+    if ff_exe and profile_dir:
+        try:
+            ff_profile = os.path.join(profile_dir, "firefox")
+            if _is_firefox_profile_locked(ff_profile):
+                ff_profile = os.path.join(profile_dir, f"firefox_{os.getpid()}")
+            work_area = get_screen_work_area()
+            _prepare_firefox_profile(ff_profile, work_area)
+            cmd = build_firefox_launch_command(
+                url,
+                browser_exe=ff_exe,
+                profile_dir=ff_profile,
+            )
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            if icon_path:
+                _apply_windows_app_window_icon_async(proc.pid, icon_path)
+            return {"mode": "firefox_app", "launched": True}
+        except Exception:
+            pass
+
+    # 2. 第二优先：本机 Chromium 系浏览器 (Edge / Chrome / Chromium / Brave)
     browser_exe = find_chromium_app_browser()
     if browser_exe and profile_dir:
         try:
-            os.makedirs(profile_dir, exist_ok=True)
-            _apply_hidden_dir_attrs(profile_dir)
+            chromium_profile = os.path.join(profile_dir, "chromium")
+            os.makedirs(chromium_profile, exist_ok=True)
+            _apply_hidden_dir_attrs(chromium_profile)
             work_area = get_screen_work_area()
-            _prepare_chromium_profile_placement(profile_dir, work_area)
+            _prepare_chromium_profile_placement(chromium_profile, work_area)
             cmd = build_browser_launch_command(
                 url,
                 browser_exe=browser_exe,
-                profile_dir=profile_dir,
+                profile_dir=chromium_profile,
                 work_area=work_area,
             )
-            popen_kwargs: Dict[str, Any] = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-                "close_fds": True,
-            }
-            if os.name == "nt":
-                si = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
-                si.dwFlags |= _STARTF_USESHOWWINDOW
-                si.wShowWindow = _SW_MAXIMIZE
-                popen_kwargs["startupinfo"] = si
-            subprocess.Popen(cmd, **popen_kwargs)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            if icon_path:
+                _apply_windows_app_window_icon_async(proc.pid, icon_path)
             return {"mode": "chromium_app", "launched": True}
         except Exception:
             pass
 
+    # 3. 兜底：系统默认浏览器
     try:
         webbrowser.open(url)
         return {"mode": "webbrowser_fallback", "launched": True}
@@ -640,6 +994,7 @@ def wait_port_ready_and_open_browser(
     url: str,
     *,
     profile_dir: str = "",
+    icon_path: str = "",
     timeout_sec: float = 12.0,
 ) -> None:
     """等待本地 HTTP 监听端口就绪后立即打开工作区全屏应用窗口."""
@@ -650,7 +1005,7 @@ def wait_port_ready_and_open_browser(
                 break
         except OSError:
             time.sleep(0.12)
-    open_workbench_maximized(url, profile_dir=profile_dir)
+    open_workbench_maximized(url, profile_dir=profile_dir, icon_path=icon_path)
 
 
 # =========================================================================
