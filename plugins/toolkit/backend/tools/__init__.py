@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from .base import ROADMAP_TOOLS, BaseTool, PlannedToolStub, ToolCategory, ToolDescriptor, ToolRegistry
 from .copy_date import CopyDateTool
+from .ddl_sync import DdlSyncTool
 from .kill_lock import KillLockTool
 
 _REGISTRY = ToolRegistry()
 _REGISTRY.register(CopyDateTool())
 _REGISTRY.register(KillLockTool())
+_REGISTRY.register(DdlSyncTool())
 for _roadmap_desc in ROADMAP_TOOLS:
     _REGISTRY.register(PlannedToolStub(_roadmap_desc))
 
@@ -20,6 +22,7 @@ def get_tool_registry() -> ToolRegistry:
 __all__ = [
     "BaseTool",
     "CopyDateTool",
+    "DdlSyncTool",
     "KillLockTool",
     "PlannedToolStub",
     "ROADMAP_TOOLS",

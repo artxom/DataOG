@@ -282,6 +282,29 @@ class ToolkitAIAssistant:
     @staticmethod
     def _heuristic_plan_advice(plan_result: Dict[str, Any]) -> List[str]:
         pts: List[str] = []
+        if plan_result.get("dialect_direction") or plan_result.get("mode") in (
+            "direct_sync",
+            "extract_only",
+            "restore_snapshot",
+        ):
+            summary = plan_result.get("summary") or {}
+            tables = plan_result.get("tables") or []
+            rebuilds = int(summary.get("backup_rebuild") or 0)
+            fks = int(summary.get("fk_count") or 0)
+            blocked = int(summary.get("blocked") or 0)
+            if rebuilds > 0:
+                pts.append(f"共有 {rebuilds} 张目标表已存在，将安全重命名备份为 _bak_ 并按同名列回插数据。")
+            drop_warns = [t for t in tables if any("不在新结构中" in w for w in (t.get("warnings") or []))]
+            if drop_warns:
+                pts.append(f"{len(drop_warns)} 张表存在原列缺失（如 {drop_warns[0].get('fq_name')}），缺失列数据仅保留在备份表中。")
+            if fks > 0:
+                pts.append(f"检测到 {fks} 条外键约束，将在所有表建完并回插数据后的 Pass 2 统一应用。")
+            if blocked > 0:
+                pts.append(f"有 {blocked} 个对象被阻断（视图或 DDL 为空），执行时将自动排除。")
+            if not pts:
+                pts.append("全部表结构已通过方言清洗与冲突核验，可直接发起同步。")
+            return pts
+
         if plan_result.get("source_date_overlap"):
             pts.append("来源基准日落入目标日期区间，已建议开启「自动跳过来源日」避免源数据被先清后写。")
         tables = plan_result.get("tables") or []
@@ -343,6 +366,11 @@ class ToolkitAIAssistant:
                 "你是华为 GaussDB(DWS) 与 PostgreSQL 集群锁阻塞排障专家。"
                 "请分析以下表锁清场/会话查杀失败或超时明细，用简洁中文输出：1) 核心根因；2) 立即处置建议（权限/上游重连风暴/事务锁）。"
             )
+        elif tool_id == "ddl_extract_restore":
+            sys_prompt = (
+                "你是华为 GaussDB(DWS) 与 PostgreSQL 跨库表结构同步排障专家。"
+                "请分析以下 DDL 建表/备份重建/数据回插/外键应用失败明细，用简洁中文输出：1) 核心根因；2) 立即修复建议；3) 是否适合直接重试失败表。"
+            )
         else:
             sys_prompt = (
                 "你是数据库故障诊断专家（熟悉 DWS ORA、PostgreSQL、Inceptor ORC ACID、ArgoDB）。"
@@ -383,6 +411,23 @@ class ToolkitAIAssistant:
                 first_err = failed_items[0]["error"] if failed_items else (run.get("error_message") or "未知异常")
                 hints.append(f"根因：会话查杀异常（{first_err}）。")
                 hints.append("建议：若目标会话为 idle in transaction，请确认动作模式为「强杀会话 (pg_terminate_backend)」而非温和取消。")
+        elif tool_id == "ddl_extract_restore":
+            if "lock" in joined_err or "timeout" in joined_err:
+                hints.append("根因：目标表被其他活跃查询或长事务持锁，触发 5s 锁等待超时保护，已安全回滚。")
+                hints.append("建议：先使用「表锁清场」释放目标表锁，或适当调高锁超时后点击「重试失败表」。")
+            elif "invalid input syntax" in joined_err or "cannot cast" in joined_err or "数据回插失败" in joined_err:
+                hints.append("根因：新旧表同名字段类型变更，备份表历史脏数据无法直接强转为新类型。")
+                hints.append("建议：清理脏数据或调整目标字段类型，也可将回插异常策略设为「保留备份表」后手工清洗回灌。")
+            elif "foreign key" in joined_err or "referenced" in joined_err:
+                hints.append("根因：Pass 2 延迟外键引用的父表或父表唯一键不存在，或历史数据不满足外键参照完整性。")
+                hints.append("建议：确认父表已同步至目标库并具备主键/唯一索引后，单独补建该外键约束。")
+            elif "permission" in joined_err or "privilege" in joined_err:
+                hints.append("根因：目标库账号缺少 CREATE SCHEMA / CREATE TABLE / ALTER TABLE 权限。")
+                hints.append("建议：切换具备目标 Schema 属主或 DDL 权限的连接后重试。")
+            else:
+                first_err = failed_items[0]["error"] if failed_items else (run.get("error_message") or "未知异常")
+                hints.append(f"根因：表结构同步异常（{first_err}）。")
+                hints.append("建议：核查清洗后的目标 DDL 兼容性，修复后可直接点击「重试失败表」。")
         elif "unique" in joined_err or "duplicate" in joined_err or "primary key" in joined_err:
             hints.append("根因：触发主键/唯一约束冲突（源表主键不含日期列，复制到新日期时键值重复）。")
             hints.append("建议：核查业务主键是否需要加入日期列，或在目标表中排除此类维表。")

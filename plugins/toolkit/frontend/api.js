@@ -52,6 +52,50 @@ export const toolkitApi = {
       cache: "no-store",
     }),
 
+  planDdlSync: (payload, opts = {}) =>
+    requestJson(
+      `${BASE}/tools/ddl-sync/plan`,
+      withRequestOpts({ method: "POST", body: payload }, opts)
+    ),
+
+  executeDdlSync: (payload, opts = {}) =>
+    requestJson(
+      `${BASE}/tools/ddl-sync/execute`,
+      withRequestOpts({ method: "POST", body: payload }, opts)
+    ),
+
+  getDdlSyncProgress: (taskId) =>
+    requestJson(`${BASE}/tools/ddl-sync/progress/${encodeURIComponent(taskId)}`, {
+      cache: "no-store",
+    }),
+
+  listDdlSnapshots: (limit = 50) =>
+    requestJson(`${BASE}/tools/ddl-sync/snapshots?limit=${encodeURIComponent(String(limit))}`, {
+      cache: "no-store",
+    }),
+
+  getDdlSnapshot: (snapshotId) =>
+    requestJson(`${BASE}/tools/ddl-sync/snapshots/${encodeURIComponent(snapshotId)}`, {
+      cache: "no-store",
+    }),
+
+  importDdlSnapshot: (payload) =>
+    requestJson(`${BASE}/tools/ddl-sync/snapshots/import`, {
+      method: "POST",
+      body: payload,
+    }),
+
+  deleteDdlSnapshot: (snapshotId) =>
+    requestJson(`${BASE}/tools/ddl-sync/snapshots/${encodeURIComponent(snapshotId)}`, {
+      method: "DELETE",
+    }),
+
+  exportDdlSnapshot: (snapshotId, fmt = "sql") =>
+    downloadApiFile(
+      `${BASE}/tools/ddl-sync/snapshots/${encodeURIComponent(snapshotId)}/export?fmt=${encodeURIComponent(fmt)}`,
+      { fallbackName: `ddl_snapshot_${snapshotId}.${fmt}` }
+    ),
+
   listAuditRuns: ({
     toolId = "",
     connectionId = "",

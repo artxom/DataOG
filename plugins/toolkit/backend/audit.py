@@ -403,6 +403,11 @@ class AuditService:
                     f"[dws_session_guard] {run_id} 状态={status} | 命中 {matched_tables} / 终结 {succeeded_tables} / "
                     f"失败 {failed_tables} / 跳过 {skipped_tables} 进程 | 耗时 {duration_ms}ms"
                 )
+            elif rdict.get("tool_id") == "ddl_extract_restore":
+                msg = (
+                    f"[ddl_extract_restore] {run_id} 状态={status} | 命中 {matched_tables} / 成功 {succeeded_tables} / "
+                    f"失败 {failed_tables} / 跳过 {skipped_tables} 表 | 回插 {total_inserted_rows} 行 | 耗时 {duration_ms}ms"
+                )
             else:
                 msg = (
                     f"[{rdict['tool_id']}] {run_id} 状态={status} | 命中 {matched_tables} / 成功 {succeeded_tables} / "

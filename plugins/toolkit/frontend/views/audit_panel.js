@@ -206,6 +206,50 @@ export class AuditPanel {
       };
     }
 
+    if (toolId === "ddl_extract_restore") {
+      const tables = summarizeTablesFromItems(items.filter((it) => it.phase === "TABLE_SUMMARY"));
+      const failedTables = tables
+        .filter((t) => String(t.status || "").toUpperCase() === "FAILED")
+        .map((t) => t.fq_name);
+      const connLabel =
+        snap.source_connection_name && snap.target_connection_name
+          ? `${snap.source_connection_name} → ${snap.target_connection_name}`
+          : run.connection_name || run.connection_id || "";
+      return {
+        tool_id: toolId,
+        run_id: run.run_id,
+        status: run.status,
+        mode: snap.mode || params.mode || "direct_sync",
+        snapshot_id: snap.snapshot_id || "",
+        snapshot_name: snap.snapshot_name || "",
+        connection_name: connLabel,
+        dialect_direction: snap.dialect_direction || "",
+        audit_digest: run.audit_digest || "",
+        digest_valid: detail.digest_valid,
+        error: run.error_message || "",
+        report_text: run.report_text || "",
+        summary: {
+          matched_tables: Number(run.matched_tables || tables.length),
+          succeeded_tables: Number(run.succeeded_tables || 0),
+          failed_tables: Number(run.failed_tables || 0),
+          skipped_tables: Number(run.skipped_tables || 0),
+          created_count: Number(snap.created_count || 0),
+          rebuilt_count: Number(snap.rebuilt_count || 0),
+          backed_up_count: Number(snap.backed_up_count || 0),
+          restored_tables_count: Number(snap.restored_tables_count || 0),
+          total_inserted_rows: Number(run.total_inserted_rows || snap.restored_rows || 0),
+          fk_total: Number(snap.fk_total || 0),
+          fk_succeeded: Number(snap.fk_succeeded || 0),
+          fk_failed: Number(snap.fk_failed || 0),
+          partitioned_count: Number(snap.partitioned_count || 0),
+          source_db_type: run.db_type || "",
+          duration_ms: Number(run.duration_ms || 0),
+        },
+        tables: tables.map((t) => ({ ...t, restored_rows: t.inserted_rows, col_count: t.inserted_rows })),
+        failed_tables: failedTables,
+      };
+    }
+
     const tables = summarizeTablesFromItems(items);
     const failedTables = tables
       .filter((t) => String(t.status || "").toUpperCase() === "FAILED")
@@ -261,6 +305,7 @@ export class AuditPanel {
         ["", "全部工具"],
         ["copy_date", "日期复制"],
         ["dws_session_guard", "表锁清场"],
+        ["ddl_extract_restore", "结构同步"],
       ].map(([v, label]) => el("option", { value: v, selected: this.filters.toolId === v, text: label }))
     );
     syncSelectTitle(toolSelect);
@@ -349,17 +394,23 @@ export class AuditPanel {
     const rows = this.runs.length
       ? this.runs.map((r) => {
           const isGuard = r.tool_id === "dws_session_guard";
+          const isDdlSync = r.tool_id === "ddl_extract_restore";
           const vis = statusVisualMeta(r.status, r.tool_id);
           const params = r.params || {};
+          const snap = r.plan_snapshot || {};
           const rangeTxt = isGuard
             ? (params.target_tables || []).slice(0, 2).join("、") || "全库阻塞会话"
+            : isDdlSync
+            ? snap.dialect_direction || (params.mode === "extract_only" ? "提取快照" : "跨库同步")
             : params.source_date && params.target_date
             ? `${params.source_date} → ${params.target_date}`
             : r.db_type || "";
           const metricTxt = isGuard
             ? `终结 ${Number(r.succeeded_tables || 0)} 进程`
+            : isDdlSync
+            ? `${Number(r.succeeded_tables || 0)} 表${Number(r.total_inserted_rows || 0) > 0 ? ` · ${formatCompactCount(r.total_inserted_rows)} 行` : ""}`
             : `${formatCompactCount(r.total_inserted_rows || 0)} 行`;
-          const toolLabel = isGuard ? "表锁清场" : "日期复制";
+          const toolLabel = isGuard ? "表锁清场" : isDdlSync ? "结构同步" : "日期复制";
           const isSelected = r.run_id === activeRunId;
           return el(
             "button",

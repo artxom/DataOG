@@ -108,3 +108,43 @@ class KillLockRequestPayload(BaseModel):
     table_patterns: str = Field(default="", max_length=4000)
     selected_sessions: List[KillLockSessionTargetPayload] = Field(default_factory=list)
     options: KillLockOptionsPayload = Field(default_factory=KillLockOptionsPayload)
+
+
+class DdlSyncOptionsPayload(BaseModel):
+    existing_table_policy: Literal["backup_rebuild", "skip_existing", "rebuild_no_data"] = Field(
+        default="backup_rebuild"
+    )
+    on_restore_error: Literal["rollback", "keep_backup"] = Field(default="rollback")
+    lock_timeout_sec: int = Field(default=5, ge=1, le=300)
+    target_schema_override: str = Field(default="", max_length=128)
+    include_indexes: bool = Field(default=True)
+    include_comments: bool = Field(default=True)
+    include_foreign_keys: bool = Field(default=True)
+    include_partitions: bool = Field(default=True)
+    exclude_backup_tables: bool = Field(default=True)
+    escape_underscore_in_patterns: bool = Field(default=True)
+    continue_on_error: bool = Field(default=True)
+    save_snapshot: bool = Field(default=True)
+    snapshot_name: str = Field(default="", max_length=160)
+
+
+class DdlSyncRequestPayload(BaseModel):
+    mode: Literal["direct_sync", "extract_only", "restore_snapshot"] = Field(default="direct_sync")
+    source_connection_id: str = Field(default="", max_length=128)
+    target_connection_id: str = Field(default="", max_length=128)
+    snapshot_id: str = Field(default="", max_length=64)
+    snapshot_name: str = Field(default="", max_length=160)
+    selected_tables: List[str] = Field(default_factory=list)
+    table_patterns: str = Field(default="", max_length=8000)
+    inline_items: List[Dict[str, Any]] = Field(default_factory=list)
+    confirm_restore: bool = Field(default=False)
+    parent_run_id: str = Field(default="", max_length=64)
+    options: DdlSyncOptionsPayload = Field(default_factory=DdlSyncOptionsPayload)
+
+
+class DdlSnapshotImportPayload(BaseModel):
+    name: str = Field(default="", max_length=160)
+    filename: str = Field(default="", max_length=256)
+    content: str = Field(..., min_length=1)
+    default_schema: str = Field(default="public", max_length=128)
+    notes: str = Field(default="", max_length=500)

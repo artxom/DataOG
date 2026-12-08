@@ -1,0 +1,615 @@
+"""Tool #3: 表结构提取与跨库同步 (rdam.ddl_sync) 全链路单元测试与 ASGI 集成测试 (tests/test_ddl_sync.py)."""
+
+from __future__ import annotations
+
+import contextlib
+import csv
+import io
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import types
+import unittest
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SDK_DIR = os.environ.get("DATAOG_SDK_DIR", "").strip() or os.path.join(_ROOT, ".dataog_sdk")
+if _SDK_DIR not in sys.path:
+    sys.path.insert(0, _SDK_DIR)
+import dev_host
+
+dev_host.install_dev_platform()
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from backend.ddl_sanitizer import (
+    build_restore_column_select_expr,
+    classify_ddl_statement,
+    extract_ddl_column_names,
+    is_excluded_backup_table,
+    make_safe_backup_name,
+    sanitize_ddl_for_target,
+    split_sql_statements,
+    strip_dws_inline_partition_clause,
+)
+from backend.ddl_snapshots import parse_imported_bundle
+from backend.dialects.dws import DwsDialectAdapter
+from backend.dialects.postgresql import PostgresDialectAdapter
+
+
+class TestDdlSanitizerAndSplitter(unittest.TestCase):
+    """纯函数单元测试：SQL 切分、DWS<->PG 双向清洗、63 字节命名、回插类型转换."""
+
+    def test_statement_splitter_handles_quotes_comments_dollar_quotes_and_trailing_backslash(self) -> None:
+        sql = r"""
+        -- 顶部注释 ; 不应切分
+        /* 嵌套块注释 /* 内层 ; 分号 */ 仍不切分 */
+        CREATE TABLE rdam.t_demo (
+            id integer,
+            path text DEFAULT 'C:\',
+            esc_str text DEFAULT E'hello \; world \' end',
+            "weird;col" text DEFAULT $$dollar;quoted$$,
+            tag_str text DEFAULT $fn$semi;inside;tag$fn$
+        );
+        COMMENT ON TABLE rdam.t_demo IS '包含;分号与''引号''的注释';
+        """
+        stmts = split_sql_statements(sql)
+        self.assertEqual(len(stmts), 2)
+        self.assertEqual(classify_ddl_statement(stmts[0]), "CREATE_TABLE")
+        self.assertEqual(classify_ddl_statement(stmts[1]), "COMMENT")
+        self.assertIn("DEFAULT 'C:\\'", stmts[0])
+        self.assertIn("$$dollar;quoted$$", stmts[0])
+        self.assertIn("$fn$semi;inside;tag$fn$", stmts[0])
+
+    def test_dws_to_pg_bidirectional_sanitization_and_column_name_protection(self) -> None:
+        dws_ddl = """
+        SET search_path = rdam;
+        CREATE TABLE rdam.fact_order (
+            id number(18, 0) NOT NULL,
+            "number" varchar2(32) DEFAULT 'raw',
+            raw raw(16),
+            tiny_flag tinyint,
+            doc clob,
+            bin_data blob,
+            amt binary_double,
+            rate binary_float,
+            biz_dt smalldatetime DEFAULT pg_systimestamp(),
+            upd_dt timestamp DEFAULT sysdate,
+            note nvarchar2(128) NOT ENFORCED,
+            PARTIAL CLUSTER KEY (id, biz_dt)
+        )
+        WITH (orientation=column, compression=low, fillfactor=80, oids=false)
+        DISTRIBUTE BY HASH (id)
+        TO GROUP group_version1
+        PARTITION BY RANGE (biz_dt) INTERVAL ('1 day') (
+            PARTITION p_20260101 VALUES LESS THAN (TO_DATE('2026-01-02', 'YYYY-MM-DD')),
+            PARTITION p_max VALUES LESS THAN (MAXVALUE)
+        )
+        ENABLE ROW MOVEMENT
+        TABLESPACE pg_default;
+
+        CREATE INDEX idx_fact_order_dt ON rdam.fact_order USING cbtree (biz_dt) LOCAL (
+            PARTITION idx_p1,
+            PARTITION idx_p2
+        ) TABLESPACE pg_default;
+
+        COMMENT ON COLUMN rdam.fact_order."number" IS 'DWS varchar2 DISTRIBUTE BY 注释正文不可被误改';
+
+        ALTER TABLE rdam.fact_order ADD CONSTRAINT fk_fact_cust FOREIGN KEY (id) REFERENCES rdam.dim_cust(id);
+        """
+        plan = sanitize_ddl_for_target(
+            dws_ddl,
+            target_dialect="POSTGRESQL",
+            target_pg_ver_num=160000,
+            source_schema="rdam",
+            target_schema="rdam",
+        )
+        self.assertEqual(len(plan.executable_stmts), 3)  # CREATE_TABLE, CREATE_INDEX, COMMENT
+        self.assertEqual(len(plan.deferred_fk_stmts), 1)
+
+        ct_sql = plan.executable_stmts[0][1]
+        self.assertNotIn("DISTRIBUTE BY", ct_sql.upper())
+        self.assertNotIn("PARTIAL CLUSTER KEY", ct_sql.upper())
+        self.assertNotIn("TO GROUP", ct_sql.upper())
+        self.assertNotIn("TABLESPACE", ct_sql.upper())
+        self.assertNotIn("ENABLE ROW MOVEMENT", ct_sql.upper())
+        self.assertNotIn("NOT ENFORCED", ct_sql.upper())
+        self.assertNotIn("PARTITION BY RANGE", ct_sql.upper())
+        self.assertNotIn("orientation", ct_sql.lower())
+        self.assertNotIn("oids", ct_sql.lower())
+        self.assertIn("WITH (fillfactor=80)", ct_sql)
+        self.assertIn("id numeric(18, 0)", ct_sql)
+        # 列名 "number" 与 raw 不应被类型映射误改
+        self.assertIn('"number" character varying(32)', ct_sql)
+        self.assertIn("raw bytea", ct_sql)
+        self.assertIn("tiny_flag smallint", ct_sql)
+        self.assertIn("doc text", ct_sql)
+        self.assertIn("bin_data bytea", ct_sql)
+        self.assertIn("amt double precision", ct_sql)
+        self.assertIn("rate real", ct_sql)
+        self.assertIn("DEFAULT CURRENT_TIMESTAMP", ct_sql)
+
+        idx_sql = plan.executable_stmts[1][1]
+        self.assertIn("USING btree", idx_sql)
+        self.assertNotIn("LOCAL", idx_sql.upper())
+        self.assertNotIn("TABLESPACE", idx_sql.upper())
+
+        # COMMENT ON 原文受保护
+        cmt_sql = plan.executable_stmts[2][1]
+        self.assertIn("DWS varchar2 DISTRIBUTE BY 注释正文不可被误改", cmt_sql)
+
+    def test_pg_declarative_partition_preserved_on_pg_but_stripped_on_dws(self) -> None:
+        pg_ddl = """
+        CREATE TABLE rdam.events (
+            id bigint GENERATED ALWAYS AS IDENTITY,
+            calc_len integer GENERATED ALWAYS AS (length(payload)) VIRTUAL,
+            payload text,
+            meta jsonb,
+            dt date NOT NULL,
+            CONSTRAINT uq_events UNIQUE NULLS NOT DISTINCT (id, dt)
+        ) PARTITION BY RANGE (dt) WITH (toast_tuple_target=128, fillfactor=90);
+
+        CREATE TABLE rdam.events_p2026 PARTITION OF rdam.events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+        CREATE INDEX idx_events_dt ON rdam.events (dt) INCLUDE (payload);
+        """
+        # PG -> PG：保留声明式 PARTITION BY 与 PARTITION OF
+        pg_plan = sanitize_ddl_for_target(pg_ddl, target_dialect="POSTGRESQL", target_pg_ver_num=160000)
+        self.assertEqual(len(pg_plan.executable_stmts), 3)
+        self.assertIn("PARTITION BY RANGE (dt)", pg_plan.executable_stmts[0][1])
+        self.assertEqual(pg_plan.executable_stmts[1][0], "PARTITION_OF")
+
+        # PG -> DWS (has_jsonb=False)：跳过 PARTITION OF，转换 IDENTITY->bigserial，VIRTUAL->STORED，jsonb->json，剥离 INCLUDE
+        dws_plan = sanitize_ddl_for_target(pg_ddl, target_dialect="DWS", target_has_jsonb=False)
+        self.assertEqual(len(dws_plan.executable_stmts), 2)
+        self.assertEqual(len(dws_plan.skipped_stmts), 1)
+        ct_dws = dws_plan.executable_stmts[0][1]
+        self.assertIn("id bigserial", ct_dws)
+        self.assertIn("STORED", ct_dws)
+        self.assertNotIn("VIRTUAL", ct_dws)
+        self.assertIn("meta json", ct_dws)
+        self.assertNotIn("NULLS NOT DISTINCT", ct_dws)
+        self.assertNotIn("PARTITION BY RANGE", ct_dws)
+        self.assertNotIn("toast_tuple_target", ct_dws)
+        self.assertIn("WITH (fillfactor=90)", ct_dws)
+        self.assertNotIn("INCLUDE", dws_plan.executable_stmts[1][1])
+
+    def test_schema_remapping_and_63_byte_utf8_safe_backup_naming(self) -> None:
+        ddl = """
+        CREATE TABLE rdam.t_user (id integer PRIMARY KEY, name text);
+        CREATE INDEX idx_user_name ON rdam.t_user (name);
+        COMMENT ON TABLE rdam.t_user IS '来源表 rdam.t_user 注释';
+        ALTER TABLE rdam.t_user ADD CONSTRAINT fk_u FOREIGN KEY (id) REFERENCES rdam.t_org(id);
+        """
+        plan = sanitize_ddl_for_target(
+            ddl,
+            target_dialect="POSTGRESQL",
+            source_schema="rdam",
+            target_schema="rdam_uat",
+        )
+        self.assertIn('CREATE TABLE "rdam_uat".t_user', plan.executable_stmts[0][1])
+        self.assertIn('ON "rdam_uat".t_user', plan.executable_stmts[1][1])
+        self.assertIn('COMMENT ON TABLE "rdam_uat".t_user', plan.executable_stmts[2][1])
+        self.assertIn("来源表 rdam.t_user 注释", plan.executable_stmts[2][1])
+        self.assertIn('ALTER TABLE "rdam_uat".t_user', plan.deferred_fk_stmts[0])
+        self.assertIn('REFERENCES "rdam_uat".t_org', plan.deferred_fk_stmts[0])
+
+        # 63 字节 UTF-8 安全命名与碰撞去重
+        existing: set[str] = set()
+        long_cjk = "超长中文业务核心交易流水汇总明细表名称测试边界长度"
+        n1 = make_safe_backup_name(long_cjk, "_bak_20261208_180000", existing)
+        n2 = make_safe_backup_name(long_cjk, "_bak_20261208_180000", existing)
+        self.assertLessEqual(len(n1.encode("utf-8")), 63)
+        self.assertLessEqual(len(n2.encode("utf-8")), 63)
+        self.assertNotEqual(n1, n2)
+        self.assertTrue(n2.endswith("_1"))
+
+    def test_restore_cast_expressions_and_backup_exclusion(self) -> None:
+        q = lambda c: f'"{c}"'
+        e1, ch1 = build_restore_column_select_expr("a", "integer", "integer", target_dialect="POSTGRESQL", quote_fn=q)
+        self.assertEqual((e1, ch1), ('"a"', False))
+        e2, ch2 = build_restore_column_select_expr("dt", "character varying(10)", "date", target_dialect="POSTGRESQL", quote_fn=q)
+        self.assertEqual((e2, ch2), ("NULLIF(trim(\"dt\"::text), '')::date", True))
+        e3, ch3 = build_restore_column_select_expr("amt", "text", "numeric(18,2)", target_dialect="POSTGRESQL", quote_fn=q)
+        self.assertEqual((e3, ch3), ("NULLIF(trim(\"amt\"::text), '')::numeric(18,2)", True))
+        e4, ch4 = build_restore_column_select_expr("cnt", "integer", "bigint", target_dialect="POSTGRESQL", quote_fn=q)
+        self.assertEqual((e4, ch4), ('"cnt"::bigint', True))
+
+        self.assertTrue(is_excluded_backup_table("ddl_sync_meta"))
+        self.assertTrue(is_excluded_backup_table("fact_sales_bak_20261208_180000"))
+        self.assertTrue(is_excluded_backup_table("fact_sales_tmp_swap"))
+        self.assertFalse(is_excluded_backup_table("fact_sales"))
+        cols = extract_ddl_column_names('CREATE TABLE rdam.t ("id" int, name varchar(30), CONSTRAINT pk PRIMARY KEY (id))')
+        self.assertEqual(cols, ["id", "name"])
+
+
+class _MockPgSession:
+    """轻量模拟 PG/DWS ManagedDbSession，验证目录提取、备份重命名与回插 SQL 生成."""
+
+    def __init__(self, *, is_dws: bool = False) -> None:
+        self.is_dws = is_dws
+        self.executed: List[str] = []
+
+    @contextlib.contextmanager
+    def savepoint(self, _name: str):
+        yield
+
+    def execute(self, sql: str, params: Optional[Sequence[Any]] = None, *, fetch: str = "none") -> Any:
+        _ = (params, fetch)
+        self.executed.append(sql)
+        return types.SimpleNamespace(rowcount=42, columns=[], rows=[], elapsed_ms=1)
+
+    def probe_scalar(self, sql: str, params: Optional[Sequence[Any]] = None, default: Any = None) -> Any:
+        low = sql.lower()
+        if "server_version_num" in low:
+            return 160000
+        if "server_version" in low:
+            return "16.2"
+        if "pg_get_partkeydef" in low:
+            return "RANGE (dt)"
+        if "pg_get_serial_sequence" in low:
+            return "rdam.t_pg_id_seq" if params and params[1] == "id" else None
+        if "select max(" in low:
+            return 999
+        return default
+
+    def probe_one(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[Tuple[Any, ...]]:
+        _ = params
+        low = sql.lower()
+        if "pgxc_class" in low and "pclocatortype" in low:
+            return ("H", "分区表") if self.is_dws else ("NONE", "普通表")
+        if "pgxc_class" in low:
+            return (1,) if self.is_dws else None
+        if "pg_get_tabledef" in low:
+            return (1,) if self.is_dws else None
+        if any(k in low for k in ("relispartition", "attidentity", "attgenerated", "pg_get_partkeydef", "jsonb")):
+            return (1,)
+        return None
+
+    def query_scalar(self, sql: str, params: Optional[Sequence[Any]] = None, default: Any = None) -> Any:
+        _ = params
+        if "pg_get_tabledef" in sql.lower():
+            return (
+                "CREATE TABLE rdam.t_dws (id int) WITH (orientation=column) "
+                "DISTRIBUTE BY HASH (id) TO GROUP g1 TABLESPACE ts1;"
+            )
+        return default
+
+    def query_one(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[Tuple[Any, ...]]:
+        low = sql.lower()
+        if "from pg_catalog.pg_class c" in low and "relpersistence" in low:
+            return (101, "rdam", "t_pg", "p", "p", None)
+        if "from pg_catalog.pg_class c" in low and "reloptions" in low:
+            return (201, "rdam", "t_dws", "r", ["orientation=column"])
+        if "from pg_catalog.pg_class c" in low:
+            tbl = params[1] if params and len(params) > 1 else "t_pg"
+            return (301 if "bak" not in str(tbl) else 101, "rdam", tbl)
+        return None
+
+    def query_all(self, sql: str, params: Optional[Sequence[Any]] = None) -> List[Tuple[Any, ...]]:
+        _ = params
+        low = sql.lower()
+        if "is_owned_serial" in low:
+            return [
+                ("id", "integer", True, "nextval('rdam.t_pg_id_seq'::regclass)", "", "", None, True),
+                ("seq_id", "bigint", True, None, "a", "", None, False),
+                ("calc", "integer", False, "id * 2", "", "s", None, False),
+                ("dt", "date", True, None, "", "", None, False),
+            ]
+        if "n_attr.attname" in low:
+            return [
+                ("id", "id", "integer", "integer", "", ""),
+                ("seq_id", "seq_id", "bigint", "bigint", "a", ""),
+                ("calc", "calc", "integer", "integer", "", "s"),
+                ("dt", "dt", "date", "character varying(10)", "", ""),
+            ]
+        return []
+
+    def probe_all(self, sql: str, params: Optional[Sequence[Any]] = None) -> List[Tuple[Any, ...]]:
+        _ = params
+        low = sql.lower()
+        if "pg_constraint" in low and "contype = 'f'" in low:
+            return [("fk_pg_parent", "FOREIGN KEY (id) REFERENCES rdam.parent(id)")]
+        if "pg_constraint" in low:
+            return [("t_pg_pkey", "PRIMARY KEY (id, dt)")]
+        if "with recursive ptree" in low and "part_bound" in low:
+            return [(102, "rdam", "t_pg_2026", "rdam", "t_pg", "r", "p", "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')", None, None)]
+        if "with recursive ptree" in low:
+            return [(102, "rdam", "t_pg_2026")]
+        if "pg_get_indexdef" in low:
+            return [("CREATE INDEX idx_t_pg_dt ON rdam.t_pg USING btree (dt) TABLESPACE pg_default",)]
+        if "pg_description" in low:
+            return [(0, None, "主表注释"), (1, "id", "主键ID")]
+        if "from pg_catalog.pg_depend" in low:
+            return [("rdam", "t_pg_id_seq")]
+        if "from pg_catalog.pg_index i" in low:
+            return [("rdam", "idx_t_pg_dt")]
+        if "select lower(c.relname" in low:
+            return [("t_pg",), ("t_pg_2026",)]
+        if "select a.attname::text" in low:
+            return [("id",), ("seq_id",), ("dt",)]
+        return []
+
+
+class TestDdlDialectsCatalogExtractionAndRestore(unittest.TestCase):
+    """验证 PG / DWS 目录提取、63 字节安全备份重命名与数据回插 + 序列重同步."""
+
+    def test_pg_and_dws_catalog_ddl_extraction(self) -> None:
+        pg = PostgresDialectAdapter(db_type="POSTGRESQL", default_schema="rdam")
+        pg_sess = _MockPgSession(is_dws=False)
+        pg_env = pg.probe_ddl_env(pg_sess)
+        self.assertFalse(pg_env["is_dws"])
+        item = pg.extract_table_ddl(pg_sess, "rdam", "t_pg", env=pg_env)
+        ddl = item["ddl_content"]
+        self.assertIn('"id" serial NOT NULL', ddl)
+        self.assertIn('"seq_id" bigint GENERATED ALWAYS AS IDENTITY', ddl)
+        self.assertIn('"calc" integer GENERATED ALWAYS AS (id * 2) STORED', ddl)
+        self.assertIn("PARTITION BY RANGE (dt)", ddl)
+        self.assertIn('PARTITION OF "rdam"."t_pg"', ddl)
+        self.assertIn("COMMENT ON TABLE", ddl)
+        self.assertIn("ADD CONSTRAINT \"fk_pg_parent\" FOREIGN KEY", ddl)
+        self.assertTrue(item["is_partitioned"])
+        self.assertTrue(item["has_fk"])
+
+        dws = DwsDialectAdapter(db_type="DWS", default_schema="rdam")
+        dws_sess = _MockPgSession(is_dws=True)
+        dws_env = dws.probe_ddl_env(dws_sess)
+        self.assertTrue(dws_env["is_dws"])
+        dws_item = dws.extract_table_ddl(dws_sess, "rdam", "t_dws", env=dws_env)
+        self.assertEqual(dws_item["storage_type"], "列存(COLUMN)")
+        self.assertNotIn("TO GROUP", dws_item["ddl_content"])
+        self.assertNotIn("TABLESPACE", dws_item["ddl_content"])
+
+    def test_pg_backup_and_restore_with_overriding_system_value_and_setval(self) -> None:
+        pg = PostgresDialectAdapter(db_type="POSTGRESQL", default_schema="rdam")
+        sess = _MockPgSession(is_dws=False)
+        env = pg.probe_ddl_env(sess)
+
+        lt_sql = pg.apply_lock_timeout(sess, 5)
+        self.assertEqual(lt_sql, "SET LOCAL lock_timeout = '5s'")
+
+        bak = pg.backup_existing_table(
+            sess,
+            {"oid": 101, "actual_schema": "rdam", "actual_table": "t_pg", "relkind": "p"},
+            "_bak_20261208_180000",
+            env=env,
+        )
+        self.assertTrue(bak["backup_table_name"].startswith("t_pg_bak_"))
+        self.assertTrue(any("ALTER SEQUENCE" in s for s in bak["executed_sqls"]))
+        self.assertTrue(any("ALTER TABLE" in s and "t_pg_2026" in s for s in bak["executed_sqls"]))
+
+        rest = pg.restore_data_from_backup(sess, "rdam", "t_pg", "rdam", bak["backup_table_name"], env=env)
+        self.assertEqual(rest["restored_rows"], 42)
+        self.assertEqual(rest["common_col_count"], 3)  # calc 生成列被跳过
+        ins_sql = rest["executed_sqls"][0]
+        self.assertIn("OVERRIDING SYSTEM VALUE", ins_sql)
+        self.assertNotIn('"calc"', ins_sql)
+        self.assertIn("NULLIF(trim(\"dt\"::text), '')::date", ins_sql)
+        self.assertTrue(any("pg_catalog.setval('rdam.t_pg_id_seq', 999, true)" in s for s in rest["executed_sqls"]))
+
+
+class TestDdlSyncEndToEndAsgi(unittest.TestCase):
+    """基于 dev_host.DevTestClient 与真实双 SQLite 库的全链路 ASGI 集成测试."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.app = dev_host.create_dev_app(_ROOT, data_dir=self._tmp.name)
+        self.client = dev_host.DevTestClient(self.app)
+        self.ctx = self.app.state.platform_ctx
+
+        # 注册第二个真实 SQLite 目标库 conn_target_sqlite
+        self.target_db_path = os.path.join(self._tmp.name, "target_warehouse.sqlite3")
+        with contextlib.closing(sqlite3.connect(self.target_db_path)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE dim_customer (
+                    cust_id TEXT PRIMARY KEY,
+                    cust_name TEXT NOT NULL,
+                    legacy_col TEXT DEFAULT 'old_val'
+                );
+                INSERT INTO dim_customer VALUES
+                    ('C001', '旧客户甲', 'keep_in_bak_1'),
+                    ('C002', '旧客户乙', 'keep_in_bak_2');
+                """
+            )
+            conn.commit()
+
+        self.ctx.connection_hub._profiles["conn_target_sqlite"] = types.SimpleNamespace(
+            connection_id="conn_target_sqlite",
+            name="目标沙箱库 (SQLite)",
+            db_type="SQLITE",
+            host="",
+            port=0,
+            dbname="target_warehouse",
+            default_schema="main",
+            sqlite_path=self.target_db_path,
+            standard_format="AUTO",
+        )
+        orig_ro = self.ctx.connection_hub.readonly_session
+
+        @contextlib.contextmanager
+        def _multi_ro(connection_id: str, timeout_sec: int = 12):
+            if connection_id == "conn_target_sqlite":
+                conn = sqlite3.connect(f"file:{self.target_db_path}?mode=ro", uri=True, timeout=10.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON;")
+                try:
+                    yield conn
+                finally:
+                    conn.close()
+                return
+            with orig_ro(connection_id, timeout_sec=timeout_sec) as c:
+                yield c
+
+        self.ctx.connection_hub.readonly_session = _multi_ro
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_extract_export_import_roundtrip_and_direct_sync_backup_rebuild(self) -> None:
+        # 1. 提取快照模式：提取源库全部表并存档工作区快照
+        plan_ext = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/plan",
+            json={
+                "mode": "extract_only",
+                "source_connection_id": "conn_demo_sqlite",
+                "table_patterns": "all",
+            },
+        )
+        self.assertEqual(plan_ext.status_code, 200)
+        p_ext_data = plan_ext.json()
+        self.assertTrue(p_ext_data["ok"])
+        self.assertGreaterEqual(p_ext_data["summary"]["executable"], 2)
+
+        exec_ext = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/execute",
+            json={
+                "mode": "extract_only",
+                "source_connection_id": "conn_demo_sqlite",
+                "table_patterns": "all",
+                "options": {"save_snapshot": True, "snapshot_name": "测试提取快照"},
+            },
+        )
+        self.assertEqual(exec_ext.status_code, 200)
+        ext_res = exec_ext.json()
+        self.assertEqual(ext_res["status"], "SUCCESS")
+        snap_id = ext_res["snapshot_id"]
+        self.assertTrue(snap_id.startswith("SNP-"))
+
+        # 2. 验证快照导出 (.sql / .csv rdam.ddl_sync_meta 兼容 / .json) 及重新导入解析
+        for fmt in ("sql", "csv", "json"):
+            exp = self.client.get(f"/api/modules/toolkit/tools/ddl-sync/snapshots/{snap_id}/export?fmt={fmt}")
+            self.assertEqual(exp.status_code, 200, msg=f"export {fmt} failed")
+            text = exp.content.decode("utf-8-sig")
+            parsed = parse_imported_bundle(text, filename=f"test.{fmt}", default_schema="main")
+            self.assertGreaterEqual(len(parsed["items"]), 2)
+
+            imp = self.client.post(
+                "/api/modules/toolkit/tools/ddl-sync/snapshots/import",
+                json={"name": f"重导入_{fmt}", "filename": f"test.{fmt}", "content": text, "default_schema": "main"},
+            )
+            self.assertEqual(imp.status_code, 200)
+            self.assertTrue(imp.json()["ok"])
+            self.assertGreaterEqual(imp.json()["snapshot"]["table_count"], 2)
+
+        # 3. 双库直连同步预检：dim_customer 应为 BACKUP_REBUILD（且告警 legacy_col 不在新结构），fact_transactions 为 CREATE_NEW
+        plan_sync = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/plan",
+            json={
+                "mode": "direct_sync",
+                "source_connection_id": "conn_demo_sqlite",
+                "target_connection_id": "conn_target_sqlite",
+                "selected_tables": ["main.dim_customer", "main.fact_transactions"],
+            },
+        )
+        self.assertEqual(plan_sync.status_code, 200)
+        ps = plan_sync.json()
+        by_tbl = {t["table_name"]: t for t in ps["tables"]}
+        self.assertEqual(by_tbl["dim_customer"]["action"], "BACKUP_REBUILD")
+        self.assertTrue(any("legacy_col" in w for w in by_tbl["dim_customer"]["warnings"]))
+        self.assertEqual(by_tbl["fact_transactions"]["action"], "CREATE_NEW")
+
+        # 4. 未确认 (confirm_restore=False) 必须拦截拒绝执行
+        blocked_exec = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/execute",
+            json={
+                "mode": "direct_sync",
+                "source_connection_id": "conn_demo_sqlite",
+                "target_connection_id": "conn_target_sqlite",
+                "selected_tables": ["main.dim_customer", "main.fact_transactions"],
+                "confirm_restore": False,
+            },
+        )
+        self.assertEqual(blocked_exec.status_code, 400)
+
+        # 5. 显式确认执行直连同步（含安全备份 + 建新表 + 同名列回插）
+        # Note: target dim_customer has NOT NULL on open_date in new DDL, so let's test restore_snapshot with nullable cols first
+        # AND test rollback on NOT NULL constraint violation!
+        rb_exec = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/execute",
+            json={
+                "mode": "direct_sync",
+                "source_connection_id": "conn_demo_sqlite",
+                "target_connection_id": "conn_target_sqlite",
+                "selected_tables": ["main.dim_customer", "main.fact_transactions"],
+                "confirm_restore": True,
+                "options": {"on_restore_error": "rollback", "continue_on_error": True},
+            },
+        )
+        self.assertEqual(rb_exec.status_code, 200)
+        rb_res = rb_exec.json()
+        # fact_transactions 成功全新创建；dim_customer 因新表 NOT NULL 列缺值触发回插失败并整表原子回滚！
+        self.assertEqual(rb_res["status"], "PARTIAL")
+        self.assertEqual(rb_res["summary"]["created_count"], 1)
+        self.assertEqual(rb_res["summary"]["failed_tables"], 1)
+        with contextlib.closing(sqlite3.connect(self.target_db_path)) as conn:
+            # 原 dim_customer 毫发无损（原子回滚验证）
+            cnt_old = conn.execute("SELECT COUNT(1) FROM dim_customer WHERE legacy_col LIKE 'keep_in_bak%'").fetchone()[0]
+            self.assertEqual(cnt_old, 2)
+            # fact_transactions 已创建
+            ft_exists = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='fact_transactions'").fetchone()
+            self.assertIsNotNone(ft_exists)
+
+        # 6. 验证 AI 诊断与不可变审计账本
+        run_id = rb_res["run_id"]
+        detail = self.client.get(f"/api/modules/toolkit/audit/runs/{run_id}").json()
+        self.assertTrue(detail["digest_valid"])
+        diag = self.client.post("/api/modules/toolkit/ai/diagnose-run", json={"run_id": run_id}).json()
+        self.assertTrue(diag["ok"])
+        self.assertTrue(bool(diag["diagnosis"]))
+
+        # 7. 导入一个兼容目标旧数据的快照执行成功备份重建 + 数据回插 + skip_existing 策略验证
+        compat_sql = """
+        CREATE TABLE dim_customer (
+            cust_id TEXT PRIMARY KEY,
+            cust_name TEXT NOT NULL,
+            region TEXT DEFAULT 'CN'
+        );
+        CREATE INDEX idx_dim_cust_name ON dim_customer (cust_name);
+        """
+        imp_compat = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/snapshots/import",
+            json={"name": "兼容演进快照", "filename": "compat.sql", "content": compat_sql, "default_schema": "main"},
+        ).json()
+        compat_snap_id = imp_compat["snapshot"]["snapshot_id"]
+
+        ok_exec = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/execute",
+            json={
+                "mode": "restore_snapshot",
+                "target_connection_id": "conn_target_sqlite",
+                "snapshot_id": compat_snap_id,
+                "confirm_restore": True,
+                "options": {"existing_table_policy": "backup_rebuild"},
+            },
+        ).json()
+        self.assertEqual(ok_exec["status"], "SUCCESS")
+        self.assertEqual(ok_exec["summary"]["rebuilt_count"], 1)
+        self.assertEqual(ok_exec["summary"]["total_inserted_rows"], 2)
+
+        with contextlib.closing(sqlite3.connect(self.target_db_path)) as conn:
+            rows = conn.execute("SELECT cust_id, cust_name, region FROM dim_customer ORDER BY cust_id").fetchall()
+            self.assertEqual(rows, [("C001", "旧客户甲", "CN"), ("C002", "旧客户乙", "CN")])
+            bak_tbls = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'dim_customer_bak_%'"
+            ).fetchall()
+            self.assertEqual(len(bak_tbls), 1)
+
+        # 8. skip_existing 策略验证：再次还原应直接跳过
+        skip_exec = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/execute",
+            json={
+                "mode": "restore_snapshot",
+                "target_connection_id": "conn_target_sqlite",
+                "snapshot_id": compat_snap_id,
+                "confirm_restore": True,
+                "options": {"existing_table_policy": "skip_existing"},
+            },
+        ).json()
+        self.assertEqual(skip_exec["status"], "SUCCESS")
+        self.assertEqual(skip_exec["summary"]["skipped_tables"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

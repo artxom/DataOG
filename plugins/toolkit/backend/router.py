@@ -21,6 +21,8 @@ from .schemas import (
     AIRunDiagnosePayload,
     CopyDateRequestPayload,
     DateColumnSuggestPayload,
+    DdlSnapshotImportPayload,
+    DdlSyncRequestPayload,
     KillLockRequestPayload,
     PresetSavePayload,
 )
@@ -210,6 +212,150 @@ def api_kill_lock_progress(
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> Dict[str, Any]:
     return ToolkitService(ctx).get_kill_lock_progress(task_id)
+
+
+@router.post("/tools/ddl-sync/plan")
+async def api_ddl_sync_plan(
+    request: Request,
+    payload: DdlSyncRequestPayload,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    svc = ToolkitService(ctx)
+    params = payload.model_dump()
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title="表结构同步 · 预检核对",
+        start_detail="正在提取源库表结构并评估目标库方言适配与冲突…",
+        fn=svc.plan_ddl_sync,
+        args=(params,),
+        inject_progress_cb=True,
+        inject_cancel_check=True,
+        count_fn=lambda r: (
+            int((r.get("summary") or {}).get("executable") or 0),
+            max(1, int((r.get("summary") or {}).get("total") or 1)),
+        ),
+        detail_fn=lambda r: (
+            f"命中 {(r.get('summary') or {}).get('total', 0)} 表"
+            f"（新建 {(r.get('summary') or {}).get('create_new', 0)} / 重建 {(r.get('summary') or {}).get('backup_rebuild', 0)}）"
+        ),
+    )
+
+
+@router.post("/tools/ddl-sync/execute")
+async def api_ddl_sync_execute(
+    request: Request,
+    payload: DdlSyncRequestPayload,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    svc = ToolkitService(ctx)
+    params = payload.model_dump()
+    eff_tid = extract_task_id(request, task_id)
+
+    def _run_ddl(
+        p: Dict[str, Any],
+        *,
+        progress_cb: Any = None,
+        cancel_check: Any = None,
+    ) -> Dict[str, Any]:
+        return svc.execute_ddl_sync(
+            p,
+            task_id=eff_tid,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title="表结构同步 · 执行引擎",
+        start_detail="正在初始化结构同步任务并创建不可变审计批次…",
+        fn=_run_ddl,
+        args=(params,),
+        inject_progress_cb=True,
+        inject_cancel_check=True,
+        count_fn=lambda r: (
+            int((r.get("summary") or {}).get("succeeded_tables") or 0),
+            max(1, int((r.get("summary") or {}).get("matched_tables") or 1)),
+        ),
+        detail_fn=lambda r: str(r.get("message") or "结构同步完成"),
+        warning_fn=lambda r: str(r.get("warning") or ""),
+    )
+
+
+@router.get("/tools/ddl-sync/progress/{task_id}")
+def api_ddl_sync_progress(
+    task_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Dict[str, Any]:
+    return ToolkitService(ctx).get_ddl_sync_progress(task_id)
+
+
+@router.get("/tools/ddl-sync/snapshots")
+def api_list_ddl_snapshots(
+    limit: int = Query(default=50, ge=1, le=200),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Dict[str, Any]:
+    return {"ok": True, "items": ToolkitService(ctx).list_ddl_snapshots(limit=limit)}
+
+
+@router.get("/tools/ddl-sync/snapshots/{snapshot_id}")
+def api_get_ddl_snapshot(
+    snapshot_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return {"ok": True, "snapshot": ToolkitService(ctx).get_ddl_snapshot(snapshot_id)}
+    except Exception as exc:
+        return json_error(str(exc), 404)
+
+
+@router.post("/tools/ddl-sync/snapshots/import")
+def api_import_ddl_snapshot(
+    payload: DdlSnapshotImportPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return ToolkitService(ctx).import_ddl_snapshot(
+            content=payload.content,
+            filename=payload.filename,
+            name=payload.name,
+            default_schema=payload.default_schema,
+            notes=payload.notes,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.delete("/tools/ddl-sync/snapshots/{snapshot_id}")
+def api_delete_ddl_snapshot(
+    snapshot_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Dict[str, Any]:
+    deleted = ToolkitService(ctx).delete_ddl_snapshot(snapshot_id)
+    return {"ok": True, "deleted": deleted}
+
+
+@router.get("/tools/ddl-sync/snapshots/{snapshot_id}/export")
+def api_export_ddl_snapshot(
+    snapshot_id: str,
+    fmt: str = Query(default="sql"),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Response:
+    try:
+        content, filename, media_type = ToolkitService(ctx).export_ddl_snapshot(snapshot_id, fmt=fmt)
+        return file_download_response(
+            content,
+            filename,
+            media_type=media_type,
+            ascii_fallback=f"ddl_snapshot_{snapshot_id}.{fmt.lower()}",
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
 
 
 @router.get("/audit/runs")

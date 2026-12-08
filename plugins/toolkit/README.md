@@ -1,6 +1,6 @@
 # 便利工具箱 (`toolkit`)
 
-基于 **Data.O.G 4.0 Plugin SDK (ABI `v4.0`)** 构建的官方外置可拼插应用插件，面向 PostgreSQL / 华为 GaussDB(DWS) / 星环 Inceptor(ORC ACID & ArgoDB) 等数仓运维场景，内置 **批量日期数据复制 (`copy_date`)**、**表锁清场与会话守护 (`dws_session_guard`)**、工作区参数模板、轻量 AI 辅助与 **不可变 SHA-256 审计回执账本**。
+基于 **Data.O.G 4.0 Plugin SDK (ABI `v4.0`)** 构建的官方外置可拼插应用插件，面向 PostgreSQL / 华为 GaussDB(DWS) / 星环 Inceptor(ORC ACID & ArgoDB) 等数仓运维场景，内置 **批量日期数据复制 (`copy_date`)**、**表锁清场与会话守护 (`dws_session_guard`)**、**表结构提取与跨库同步 (`ddl_extract_restore`)**、工作区 DDL 快照仓与参数模板、轻量 AI 辅助与 **不可变 SHA-256 审计回执账本**。
 
 ## 本地隔离开发（零主仓上下文）
 
