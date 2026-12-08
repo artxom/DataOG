@@ -138,7 +138,7 @@ class PlatformContext:
         self.task_progress = self.import_progress
         self.module_registry = ModuleRegistry()
         self._registered_modules: List[Dict[str, str]] = []
-        self.app_version = "4.7.4"
+        self.app_version = "4.7.5"
         self.update_hub = UpdateHub(
             updates_dir=eff_updates_dir,
             running_version=self.app_version,
@@ -215,7 +215,7 @@ class PlatformContext:
         return {
             "app_name": "Data.O.G",
             "brand_name": "Data.O.G",
-            "version": "4.7.4",
+            "version": "4.7.5",
             "platform_abi": "4.0",
             "about": {
                 "author": "artxom",

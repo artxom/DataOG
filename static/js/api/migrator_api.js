@@ -244,6 +244,7 @@ export const migratorApi = {
   // 第 3 步：结构化变更日志、Checkpoint 与一键回滚
   getChangelog: ({
     connectionId = "",
+    sinceCheckpointId = null,
     riskLevel = "",
     status = "",
     keyword = "",
@@ -252,6 +253,7 @@ export const migratorApi = {
   } = {}, opts = {}) => {
     const qs = new URLSearchParams();
     if (connectionId) qs.set("connection_id", connectionId);
+    if (sinceCheckpointId) qs.set("since_checkpoint_id", String(sinceCheckpointId));
     if (riskLevel) qs.set("risk_level", riskLevel);
     if (status) qs.set("status", status);
     if (keyword) qs.set("keyword", keyword);
@@ -262,10 +264,25 @@ export const migratorApi = {
       withRequestOpts({}, opts)
     );
   },
+  getChangelogDetail: (logId, opts = {}) =>
+    requestJson(
+      `/api/modules/standard_migrator/changelog/${encodeURIComponent(logId)}`,
+      withRequestOpts({}, opts)
+    ),
+  updateChangelogNote: (logId, note, opts = {}) =>
+    requestJson(
+      `/api/modules/standard_migrator/changelog/${encodeURIComponent(logId)}/note`,
+      withRequestOpts({ method: "PATCH", body: { note: String(note || "") } }, opts)
+    ),
   createCheckpoint: (payload, opts = {}) =>
     requestJson(
       "/api/modules/standard_migrator/checkpoints",
       withRequestOpts({ method: "POST", body: payload }, opts)
+    ),
+  updateCheckpoint: (checkpointId, payload, opts = {}) =>
+    requestJson(
+      `/api/modules/standard_migrator/checkpoints/${encodeURIComponent(checkpointId)}`,
+      withRequestOpts({ method: "PATCH", body: payload }, opts)
     ),
   deleteCheckpoint: (checkpointId, opts = {}) =>
     requestJson(
@@ -282,19 +299,45 @@ export const migratorApi = {
       "/api/modules/standard_migrator/rollback/execute",
       withRequestOpts({ method: "POST", body: payload }, opts)
     ),
-  exportChangelogJson: ({ connectionId = "", onlyApplied = true } = {}) => {
+  exportChangelogJson: ({ connectionId = "", onlyApplied = true, taskId = "", signal = undefined } = {}) => {
     const qs = new URLSearchParams();
     if (connectionId) qs.set("connection_id", connectionId);
     qs.set("only_applied", onlyApplied ? "true" : "false");
     return downloadApiFile(`/api/modules/standard_migrator/changelog/export.json?${qs.toString()}`, {
       fallbackName: "DataOG_落标变更台账底座.json",
+      taskId,
+      signal,
     });
   },
-  exportChangelogExcel: ({ connectionId = "" } = {}) => {
+  exportChangelogExcel: ({
+    connectionId = "",
+    sinceCheckpointId = null,
+    changeIds = null,
+    scope = "all",
+    riskLevel = "",
+    status = "",
+    keyword = "",
+    sheets = "",
+    includeCollabCols = true,
+    taskId = "",
+    signal = undefined,
+  } = {}) => {
     const qs = new URLSearchParams();
     if (connectionId) qs.set("connection_id", connectionId);
+    if (sinceCheckpointId) qs.set("since_checkpoint_id", String(sinceCheckpointId));
+    if (Array.isArray(changeIds) && changeIds.length > 0) {
+      qs.set("change_ids", changeIds.join(","));
+    }
+    if (scope && scope !== "all") qs.set("scope", scope);
+    if (riskLevel && riskLevel !== "ALL") qs.set("risk_level", riskLevel);
+    if (status && status !== "ALL") qs.set("status", status);
+    if (keyword) qs.set("keyword", keyword);
+    if (sheets) qs.set("sheets", Array.isArray(sheets) ? sheets.join(",") : String(sheets));
+    qs.set("include_collab_cols", includeCollabCols ? "true" : "false");
     return downloadApiFile(`/api/modules/standard_migrator/changelog/export.xlsx?${qs.toString()}`, {
-      fallbackName: "DataOG_落标变更台账与Checkpoint.xlsx",
+      fallbackName: "DataOG_落标变更清单.xlsx",
+      taskId,
+      signal,
     });
   },
 

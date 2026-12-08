@@ -8,6 +8,41 @@
 
 ---
 
+## [4.7.5] - 2026-12-08
+
+> **全面改良「2. 落标绑定与贯标」变更日志与回滚工作台及 5-Sheet 美观可编辑 Excel 一键导出**：新增高留白「变更总览」首屏（含动态公式 + 初始缓存值 + 按表超链接）与数据区零合并单元格的「有效变更清单」人工协作主编辑页（支持编辑后直接回导 UAT/生产复放），并按 Apple HIG 极简行动线重构全宽变更日志界面、传递闭包冲突一键消解与三态回滚回执单。
+
+### Added
+- **5-Sheet 美观可编辑变更日志 Excel 导出引擎 (`modules/standard_migrator/changelog_excel.py`)**：
+  - 默认首屏激活 **`变更总览`**（关闭网格线、深石板标题横幅、6 格 KPI 卡片采用 `COUNTA`/`COUNTIF` 动态公式并补写 OOXML `<v>` 初始缓存值兼顾 Excel/WPS 重算与微信/钉钉/Quick Look 直显，下方按表汇总表名内置原生存内超链接直达明细首行）；
+  - **`有效变更清单`**（核心人工编辑页）：折叠当前生效净变更（自动剔除净抵消项、补全表中文名与标准名称）、双层彩色分组表头 + 冻结 `F3` + 自动筛选、数据区严禁合并单元格、换表柔和顶边分隔、单元格级红/琥珀/天蓝差异高亮、右侧暖米白底 **人工协作编辑区**（`影响系统/下游`、`处理状态` 原生 Excel 下拉 + 4 条条件格式自动变色、`负责人`、`人工备注`）；
+  - **`变更日志台账`**（全量不可变审计流，已回滚行柔灰删除线）、**`DDL与回滚脚本`**（等宽字体与动态行高独立留档）、**`Checkpoint快照`**（还原点状态与 L1–L4 风险构成）；
+  - `GET /api/modules/standard_migrator/changelog/export.xlsx` 升级为 `run_tracked_task` 异步后台任务，支持语义化文件名与范围/页签/协作列精细定制。
+- **编辑后多 Sheet Excel 无损回导复放 (`core/excel_handler.py`)**：
+  - `parse_excel_checklist()` 自动跳过 `变更总览`/`DDL与回滚脚本`/`Checkpoint快照` 并在存在 `有效变更清单` 时跳过 `变更日志台账`，人工审校编辑后可直接拖回贯标队列复放至 UAT/生产环境且零重复、零已回滚记录污染。
+- **变更详情、业务备注与还原点编辑 API (`modules/standard_migrator/changelog_mixin.py`, `router.py`, `schemas.py`)**：
+  - 新增 `GET /changelog/{log_id}`、`PATCH /changelog/{log_id}/note` 与 `PATCH /checkpoints/{checkpoint_id}`，备注修改实时同步至列表与导出 Excel 的「人工备注」列；
+  - `get_workspace_state()` 附带 `summary.applied_changelog_count`，首次进入模块即可在 Tab 显示变更徽标数。
+
+### Changed
+- **「变更日志与回滚」Apple HIG 极简行动线重构 (`static/js/views/standard_migrator/changelog_panel.js`, `changelog_modals.js`, `standard_migrator_view.js`, `standard_view.js`, `static/js/ui/data_grid.js`, `static/css/workbench.css`)**：
+  - 切入「变更日志与回滚」自动收起左侧库表目录树、拖拽条与无关「对标设置」抽屉，释放全宽聚焦空间；
+  - 顶栏收敛为 `数据源选择器 + [+ 还原点] + [↻] + [代码调整 →] + 唯一蓝色主按钮 [导出 Excel]（零弹窗一键导出）+ [⚙ 导出选项/JSON]`；跳转「4. 贯标后代码调整」自动透传当前数据源与基准还原点；
+  - 主区提供 Apple 分段切换 **`有效变更`**（默认，与 Excel Sheet 2 所见即所得）| **`完整流水`**（含状态下拉与分页 `加载更多`），字段变更列升级为 3 行结构化 Diff（补全 L4 仅改注释可视化）；
+  - `DataGrid` 新增零耦合 `isRowSelectable` 回调支持多选批量回滚与导出所选（底部悬浮轻胶囊操作栏）；还原点卡片支持点击即筛选与多库提醒；
+  - 回滚弹窗升级为 **`核对清单（含冲突一键消解 + 默认折叠 SQL）→ 平静进度（执行期锁定防误关）→ Apple Pay 风格回执单（含断点一键续滚与复制剩余 SQL）`** 三态流转。
+
+### Fixed
+- **变更日志筛选计数与状态展示修复 (`modules/standard_migrator/changelog_mixin.py`, `changelog_excel.py`)**：
+  - 修复 `summary.total_events` 忽略 `connection_id` 过滤的统计偏差；修复筛选 `L4 安全` 误混入 `ROLLBACK` 审计事件的问题；修复 Excel 导出中 `ROLLBACK` 审计事件状态误标为「生效中」（现准确标为「已执行回滚」）。
+- **回滚冲突传递闭包与多选断点续滚修复 (`modules/standard_migrator/changelog_mixin.py`)**：
+  - 移除 `_select_rollback_targets()` 第 720 行 `break` 截断，升级为不动点传递闭包完整收集链式改名与表重建关联阻塞项并返回 `blocking_change_ids`/`suggested_change_ids` 及支持 `include_blocking=True` 一键消解；
+  - `execute_rollback()` 写入 `rollback_batch_id` 至已有 `batch_id` 列（零表结构变更）并返回 `step_results`、`duration_ms`、`remaining_change_ids` 与 `remaining_rollback_sql`，彻底打通任意模式一键断点续滚。
+- **版本号同步发布 (`v4.7.5`)**：
+  - 同步升级 `4.7.4 -> 4.7.5` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；全量 **185 项**自动化单元测试全绿）。
+
+---
+
 ## [4.7.4] - 2026-12-08
 
 > **修复 SVN 分片同步跨端“文件损坏（已跳过 1 个文件）”与选择同步路径后重复创建同名子目录问题**：彻底清理 SVN 工作副本未纳管残留并守卫提交完整性、兼容 Windows CRLF 行尾与超长路径核验、透出真实损坏原因并支持「立即强制提交」一键修复残缺远端；同时修正 SVN 普通同步目录 URL 的默认分支推导为 `trunk`（不再以末级目录名套娃创建同名子目录）。
