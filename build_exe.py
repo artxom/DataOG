@@ -235,6 +235,33 @@ def verify_bundled_svn_dir(
     }
 
 
+def stage_bundled_wiki(project_dir: str, dist_bundle_dir: str) -> Optional[Dict[str, Any]]:
+    """将离线功能演示手册 (wiki/) 独立落盘至发行包根目录 dist/DataOG/wiki/，同时支持软件内菜单打开与离线直开."""
+    wiki_src = os.path.join(project_dir, "wiki")
+    if not (os.path.isdir(wiki_src) and os.path.isfile(os.path.join(wiki_src, "index.html"))):
+        return None
+    wiki_dst = os.path.join(dist_bundle_dir, "wiki")
+    if os.path.exists(wiki_dst):
+        _safe_rmtree(wiki_dst)
+
+    skip_names = {".DS_Store", "Thumbs.db", "Desktop.ini"}
+
+    def _ignore(_cur: str, names: List[str]) -> List[str]:
+        return [n for n in names if n in skip_names or n.startswith(".")]
+
+    shutil.copytree(wiki_src, wiki_dst, ignore=_ignore)
+    file_count = 0
+    total_bytes = 0
+    for r, _, fs in os.walk(wiki_dst):
+        for f in fs:
+            file_count += 1
+            total_bytes += os.path.getsize(os.path.join(r, f))
+    print(
+        f"[打包] 已内置离线功能演示手册 (wiki/): {file_count} 个文件 ({total_bytes / (1024 * 1024):.2f} MB)"
+    )
+    return {"file_count": file_count, "total_bytes": total_bytes, "wiki_dir": wiki_dst}
+
+
 def _acquire_bundled_svn_zip_bytes(
     *,
     svn_zip_path: str = "",
@@ -651,6 +678,9 @@ def build_executable(
                 svn_zip_path=svn_zip_path,
                 cache_dir=svn_cache_dir,
             )
+
+        # 独立落位离线功能演示手册 (wiki/) 至发行包顶层，兼容左上角菜单内嵌访问与双击 wiki/index.html 离线浏览
+        stage_bundled_wiki(project_dir, dist_bundle_dir)
 
         # Layer 1 无状态程序包铁律：绝不在打包产物目录中创建或携带 data/ 目录，确保全量覆盖升级绝不丢失用户数据
         legacy_dist_data = os.path.join(dist_bundle_dir, "data")

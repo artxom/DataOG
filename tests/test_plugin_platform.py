@@ -876,9 +876,12 @@ btn.click();
 if (!ctrl.isOpen || menu.hidden) throw new Error("Menu did not open on click");
 
 const items = findAll(menu, (n) => n.attributes?.role === "menuitem");
-if (items.length !== 5) throw new Error("Expected 5 menu items, got " + items.length);
-if (!collectText(items[4]).join(" ").includes("重启后台服务")) {
-  throw new Error("Expected 5th menu item to be 重启后台服务");
+if (items.length !== 6) throw new Error("Expected 6 menu items, got " + items.length);
+if (!collectText(items[1]).join(" ").includes("功能演示手册")) {
+  throw new Error("Expected 2nd menu item to be 功能演示手册");
+}
+if (!collectText(items[5]).join(" ").includes("重启后台服务")) {
+  throw new Error("Expected 6th menu item to be 重启后台服务");
 }
 
 // 触发「关于 Data.O.G」
