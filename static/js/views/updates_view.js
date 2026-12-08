@@ -18,6 +18,10 @@ import {
 import { platformApi } from "../core/platform_api.js";
 import { store } from "../core/state.js";
 import { Modal } from "../ui/modal.js";
+import {
+  confirmAndRestartBackend,
+  promptRestartAfterInstall,
+} from "../ui/restart_manager.js";
 import { Toast } from "../ui/toast.js";
 
 export class UpdatesView {
@@ -42,6 +46,7 @@ export class UpdatesView {
       const res = await platformApi.getUpdateStatus();
       if (res?.update) {
         this.status = res.update;
+        store.updateUpdateSummary(res.update);
       }
     } catch (err) {
       Toast.error(err.message || "获取版本与升级状态失败");
@@ -58,18 +63,30 @@ export class UpdatesView {
     if (!file) return;
     this.busyAction = "upload";
     this.render();
+    let restartPromptInfo = null;
     try {
       const res = await platformApi.uploadUpdatePackage(file);
       if (res?.update) {
         this.status = res.update;
+        store.updateUpdateSummary(res.update);
       }
       Toast.success(res?.message || "增量更新包已校验安装，重启 DataOG 后生效");
       this.onChange?.();
+      if (res?.restart_required || res?.update?.restart_required) {
+        restartPromptInfo = {
+          kind: "update",
+          itemLabel: "增量更新包",
+          version: res.installed_version || res.update?.active_patch_version || "",
+        };
+      }
     } catch (err) {
       Toast.error(err.message || "增量更新包校验或安装失败");
     } finally {
       this.busyAction = "";
       this.render();
+    }
+    if (restartPromptInfo) {
+      await promptRestartAfterInstall(restartPromptInfo);
     }
   }
 
@@ -78,19 +95,31 @@ export class UpdatesView {
     this.busyAction = "scan";
     this.lastScanSkipped = [];
     this.render();
+    let restartPromptInfo = null;
     try {
       const res = await platformApi.scanUpdatePackages();
       if (res?.update) {
         this.status = res.update;
+        store.updateUpdateSummary(res.update);
       }
       this.lastScanSkipped = Array.isArray(res?.skipped) ? res.skipped : [];
       Toast.success(res?.message || "目录扫描完成");
       this.onChange?.();
+      if (res?.installed_version && (res?.restart_required || res?.update?.restart_required)) {
+        restartPromptInfo = {
+          kind: "update",
+          itemLabel: "增量更新包",
+          version: res.installed_version,
+        };
+      }
     } catch (err) {
       Toast.error(err.message || "扫描 updates 目录失败");
     } finally {
       this.busyAction = "";
       this.render();
+    }
+    if (restartPromptInfo) {
+      await promptRestartAfterInstall(restartPromptInfo);
     }
   }
 
@@ -107,7 +136,10 @@ export class UpdatesView {
     this.render();
     try {
       const res = await platformApi.rollbackUpdate();
-      if (res?.update) this.status = res.update;
+      if (res?.update) {
+        this.status = res.update;
+        store.updateUpdateSummary(res.update);
+      }
       Toast.success(res?.message || `已回退至 v${prevVer}，重启后生效`);
       this.onChange?.();
     } catch (err) {
@@ -131,7 +163,10 @@ export class UpdatesView {
     this.render();
     try {
       const res = await platformApi.resetUpdateToBase();
-      if (res?.update) this.status = res.update;
+      if (res?.update) {
+        this.status = res.update;
+        store.updateUpdateSummary(res.update);
+      }
       Toast.success(res?.message || "已恢复内置基础版本，重启后生效");
       this.onChange?.();
     } catch (err) {
@@ -155,7 +190,10 @@ export class UpdatesView {
     this.render();
     try {
       const res = await platformApi.deleteCachedUpdate(rel.version);
-      if (res?.update) this.status = res.update;
+      if (res?.update) {
+        this.status = res.update;
+        store.updateUpdateSummary(res.update);
+      }
       Toast.success(res?.message || `已清理缓存补丁 v${rel.version}`);
       this.onChange?.();
     } catch (err) {
@@ -167,12 +205,12 @@ export class UpdatesView {
   }
 
   render() {
-    const bootSummary = store.state.bootstrap?.update_summary || {};
+    const bootSummary = store.state.updateSummary || {};
     const st = this.status || {
-      running_version: store.state.bootstrap?.version || bootSummary.running_version || "3.5.0",
-      base_version: bootSummary.base_version || store.state.bootstrap?.version || "3.5.0",
-      series: bootSummary.series || "3.5",
-      min_compatible_base: `${bootSummary.series || "3.5"}.0`,
+      running_version: store.state.version || bootSummary.running_version || "4.8.1",
+      base_version: bootSummary.base_version || store.state.version || "4.8.1",
+      series: bootSummary.series || "4.8",
+      min_compatible_base: `${bootSummary.series || "4.8"}.0`,
       patch_active: Boolean(bootSummary.patch_active),
       running_patch_version: bootSummary.running_patch_version || null,
       active_patch_version: bootSummary.active_patch_version || null,
@@ -228,7 +266,7 @@ export class UpdatesView {
       ? el(
           "div",
           {
-            className: "ws-security-banner",
+            className: "ws-security-banner restart-banner-flex",
             style: {
               marginBottom: "10px",
               borderColor: "color-mix(in srgb, var(--status-warn, #f59e0b) 45%, var(--os-border))",
@@ -236,21 +274,32 @@ export class UpdatesView {
               color: "var(--status-warn, #b45309)",
             },
           },
-          svgIcon("refresh", 16),
           el(
             "div",
-            {},
-            el("div", {
-              className: "ws-security-banner-title",
-              text: st.active_patch_version
-                ? `待生效目标：增量补丁 v${st.active_patch_version}（请关闭并重新启动 DataOG 以应用）`
-                : `待生效目标：恢复内置基础版本 v${st.base_version}（请关闭并重新启动 DataOG 以应用）`,
-            }),
-            el("div", {
-              className: "ws-security-banner-sub",
-              text: "新版本已验签落盘至本机私有保险箱，重启程序后将在服务极早期自动切换，原有连接、标准与工作区进度 100% 保留。",
-            })
-          )
+            { className: "restart-banner-main" },
+            svgIcon("refresh", 16),
+            el(
+              "div",
+              {},
+              el("div", {
+                className: "ws-security-banner-title",
+                text: st.active_patch_version
+                  ? `待生效目标：增量补丁 v${st.active_patch_version}（请重启后台服务以应用）`
+                  : `待生效目标：恢复内置基础版本 v${st.base_version}（请重启后台服务以应用）`,
+              }),
+              el("div", {
+                className: "ws-security-banner-sub",
+                text: "新版本已验签落盘至本机私有保险箱，重启程序后将在服务极早期自动切换，原有连接、标准与工作区进度 100% 保留。",
+              })
+            )
+          ),
+          el("button", {
+            type: "button",
+            className: "mac-btn mac-btn-sm mac-btn-primary",
+            disabled: busy,
+            text: "立即重启后端",
+            onClick: () => confirmAndRestartBackend({ reason: "updates_banner" }),
+          })
         )
       : null;
 

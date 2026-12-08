@@ -14,6 +14,10 @@ class AuthActivatePayload(BaseModel):
     password: str = ""
 
 
+class SystemRestartPayload(BaseModel):
+    reason: str = Field(default="", max_length=120)
+
+
 class ConnectionPayload(BaseModel):
     connection_id: Optional[str] = None
     name: str = ""

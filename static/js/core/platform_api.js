@@ -29,6 +29,13 @@ export const tasksApi = {
 
 export const platformApi = {
   bootstrap: () => requestJson("/api/platform/bootstrap", { cache: "no-store" }),
+  restartBackend: (reason = "") =>
+    requestJson("/api/platform/system/restart", {
+      method: "POST",
+      body: { reason: String(reason || "") },
+      cache: "no-store",
+      trackInRing: false,
+    }),
 
   // 版本与增量升级 (UpdateHub)
   getUpdateStatus: () => requestJson("/api/platform/updates/status", { cache: "no-store" }),

@@ -9540,3 +9540,141 @@ dialog::backdrop {
     align-items: flex-start;
   }
 }
+
+/* =========================================================================
+   后台安全重启引导弹窗与平静重连进度卡片 (v4.8.1 Apple HIG)
+   ========================================================================= */
+
+.restart-prompt-body {
+  display: grid;
+  gap: 12px;
+}
+
+.restart-prompt-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.restart-prompt-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.restart-prompt-icon.is-accent {
+  background: color-mix(in srgb, var(--os-accent) 14%, transparent);
+  color: var(--os-accent);
+}
+
+.restart-prompt-icon.is-success {
+  background: color-mix(in srgb, var(--status-success, #16a34a) 15%, transparent);
+  color: var(--status-success, #16a34a);
+}
+
+.restart-prompt-copy {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.restart-prompt-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--os-text);
+  line-height: 1.35;
+}
+
+.restart-prompt-desc {
+  font-size: 12.5px;
+  color: var(--os-text-secondary);
+  line-height: 1.5;
+}
+
+.restart-prompt-note {
+  font-size: 12px;
+  color: var(--os-muted);
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+}
+
+.restart-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 16px 8px 12px;
+}
+
+.restart-progress-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--os-accent) 10%, var(--os-subtle-bg));
+  color: var(--os-accent);
+  margin-bottom: 4px;
+}
+
+.restart-progress-icon.is-done {
+  background: color-mix(in srgb, var(--status-success, #16a34a) 16%, transparent);
+  color: var(--status-success, #16a34a);
+}
+
+.restart-spinner {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2.5px solid color-mix(in srgb, var(--os-accent) 22%, transparent);
+  border-top-color: var(--os-accent);
+  animation: dataog-spin 0.8s linear infinite;
+}
+
+@keyframes dataog-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.restart-status-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.restart-status-sub {
+  font-size: 12.5px;
+  color: var(--os-text-secondary);
+  line-height: 1.45;
+}
+
+.restart-status-meta {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.restart-banner-flex {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.restart-banner-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 220px;
+}

@@ -43,12 +43,23 @@ from starlette.concurrency import run_in_threadpool
 
 import update_bootstrap
 from core.platform.context import PlatformContext
+from core.platform.desktop_runtime import (
+    ServerRuntimeController,
+    build_restart_command,
+    ensure_first_launch_desktop_shortcut,
+    execute_process_restart,
+    wait_for_port_available,
+    wait_port_ready_and_open_browser,
+)
 from core.platform.license_hub import AUTH_PUBLIC_EXEMPT_PREFIXES
 from core.platform.module_registry import mount_discovered_modules
 from core.platform.router import router as platform_router
-from core.platform.storage_paths import redact_private_storage_paths
+from core.platform.storage_paths import (
+    redact_private_storage_paths,
+    resolve_private_storage_layout,
+)
 
-APP_VERSION = "4.8.0"
+APP_VERSION = "4.8.1"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
@@ -884,6 +895,16 @@ def main() -> None:
         default=[],
         help="开发态热挂载本地未签名插件目录（可重复指定；生产冻结态客户端自动忽略）",
     )
+    parser.add_argument(
+        "--restart-wait-port",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--no-shortcut",
+        action="store_true",
+        help="跳过首次启动自动创建桌面快捷方式",
+    )
     args = parser.parse_args()
 
     if args.smoke_test:
@@ -927,6 +948,8 @@ def main() -> None:
         sys.exit(0 if result.wasSuccessful() else 1)
 
     host = "127.0.0.1"
+    if args.restart_wait_port:
+        wait_for_port_available(host, args.port, timeout_sec=10.0)
     port = find_available_port(host, args.port)
     url = f"http://{host}:{port}"
 
@@ -960,8 +983,18 @@ def main() -> None:
     app_instance = create_app(dev_plugin_dirs=args.dev_plugin)
     update_bootstrap.mark_boot_healthy()
 
-    if not args.no_browser:
-        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    if not args.no_shortcut:
+        try:
+            sc_res = ensure_first_launch_desktop_shortcut(
+                app_instance.state.platform_ctx.store,
+                app_version=APP_VERSION,
+            )
+            if sc_res.get("created"):
+                print(
+                    f"  [*] 首次启动已创建桌面快捷方式 : {sc_res.get('shortcut_name') or 'Data.O.G'}"
+                )
+        except Exception:
+            pass
 
     config = uvicorn.Config(
         app=app_instance,
@@ -972,8 +1005,28 @@ def main() -> None:
         loop="asyncio",
         http="h11",
         ws="none",
+        timeout_graceful_shutdown=3,
     )
     server = uvicorn.Server(config)
+    runtime_ctrl = ServerRuntimeController(
+        host=host,
+        port=port,
+        dev_plugins=list(args.dev_plugin or []),
+        app_entry_script=os.path.join(_project_root_from_kernel(), "app.py"),
+        server=server,
+    )
+    app_instance.state.server_runtime = runtime_ctrl
+
+    if not args.no_browser:
+        profile_dir = resolve_private_storage_layout().browser_profile_dir
+        browser_thread = threading.Thread(
+            target=wait_port_ready_and_open_browser,
+            args=(host, port, url),
+            kwargs={"profile_dir": profile_dir},
+            daemon=True,
+        )
+        browser_thread.start()
+
     try:
         server.run()
     finally:
@@ -981,3 +1034,12 @@ def main() -> None:
             app_instance.state.platform_ctx.close()
         except Exception:
             pass
+
+    if runtime_ctrl.restart_requested:
+        print("\n[*] 正在重启 Data.O.G 后台服务...")
+        restart_cmd = build_restart_command(
+            port=port,
+            dev_plugins=runtime_ctrl.dev_plugins,
+            app_entry_script=runtime_ctrl.app_entry_script,
+        )
+        execute_process_restart(restart_cmd)

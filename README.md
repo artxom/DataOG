@@ -1,4 +1,4 @@
-# Data.O.G v4.8.0 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v4.8.1 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -65,9 +65,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.8.0，引导增量加载并重导出内核公开入口）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.8.1，引导增量加载并重导出内核公开入口）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 4.8.0 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
+│   ├── app_kernel.py             # FastAPI 4.8.1 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -192,7 +192,8 @@ DataOG/
 | **`v4.7.3`** | `fix/sidebar-refresh-table-metadata` → `main` | **修复「落标绑定与贯标」左侧栏刷新按钮未真实重读表结构缓存的缺陷**：`MetadataHub.refresh_catalog()` 默认置位 `invalidate_table_cache=True` 使已缓存表的 `columns_cached` 失效，前端 `DatabaseTree` 同步清空内存列缓存并强刷已展开表字段，`StandardMigratorView` 接入 `onRefreshConnection` 驱动当前打开表与树徽标实时重读最新表结构（181 项测试全绿） |
 | **`v4.7.4`** | `fix/svn-sharded-sync-integrity-and-branch-name` → `main` | **修复 SVN 分片同步跨端“文件损坏”报错与同步路径同名子目录重复创建问题**：`SvnBackend` 在 `update` 前后自动清理未纳管残留并守卫提交完整性、自动将未纳管分片提升至 `added`、相对路径与编码兼容 `--targets`；分片核验无损兼容 Windows CRLF 行尾与超长路径，报错透出真实根因并支持「立即强制提交」一键修复残缺远端；前后端 `derive_svn_branch_name` 对普通同步目录统一默认推导 `trunk` 避免同名目录套娃（183 项测试全绿） |
 | **`v4.7.5`** | `feat/changelog-export-ux-4.7.5` → `main` | **改良「2. 落标绑定与贯标」变更日志 5-Sheet 美观可编辑 Excel 一键导出与 Apple HIG 回滚工作台**：新增 `changelog_excel.py` 导出 5-Sheet 工作簿（默认首页「变更总览」动态公式 + 初始缓存值 + 按表超链接，「有效变更清单」净变更折叠 + 零合并单元格 + 差异高亮 + 下拉/条件格式人工协作区且支持编辑后无损回导复放）；按 Apple HIG 重构全宽变更日志工作台（顶栏数据源筛选与唯一蓝色主按钮一键导出、`有效变更 \| 完整流水` 分段切换、3 行含注释 Diff、多选批量回滚、传递闭包冲突一键消解、业务备注编辑与三态 Apple Pay 回滚回执单/断点续滚）并修复 `total_events`/L4/`ROLLBACK` 状态缺陷（185 项测试全绿） |
-| **`v4.8.0`**（当前正式版） | `feat/bundled-svn-cli-4.8.0` → `main` | **Windows 发行包内置精简版 Apache Subversion 1.15.0 (x64) 命令行工具并实现无感自动兜底**：解决仅安装 TortoiseSVN 图形化客户端（默认未装 CLI）导致 SVN 同步报错的问题；在 `build_exe.py` 与 CI 中按 SHA-256 强校验与 18 文件精确 PE 依赖白名单裁剪官方签名开源包并隔离落盘至 `_internal/vcs_bin/svn/`（保留完整 `Licenses/`，增量包 0 KB 增长），`backends.py` 按「自定义路径 → 系统已安装 → 内置兜底」解析并在前端清晰展示 `SVN 内置已就绪`，冻结态 `--smoke-test` 强校验内置 `svn.exe` 就绪（187 项测试全绿） |
+| **`v4.8.0`** | `feat/bundled-svn-cli-4.8.0` → `main` | **Windows 发行包内置精简版 Apache Subversion 1.15.0 (x64) 命令行工具并实现无感自动兜底**：解决仅安装 TortoiseSVN 图形化客户端（默认未装 CLI）导致 SVN 同步报错的问题；在 `build_exe.py` 与 CI 中按 SHA-256 强校验与 18 文件精确 PE 依赖白名单裁剪官方签名开源包并隔离落盘至 `_internal/vcs_bin/svn/`（保留完整 `Licenses/`，增量包 0 KB 增长），`backends.py` 按「自定义路径 → 系统已安装 → 内置兜底」解析并在前端清晰展示 `SVN 内置已就绪`，冻结态 `--smoke-test` 强校验内置 `svn.exe` 就绪（187 项测试全绿） |
+| **`v4.8.1`**（当前正式版） | `feat/restart-shortcut-fullscreen-4.8.1` → `main` | **后台一键重启、首次桌面快捷方式、默认工作区全屏与安装后重启引导**：左上角系统菜单新增「重启后台服务」按钮并接入 `POST /api/platform/system/restart` + `boot_id` 自动重连无缓存刷新；首次打开自动创建桌面快捷方式（Windows `.lnk` / macOS `.command` / Linux `.desktop`，私有 `app_meta` 幂等仅执行一次）；默认以 Chromium `--app=` 独立窗口铺满系统工作区（仅保留底部 Windows 任务栏或 macOS Dock 栏）；安装插件包或增量更新包成功后立即弹出 Apple HIG 对话框引导一键重启后端（191 项测试全绿） |
 
 ---
 
@@ -203,7 +204,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（187 项，发布前本地执行）
+# 运行全量自动化单元测试（191 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

@@ -159,6 +159,7 @@ class StorageLayout:
     updates_dir: str = ""
     plugins_dir: str = ""
     vcs_dir: str = ""
+    browser_profile_dir: str = ""
     is_env_overridden: bool = False
 
     def ensure_directories(self) -> None:
@@ -233,6 +234,7 @@ def resolve_private_storage_layout(
         updates_dir=os.path.join(root, "rt_upd"),
         plugins_dir=os.path.join(root, "rt_plg"),
         vcs_dir=os.path.join(root, "rt_vcs"),
+        browser_profile_dir=os.path.join(root, "rt_brw"),
         is_env_overridden=is_overridden,
     )
     if create_dirs:
@@ -241,7 +243,7 @@ def resolve_private_storage_layout(
 
 
 _INTERNAL_STORAGE_SEGMENT_RE = re.compile(
-    r"(?:(?:\\{1,2}|/)(?:ws_store|ext_drv|res_obj|rt_log|rt_tmp|rt_upd|rt_plg|rt_vcs|\.chk))(?:(?:\\{1,2}|/)[^'\"\s,;:)\]}]+)?",
+    r"(?:(?:\\{1,2}|/)(?:ws_store|ext_drv|res_obj|rt_log|rt_tmp|rt_upd|rt_plg|rt_vcs|rt_brw|\.chk))(?:(?:\\{1,2}|/)[^'\"\s,;:)\]}]+)?",
 )
 _OBFUSCATED_FILE_RE = re.compile(
     r"\b(?:idx_[0-9a-f]{8}\.dat|s_[0-9a-f]{8,10}\.dat|m_[0-9a-f]{10}\.bin|rt_svc\.log)\b"

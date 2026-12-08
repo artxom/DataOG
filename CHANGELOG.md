@@ -8,6 +8,31 @@
 
 ---
 
+## [4.8.1] - 2026-12-08
+
+> **桌面启动与运维体验四项优化**：左上角系统菜单新增「重启后台服务」一键重启并自动重连刷新；首次打开 Data.O.G 自动为桌面创建快捷方式（仅尝试一次、不重复打扰）；默认以工作区全屏独立应用窗口打开（仅保留底部 Windows 任务栏或 macOS Dock 栏）；安装插件包或增量更新包成功后立即弹出 Apple HIG 对话框引导一键重启后端。
+
+### Added
+- **后台安全重启控制器与重启接口 (`core/platform/desktop_runtime.py`, `core/platform/routes/auth_and_system.py`, `core/platform/context.py`, `core/app_kernel.py`)**：
+  - 新增 `POST /api/platform/system/restart`（严格覆盖 Gate 1/2 鉴权）与 `PlatformContext.boot_id`（同步透出至 `GET /api/platform/auth/status` 与 `/bootstrap`）；
+  - 新增 `ServerRuntimeController`、`build_restart_command()`、`wait_for_port_available()` 与 `execute_process_restart()`：优雅退出 Uvicorn、释放 SQLite/VCS 句柄后，保留原端口与 `--dev-plugin` 并附带 `--no-browser --restart-wait-port` 重新拉起后台进程（POSIX 原地 `os.execve`，Windows 控制台继承 `Popen` 无闪烁）；
+  - 新增 `static/js/ui/restart_manager.js`（零逆向依赖、零 XSS），提供 Apple HIG 确认弹窗与锁定态平静重连进度卡片，轮询新 `boot_id` 就绪后自动清缓存重载界面。
+- **左上角系统菜单「重启后台服务」按钮 (`static/js/ui/system_menu.js`, `static/js/core/state.js`)**：
+  - 在左上角 `Data.O.G` 下拉菜单新增「重启后台服务」入口，并在检测到待生效插件或增量更新变更时自动提示 `待生效`。
+- **首次打开自动创建桌面快捷方式 (`core/platform/desktop_runtime.py`, `core/app_kernel.py`)**：
+  - 新增 `ensure_first_launch_desktop_shortcut()`，通过私有 `app_meta['desktop_shortcut_initialized_v1']` 确保仅在首次真实交互启动时自动创建一次（不覆盖已有快捷方式，删除后不重复创建，测试/沙箱/重启态自动跳过）；
+  - Windows 通过 `SHGetFolderPathW(CSIDL_DESKTOPDIRECTORY)` 精准定位含 OneDrive 重定向在内的真实桌面，以无窗口 PowerShell `WScript.Shell` 环境变量传参安全生成 `Data.O.G.lnk`；macOS 生成可执行 `Data.O.G.command`；Linux 生成 `Data.O.G.desktop`。
+- **默认工作区全屏独立应用窗口启动 (`core/platform/desktop_runtime.py`, `core/platform/storage_paths.py`, `core/app_kernel.py`)**：
+  - 新增 `open_workbench_maximized()` 与 `wait_port_ready_and_open_browser()`：等待本地端口就绪后优先调用 Chromium 系浏览器（Edge / Chrome / Chromium / Brave）以 `--app=<url>` + 独立私有配置目录 `rt_brw`（已纳入 `redact_private_storage_paths` 脱敏防线）铺满系统工作区（Windows 采用 `SPI_GETWORKAREA` + `--start-maximized` + `SW_MAXIMIZE`，macOS 采用 `NSScreen.mainScreen.visibleFrame` 精确坐标尺寸），仅保留底部 Windows 任务栏或 macOS Dock 栏，无 Chromium 浏览器时平滑回退 `webbrowser.open`。
+- **安装插件包与增量更新包后立即弹出重启引导对话框 (`static/js/views/plugins_view.js`, `static/js/views/updates_view.js`, `static/css/workbench.css`)**：
+  - 上传安装或目录扫描成功吸纳插件包/更新包且需重启生效时，立即弹出 Apple HIG `<dialog>` 提示是否立即重启后端，点击「立即重启后端」无缝进入重启重连流程；同时在「待重启生效」提示横幅内提供一键「立即重启后端」快捷按钮。
+
+### Changed
+- **版本号同步发布 (`v4.8.1`)**：
+  - 同步升级 `4.8.0 -> 4.8.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`build_exe.py`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；新增 4 项桌面运行时与后台重启前后端自动化测试，全量 **191 项**自动化单元测试全绿）。
+
+---
+
 ## [4.8.0] - 2026-12-08
 
 > **Windows 发行包内置精简版 Apache Subversion 1.15.0 (x64) 命令行工具并实现无感自动兜底**：彻底解决企业/银行 Windows 终端仅安装 TortoiseSVN 图形化客户端（默认未勾选 `command line client tools`）导致 SVN 团队工作区同步报错的问题；通过 18 文件精确 PE 依赖裁剪与 SHA-256 强校验将完整包增量控制在 ~4.4 MB（ZIP），同时保持增量更新包 0 KB 增长与完整 Apache-2.0 开源合规。
