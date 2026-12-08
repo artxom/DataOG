@@ -28,6 +28,7 @@ class WorkbenchStore {
     this.state = {
       brandName: "Data.O.G",
       version: "",
+      bootId: "",
       about: {
         author: "artxom",
         phone: "131-6111-4561",
@@ -57,6 +58,7 @@ class WorkbenchStore {
       platformAbi: "4.0",
       plugins: [],
       pluginSummary: null,
+      updateSummary: null,
       modules: [],
       logs: [],
 
@@ -105,6 +107,9 @@ class WorkbenchStore {
     if (data.version) {
       this.state.version = String(data.version);
     }
+    if (data.boot_id) {
+      this.state.bootId = String(data.boot_id);
+    }
     if (data.about && typeof data.about === "object") {
       this.state.about = { ...this.state.about, ...data.about };
     }
@@ -152,6 +157,9 @@ class WorkbenchStore {
     }
     if (data.plugin_summary) {
       this.state.pluginSummary = data.plugin_summary;
+    }
+    if (data.update_summary) {
+      this.state.updateSummary = data.update_summary;
     }
     this.state.modules = data.modules || [];
     this.state.logs = data.logs || [];
@@ -255,6 +263,18 @@ class WorkbenchStore {
     if (!summary) return;
     this.state.standardDictSummary = summary;
     this.emit("standards");
+  }
+
+  updatePluginSummary(summary) {
+    if (!summary || typeof summary !== "object") return;
+    this.state.pluginSummary = summary;
+    this.emit("plugin_summary");
+  }
+
+  updateUpdateSummary(summary) {
+    if (!summary || typeof summary !== "object") return;
+    this.state.updateSummary = summary;
+    this.emit("update_summary");
   }
 
   updateLogs(logs) {

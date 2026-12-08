@@ -282,7 +282,7 @@ def _acquire_bundled_svn_zip_bytes(
             )
             req = urllib.request.Request(
                 BUNDLED_SVN_DOWNLOAD_URL,
-                headers={"User-Agent": "DataOG-Builder/4.8.0"},
+                headers={"User-Agent": "DataOG-Builder/4.8.1"},
             )
             with urllib.request.urlopen(req, timeout=60) as resp:
                 raw = resp.read()

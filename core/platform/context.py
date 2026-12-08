@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException, Request
@@ -138,7 +139,8 @@ class PlatformContext:
         self.task_progress = self.import_progress
         self.module_registry = ModuleRegistry()
         self._registered_modules: List[Dict[str, str]] = []
-        self.app_version = "4.8.0"
+        self.app_version = "4.8.1"
+        self.boot_id = secrets.token_hex(8)
         self.update_hub = UpdateHub(
             updates_dir=eff_updates_dir,
             running_version=self.app_version,
@@ -215,7 +217,8 @@ class PlatformContext:
         return {
             "app_name": "Data.O.G",
             "brand_name": "Data.O.G",
-            "version": "4.8.0",
+            "version": "4.8.1",
+            "boot_id": self.boot_id,
             "platform_abi": "4.0",
             "about": {
                 "author": "artxom",

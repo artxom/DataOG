@@ -22,6 +22,7 @@ import {
 import { platformApi } from "../core/platform_api.js";
 import { store } from "../core/state.js";
 import { Modal } from "./modal.js";
+import { confirmAndRestartBackend } from "./restart_manager.js";
 import { Toast } from "./toast.js";
 
 const FALLBACK_ICON_PRESETS = [
@@ -120,7 +121,7 @@ export function openAboutDialog() {
     typeof document !== "undefined"
       ? document.querySelector?.('meta[name="dataog-ui-version"]')?.getAttribute?.("content")
       : "";
-  const ver = String(store.state.version || metaVer || "4.8.0");
+  const ver = String(store.state.version || metaVer || "4.8.1");
   const abi = String(store.state.platformAbi || "4.0");
   const about = store.state.about || {};
   const author = String(about.author || "artxom");
@@ -865,6 +866,10 @@ export class SystemMenuController {
 
   _renderMenuItems() {
     if (!this.menuEl) return;
+    const pendingRestart = Boolean(
+      store.state.pluginSummary?.restart_required ||
+        store.state.updateSummary?.restart_required
+    );
     clearEl(
       this.menuEl,
       this._makeItem({
@@ -893,6 +898,14 @@ export class SystemMenuController {
         icon: "plug",
         requiresAuth: true,
         onSelect: () => store.openApp("settings", { section: "plugins" }),
+      }),
+      el("div", { className: "menubar-dropdown-sep", role: "separator" }),
+      this._makeItem({
+        label: "重启后台服务",
+        hint: pendingRestart ? "待生效" : "Restart",
+        icon: "refresh",
+        requiresAuth: true,
+        onSelect: () => confirmAndRestartBackend({ reason: "system_menu" }),
       })
     );
   }

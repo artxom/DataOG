@@ -17,6 +17,10 @@ import {
 import { platformApi } from "../core/platform_api.js";
 import { store } from "../core/state.js";
 import { Modal } from "../ui/modal.js";
+import {
+  confirmAndRestartBackend,
+  promptRestartAfterInstall,
+} from "../ui/restart_manager.js";
 import { openNewToolWizardDialog } from "../ui/system_menu.js";
 import { Toast } from "../ui/toast.js";
 
@@ -41,6 +45,7 @@ export class PluginsView {
       const res = await platformApi.getPluginStatus();
       if (res?.plugin_hub) {
         this.status = res.plugin_hub;
+        store.updatePluginSummary(res.plugin_hub);
       }
     } catch (err) {
       Toast.error(err.message || "获取应用插件状态失败");
@@ -119,18 +124,30 @@ export class PluginsView {
 
     this.busyAction = "upload";
     this.render();
+    let restartPromptInfo = null;
     try {
       const res = await platformApi.uploadPluginPackage(file);
       if (res?.plugin_hub) {
         this.status = res.plugin_hub;
+        store.updatePluginSummary(res.plugin_hub);
       }
       Toast.success(res?.message || "插件安装成功，重启 Data.O.G 后生效");
       this.onChange?.();
+      if (res?.restart_required || res?.plugin_hub?.restart_required) {
+        restartPromptInfo = {
+          kind: "plugin",
+          itemLabel: preview.name || res.plugin_id || "",
+          version: res.version || preview.version || "",
+        };
+      }
     } catch (err) {
       Toast.error(err.message || "安装插件包失败");
     } finally {
       this.busyAction = "";
       this.render();
+    }
+    if (restartPromptInfo) {
+      await promptRestartAfterInstall(restartPromptInfo);
     }
   }
 
@@ -139,19 +156,36 @@ export class PluginsView {
     this.busyAction = "scan";
     this.lastScanSkipped = [];
     this.render();
+    let restartPromptInfo = null;
     try {
       const res = await platformApi.scanPluginPackages();
       if (res?.plugin_hub) {
         this.status = res.plugin_hub;
+        store.updatePluginSummary(res.plugin_hub);
       }
       this.lastScanSkipped = Array.isArray(res?.skipped) ? res.skipped : [];
       Toast.success(res?.message || "扫描完成");
       this.onChange?.();
+      const installedList = Array.isArray(res?.installed) ? res.installed : [];
+      if (installedList.length > 0 && (res?.restart_required || res?.plugin_hub?.restart_required)) {
+        const first = installedList[0] || {};
+        restartPromptInfo = {
+          kind: "plugin",
+          itemLabel:
+            installedList.length === 1
+              ? first.name || first.plugin_id || ""
+              : `${installedList.length} 个应用插件`,
+          version: installedList.length === 1 ? first.version || "" : "",
+        };
+      }
     } catch (err) {
       Toast.error(err.message || "扫描 plugins 目录失败");
     } finally {
       this.busyAction = "";
       this.render();
+    }
+    if (restartPromptInfo) {
+      await promptRestartAfterInstall(restartPromptInfo);
     }
   }
 
@@ -163,7 +197,10 @@ export class PluginsView {
       const res = nextEnabled
         ? await platformApi.enablePlugin(plug.plugin_id)
         : await platformApi.disablePlugin(plug.plugin_id);
-      if (res?.plugin_hub) this.status = res.plugin_hub;
+      if (res?.plugin_hub) {
+        this.status = res.plugin_hub;
+        store.updatePluginSummary(res.plugin_hub);
+      }
       Toast.success(res?.message || "操作成功，重启后生效");
       this.onChange?.();
     } catch (err) {
@@ -186,7 +223,10 @@ export class PluginsView {
     this.render();
     try {
       const res = await platformApi.rollbackPlugin(plug.plugin_id);
-      if (res?.plugin_hub) this.status = res.plugin_hub;
+      if (res?.plugin_hub) {
+        this.status = res.plugin_hub;
+        store.updatePluginSummary(res.plugin_hub);
+      }
       Toast.success(res?.message || "已切换回上一版本");
       this.onChange?.();
     } catch (err) {
@@ -258,7 +298,10 @@ export class PluginsView {
       const res = await platformApi.uninstallPlugin(plug.plugin_id, {
         purgeData: result.purgeData,
       });
-      if (res?.plugin_hub) this.status = res.plugin_hub;
+      if (res?.plugin_hub) {
+        this.status = res.plugin_hub;
+        store.updatePluginSummary(res.plugin_hub);
+      }
       Toast.success(res?.message || "插件卸载已登记");
       this.onChange?.();
     } catch (err) {
@@ -421,7 +464,7 @@ export class PluginsView {
       ? el(
           "div",
           {
-            className: "ws-security-banner",
+            className: "ws-security-banner restart-banner-flex",
             style: {
               marginBottom: "10px",
               borderColor: "color-mix(in srgb, var(--status-warn, #f59e0b) 45%, var(--os-border))",
@@ -429,16 +472,27 @@ export class PluginsView {
               color: "var(--status-warn, #b45309)",
             },
           },
-          svgIcon("refresh", 16),
           el(
             "div",
-            {},
-            el("div", { className: "ws-security-banner-title", text: "检测到外置插件变更待生效，请关闭并重启 Data.O.G" }),
-            el("div", {
-              className: "ws-security-banner-sub",
-              text: "已验签插件将在下次启动时隔离装载接入桌面 Dock 与平台路由；若插件初始化报错会自动隔离而不影响系统主功能。",
-            })
-          )
+            { className: "restart-banner-main" },
+            svgIcon("refresh", 16),
+            el(
+              "div",
+              {},
+              el("div", { className: "ws-security-banner-title", text: "检测到外置插件变更待生效，请重启后台服务" }),
+              el("div", {
+                className: "ws-security-banner-sub",
+                text: "已验签插件将在重启后隔离装载接入桌面 Dock 与平台路由；若插件初始化报错会自动隔离而不影响系统主功能。",
+              })
+            )
+          ),
+          el("button", {
+            type: "button",
+            className: "mac-btn mac-btn-sm mac-btn-primary",
+            disabled: busy,
+            text: "立即重启后端",
+            onClick: () => confirmAndRestartBackend({ reason: "plugins_banner" }),
+          })
         )
       : null;
 

@@ -7,13 +7,13 @@ import json
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from core.platform.context import PlatformContext, get_platform_context
 from core.platform.http_utils import json_error as _err
-from core.platform.schemas import AuthActivatePayload
+from core.platform.schemas import AuthActivatePayload, SystemRestartPayload
 
 router = APIRouter()
 
@@ -27,6 +27,8 @@ def api_auth_status(ctx: PlatformContext = Depends(get_platform_context)):
     status = ctx.license_hub.get_auth_status(force_refresh_ip=True)
     return {
         "ok": True,
+        "boot_id": ctx.boot_id,
+        "version": ctx.app_version,
         "license": status,
         "appearance": ctx.asset_store.get_public_appearance(),
         **status,
@@ -82,6 +84,32 @@ def api_auth_lock(ctx: PlatformContext = Depends(get_platform_context)):
 @router.get("/bootstrap")
 def api_platform_bootstrap(ctx: PlatformContext = Depends(get_platform_context)):
     return {"ok": True, **ctx.build_platform_bootstrap()}
+
+
+@router.post("/system/restart")
+def api_system_restart(
+    request: Request,
+    payload: Optional[SystemRestartPayload] = Body(default=None),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    runtime = getattr(request.app.state, "server_runtime", None)
+    if runtime is None or not hasattr(runtime, "request_restart"):
+        return _err("当前运行模式不支持内置自动重启，请手动重启 Data.O.G", 503)
+    reason = str((payload.reason if payload is not None else "") or "").strip()[:120]
+    suffix = f" ({reason})" if reason else ""
+    ctx.store.add_log("INFO", "system", f"收到前端后台重启指令{suffix}，正在安全重启服务...")
+    res = runtime.request_restart(reason=reason)
+    return JSONResponse(
+        content={
+            "ok": True,
+            "restarting": True,
+            "already_restarting": bool(res.get("already_restarting")),
+            "boot_id": ctx.boot_id,
+            "version": ctx.app_version,
+            "message": "后台服务正在安全重启，页面将在就绪后自动重连刷新...",
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 
