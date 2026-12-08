@@ -8,6 +8,28 @@
 
 ---
 
+## [4.9.0] - 2026-12-09
+
+> **全功能实景操作手册与平行演示中心 (Wiki) 上线**：基于「启明商业银行信创数仓迁移」三引擎活库场景（华为 GaussDB(DWS) + 星环 Inceptor + 核心 MySQL + 150 表信创中台工作区 + 本地 Git 分片仓库），全实景录制 **14 支高清中文配音/内嵌字幕短视频**（总计约 17 分钟，低沉磁性男声播讲 + Apple TV+ 磨砂中文双行字幕 + 可点击同步解说跳播）与 **50 张 Retina 分步截图**；支持**纯离线静态直开 (`wiki/index.html`)** 与 **系统左上角 `Data.O.G ▾` 菜单「功能演示手册 (Wiki)」一键打开平行演示窗口**双形态无缝交付。
+
+### Added
+- **离线 + 内嵌双态平行功能演示手册 (`wiki/`)**：
+  - 采用 Apple HIG 极简呼吸感设计（零 Node 构建、零外部 CDN、零内联脚本、零 XSS 注入点、明暗双主题自适应），完全兼容离线 `file://` 直接双击打开与本地 HTTP 静态挂载；
+  - 完整覆盖全景导览预告片 (`ch00-overview.mp4`) 及 13 大核心章节 (`ch01`–`ch13`)：离线授权与 macOS 桌面体系、三引擎数据库连接/JDBC/外观、工作区协作与 Git/SVN 分片同步、AI 探查/离线知识库/4.0 插件 SDK/性能诊断、Step 1 全行标准字典、Step 2 单库落标/动态适配与 DWS 保序重建、变更风险分级/5-Sheet 审计 Excel/Checkpoint 回滚、Step 3 五虚拟列跨环境比对与 150 表热切压测、Step 4 贯标后 SQL 与 JBO/MyBatis XML Exact-Span 自动调整、SQL 自由查询与 DBeaver 级在线编辑（4 位验证码一键回滚）、AI 只读探查四道硬防线、多邻国智能命名与四层视图血缘穿透、Data.O.G 智能数据助手（Thinking/实测 EXPLAIN/DDL 二次确认卡片/`/goal` 闭环）；
+  - 全站内置 14 支实景录屏 MP4（含低沉磁性中文男声旁白、内置 PingFang SC 磨砂字幕、倍速切换、章节胶囊与同步解说词点击即刻跳播）、50 张 Retina 实景截图与原生 `<dialog>` 高清灯箱，以及 `⌘K` 全文/步骤/视频时间戳跨维 Spotlight 检索。
+- **系统内置路由挂载与左上角系统菜单入口 (`core/app_kernel.py`, `static/js/core/dom.js`, `static/js/ui/system_menu.js`)**：
+  - `core/app_kernel.py` 新增 `resolve_wiki_dir()` 与 `/wiki` 静态挂载（免 Gate 1 登录拦截，保留 `script-src 'self'` CSP 与 `nosniff` 安全头，原生支持 `.mp4` HTTP Range `206 Partial Content` 拖动播放与 `.webp` 媒体类型）；
+  - 左上角 `Data.O.G ▾` 系统菜单新增「功能演示手册 (`Wiki`)」入口（附 `book` 矢量图标），点击在新窗口打开 `/wiki/index.html` 作为独立平行演示系统，互不干扰当前工作台操作，并在内嵌态自动显示「返回工作台」快捷按钮。
+- **完整发行包随行打包与轻量增量包体积隔离 (`build_exe.py`, `tests/test_wiki_manual_and_system_menu.py`)**：
+  - `build_exe.py` 新增 `stage_bundled_wiki()` 在构建 Windows `DataOG.exe` 时自动将 `wiki/` 完整拷贝至 `dist/DataOG/wiki/`；同时确保 `build_update_pack.py` 轻量增量更新包严格不混入大体积视频资产，保持银行邮件网关 ~1 MB 通行红线；
+  - 新增 `tests/test_wiki_manual_and_system_menu.py`（3 项回归测试，覆盖 `/wiki/` 公开挂载与 Range 206 响应、全量零 XSS/零内联脚本扫描、`wiki_data.js` 全资产完整性校验、Node.js 左上角系统菜单验证及打包隔离校验）。
+
+### Changed
+- **版本号同步发布 (`v4.9.0`)**：
+  - 同步升级 `4.8.1 -> 4.9.0` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`static/js/views/updates_view.js`、`wiki/index.html`、`wiki/assets/js/wiki_app.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变；同步更新 `test_plugin_platform.py` 菜单项计数断言，全量 **194 项**自动化单元测试全绿）。
+
+---
+
 ## [4.8.1] - 2026-12-08
 
 > **桌面启动与运维体验四项优化**：左上角系统菜单新增「重启后台服务」一键重启并自动重连刷新；首次打开 Data.O.G 自动为桌面创建快捷方式（仅尝试一次、不重复打扰）；默认以工作区全屏独立应用窗口打开（仅保留底部 Windows 任务栏或 macOS Dock 栏）；安装插件包或增量更新包成功后立即弹出 Apple HIG 对话框引导一键重启后端。

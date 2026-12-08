@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="dataog-wiki-version" content="4.9.0" />
+  <title>Data.O.G 操作手册与功能演示中心 (Wiki)</title>
+  <link rel="icon" href="assets/img/logo.jpg" />
+  <link rel="stylesheet" href="assets/css/wiki.css" />
+</head>
+<body>
+  <div id="wiki-app" class="wiki-shell">
+    <!-- 顶部 54px macOS 磨砂全局导航栏 -->
+    <header class="wiki-topbar" role="banner">
+      <div class="topbar-left">
+        <button id="btn-sidebar-toggle" type="button" class="icon-btn mobile-only" aria-label="展开或收起目录">
+          <span id="icon-sidebar-toggle"></span>
+        </button>
+        <button id="btn-wiki-home" type="button" class="brand-trigger" title="返回全景导览">
+          <img class="brand-logo" src="assets/img/logo.jpg" alt="Data.O.G" width="28" height="28" />
+          <span class="brand-text-wrap">
+            <span class="brand-title">Data.O.G</span>
+            <span class="brand-sub">功能操作手册</span>
+          </span>
+          <span class="version-pill">v4.9.0</span>
+        </button>
+      </div>
+
+      <nav class="topbar-center" aria-label="视图切换">
+        <div id="topbar-seg" class="seg-control" role="tablist">
+          <button type="button" class="seg-btn is-active" data-view="overview" role="tab" aria-selected="true">全景导览</button>
+          <button type="button" class="seg-btn" data-view="chapter" role="tab" aria-selected="false">操作手册</button>
+          <button type="button" class="seg-btn" data-view="cinema" role="tab" aria-selected="false">视频影院</button>
+        </div>
+      </nav>
+
+      <div class="topbar-right">
+        <button id="btn-spotlight" type="button" class="search-trigger" title="全局检索章节、步骤与视频字幕 (⌘K)">
+          <span id="icon-search"></span>
+          <span class="search-placeholder">检索功能、场景或字幕...</span>
+          <kbd class="kbd-hint">⌘K</kbd>
+        </button>
+        <button id="btn-theme" type="button" class="icon-btn" title="切换深浅色主题" aria-label="切换深浅色主题">
+          <span id="icon-theme"></span>
+        </button>
+        <button id="btn-back-workbench" type="button" class="pill-btn" hidden title="返回 Data.O.G 主工作台">
+          <span>返回工作台</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 主工作区：左侧可收起章节目录树 + 右侧聚焦阅读画布 -->
+    <div class="wiki-workspace">
+      <aside id="wiki-sidebar" class="wiki-sidebar" aria-label="手册章节导航">
+        <div class="sidebar-scroll" id="sidebar-nav"></div>
+        <footer class="sidebar-footer" id="sidebar-footer"></footer>
+      </aside>
+
+      <main id="wiki-main" class="wiki-main" tabindex="-1">
+        <div id="wiki-content" class="wiki-content"></div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 全局 Spotlight 检索弹窗 (<dialog>) -->
+  <dialog id="wiki-search-dialog" class="mac-dialog search-dialog" aria-labelledby="search-dialog-title">
+    <div class="dialog-sheet">
+      <header class="search-dialog-bar">
+        <h2 id="search-dialog-title" class="sr-only">全局检索操作手册与视频字幕</h2>
+        <span id="icon-search-modal" class="search-modal-icon"></span>
+        <input
+          id="wiki-search-input"
+          class="search-modal-input"
+          type="search"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="搜索模块名、操作步骤、报错场景、快捷键或视频解说词..."
+        />
+        <button id="btn-search-close" type="button" class="ghost-btn">关闭</button>
+      </header>
+      <div id="wiki-search-results" class="search-results"></div>
+    </div>
+  </dialog>
+
+  <!-- 高清截图灯箱弹窗 (<dialog>) -->
+  <dialog id="wiki-lightbox-dialog" class="mac-dialog lightbox-dialog" aria-labelledby="lightbox-caption">
+    <div class="lightbox-sheet">
+      <header class="lightbox-header">
+        <div class="lightbox-title-wrap">
+          <span id="lightbox-counter" class="badge-pill"></span>
+          <h2 id="lightbox-caption" class="lightbox-title"></h2>
+        </div>
+        <div class="lightbox-actions">
+          <button id="btn-lightbox-prev" type="button" class="ghost-btn">← 上一张</button>
+          <button id="btn-lightbox-next" type="button" class="ghost-btn">下一张 →</button>
+          <button id="btn-lightbox-close" type="button" class="primary-btn-sm">关闭</button>
+        </div>
+      </header>
+      <div class="lightbox-stage">
+        <img id="lightbox-img" class="lightbox-img" alt="" />
+      </div>
+      <p id="lightbox-desc" class="lightbox-desc"></p>
+    </div>
+  </dialog>
+
+  <!-- 影院快速播放弹窗 (<dialog>) -->
+  <dialog id="wiki-cinema-dialog" class="mac-dialog cinema-dialog" aria-labelledby="cinema-modal-title">
+    <div class="cinema-sheet">
+      <header class="cinema-modal-header">
+        <div>
+          <span id="cinema-modal-badge" class="badge-pill"></span>
+          <h2 id="cinema-modal-title" class="cinema-modal-title"></h2>
+        </div>
+        <div class="cinema-modal-actions">
+          <button id="btn-cinema-goto" type="button" class="ghost-btn">查看本章图文详解 →</button>
+          <button id="btn-cinema-close" type="button" class="primary-btn-sm">关闭</button>
+        </div>
+      </header>
+      <div id="cinema-modal-body" class="cinema-modal-body"></div>
+    </div>
+  </dialog>
+
+  <!-- 纯外部脚本（兼容 file:// 离线直开与严格 CSP script-src 'self'） -->
+  <script src="assets/js/wiki_data.js"></script>
+  <script src="assets/js/wiki_app.js"></script>
+</body>
+</html>

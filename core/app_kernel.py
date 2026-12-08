@@ -59,7 +59,7 @@ from core.platform.storage_paths import (
     resolve_private_storage_layout,
 )
 
-APP_VERSION = "4.8.1"
+APP_VERSION = "4.9.0"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
@@ -102,6 +102,24 @@ def resolve_static_dir() -> str:
         if os.path.isdir(cand):
             return cand
     return candidates[0]
+
+
+def resolve_wiki_dir() -> Optional[str]:
+    """按优先级探测内置离线功能演示手册 (wiki/) 静态站点目录."""
+    candidates: List[str] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        candidates.append(os.path.join(exe_dir, "wiki"))
+        if hasattr(sys, "_MEIPASS"):
+            candidates.append(os.path.join(getattr(sys, "_MEIPASS"), "wiki"))
+        candidates.append(os.path.join(exe_dir, "_internal", "wiki"))
+    candidates.append(os.path.join(_project_root_from_kernel(), "wiki"))
+    candidates.append(os.path.join(os.getcwd(), "wiki"))
+
+    for cand in candidates:
+        if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "index.html")):
+            return cand
+    return None
 
 
 def get_runtime_data_dir() -> str:
@@ -650,6 +668,12 @@ def create_app(
         with open(real_target, "rb") as fh:
             raw = fh.read()
         return Response(content=raw, status_code=200, media_type=media_type, headers=headers)
+
+    mimetypes.add_type("video/mp4", ".mp4")
+    mimetypes.add_type("image/webp", ".webp")
+    wiki_dir = resolve_wiki_dir()
+    if wiki_dir and os.path.isdir(wiki_dir):
+        app.mount("/wiki", StaticFiles(directory=wiki_dir, html=True), name="wiki")
 
     app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
     return app

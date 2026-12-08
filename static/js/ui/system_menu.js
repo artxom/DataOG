@@ -121,7 +121,7 @@ export function openAboutDialog() {
     typeof document !== "undefined"
       ? document.querySelector?.('meta[name="dataog-ui-version"]')?.getAttribute?.("content")
       : "";
-  const ver = String(store.state.version || metaVer || "4.8.1");
+  const ver = String(store.state.version || metaVer || "4.9.0");
   const abi = String(store.state.platformAbi || "4.0");
   const about = store.state.about || {};
   const author = String(about.author || "artxom");
@@ -805,6 +805,29 @@ export async function openNewToolWizardDialog() {
   });
 }
 
+export function openWikiManual() {
+  const url = "/wiki/index.html";
+  if (typeof window === "undefined" || typeof window.open !== "function") {
+    return false;
+  }
+  const win = window.open(url, "dataog_wiki_portal", "noopener");
+  if (!win) {
+    Toast.info("浏览器拦截了新窗口，正在当前页打开功能演示手册...");
+    try {
+      window.location.assign(url);
+    } catch (_e) {
+      // 忽略测试环境 location 不可写
+    }
+    return false;
+  }
+  try {
+    win.focus();
+  } catch (_e) {
+    // 忽略跨窗焦点限制
+  }
+  return true;
+}
+
 export class SystemMenuController {
   constructor({ buttonEl, menuEl, isAuthorizedFn = () => true } = {}) {
     this.buttonEl = buttonEl;
@@ -878,6 +901,13 @@ export class SystemMenuController {
         icon: "shield",
         requiresAuth: false,
         onSelect: () => openAboutDialog(),
+      }),
+      this._makeItem({
+        label: "功能演示手册",
+        hint: "Wiki",
+        icon: "book",
+        requiresAuth: false,
+        onSelect: () => openWikiManual(),
       }),
       this._makeItem({
         label: "开发新工具…",

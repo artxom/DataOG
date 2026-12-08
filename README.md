@@ -1,4 +1,4 @@
-# Data.O.G v4.8.1 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v4.9.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -65,9 +65,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.8.1，引导增量加载并重导出内核公开入口）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 4.9.0，引导增量加载并重导出内核公开入口）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 4.8.1 可热更新微内核（安全/防缓存头、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
+│   ├── app_kernel.py             # FastAPI 4.9.0 可热更新微内核（安全/防缓存头、/wiki 静态挂载、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -108,12 +108,13 @@ DataOG/
 ├── static/                       # 零 Node 构建链原生 ES Modules macOS 桌面工作台
 │   ├── css/                      # tokens.css（明暗双主题与壁纸令牌）与 workbench.css（macOS 桌面与工作台全局样式表）
 │   └── js/                       # main.js（零业务视图静态依赖）、core/（http / perf_monitor / platform_api / app_registry / dom / state / type_compat）、apps/（3.0 独立懒加载应用含 ai_assistant/）、api/（模块独立 API 客户端）、ui/（底座共享组件）、views/（拆解后的高内聚业务视图含 vcs_sync_view.js、knowledge_view.js、updates_view.js 与 diagnostics_view.js）
+├── wiki/                         # 离线直开 + 内嵌 `/wiki/` 双态平行功能演示手册（13 章详解、14 支高清中文磁性男声配音与磨砂字幕实景短视频、50 张 Retina 截图、同步字幕跳播与 ⌘K 检索）
 ├── plugins/                      # 单仓统一托管的官方外置应用插件源码（cbhb / toolkit 等，.dataog_sdk/ 忽略入库由主仓按需派生）
 ├── docs/                         # 架构与演进文档 (PLUGIN_SDK_4_0.md / MODULE_SDK_3_0.md / archive/AI_ASSISTANT_LONG_SQL_GOAL_PLAN.md [已归档])
 ├── knowledge_packs/              # 离线初始化知识库下载中心（DWS 9.1 / Inceptor 9.x / PGSQL 19 的 .md 源码与 .json.gz 包；绝不打入 .exe）
 ├── tools/                        # 官方插件统一 CI/打包/隔离工具 (`ci_plugin_runner.py`)、本地管理员总控台 (`admin_console/`)、4.0 SDK CLI 导出器 (`export_plugin_sdk.py`) 与零依赖 C 激活码生成器 (`build_keygen.py`)
 ├── demo_sandbox/                 # 独立「启明商业银行」信创数仓治理演示沙箱（Docker 三引擎同源矩阵 + 164 条标准 + 156×162 表工作区 + 演示剧本；绝不打入 .exe）
-├── tests/                        # 180 项全量自动化测试（单仓外置插件工作区创建/DATAOG_SDK_DIR 零漂移校验与前端向导、Git/SVN 团队工作区分支同名分片同步/15 分钟自动保存/并发合并/强制提交/版本回退与前端交互回归、多方言 XML 映射/脚本 Exact-Span 改写、库表元数据漂移比对、6 道安全反幻觉门禁与 Step 4「4. 贯标后代码调整」工作台、数据探查在线数据编辑与全平台统一侧栏缩放/忽略其他、4.0 操作系统化插件平台与 Antigravity Init SDK 闭环、基于变更历史的 SQL 脚本确定性改写与通用 ANSI 类型转换及轻量 AI 门禁、四级危险分级标色拦截与共享工作区变更日志/Checkpoint 一键回滚、DGP2 加密混淆增量包与银行邮件网关零明文防线/防降级/信封防篡改、标准字典性能优化与AN-AS栏位对齐、落标绑定侧栏缩放/统计口径双开关/原位防跳顶/跳已落标/执行核验3秒渐隐/Schema模板、确定性 SQL 静态血缘/隐患剖析与语义压缩、四级动态模型能力探查与超时重试减载续写、ExecutionPlanner 与持久化 🎯 /goal 硬验收补救断点续跑闭环、AI 助手长上下文重构/Thinking 深度思考与 SSE 实时流式输出、Ed25519 签名同系列累积增量升级与崩溃自愈回退、部分落标跨标准核验与离线报告展示、全链路性能诊断与全栈 Benchmark、SQLite 长连接复用/Gate1 快速通道/大规模绑标统计回归与严格脱敏导出 / 聊天附件与大纲按行探索 / 防缓存响应头与版本同步校验 / 智能数据助手与离线知识库及写确认门禁 / 模块化插件注册与 3.0 零耦合扩展 / 三层分离存储、混淆私有库、零密钥导出与引导式增量合并 / 核心算法与兼容矩阵 / 离线非对称授权与跨平台 C 原生护盾 / 平台底座与任务进度流 / 按库标准与五虚拟列防重叠比对 / 库级离线报告与 Schema 及表级落标范围筛选 / 只读红队矩阵 / 演示沙箱资产闭环 / 管理员总控台安全与功能回归 / 极速 --smoke-test 冒烟与纯净无测试客户包防线）
+├── tests/                        # 194 项全量自动化测试（覆盖离线/内嵌平行 Wiki 操作手册与系统菜单/打包隔离、桌面运行时与后台一键重启、内置精简 SVN CLI 兜底、变更日志 5-Sheet Excel 与回滚、单仓外置插件工作区创建与零漂移校验、Git/SVN 团队工作区分支同名分片同步、Step 4 SQL/XML Exact-Span 改写、数据探查在线编辑与 4 位验证码回滚、DGP2 增量升级、智能助手 Thinking/Goal 闭环、离线知识库、性能诊断 Benchmark、三层存储分离与离线 Ed25519 授权全栈回归）
 ├── build_update_pack.py          # 同二级版本累积增量包 (DataOG-Update-vX.Y.Z.zip) DGP2 加密混淆 + Ed25519 签名构建脚本
 ├── build_exe.py                  # Windows DataOG.exe PyInstaller 纯净打包脚本（支持 --skip-tests、内置精简版 Apache Subversion 1.15.0 x64 CLI 裁剪与 SHA-256 校验、static/dataog.ico 图标并严格剔除 tests/）
 ├── AGENTS.md                     # 项目架构铁律、会话交接快照与工程协作规范
@@ -193,7 +194,8 @@ DataOG/
 | **`v4.7.4`** | `fix/svn-sharded-sync-integrity-and-branch-name` → `main` | **修复 SVN 分片同步跨端“文件损坏”报错与同步路径同名子目录重复创建问题**：`SvnBackend` 在 `update` 前后自动清理未纳管残留并守卫提交完整性、自动将未纳管分片提升至 `added`、相对路径与编码兼容 `--targets`；分片核验无损兼容 Windows CRLF 行尾与超长路径，报错透出真实根因并支持「立即强制提交」一键修复残缺远端；前后端 `derive_svn_branch_name` 对普通同步目录统一默认推导 `trunk` 避免同名目录套娃（183 项测试全绿） |
 | **`v4.7.5`** | `feat/changelog-export-ux-4.7.5` → `main` | **改良「2. 落标绑定与贯标」变更日志 5-Sheet 美观可编辑 Excel 一键导出与 Apple HIG 回滚工作台**：新增 `changelog_excel.py` 导出 5-Sheet 工作簿（默认首页「变更总览」动态公式 + 初始缓存值 + 按表超链接，「有效变更清单」净变更折叠 + 零合并单元格 + 差异高亮 + 下拉/条件格式人工协作区且支持编辑后无损回导复放）；按 Apple HIG 重构全宽变更日志工作台（顶栏数据源筛选与唯一蓝色主按钮一键导出、`有效变更 \| 完整流水` 分段切换、3 行含注释 Diff、多选批量回滚、传递闭包冲突一键消解、业务备注编辑与三态 Apple Pay 回滚回执单/断点续滚）并修复 `total_events`/L4/`ROLLBACK` 状态缺陷（185 项测试全绿） |
 | **`v4.8.0`** | `feat/bundled-svn-cli-4.8.0` → `main` | **Windows 发行包内置精简版 Apache Subversion 1.15.0 (x64) 命令行工具并实现无感自动兜底**：解决仅安装 TortoiseSVN 图形化客户端（默认未装 CLI）导致 SVN 同步报错的问题；在 `build_exe.py` 与 CI 中按 SHA-256 强校验与 18 文件精确 PE 依赖白名单裁剪官方签名开源包并隔离落盘至 `_internal/vcs_bin/svn/`（保留完整 `Licenses/`，增量包 0 KB 增长），`backends.py` 按「自定义路径 → 系统已安装 → 内置兜底」解析并在前端清晰展示 `SVN 内置已就绪`，冻结态 `--smoke-test` 强校验内置 `svn.exe` 就绪（187 项测试全绿） |
-| **`v4.8.1`**（当前正式版） | `feat/restart-shortcut-fullscreen-4.8.1` → `main` | **后台一键重启、首次桌面快捷方式、火狐优先工作区全屏清晰渲染与安装后重启引导**：左上角系统菜单新增「重启后台服务」按钮并接入 `POST /api/platform/system/restart` + `boot_id` 自动重连无缓存刷新；首次打开自动创建桌面快捷方式（Windows `.lnk` / macOS `.command` / Linux `.desktop`，私有 `app_meta` 幂等仅执行一次）；默认按「本机 Firefox 独立窗口 → Chromium `--app=` → 系统默认浏览器」优先级铺满系统工作区（仅保留底部 Windows 任务栏或 macOS Dock 栏），同步修复默认 7 尺寸透明圆角 `/favicon.ico`、Windows `PerMonitorV2` DPI / `WM_SETICON` 高清任务栏图标与 Dock 半像素模糊；安装插件包或增量更新包成功后立即弹出 Apple HIG 对话框引导一键重启后端（191 项测试全绿） |
+| **`v4.8.1`** | `feat/restart-shortcut-fullscreen-4.8.1` → `main` | **后台一键重启、首次桌面快捷方式、火狐优先工作区全屏清晰渲染与安装后重启引导**：左上角系统菜单新增「重启后台服务」按钮并接入 `POST /api/platform/system/restart` + `boot_id` 自动重连无缓存刷新；首次打开自动创建桌面快捷方式（Windows `.lnk` / macOS `.command` / Linux `.desktop`，私有 `app_meta` 幂等仅执行一次）；默认按「本机 Firefox 独立窗口 → Chromium `--app=` → 系统默认浏览器」优先级铺满系统工作区（仅保留底部 Windows 任务栏或 macOS Dock 栏），同步修复默认 7 尺寸透明圆角 `/favicon.ico`、Windows `PerMonitorV2` DPI / `WM_SETICON` 高清任务栏图标与 Dock 半像素模糊；安装插件包或增量更新包成功后立即弹出 Apple HIG 对话框引导一键重启后端（191 项测试全绿） |
+| **`v4.9.0`**（当前正式版） | `feat/interactive-wiki-manual-v4.9` → `main` | **全功能实景 Wiki 操作手册与平行演示中心（离线静态直开 × 左上角系统菜单内嵌双态交付）**：基于「启明商业银行信创数仓迁移」三引擎真实活库场景录制 **14 支高清中文磁性低沉男声配音与内嵌磨砂字幕演示短视频**（约 17 分钟，支持倍速/章节胶囊/点击同步解说词跳播）与 **50 张 Retina 实景截图**，完整涵盖 13 大核心章节与 `⌘K` 全文/字幕时间戳检索；在 `core/app_kernel.py` 挂载 `/wiki/`（支持 HTTP Range 206 播放与免鉴权直达）并在左上角 `Data.O.G ▾` 系统菜单新增「功能演示手册 (`Wiki`)」一键开启平行演示窗口；`build_exe.py` 自动随完整发行包落盘 `dist/DataOG/wiki/` 且严格与 `build_update_pack.py` 轻量增量更新包体积隔离（194 项测试全绿） |
 
 ---
 
@@ -204,7 +206,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（191 项，发布前本地执行）
+# 运行全量自动化单元测试（194 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）
