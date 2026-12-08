@@ -22,7 +22,9 @@ from core.platform.desktop_runtime import (
     DESKTOP_SHORTCUT_META_KEY,
     ServerRuntimeController,
     _prepare_chromium_profile_placement,
+    _prepare_firefox_profile,
     build_browser_launch_command,
+    build_firefox_launch_command,
     build_restart_command,
     create_desktop_shortcut,
     ensure_first_launch_desktop_shortcut,
@@ -166,31 +168,116 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
                 ctx.close()
 
     def test_02_maximized_work_area_browser_launch_and_private_redaction(self) -> None:
-        """验证工作区全屏应用窗口命令拼装、Profile 窗口尺寸预置、回退逻辑与 rt_brw 路径脱敏."""
+        """验证火狐优先启动、Chromium 次选高 DPI 参数、回退逻辑、Dock 清晰度样式与 rt_brw 路径脱敏."""
         with tempfile.TemporaryDirectory() as tmp:
             profile_dir = os.path.join(tmp, "rt_brw")
 
-            # 1. Windows 命令行应包含 --app=、--user-data-dir=、--start-maximized、--window-position/size
+            # 1. 第一优先：同时检测到 Firefox 与 Chromium 时优先以 Firefox 独立窗口模式启动
+            fake_proc = mock.MagicMock(pid=43210)
+            with (
+                mock.patch(
+                    "core.platform.desktop_runtime.find_firefox_browser",
+                    return_value=r"C:\Program Files\Mozilla Firefox\firefox.exe",
+                ),
+                mock.patch(
+                    "core.platform.desktop_runtime.find_chromium_app_browser",
+                    return_value=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                ),
+                mock.patch(
+                    "core.platform.desktop_runtime.get_screen_work_area",
+                    return_value=(0, 0, 1920, 1040),
+                ),
+                mock.patch(
+                    "core.platform.desktop_runtime.subprocess.Popen",
+                    return_value=fake_proc,
+                ) as m_popen,
+            ):
+                ff_res = open_workbench_maximized("http://127.0.0.1:18080", profile_dir=profile_dir)
+            self.assertEqual(ff_res["mode"], "firefox_app")
+            self.assertTrue(ff_res["launched"])
+            ff_cmd = m_popen.call_args[0][0]
+            self.assertEqual(ff_cmd[0], r"C:\Program Files\Mozilla Firefox\firefox.exe")
+            self.assertIn("-no-remote", ff_cmd)
+            self.assertIn("-profile", ff_cmd)
+            self.assertIn("-new-window", ff_cmd)
+            self.assertEqual(ff_cmd[-1], "http://127.0.0.1:18080")
+
+            ff_prof = os.path.join(profile_dir, "firefox")
+            self.assertTrue(os.path.isfile(os.path.join(ff_prof, "user.js")))
+            self.assertTrue(os.path.isfile(os.path.join(ff_prof, "chrome", "userChrome.css")))
+            self.assertTrue(os.path.isfile(os.path.join(ff_prof, "xulstore.json")))
+            with open(os.path.join(ff_prof, "chrome", "userChrome.css"), encoding="utf-8") as fh:
+                uc_css = fh.read()
+            self.assertIn("#nav-bar", uc_css)
+            self.assertIn("#TabsToolbar", uc_css)
+
+            # 验证 _prepare_firefox_profile 在 Windows (maximized) 与 macOS (visibleFrame normal) 的 xulstore 配置
+            ff_win_prof = os.path.join(tmp, "ff_win")
+            _prepare_firefox_profile(ff_win_prof, (0, 0, 1920, 1040), os_name="nt", platform_name="win32")
+            with open(os.path.join(ff_win_prof, "xulstore.json"), encoding="utf-8") as fh:
+                win_xul = json.load(fh)["chrome://browser/content/browser.xhtml"]["main-window"]
+            self.assertEqual(win_xul["sizemode"], "maximized")
+
+            ff_mac_prof = os.path.join(tmp, "ff_mac")
+            _prepare_firefox_profile(ff_mac_prof, (0, 39, 1710, 998), os_name="posix", platform_name="darwin")
+            with open(os.path.join(ff_mac_prof, "xulstore.json"), encoding="utf-8") as fh:
+                mac_xul = json.load(fh)["chrome://browser/content/browser.xhtml"]["main-window"]
+            self.assertEqual(mac_xul["sizemode"], "normal")
+            self.assertEqual(mac_xul["screenY"], "39")
+            self.assertEqual(mac_xul["width"], "1710")
+            self.assertEqual(mac_xul["height"], "998")
+
+            ff_built = build_firefox_launch_command(
+                "http://127.0.0.1:18080",
+                browser_exe="/Applications/Firefox.app/Contents/MacOS/firefox",
+                profile_dir=ff_mac_prof,
+            )
+            self.assertEqual(
+                ff_built,
+                [
+                    "/Applications/Firefox.app/Contents/MacOS/firefox",
+                    "-no-remote",
+                    "-profile",
+                    ff_mac_prof,
+                    "-new-window",
+                    "http://127.0.0.1:18080",
+                ],
+            )
+
+            # 2. 第二优先：未安装 Firefox 时平滑回退至 Chromium 独立应用模式
+            with (
+                mock.patch("core.platform.desktop_runtime.find_firefox_browser", return_value=None),
+                mock.patch(
+                    "core.platform.desktop_runtime.find_chromium_app_browser",
+                    return_value=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                ),
+                mock.patch("core.platform.desktop_runtime.get_screen_work_area", return_value=(0, 0, 1920, 1040)),
+                mock.patch("core.platform.desktop_runtime.subprocess.Popen", return_value=fake_proc) as m_ch_popen,
+            ):
+                ch_res = open_workbench_maximized("http://127.0.0.1:18080", profile_dir=profile_dir)
+            self.assertEqual(ch_res["mode"], "chromium_app")
+            self.assertTrue(ch_res["launched"])
+            self.assertIn("--app=http://127.0.0.1:18080", m_ch_popen.call_args[0][0])
+
+            # Windows Chromium 命令应含 --high-dpi-support=1 与 --start-maximized，且不传冲突的虚拟 --window-size
             win_cmd = build_browser_launch_command(
                 "http://127.0.0.1:18080",
                 browser_exe=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-                profile_dir=profile_dir,
+                profile_dir=os.path.join(profile_dir, "chromium"),
                 work_area=(0, 0, 1920, 1040),
                 os_name="nt",
                 platform_name="win32",
             )
             self.assertIn("--app=http://127.0.0.1:18080", win_cmd)
-            self.assertIn(f"--user-data-dir={profile_dir}", win_cmd)
+            self.assertIn("--high-dpi-support=1", win_cmd)
             self.assertIn("--start-maximized", win_cmd)
-            self.assertIn("--window-position=0,0", win_cmd)
-            self.assertIn("--window-size=1920,1040", win_cmd)
-            self.assertIn("--no-first-run", win_cmd)
+            self.assertFalse(any(a.startswith("--window-size=") for a in win_cmd))
 
-            # 2. macOS 命令行包含精确 visibleFrame 坐标尺寸（保留顶部菜单栏与底部 Dock）
+            # macOS Chromium 命令包含精确 visibleFrame 坐标尺寸（保留顶部菜单栏与底部 Dock）
             mac_cmd = build_browser_launch_command(
                 "http://127.0.0.1:18080",
                 browser_exe="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                profile_dir=profile_dir,
+                profile_dir=os.path.join(profile_dir, "chromium"),
                 work_area=(0, 39, 1710, 998),
                 os_name="posix",
                 platform_name="darwin",
@@ -200,14 +287,15 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
             self.assertIn("--window-size=1710,998", mac_cmd)
             self.assertNotIn("--start-maximized", mac_cmd)
 
-            # 3. Profile Preferences 窗口位置预置（未锁定时更新，存在 SingletonLock 时跳过）
-            prefs_dir = os.path.join(profile_dir, "Default")
+            # 3. Chromium Profile Preferences 窗口位置预置（未锁定时更新，存在 SingletonLock 时跳过）
+            ch_prof = os.path.join(profile_dir, "chromium")
+            prefs_dir = os.path.join(ch_prof, "Default")
             os.makedirs(prefs_dir, exist_ok=True)
             prefs_path = os.path.join(prefs_dir, "Preferences")
             with open(prefs_path, "w", encoding="utf-8") as fh:
                 json.dump({"browser": {"window_placement": {"maximized": False, "right": 800}}}, fh)
 
-            _prepare_chromium_profile_placement(profile_dir, (0, 39, 1710, 998))
+            _prepare_chromium_profile_placement(ch_prof, (0, 39, 1710, 998))
             with open(prefs_path, encoding="utf-8") as fh:
                 updated = json.load(fh)
             wp = updated["browser"]["window_placement"]
@@ -216,17 +304,17 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
             self.assertEqual(wp["bottom"], 1037)
             self.assertEqual(updated["profile"]["exit_type"], "Normal")
 
-            # 加锁后跳过写入
-            lock_path = os.path.join(profile_dir, "SingletonLock")
+            lock_path = os.path.join(ch_prof, "SingletonLock")
             with open(lock_path, "w", encoding="utf-8") as fh:
                 fh.write("locked")
-            _prepare_chromium_profile_placement(profile_dir, (0, 0, 1280, 720))
+            _prepare_chromium_profile_placement(ch_prof, (0, 0, 1280, 720))
             with open(prefs_path, encoding="utf-8") as fh:
                 still_old = json.load(fh)
             self.assertEqual(still_old["browser"]["window_placement"]["right"], 1710)
 
-            # 4. 无 Chromium 浏览器时平滑回退 webbrowser.open
+            # 4. 既无 Firefox 也无 Chromium 时平滑回退 webbrowser.open
             with (
+                mock.patch("core.platform.desktop_runtime.find_firefox_browser", return_value=None),
                 mock.patch("core.platform.desktop_runtime.find_chromium_app_browser", return_value=None),
                 mock.patch("core.platform.desktop_runtime.webbrowser.open") as m_open,
             ):
@@ -235,11 +323,18 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
             self.assertTrue(fb_res["launched"])
             m_open.assert_called_once_with("http://127.0.0.1:18080")
 
-            # 5. rt_brw 路径脱敏防线
+            # 5. rt_brw 路径脱敏防线与 .os-dock 像素对齐清晰度守卫
             layout = resolve_private_storage_layout(private_root_override=tmp, create_dirs=False)
             self.assertTrue(layout.browser_profile_dir.endswith("rt_brw"))
-            redacted = redact_private_storage_paths(f"failed reading {layout.browser_profile_dir}/Default/Preferences")
+            redacted = redact_private_storage_paths(f"failed reading {layout.browser_profile_dir}/firefox/user.js")
             self.assertNotIn("rt_brw", redacted)
+
+            css_path = os.path.join(resolve_static_dir(), "css", "workbench.css")
+            with open(css_path, encoding="utf-8") as fh:
+                css_text = fh.read()
+            dock_match = re.search(r"\.os-dock\s*\{([^}]+)\}", css_text)
+            self.assertIsNotNone(dock_match)
+            self.assertNotIn("translateX(-50%)", dock_match.group(1))
 
     def test_03_backend_restart_api_gate_controller_and_command_builder(self) -> None:
         """验证 /api/platform/system/restart 鉴权门禁、未托管 503、托管重启回调、boot_id 与重启命令拼装."""

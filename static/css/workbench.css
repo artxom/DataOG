@@ -511,9 +511,13 @@ html, body {
 
 .os-dock {
   position: fixed;
-  left: 50%;
+  left: 0;
+  right: 0;
+  width: fit-content;
+  max-width: calc(100vw - 24px);
+  margin-inline: auto;
   bottom: 10px;
-  transform: translateX(-50%) translateY(0);
+  transform: translateY(0);
   z-index: 36;
   display: inline-flex;
   align-items: flex-end;
@@ -530,12 +534,12 @@ html, body {
 }
 
 .os-dock.is-autohide {
-  transform: translateX(-50%) translateY(calc(100% + 22px));
+  transform: translateY(calc(100% + 22px));
   opacity: 0.01;
 }
 
 .os-dock.is-autohide.is-peek {
-  transform: translateX(-50%) translateY(0);
+  transform: translateY(0);
   opacity: 1;
 }
 

@@ -558,7 +558,17 @@ def create_app(
             f"未找到前端静态资源目录 static ({static_dir})，请确保使用 python build_exe.py 完整打包！"
         )
 
+    default_brand_ico_path = os.path.join(static_dir, "dataog.ico")
     default_brand_logo_path = os.path.join(static_dir, "assets", "default_logo.jpg")
+
+    def _read_default_brand_ico() -> Optional[bytes]:
+        if not os.path.isfile(default_brand_ico_path):
+            return None
+        try:
+            with open(default_brand_ico_path, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
 
     def _read_default_brand_favicon() -> Optional[bytes]:
         if not os.path.isfile(default_brand_logo_path):
@@ -577,6 +587,13 @@ def create_app(
             return Response(
                 content=raw_bytes,
                 media_type=mime,
+                headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"},
+            )
+        default_ico = await anyio.to_thread.run_sync(_read_default_brand_ico)
+        if default_ico:
+            return Response(
+                content=default_ico,
+                media_type="image/x-icon",
                 headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"},
             )
         default_logo = await anyio.to_thread.run_sync(_read_default_brand_favicon)
@@ -1019,10 +1036,11 @@ def main() -> None:
 
     if not args.no_browser:
         profile_dir = resolve_private_storage_layout().browser_profile_dir
+        ico_path = os.path.join(resolve_static_dir(), "dataog.ico")
         browser_thread = threading.Thread(
             target=wait_port_ready_and_open_browser,
             args=(host, port, url),
-            kwargs={"profile_dir": profile_dir},
+            kwargs={"profile_dir": profile_dir, "icon_path": ico_path},
             daemon=True,
         )
         browser_thread.start()

@@ -22,8 +22,9 @@
 - **首次打开自动创建桌面快捷方式 (`core/platform/desktop_runtime.py`, `core/app_kernel.py`)**：
   - 新增 `ensure_first_launch_desktop_shortcut()`，通过私有 `app_meta['desktop_shortcut_initialized_v1']` 确保仅在首次真实交互启动时自动创建一次（不覆盖已有快捷方式，删除后不重复创建，测试/沙箱/重启态自动跳过）；
   - Windows 通过 `SHGetFolderPathW(CSIDL_DESKTOPDIRECTORY)` 精准定位含 OneDrive 重定向在内的真实桌面，以无窗口 PowerShell `WScript.Shell` 环境变量传参安全生成 `Data.O.G.lnk`；macOS 生成可执行 `Data.O.G.command`；Linux 生成 `Data.O.G.desktop`。
-- **默认工作区全屏独立应用窗口启动 (`core/platform/desktop_runtime.py`, `core/platform/storage_paths.py`, `core/app_kernel.py`)**：
-  - 新增 `open_workbench_maximized()` 与 `wait_port_ready_and_open_browser()`：等待本地端口就绪后优先调用 Chromium 系浏览器（Edge / Chrome / Chromium / Brave）以 `--app=<url>` + 独立私有配置目录 `rt_brw`（已纳入 `redact_private_storage_paths` 脱敏防线）铺满系统工作区（Windows 采用 `SPI_GETWORKAREA` + `--start-maximized` + `SW_MAXIMIZE`，macOS 采用 `NSScreen.mainScreen.visibleFrame` 精确坐标尺寸），仅保留底部 Windows 任务栏或 macOS Dock 栏，无 Chromium 浏览器时平滑回退 `webbrowser.open`。
+- **默认工作区全屏独立应用窗口启动（火狐优先，次选 Chromium）与高分屏清晰度优化 (`core/platform/desktop_runtime.py`, `core/platform/storage_paths.py`, `core/app_kernel.py`, `static/index.html`, `static/css/workbench.css`)**：
+  - 新增 `find_firefox_browser()`、`open_workbench_maximized()` 与 `wait_port_ready_and_open_browser()`：等待本地端口就绪后按 **「本机 Mozilla Firefox 独立工作台窗口 → 本机 Chromium 系浏览器 (`--app=`) → 系统默认浏览器」** 三级优先级启动（独立私有配置目录 `rt_brw` 已纳入 `redact_private_storage_paths` 脱敏防线），自动隐藏标签栏/地址栏/书签栏并铺满系统工作区，仅保留底部 Windows 任务栏或 macOS Dock 栏；
+  - 默认 `/favicon.ico` 改由 7 尺寸透明圆角 `static/dataog.ico` (`image/x-icon`) 响应，Windows 启动期开启 `PerMonitorV2` DPI 感知、Chromium 回退分支附加 `--high-dpi-support=1` 并通过 Win32 `WM_SETICON` 注入多尺寸高清任务栏图标，同时将 `.os-dock` 改为像素对齐居中消除非整数 DPI 缩放下的半像素发糊。
 - **安装插件包与增量更新包后立即弹出重启引导对话框 (`static/js/views/plugins_view.js`, `static/js/views/updates_view.js`, `static/css/workbench.css`)**：
   - 上传安装或目录扫描成功吸纳插件包/更新包且需重启生效时，立即弹出 Apple HIG `<dialog>` 提示是否立即重启后端，点击「立即重启后端」无缝进入重启重连流程；同时在「待重启生效」提示横幅内提供一键「立即重启后端」快捷按钮。
 
