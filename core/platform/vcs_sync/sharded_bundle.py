@@ -87,7 +87,7 @@ def sanitize_branch_bundle_name(branch_name: str, *, fallback: str = "main") -> 
 
 
 def derive_svn_branch_name(repo_url: str) -> str:
-    """从 SVN 仓库 URL 自动推导规范分支名（trunk / branches/<name> / tags/<name> / 末级路径段）."""
+    """从 SVN 仓库 URL 自动推导规范分支名（识别 branches/<name> / tags/<name>，其余普通同步路径统一回退 trunk，避免同名目录套娃）."""
     raw = str(repo_url or "").strip()
     if not raw:
         return "trunk"
@@ -110,10 +110,7 @@ def derive_svn_branch_name(repo_url: str) -> str:
             if idx + 1 < len(segs):
                 return sanitize_branch_bundle_name(segs[idx + 1], fallback="trunk")
 
-    if "trunk" in low_segs:
-        return "trunk"
-
-    return sanitize_branch_bundle_name(segs[-1], fallback="trunk")
+    return "trunk"
 
 
 def resolve_branch_bundle_layout(
@@ -159,6 +156,39 @@ def _safe_shard_slug(raw: str, *, fallback: str = "default") -> str:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _win_long_path(path: str) -> str:
+    """在 Windows 下对超长路径 (>=240 字符) 自动附加扩展前缀，避免 MAX_PATH 触发假缺失."""
+    if os.name != "nt" or not path:
+        return path
+    abs_p = os.path.abspath(path)
+    if len(abs_p) < 240 or abs_p.startswith("\\\\?\\"):
+        return path
+    if abs_p.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_p[2:]
+    return "\\\\?\\" + abs_p
+
+
+def _normalize_text_shard_bytes(data: bytes) -> bytes:
+    """将 Windows CRLF / 旧 Mac CR 行尾归一化为 LF（JSON/JSONL 字符串值内换行已转义，零语义损失）."""
+    if b"\r" not in data:
+        return data
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def _verify_and_normalize_shard_bytes(data: bytes, expected_sha: str) -> Tuple[bool, bytes]:
+    """校验分片 SHA-256，同时兼容 SVN svn:eol-style=native 或 Git core.autocrlf=true 引起的 CRLF 行尾转换."""
+    exp = str(expected_sha or "").strip().lower()
+    if not exp:
+        return True, data
+    if _sha256_bytes(data) == exp:
+        return True, data
+    if b"\r" in data:
+        norm = _normalize_text_shard_bytes(data)
+        if _sha256_bytes(norm) == exp:
+            return True, norm
+    return False, data
 
 
 def _encode_json_pretty(obj: Any) -> bytes:
@@ -464,13 +494,16 @@ def diff_and_apply_bundle_to_worktree(
 ) -> BundleDiffResult:
     """将期望分片与工作副本中既有分片逐一比对；仅写入/删除有变动的小文件，未改动文件零触碰."""
     real_wt = os.path.realpath(worktree_dir)
+    norm_wt = os.path.normcase(real_wt)
+    norm_sep = os.path.normcase(os.sep)
     clean_dir = _validate_safe_rel_shard_path(bundle_dir_rel)
     bundle_abs = os.path.realpath(os.path.join(real_wt, *clean_dir.split("/")))
-    if bundle_abs != real_wt and not bundle_abs.startswith(real_wt + os.sep):
+    norm_bundle = os.path.normcase(bundle_abs)
+    if norm_bundle != norm_wt and not norm_bundle.startswith(norm_wt + norm_sep):
         raise ValueError("分片目录越界")
 
     existing: Dict[str, str] = {}
-    if os.path.isdir(bundle_abs):
+    if os.path.isdir(_win_long_path(bundle_abs)):
         for cur_root, dirnames, filenames in os.walk(bundle_abs):
             dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".svn"))
             for fn in sorted(filenames):
@@ -494,9 +527,11 @@ def diff_and_apply_bundle_to_worktree(
             to_write.append((safe_inner, target_abs, raw_bytes))
         else:
             try:
-                with open(existing[safe_inner], "rb") as fh:
+                with open(_win_long_path(existing[safe_inner]), "rb") as fh:
                     old_bytes = fh.read()
-                if old_bytes == raw_bytes:
+                if old_bytes == raw_bytes or (
+                    b"\r" in old_bytes and _normalize_text_shard_bytes(old_bytes) == raw_bytes
+                ):
                     diff.unchanged.append(repo_rel)
                     continue
             except OSError:
@@ -514,13 +549,14 @@ def diff_and_apply_bundle_to_worktree(
 
     if write_changes:
         for _inner, target_abs, raw_bytes in to_write:
-            os.makedirs(os.path.dirname(target_abs), exist_ok=True)
-            with open(target_abs, "wb") as fh:
+            os.makedirs(_win_long_path(os.path.dirname(target_abs)), exist_ok=True)
+            with open(_win_long_path(target_abs), "wb") as fh:
                 fh.write(raw_bytes)
         for del_abs in to_delete_abs:
-            if os.path.isfile(del_abs):
+            del_lp = _win_long_path(del_abs)
+            if os.path.isfile(del_lp):
                 try:
-                    os.remove(del_abs)
+                    os.remove(del_lp)
                 except OSError:
                     pass
 
@@ -533,12 +569,14 @@ def load_sharded_bundle_from_directory(
 ) -> Tuple[Dict[str, bytes], Dict[str, Any]]:
     """从磁盘分片目录安全加载清单与全部分片字节流（执行路径越界防护与 SHA-256 核验）."""
     real_dir = os.path.realpath(bundle_dir_abs)
+    norm_dir = os.path.normcase(real_dir)
+    norm_sep = os.path.normcase(os.sep)
     m_name = _validate_safe_rel_shard_path(manifest_filename)
     m_path = os.path.realpath(os.path.join(real_dir, *m_name.split("/")))
-    if not m_path.startswith(real_dir + os.sep) or not os.path.isfile(m_path):
+    if not os.path.normcase(m_path).startswith(norm_dir + norm_sep) or not os.path.isfile(_win_long_path(m_path)):
         raise ValueError("未找到分支分片清单文件")
 
-    with open(m_path, "rb") as fh:
+    with open(_win_long_path(m_path), "rb") as fh:
         m_raw = fh.read()
     manifest = json.loads(m_raw.decode("utf-8"))
     if not isinstance(manifest, dict) or not str(manifest.get("schema") or "").startswith("dataog-vcs-sharded/"):
@@ -550,16 +588,18 @@ def load_sharded_bundle_from_directory(
         for rel_shard, meta in shards_meta.items():
             safe_rel = _validate_safe_rel_shard_path(rel_shard)
             full = os.path.realpath(os.path.join(real_dir, *safe_rel.split("/")))
-            if not full.startswith(real_dir + os.sep):
+            if not os.path.normcase(full).startswith(norm_dir + norm_sep):
                 raise ValueError(f"检测到越界分片路径: {rel_shard}")
-            if not os.path.isfile(full):
+            full_lp = _win_long_path(full)
+            if not os.path.isfile(full_lp):
                 raise ValueError(f"分片文件缺失: {safe_rel}")
-            with open(full, "rb") as fh:
+            with open(full_lp, "rb") as fh:
                 data = fh.read()
             exp_sha = str(meta.get("sha256") or "").strip().lower() if isinstance(meta, dict) else ""
-            if exp_sha and _sha256_bytes(data) != exp_sha:
+            ok_sha, norm_data = _verify_and_normalize_shard_bytes(data, exp_sha)
+            if not ok_sha:
                 raise ValueError(f"分片完整性校验失败: {safe_rel}")
-            files_map[safe_rel] = data
+            files_map[safe_rel] = norm_data
     return files_map, manifest
 
 
@@ -597,8 +637,10 @@ def reconstruct_workspace_bytes_from_shards(
             if safe_rel not in files_map:
                 raise ValueError(f"历史快照缺失分片文件: {safe_rel}")
             exp_sha = str(meta.get("sha256") or "").strip().lower() if isinstance(meta, dict) else ""
-            if exp_sha and _sha256_bytes(files_map[safe_rel]) != exp_sha:
+            ok_sha, norm_data = _verify_and_normalize_shard_bytes(files_map[safe_rel], exp_sha)
+            if not ok_sha:
                 raise ValueError(f"分片完整性校验失败: {safe_rel}")
+            files_map[safe_rel] = norm_data
 
     os.makedirs(tmp_dir, exist_ok=True)
     fd, tmp_db_path = tempfile.mkstemp(prefix="vcs_rebuilt_", suffix=".dataog.db", dir=tmp_dir)

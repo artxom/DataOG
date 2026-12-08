@@ -8,6 +8,28 @@
 
 ---
 
+## [4.7.4] - 2026-12-08
+
+> **修复 SVN 分片同步跨端“文件损坏（已跳过 1 个文件）”与选择同步路径后重复创建同名子目录问题**：彻底清理 SVN 工作副本未纳管残留并守卫提交完整性、兼容 Windows CRLF 行尾与超长路径核验、透出真实损坏原因并支持「立即强制提交」一键修复残缺远端；同时修正 SVN 普通同步目录 URL 的默认分支推导为 `trunk`（不再以末级目录名套娃创建同名子目录）。
+
+### Fixed
+- **SVN 未纳管残留漏交分片与提交完整性守卫 (`core/platform/vcs_sync/backends.py`, `core/platform/vcs_sync/hub.py`)**：
+  - `SvnBackend` 新增 `_remove_unversioned_entries()` 并在 `ensure_synced_worktree()` 的 `svn update` 前后安全清理所有未纳管 (`unversioned` / `ignored`) 残留文件与目录（对齐 `GitBackend` 的 `git clean -fd`），彻底修复提交失败或 `VcsPushConflictError` 重试后新增分片残留在本地磁盘却漏交 SVN、导致其他客户端检出缺失分片报错的问题；
+  - `VcsBackendBase` 新增 `list_untracked_rel_paths()`（Git/SVN 双实现），`VcsSyncHub._write_sharded_bundle_to_worktree()` 在比对后自动将磁盘一致但未纳管的分片由 `unchanged` 强制提升为 `added`；
+  - `SvnBackend.commit_and_push()` 改用 `os.path.normcase(os.path.realpath(...))` 消除 Windows 盘符/大小写漏匹配，强制校验待提交分片绝不处于 `unversioned` 状态，并在 `--targets` 批量提交时改用工作副本相对路径与 Windows 本地编码兼容写入；
+  - `VcsSyncHub._validate_discovered_candidates()` 保留脱敏后的真实异常根因（如 `分片文件缺失: ...`）并在报错中给出「立即强制提交」修复提示；当 `force_commit=True` 时放行覆写推送，支持上传者一键修复历史残缺远端仓库。
+- **跨平台 CRLF 行尾兼容与 Windows 长路径核验 (`core/platform/vcs_sync/sharded_bundle.py`, `core/platform/vcs_sync/backends.py`)**：
+  - `load_sharded_bundle_from_directory()`、`reconstruct_workspace_bytes_from_shards()` 与 `diff_and_apply_bundle_to_worktree()` 引入无损行尾归一化 SHA-256 校验与 `_win_long_path()` 扩展路径支持，兼容 SVN `svn:eol-style=native` 与 Git `core.autocrlf=true` 在 Windows 检出时的 CRLF 转换，同时为 `GitBackend` 显式追加 `-c core.autocrlf=false`。
+- **修复 SVN 普通同步路径下重复创建同名子目录 (`core/platform/vcs_sync/sharded_bundle.py`, `static/js/views/vcs_sync_view.js`)**：
+  - 前后端 `derive_svn_branch_name` / `deriveSvnBranchName` 仅在 URL 含 `branches/<name>` / `tags/<name>` 时提取分支名，对不含标准分支段的普通同步目录 URL（如 `https://svn.company.com/svn/project/sync_dir`）统一默认推导为 `trunk`（不再误取末级目录名导致生成 `sync_dir/sync_dir/`），并支持用户自定义 `master` 等任意分支名。
+  - 升级 `tests/test_vcs_sync.py` 的 SVN 模拟脚本真实还原 `revert`/`update` 保留未纳管行为，并新增 `test_svn_unversioned_leftover_recovery_crlf_tolerance_and_force_repair` 与 `test_svn_default_branch_avoids_duplicate_folder_and_frontend_preview_via_node`（全量 **183 项**自动化单元测试全绿）。
+
+### Changed
+- **版本号同步发布 (`v4.7.4`)**：
+  - 同步升级 `4.7.3 -> 4.7.4` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变）。
+
+---
+
 ## [4.7.3] - 2026-12-07
 
 > **修复「落标绑定与贯标」左侧栏刷新按钮未真实重读表结构缓存的缺陷**：点击左侧数据库目录树 `↻` 刷新按钮时，后端同步失效已缓存表列结构标记 (`columns_cached = 0`)，前端同步清空内存列缓存、强刷已展开表字段并驱动「落标绑定与贯标」工作台真实重读最新表结构与树徽标。

@@ -109,7 +109,7 @@ def parse_args(argv):
         is_opt = a.startswith("-")
         if is_opt and len(pos) >= 2 and not opts["opt_after_target"]:
             opts["opt_after_target"] = a
-        if a in ("--parents", "--force", "--quiet"):
+        if a in ("--parents", "--force", "--quiet", "--no-ignore"):
             i += 1
         elif a in ("--non-interactive", "--no-auth-cache", "--trust-server-cert") or a.startswith("--trust-server-cert-failures="):
             opts["auth_opts_seen"].append(a)
@@ -196,7 +196,7 @@ def rev_dir(r):
 
 def sync_tree(src, dst):
     os.makedirs(dst, exist_ok=True)
-    # 清理 dst 非 .svn 文件
+    # 清理 dst 非 .svn 文件（仅用于全新 checkout / export）
     for entry in list(os.listdir(dst)):
         if entry == ".svn":
             continue
@@ -208,6 +208,34 @@ def sync_tree(src, dst):
     if src and os.path.isdir(src):
         for root, dirs, files in os.walk(src):
             rel_root = os.path.relpath(root, src)
+            for fn in files:
+                sp = os.path.join(root, fn)
+                dp = os.path.join(dst, fn) if rel_root == "." else os.path.join(dst, rel_root, fn)
+                os.makedirs(os.path.dirname(dp), exist_ok=True)
+                shutil.copy2(sp, dp)
+
+def sync_versioned_tree(old_src, new_src, dst):
+    """忠实还原真实 Apache Subversion 的 revert / update 行为：仅更新或删除受控文件，绝不删除工作副本中的 unversioned 文件."""
+    os.makedirs(dst, exist_ok=True)
+    new_rels = set()
+    if new_src and os.path.isdir(new_src):
+        for root, _dirs, files in os.walk(new_src):
+            rel_root = os.path.relpath(root, new_src)
+            for fn in files:
+                rel = fn if rel_root == "." else os.path.join(rel_root, fn).replace("\\\\", "/")
+                new_rels.add(rel)
+    if old_src and os.path.isdir(old_src):
+        for root, _dirs, files in os.walk(old_src):
+            rel_root = os.path.relpath(root, old_src)
+            for fn in files:
+                rel = fn if rel_root == "." else os.path.join(rel_root, fn).replace("\\\\", "/")
+                if rel not in new_rels:
+                    dp = os.path.join(dst, *rel.split("/"))
+                    if os.path.isfile(dp):
+                        os.remove(dp)
+    if new_src and os.path.isdir(new_src):
+        for root, _dirs, files in os.walk(new_src):
+            rel_root = os.path.relpath(root, new_src)
             for fn in files:
                 sp = os.path.join(root, fn)
                 dp = os.path.join(dst, fn) if rel_root == "." else os.path.join(dst, rel_root, fn)
@@ -335,7 +363,8 @@ if sub == "revert":
     wc_root = find_wc_root(target)
     if wc_root:
         meta = load_wc_meta(wc_root)
-        sync_tree(rev_dir(meta["rev"]) if meta["rev"] > 0 else "", wc_root)
+        cur_src = rev_dir(meta["rev"]) if meta["rev"] > 0 else ""
+        sync_versioned_tree(cur_src, cur_src, wc_root)
         meta["added"] = []
         meta["deleted"] = []
         save_wc_meta(wc_root, meta)
@@ -348,8 +377,10 @@ if sub == "update":
         sys.stderr.write("not a working copy\\n")
         sys.exit(1)
     meta = load_wc_meta(wc_root)
+    old_src = rev_dir(meta["rev"]) if meta["rev"] > 0 else ""
     head = st["head"]
-    sync_tree(rev_dir(head) if head > 0 else "", wc_root)
+    new_src = rev_dir(head) if head > 0 else ""
+    sync_versioned_tree(old_src, new_src, wc_root)
     meta["rev"] = head
     meta["added"] = []
     meta["deleted"] = []
@@ -446,11 +477,17 @@ if sub == "commit":
         opts["message"] = mfh.read().decode("utf-8")
     commit_paths = list(rest)
     if opts["targets_file"]:
-        with open(opts["targets_file"], "r", encoding="utf-8") as tfh:
-            for line in tfh:
-                s = line.strip()
-                if s:
-                    commit_paths.append(s[:-1] if (s.endswith("@") and "://" not in s) else s)
+        with open(opts["targets_file"], "rb") as tfh:
+            raw_tb = tfh.read()
+        try:
+            targets_txt = raw_tb.decode("utf-8")
+        except UnicodeDecodeError:
+            import locale as _loc
+            targets_txt = raw_tb.decode(_loc.getpreferredencoding(False) or "utf-8", errors="replace")
+        for line in targets_txt.splitlines():
+            s = line.strip()
+            if s:
+                commit_paths.append(s[:-1] if (s.endswith("@") and "://" not in s) else s)
     st["last_msg_file"] = opts["msg_file"]
     st["last_encoding"] = opts["encoding"]
     save_state(st)
@@ -3336,7 +3373,13 @@ if (!svnPreview || !svnPreview.textContent.includes("feat-x/feat-x.dataog.json")
   throw new Error("Expected SVN derived branch preview feat-x/feat-x.dataog.json, got: " + svnPreview?.textContent);
 }
 
-const bInp = findNodes(view.root, (n) => n.tagName === "INPUT" && String(n.getAttribute("placeholder") || "").includes("trunk"))[0];
+const bInp = findNodes(
+  view.root,
+  (n) =>
+    n.tagName === "INPUT" &&
+    String(n.getAttribute("placeholder") || "").includes("留空") &&
+    String(n.getAttribute("placeholder") || "").includes("trunk")
+)[0];
 globalThis.document.activeElement = bInp;
 bInp.value = "team-2026";
 bInp.dispatch("input");
@@ -3722,6 +3765,349 @@ console.log("NODE_PROGRESS_CARD_OK");
             finally:
                 ctx_a.close()
                 ctx_b.close()
+
+    def test_svn_unversioned_leftover_recovery_crlf_tolerance_and_force_repair(self) -> None:
+        """SVN 未纳管残留自动清理、防漏交提升、Windows CRLF 行尾兼容及残缺远端强制修复回归验证."""
+        from core.platform.vcs_sync.sharded_bundle import (
+            diff_and_apply_bundle_to_worktree,
+            load_sharded_bundle_from_directory,
+            reconstruct_workspace_bytes_from_shards,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svn_store = os.path.join(tmp, "svn_repair_store")
+            os.makedirs(svn_store, exist_ok=True)
+            svn_shim = _create_svn_shim_executable(tmp, svn_store)
+            svn_url = "https://svn.company.local/svn/project/team_sync"
+
+            app_a = create_app(private_root=os.path.join(tmp, "svn_rep_va"))
+            app_b = create_app(private_root=os.path.join(tmp, "svn_rep_vb"))
+            app_c = create_app(private_root=os.path.join(tmp, "svn_rep_vc"))
+            ctx_a: PlatformContext = app_a.state.platform_ctx
+            ctx_b: PlatformContext = app_b.state.platform_ctx
+            ctx_c: PlatformContext = app_c.state.platform_ctx
+            _activate_ctx(ctx_a)
+            _activate_ctx(ctx_b)
+            _activate_ctx(ctx_c)
+            cli_a, cli_b, cli_c = TestClient(app_a), TestClient(app_b), TestClient(app_c)
+
+            try:
+                # 1. Client A 首次推送 r1（仅 1 条标准）
+                ctx_a.standard_catalog.upsert_item(
+                    {"std_code": "STD_BASE_1", "cn_name": "基础标准", "en_abbr": "base1"}
+                )
+                r1 = cli_a.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "svn",
+                        "repo_url": svn_url,
+                        "auth_mode": "password",
+                        "username": "alice_svn",
+                        "password": "AlicePass!1",
+                        "cli_path": svn_shim,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(r1.status_code, 200, r1.text)
+                self.assertEqual(r1.json()["state"]["tracked_rel_path"], "trunk/trunk.dataog.json")
+
+                # 2. Client A 新增多条不同分桶标准 + 绑标（产生全新分片文件），并故意制造一次过时工作副本引发 VcsPushConflictError 自动重试
+                ctx_a.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn-rep-dws",
+                        "name": "测试库",
+                        "db_type": "DWS",
+                        "host": "10.0.0.1",
+                        "port": 8000,
+                        "dbname": "dw",
+                    }
+                )
+                for i in range(1, 22):
+                    ctx_a.standard_catalog.upsert_item(
+                        {"std_code": f"STD_NEW_{i:02d}", "cn_name": f"新增标准{i}", "en_abbr": f"n{i}"}
+                    )
+                ctx_a.standard_catalog.upsert_field_bindings(
+                    "conn-rep-dws",
+                    [{"schema_name": "dwd", "table_name": "t_new", "column_name": "c1", "std_code": "STD_NEW_01"}],
+                )
+
+                # 在 A 的工作副本中先手工落入一个未纳管残片，并模拟上次提交失败留下的未纳管目录 + 旧版本号冲突
+                cfg_a = ctx_a.vcs_sync_hub._load_config()
+                be_a = ctx_a.vcs_sync_hub._build_backend(cfg_a)
+                # 先在工作副本写入新分片但不提交（模拟提交中途崩溃或冲突回退后留在磁盘的 unversioned 分片）
+                ctx_a.vcs_sync_hub._write_sharded_bundle_to_worktree(
+                    be_a,
+                    workspace_id="ws-default",
+                    bundle_name="trunk",
+                    bundle_dir="trunk",
+                    branch_name="trunk",
+                    include_metadata_cache=True,
+                    content_digest="dummy",
+                    force_commit=True,
+                )
+                # 验证：即使直接调用 _write_sharded_bundle_to_worktree，未纳管分片也会被 list_untracked_rel_paths 提升为 added
+                diff_untracked, _ = ctx_a.vcs_sync_hub._write_sharded_bundle_to_worktree(
+                    be_a,
+                    workspace_id="ws-default",
+                    bundle_name="trunk",
+                    bundle_dir="trunk",
+                    branch_name="trunk",
+                    include_metadata_cache=True,
+                    content_digest="dummy",
+                    force_commit=False,
+                )
+                self.assertTrue(
+                    any(p.startswith("trunk/bindings/") for p in diff_untracked.added),
+                    f"未纳管分片应被强制提升至 added，避免漏交: {diff_untracked}",
+                )
+
+                # 现在执行完整同步：ensure_synced_worktree 清理未纳管残留 -> 完整提交全部新分片（含 >20 个目标走 --targets）
+                r2 = cli_a.post("/api/platform/vcs/sync")
+                self.assertEqual(r2.status_code, 200, r2.text)
+
+                # 3. 全新客户端 B 从同一 SVN 同步：所有新分片齐全，100% 无损同步
+                rb = cli_b.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "svn",
+                        "repo_url": svn_url,
+                        "auth_mode": "password",
+                        "username": "bob_svn",
+                        "password": "BobPass!2",
+                        "cli_path": svn_shim,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(rb.status_code, 200, rb.text)
+                self.assertIsNotNone(ctx_b.standard_catalog.get_item("STD_NEW_21"))
+                b_bind = ctx_b.standard_catalog.get_table_field_bindings("conn-rep-dws", "dwd", "t_new")
+                self.assertEqual(b_bind.get("c1", {}).get("std_code"), "STD_NEW_01")
+
+                # 4. 模拟 Windows svn:eol-style=native / Git autocrlf 将分片全部转为 CRLF -> 仍通过 SHA-256 校验且无虚报改动
+                crlf_dir = os.path.join(tmp, "crlf_bundle")
+                shutil.copytree(os.path.join(svn_store, "revs", "r2", "trunk"), crlf_dir)
+                for cur_r, _ds, fns in os.walk(crlf_dir):
+                    for fn in fns:
+                        fp = os.path.join(cur_r, fn)
+                        with open(fp, "rb") as fh:
+                            raw_b = fh.read()
+                        with open(fp, "wb") as fh:
+                            fh.write(raw_b.replace(b"\n", b"\r\n"))
+                fmap, man = load_sharded_bundle_from_directory(crlf_dir, "trunk.dataog.json")
+                rebuilt = reconstruct_workspace_bytes_from_shards(fmap, man, tmp_dir=tmp)
+                self.assertTrue(rebuilt.startswith(b"SQLite format 3\x00"))
+                # 验证 diff_and_apply_bundle_to_worktree 对比 CRLF 磁盘文件时零虚报改动
+                crlf_wt = os.path.join(tmp, "crlf_wt")
+                shutil.copytree(crlf_dir, os.path.join(crlf_wt, "trunk"))
+                # fmap 已归一化为 LF，用原始 LF 清单替换
+                fmap["trunk.dataog.json"] = fmap["trunk.dataog.json"].replace(b"\r\n", b"\n")
+                crlf_diff = diff_and_apply_bundle_to_worktree(crlf_wt, "trunk", fmap, write_changes=False)
+                self.assertFalse(crlf_diff.has_changes, f"CRLF 行尾不应触发虚报改动: {crlf_diff}")
+
+                # 5. 模拟历史旧版导致远端 SVN 缺少一个分片文件 -> 普通同步报具体根因 + 修复提示；上传者强制提交一键修复 -> 客户端 C 正常同步
+                r2_bindings_dir = os.path.join(svn_store, "revs", "r2", "trunk", "bindings")
+                binding_files = [f for f in os.listdir(r2_bindings_dir) if f.endswith(".jsonl")]
+                self.assertTrue(binding_files)
+                os.remove(os.path.join(r2_bindings_dir, binding_files[0]))
+
+                rc_fail = cli_c.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "svn",
+                        "repo_url": svn_url,
+                        "auth_mode": "password",
+                        "username": "carol_svn",
+                        "password": "CarolPass!3",
+                        "cli_path": svn_shim,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(rc_fail.status_code, 400)
+                self.assertIn("分片文件缺失", rc_fail.text)
+                self.assertIn("立即强制提交", rc_fail.text)
+
+                # 上传者 A 执行强制提交自动补全远端缺失分片
+                ra_repair = cli_a.post(
+                    "/api/platform/vcs/commit",
+                    json={"message": "补全修复远端分片", "force": True},
+                )
+                self.assertEqual(ra_repair.status_code, 200, ra_repair.text)
+
+                # 客户端 C 再次同步立即恢复成功
+                rc_ok = cli_c.post("/api/platform/vcs/sync")
+                self.assertEqual(rc_ok.status_code, 200, rc_ok.text)
+                self.assertIsNotNone(ctx_c.standard_catalog.get_item("STD_NEW_21"))
+                c_bind = ctx_c.standard_catalog.get_table_field_bindings("conn-rep-dws", "dwd", "t_new")
+                self.assertEqual(c_bind.get("c1", {}).get("std_code"), "STD_NEW_01")
+            finally:
+                ctx_a.close()
+                ctx_b.close()
+                ctx_c.close()
+
+    def test_svn_default_branch_avoids_duplicate_folder_and_frontend_preview_via_node(self) -> None:
+        """SVN 普通同步目录 URL 默认使用 trunk 分支名（绝不套娃创建同名子目录），且支持自定义分支名与前端实时预览一致."""
+        from core.platform.vcs_sync.sharded_bundle import (
+            derive_svn_branch_name,
+            resolve_branch_bundle_layout,
+        )
+
+        # 1. 后端纯函数验证
+        self.assertEqual(derive_svn_branch_name("https://svn.company.local/svn/project/my_sync_dir"), "trunk")
+        self.assertEqual(derive_svn_branch_name("https://svn.company.local/svn/project/数据落标同步"), "trunk")
+        self.assertEqual(derive_svn_branch_name("https://svn.company.local/svn/project/trunk"), "trunk")
+        self.assertEqual(derive_svn_branch_name("https://svn.company.local/svn/project/branches/std-2026"), "std-2026")
+        self.assertEqual(derive_svn_branch_name("https://svn.company.local/svn/project/tags/v1.0"), "v1.0")
+
+        self.assertEqual(
+            resolve_branch_bundle_layout(
+                provider="svn",
+                repo_url="https://svn.company.local/svn/project/my_sync_dir",
+                effective_branch="",
+                remote_path="",
+            ),
+            ("trunk", "trunk", "trunk/trunk.dataog.json"),
+        )
+        self.assertEqual(
+            resolve_branch_bundle_layout(
+                provider="svn",
+                repo_url="https://svn.company.local/svn/project/my_sync_dir",
+                effective_branch="master",
+                remote_path="",
+            ),
+            ("master", "master", "master/master.dataog.json"),
+        )
+
+        # 2. 端到端 SVN 测试连接与同步：普通目录 URL 不再自动回填目录名，且同步路径为 trunk/trunk.dataog.json
+        with tempfile.TemporaryDirectory() as tmp:
+            svn_store = os.path.join(tmp, "svn_branch_store")
+            os.makedirs(svn_store, exist_ok=True)
+            svn_shim = _create_svn_shim_executable(tmp, svn_store)
+            svn_url = "https://svn.company.local/svn/project/my_sync_dir"
+
+            app_a = create_app(private_root=os.path.join(tmp, "svn_br_va"))
+            ctx_a: PlatformContext = app_a.state.platform_ctx
+            _activate_ctx(ctx_a)
+            cli_a = TestClient(app_a)
+            try:
+                t_res = cli_a.post(
+                    "/api/platform/vcs/test",
+                    json={
+                        "provider": "svn",
+                        "repo_url": svn_url,
+                        "cli_path": svn_shim,
+                    },
+                )
+                self.assertEqual(t_res.status_code, 200, t_res.text)
+                self.assertEqual(t_res.json()["default_branch"], "trunk")
+                self.assertEqual(t_res.json()["effective_branch"], "trunk")
+
+                ctx_a.standard_catalog.upsert_item({"std_code": "STD_BR_1", "cn_name": "分支标准", "en_abbr": "b1"})
+                s_res = cli_a.put(
+                    "/api/platform/vcs/config",
+                    json={
+                        "enabled": True,
+                        "provider": "svn",
+                        "repo_url": svn_url,
+                        "cli_path": svn_shim,
+                        "sync_immediately": True,
+                    },
+                )
+                self.assertEqual(s_res.status_code, 200, s_res.text)
+                st = s_res.json()["state"]
+                self.assertEqual(st["effective_branch"], "trunk")
+                self.assertEqual(st["bundle_dir"], "trunk")
+                self.assertEqual(st["tracked_rel_path"], "trunk/trunk.dataog.json")
+                self.assertFalse(os.path.exists(os.path.join(svn_store, "revs", "r1", "my_sync_dir")))
+                self.assertTrue(os.path.isfile(os.path.join(svn_store, "revs", "r1", "trunk", "trunk.dataog.json")))
+            finally:
+                ctx_a.close()
+
+        # 3. Node.js 前端实时预览一致性验证
+        if not shutil.which("node"):
+            return
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class FakeNode {
+  constructor() { this.parentNode = null; }
+}
+class FakeText extends FakeNode {
+  constructor(t) { super(); this.textContent = String(t ?? ""); }
+}
+class FakeEl extends FakeNode {
+  constructor(tag) {
+    super();
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.style = {};
+    this.className = "";
+    this._text = "";
+    this.listeners = {};
+    this.value = "";
+    this.disabled = false;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "class") this.className = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(c) { this.children.push(c); c.parentNode = this; return c; }
+  replaceChildren(...kids) { this.children = []; for (const k of kids) this.appendChild(k); }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  removeEventListener() {}
+  contains(node) { return node === this || this.children.some((c) => c.contains?.(node)); }
+  set textContent(v) { this._text = String(v ?? ""); this.children = []; }
+  get textContent() { return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text; }
+}
+globalThis.Node = FakeNode;
+globalThis.document = {
+  createElement: (t) => new FakeEl(t),
+  createElementNS: (_ns, t) => new FakeEl(t),
+  createTextNode: (t) => new FakeText(t),
+  activeElement: null,
+};
+globalThis.window = { addEventListener() {}, removeEventListener() {} };
+globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+
+function findNodes(node, pred, out = []) {
+  if (!node || typeof node !== "object") return out;
+  if (pred(node)) out.push(node);
+  if (Array.isArray(node.children)) for (const c of node.children) findNodes(c, pred, out);
+  return out;
+}
+
+const root = process.argv[1];
+const { VcsSyncView } = await import(pathToFileURL(path.join(root, "static/js/views/vcs_sync_view.js")).href);
+const view = new VcsSyncView();
+view.draft.provider = "svn";
+view.draft.repo_url = "https://svn.corp/project/my_sync_dir";
+view.draft.branch = "";
+view.draft.remote_path = "";
+view.render();
+
+const prev = findNodes(view.root, (n) => (n.className || "").includes("vcs-branch-preview"))[0];
+if (!prev || !prev.textContent.includes("trunk/trunk.dataog.json") || prev.textContent.includes("my_sync_dir")) {
+  throw new Error("Expected trunk/trunk.dataog.json without duplicate dir name, got: " + prev?.textContent);
+}
+view.draft.branch = "master";
+view._updateBranchPreviewInPlace();
+if (!prev.textContent.includes("master/master.dataog.json")) {
+  throw new Error("Expected master/master.dataog.json when custom branch is set, got: " + prev.textContent);
+}
+view.destroy();
+console.log("NODE_SVN_BRANCH_PREVIEW_OK");
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script, project_root],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node UI check failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        self.assertIn("NODE_SVN_BRANCH_PREVIEW_OK", proc.stdout)
 
 
 if __name__ == "__main__":

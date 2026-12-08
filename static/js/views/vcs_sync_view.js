@@ -109,8 +109,7 @@ function deriveSvnBranchName(repoUrl) {
       return sanitizeBranchBundleName(segs[idx + 1], "trunk");
     }
   }
-  if (low.includes("trunk")) return "trunk";
-  return sanitizeBranchBundleName(segs[segs.length - 1], "trunk");
+  return "trunk";
 }
 
 function computePreviewBundlePath(draft) {
@@ -1975,7 +1974,7 @@ export class VcsSyncView {
             placeholder:
               d.provider === "git"
                 ? "留空自动检测默认分支（如 main）"
-                : "留空自动从仓库地址提取（如 trunk）",
+                : "留空默认 trunk（或自动识别 branches/tags）",
             onInput: (e) => {
               d.branch = e.target.value;
               this._draftDirty = true;

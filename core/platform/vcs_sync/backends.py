@@ -878,6 +878,11 @@ class VcsBackendBase:
     def get_head_revision(self) -> str:
         raise NotImplementedError
 
+    def list_untracked_rel_paths(self, rel_dir: str = "") -> set[str]:
+        """返回工作副本指定目录内尚未纳入版本控制（untracked / unversioned / ignored）的文件相对路径集合."""
+        _ = rel_dir
+        return set()
+
 
 class GitBackend(VcsBackendBase):
     """基于原生 git CLI 的零依赖 Git 同步驱动（支持空仓初始化、自动默认分支与免落盘凭据注入）."""
@@ -886,7 +891,7 @@ class GitBackend(VcsBackendBase):
 
     def _build_env_and_prefix(self) -> Tuple[List[str], Dict[str, str]]:
         exe = self._require_exe()
-        cmd = [exe, "-c", "core.quotepath=false"]
+        cmd = [exe, "-c", "core.quotepath=false", "-c", "core.autocrlf=false"]
         env = dict(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
         env["GCM_INTERACTIVE"] = "never"
@@ -1192,6 +1197,25 @@ class GitBackend(VcsBackendBase):
         if proc.returncode != 0:
             return ""
         return (proc.stdout or "").strip()
+
+    def list_untracked_rel_paths(self, rel_dir: str = "") -> set[str]:
+        if not os.path.isdir(os.path.join(self.worktree_dir, ".git")):
+            return set()
+        clean_dir = validate_remote_path(rel_dir) if rel_dir else ""
+        args = ["status", "--porcelain", "--untracked-files=all"]
+        if clean_dir:
+            args.extend(["--", clean_dir])
+        proc = self._run_git(args, cwd=self.worktree_dir, timeout=20, check=False)
+        if proc.returncode != 0 or not (proc.stdout or "").strip():
+            return set()
+        out: set[str] = set()
+        for line in (proc.stdout or "").splitlines():
+            if len(line) < 4 or not line.startswith("?? "):
+                continue
+            rel = line[3:].strip().strip('"').replace("\\", "/").strip("/")
+            if rel:
+                out.add(rel)
+        return out
 
     def discover_workspaces(self) -> List[VcsFileCandidate]:
         candidates: List[VcsFileCandidate] = []
@@ -1833,6 +1857,109 @@ class SvnBackend(VcsBackendBase):
         exp_url = _normalize_svn_url_for_compare(self._effective_repo_url())
         return bool(cur_url) and cur_url == exp_url
 
+    def _remove_unversioned_entries(self) -> None:
+        """安全清理 SVN 工作副本内所有未纳管 (unversioned / ignored) 残留文件与目录（对齐 git clean -fd，绝不触碰 .svn）."""
+        if not os.path.isdir(os.path.join(self.worktree_dir, ".svn")):
+            return
+        st_proc = self._run_svn(
+            ["status", "--xml", "--no-ignore", _escape_svn_peg_path(self.worktree_dir)],
+            cwd=self.worktree_dir,
+            timeout=30,
+            check=False,
+            network=False,
+        )
+        if st_proc.returncode != 0 or not (st_proc.stdout or "").strip():
+            return
+        try:
+            root = ET.fromstring(st_proc.stdout)
+        except ET.ParseError:
+            return
+
+        real_wt = os.path.realpath(self.worktree_dir)
+        norm_wt = os.path.normcase(real_wt)
+        norm_sep = os.path.normcase(os.sep)
+        for entry in root.findall(".//entry"):
+            ep = entry.attrib.get("path", "")
+            wc = entry.find("wc-status")
+            item = wc.attrib.get("item", "") if wc is not None else ""
+            if not ep or item not in ("unversioned", "ignored"):
+                continue
+            cand_abs = ep if os.path.isabs(ep) else os.path.join(self.worktree_dir, ep)
+            real_ep = os.path.realpath(cand_abs)
+            norm_ep = os.path.normcase(real_ep)
+            if not norm_ep.startswith(norm_wt + norm_sep):
+                continue
+            rel_parts = os.path.relpath(real_ep, real_wt).replace("\\", "/").split("/")
+            if ".svn" in rel_parts or ".." in rel_parts:
+                continue
+            if not os.path.lexists(real_ep):
+                continue
+            try:
+                if os.path.isdir(real_ep) and not os.path.islink(real_ep):
+                    _rmtree_force(real_ep)
+                else:
+                    try:
+                        os.chmod(real_ep, stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+                    os.unlink(real_ep)
+            except OSError:
+                pass
+
+    def list_untracked_rel_paths(self, rel_dir: str = "") -> set[str]:
+        if not os.path.isdir(os.path.join(self.worktree_dir, ".svn")):
+            return set()
+        clean_dir = validate_remote_path(rel_dir) if rel_dir else ""
+        target_abs = (
+            os.path.join(self.worktree_dir, *clean_dir.split("/"))
+            if clean_dir
+            else self.worktree_dir
+        )
+        if not os.path.exists(target_abs):
+            target_abs = self.worktree_dir
+        st_proc = self._run_svn(
+            ["status", "--xml", "--no-ignore", _escape_svn_peg_path(target_abs)],
+            cwd=self.worktree_dir,
+            timeout=30,
+            check=False,
+            network=False,
+        )
+        if st_proc.returncode != 0 or not (st_proc.stdout or "").strip():
+            return set()
+        try:
+            root = ET.fromstring(st_proc.stdout)
+        except ET.ParseError:
+            return set()
+
+        real_wt = os.path.realpath(self.worktree_dir)
+        norm_wt = os.path.normcase(real_wt)
+        norm_sep = os.path.normcase(os.sep)
+        prefix = f"{clean_dir}/" if clean_dir else ""
+        untracked: set[str] = set()
+        for entry in root.findall(".//entry"):
+            ep = entry.attrib.get("path", "")
+            wc = entry.find("wc-status")
+            item = wc.attrib.get("item", "") if wc is not None else ""
+            if not ep or item not in ("unversioned", "ignored"):
+                continue
+            cand_abs = ep if os.path.isabs(ep) else os.path.join(self.worktree_dir, ep)
+            real_ep = os.path.realpath(cand_abs)
+            if not os.path.normcase(real_ep).startswith(norm_wt + norm_sep):
+                continue
+            if os.path.isdir(real_ep) and not os.path.islink(real_ep):
+                for cur_root, dirnames, filenames in os.walk(real_ep):
+                    dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".svn"))
+                    for fn in filenames:
+                        full = os.path.join(cur_root, fn)
+                        rel_p = os.path.relpath(full, real_wt).replace("\\", "/")
+                        if not prefix or rel_p == clean_dir or rel_p.startswith(prefix):
+                            untracked.add(rel_p)
+            elif os.path.isfile(real_ep):
+                rel_p = os.path.relpath(real_ep, real_wt).replace("\\", "/")
+                if not prefix or rel_p == clean_dir or rel_p.startswith(prefix):
+                    untracked.add(rel_p)
+        return untracked
+
     def ensure_synced_worktree(self) -> Dict[str, Any]:
         vcs_parent = os.path.dirname(self.worktree_dir)
         os.makedirs(vcs_parent, exist_ok=True)
@@ -1843,15 +1970,17 @@ class SvnBackend(VcsBackendBase):
             _rmtree_force(self.worktree_dir)
             self._run_svn(["checkout", eff_url, self.worktree_dir], timeout=180, check=True, network=True)
         else:
-            # 清理异常中断可能遗留的工作副本锁，再还原并更新至最新
+            # 清理异常中断可能遗留的工作副本锁，还原并彻底清理未纳管残留后再更新至最新
             self._run_svn(["cleanup", wc_arg], timeout=60, check=False, network=False)
             self._run_svn(["revert", "-R", wc_arg], timeout=60, check=False, network=False)
+            self._remove_unversioned_entries()
             self._run_svn(
                 ["update", "--accept", "theirs-full", wc_arg],
                 timeout=180,
                 check=True,
                 network=True,
             )
+            self._remove_unversioned_entries()
 
         head_rev = self.get_head_revision()
         eff_branch = self.branch or derive_svn_branch_name(eff_url)
@@ -2206,40 +2335,77 @@ class SvnBackend(VcsBackendBase):
             )
 
         # 如果新增了子目录，仅把目标文件（含已删除路径）及其新增父目录加入提交列表，严禁误提交仓库中其他无关文件或因无关文件误判变更
-        allowed_commit_set = set()
+        allowed_commit_norm: set[str] = set()
         real_wt = os.path.realpath(self.worktree_dir)
+        norm_wt = os.path.normcase(real_wt)
+        norm_sep = os.path.normcase(os.sep)
+        target_norm_to_abs: Dict[str, str] = {}
+        for abs_p in abs_targets:
+            real_p = os.path.realpath(abs_p)
+            target_norm_to_abs[os.path.normcase(real_p)] = abs_p
         for abs_p in [*abs_targets, *abs_deleted]:
             cur = os.path.realpath(abs_p)
-            allowed_commit_set.add(cur)
+            allowed_commit_norm.add(os.path.normcase(cur))
             parent = os.path.dirname(cur)
-            while parent and parent != real_wt and parent.startswith(real_wt + os.sep):
-                allowed_commit_set.add(parent)
+            while (
+                parent
+                and os.path.normcase(parent) != norm_wt
+                and os.path.normcase(parent).startswith(norm_wt + norm_sep)
+            ):
+                allowed_commit_norm.add(os.path.normcase(parent))
                 parent = os.path.dirname(parent)
 
-        # 检查目标工作区文件及其新增父目录是否存在待提交变更
-        st_all = self._run_svn(
-            ["status", "--xml", _escape_svn_peg_path(self.worktree_dir)],
-            cwd=self.worktree_dir,
-            timeout=20,
-            check=True,
-            network=False,
-        )
-        commit_targets: List[str] = []
-        if (st_all.stdout or "").strip():
-            try:
-                root = ET.fromstring(st_all.stdout)
-                for entry in root.findall(".//entry"):
-                    ep = entry.attrib.get("path", "")
-                    wc = entry.find("wc-status")
-                    item = wc.attrib.get("item", "") if wc is not None else ""
-                    if ep and item in ("added", "modified", "deleted", "replaced"):
+        def _query_status_entries() -> Tuple[List[str], List[str]]:
+            st_all = self._run_svn(
+                ["status", "--xml", "--no-ignore", _escape_svn_peg_path(self.worktree_dir)],
+                cwd=self.worktree_dir,
+                timeout=30,
+                check=True,
+                network=False,
+            )
+            c_targets: List[str] = []
+            c_seen_norm: set[str] = set()
+            unver_targets: List[str] = []
+            if (st_all.stdout or "").strip():
+                try:
+                    root = ET.fromstring(st_all.stdout)
+                    for entry in root.findall(".//entry"):
+                        ep = entry.attrib.get("path", "")
+                        wc = entry.find("wc-status")
+                        item = wc.attrib.get("item", "") if wc is not None else ""
+                        if not ep:
+                            continue
                         real_ep = os.path.realpath(
                             ep if os.path.isabs(ep) else os.path.join(self.worktree_dir, ep)
                         )
-                        if real_ep in allowed_commit_set and real_ep not in commit_targets:
-                            commit_targets.append(real_ep)
-            except ET.ParseError:
-                commit_targets = [*abs_targets, *abs_deleted]
+                        norm_ep = os.path.normcase(real_ep)
+                        if item in ("unversioned", "ignored") and norm_ep in allowed_commit_norm:
+                            for t_norm, t_abs in target_norm_to_abs.items():
+                                if t_norm == norm_ep or t_norm.startswith(norm_ep + norm_sep):
+                                    if t_abs not in unver_targets:
+                                        unver_targets.append(t_abs)
+                        elif item in ("added", "modified", "deleted", "replaced"):
+                            if norm_ep in allowed_commit_norm and norm_ep not in c_seen_norm:
+                                c_seen_norm.add(norm_ep)
+                                c_targets.append(real_ep)
+                except ET.ParseError:
+                    c_targets = [*abs_targets, *abs_deleted]
+            return c_targets, unver_targets
+
+        # 检查目标工作区文件及其新增父目录是否存在待提交变更，同时守卫绝不允许目标分片仍处于 unversioned 状态
+        commit_targets, unversioned_targets = _query_status_entries()
+        if unversioned_targets:
+            for retry_p in unversioned_targets:
+                self._run_svn(
+                    ["add", "--parents", "--force", _escape_svn_peg_path(retry_p)],
+                    cwd=self.worktree_dir,
+                    timeout=30,
+                    check=True,
+                    network=False,
+                )
+            commit_targets, unversioned_targets = _query_status_entries()
+            if unversioned_targets:
+                raise VcsBackendError("部分工作区分片未能加入 SVN 版本控制，已中止不完整提交")
 
         eff_msg = ((message or "").replace("\x00", "").strip()) or "[Data.O.G] 自动保存工作区"
         if not commit_targets:
@@ -2253,7 +2419,15 @@ class SvnBackend(VcsBackendBase):
                 "message": eff_msg,
             }
 
-        # 使用 UTF-8 临时文件 (-F <file> --encoding UTF-8) 传递提交说明，并在目标较多时使用 --targets 防止命令行长度溢出
+        rel_commit_targets: List[str] = []
+        for t in commit_targets:
+            try:
+                rel_t = os.path.relpath(t, real_wt)
+            except ValueError:
+                rel_t = t
+            rel_commit_targets.append(_escape_svn_peg_path(rel_t))
+
+        # 使用 UTF-8 临时文件 (-F <file> --encoding UTF-8) 传递提交说明，并在目标较多时使用相对路径 --targets 防止命令行长度与中文用户目录编码问题
         msg_file_path = ""
         targets_file_path = ""
         try:
@@ -2266,18 +2440,27 @@ class SvnBackend(VcsBackendBase):
                 msg_fh.write(eff_msg.encode("utf-8"))
                 msg_file_path = msg_fh.name
             commit_cmd = ["commit", "-F", msg_file_path, "--encoding", "UTF-8"]
-            if len(commit_targets) > 20:
+            if len(rel_commit_targets) > 20:
+                targets_text = "\n".join(rel_commit_targets)
+                if os.name == "nt":
+                    native_enc = locale.getpreferredencoding(False) or "utf-8"
+                    try:
+                        targets_bytes = targets_text.encode(native_enc)
+                    except (LookupError, UnicodeEncodeError):
+                        targets_bytes = targets_text.encode("utf-8")
+                else:
+                    targets_bytes = targets_text.encode("utf-8")
                 with tempfile.NamedTemporaryFile(
                     mode="wb",
                     prefix="dataog_svn_targets_",
                     suffix=".txt",
                     delete=False,
                 ) as tfh:
-                    tfh.write("\n".join(_escape_svn_peg_path(t) for t in commit_targets).encode("utf-8"))
+                    tfh.write(targets_bytes)
                     targets_file_path = tfh.name
                 commit_cmd.extend(["--targets", targets_file_path])
             else:
-                commit_cmd.extend(_escape_svn_peg_path(t) for t in commit_targets)
+                commit_cmd.extend(rel_commit_targets)
 
             proc = self._run_svn(
                 commit_cmd,
