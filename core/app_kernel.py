@@ -48,7 +48,7 @@ from core.platform.module_registry import mount_discovered_modules
 from core.platform.router import router as platform_router
 from core.platform.storage_paths import redact_private_storage_paths
 
-APP_VERSION = "4.7.5"
+APP_VERSION = "4.8.0"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
@@ -680,8 +680,11 @@ async def _asgi_smoke_get(app_inst: Any, path: str) -> Tuple[int, Dict[str, str]
     return status_code, headers_map, b"".join(resp_chunks)
 
 
-def run_smoke_test(require_native_shield: Optional[bool] = None) -> Dict[str, Any]:
-    """2 秒极速启动冒烟自检：验证冻结态核心依赖、原生护盾、静态资源、插件挂载与 ASGI 路由."""
+def run_smoke_test(
+    require_native_shield: Optional[bool] = None,
+    require_bundled_svn: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """2 秒极速启动冒烟自检：验证冻结态核心依赖、原生护盾、内置 SVN、静态资源、插件挂载与 ASGI 路由."""
     t0 = time.perf_counter()
 
     # 1. 核心运行时依赖可导入性校验
@@ -763,6 +766,40 @@ def run_smoke_test(require_native_shield: Optional[bool] = None) -> Dict[str, An
         if must_shield and not has_shield:
             raise RuntimeError("原生防反编译护盾 (_license_shield) 未能加载")
 
+        # 3.5 内置精简 SVN 命令行工具可用性校验（Windows 冻结态发行包强制必过）
+        import subprocess
+        from core.platform.vcs_sync.backends import (
+            _decode_process_output,
+            _subprocess_creationflags,
+            find_bundled_cli_executable,
+        )
+
+        bundled_svn_exe = find_bundled_cli_executable("svn")
+        bundled_svn_ok = False
+        bundled_svn_ver = ""
+        if bundled_svn_exe:
+            try:
+                svn_proc = subprocess.run(
+                    [bundled_svn_exe, "--version", "--quiet"],
+                    capture_output=True,
+                    timeout=8,
+                    creationflags=_subprocess_creationflags(),
+                )
+                if svn_proc.returncode == 0:
+                    out_txt = _decode_process_output(svn_proc.stdout) or _decode_process_output(svn_proc.stderr)
+                    lines = out_txt.strip().splitlines()
+                    bundled_svn_ver = lines[0].strip() if lines else ""
+                    bundled_svn_ok = bool(bundled_svn_ver)
+            except Exception:
+                bundled_svn_ok = False
+        must_bundled_svn = (
+            (bool(getattr(sys, "frozen", False)) and os.name == "nt")
+            if require_bundled_svn is None
+            else bool(require_bundled_svn)
+        )
+        if must_bundled_svn and not bundled_svn_ok:
+            raise RuntimeError("内置 SVN 命令行工具未就绪或无法正常运行")
+
         # 4. 内存 ASGI 四路探活（静态首页防缓存 + 主模块 + 鉴权开放路由 + Gate 1 拦截）
         async def _run_probes() -> None:
             st_root, hdr_root, body_root = await _asgi_smoke_get(app_inst, "/")
@@ -818,6 +855,8 @@ def run_smoke_test(require_native_shield: Optional[bool] = None) -> Dict[str, An
         "patch_active": update_bootstrap.is_patch_active(),
         "frozen": bool(getattr(sys, "frozen", False)),
         "native_shield": has_shield,
+        "bundled_svn": bundled_svn_ok,
+        "bundled_svn_version": bundled_svn_ver,
         "modules": sorted(loaded_modules),
         "builtin_kb_docs": builtin_kb_docs,
     }
@@ -861,6 +900,8 @@ def main() -> None:
             f"| patch_active={summary['patch_active']} "
             f"| modules={mods_csv} "
             f"| native_shield={summary['native_shield']} "
+            f"| bundled_svn={summary['bundled_svn']} "
+            f"| bundled_svn_ver={summary['bundled_svn_version'] or 'none'} "
             f"| builtin_kb={summary['builtin_kb_docs']} "
             f"| elapsed={summary['elapsed_ms']}ms"
         )

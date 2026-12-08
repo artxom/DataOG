@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
+import io
 import os
 import shutil
 import stat
@@ -15,8 +17,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import unittest
+import urllib.request
+import zipfile
 
 
 def _ensure_utf8_stdio() -> None:
@@ -34,6 +38,299 @@ def _ensure_utf8_stdio() -> None:
 
 _ensure_utf8_stdio()
 _ORIG_RMTREE = shutil.rmtree
+
+BUNDLED_SVN_VERSION = "1.15.0"
+BUNDLED_SVN_ARCHIVE_NAME = "Apache-Subversion-1.15.0-x64.zip"
+BUNDLED_SVN_DOWNLOAD_URL = "https://www.visualsvn.com/files/Apache-Subversion-1.15.0-x64.zip"
+BUNDLED_SVN_ZIP_SHA256 = "98bb798dd6c70cc875b9bdacd600594351cf88f0a39a831a5055df061c871bb5"
+BUNDLED_SVN_REQUIRED_BINARIES = frozenset(
+    {
+        "svn.exe",
+        "libapr-1.dll",
+        "libaprutil-1.dll",
+        "libsvn_client-1.dll",
+        "libsvn_delta-1.dll",
+        "libsvn_diff-1.dll",
+        "libsvn_fs-1.dll",
+        "libsvn_fs_fs-1.dll",
+        "libsvn_fs_util-1.dll",
+        "libsvn_fs_x-1.dll",
+        "libsvn_ra-1.dll",
+        "libsvn_ra_local-1.dll",
+        "libsvn_ra_serf-1.dll",
+        "libsvn_ra_svn-1.dll",
+        "libsvn_repos-1.dll",
+        "libsvn_subr-1.dll",
+        "libsvn_wc-1.dll",
+        "vcruntime140.dll",
+    }
+)
+
+
+def extract_minimal_svn_from_zip_bytes(
+    raw_zip: bytes,
+    dest_dir: str,
+    *,
+    expected_sha256: Optional[str] = BUNDLED_SVN_ZIP_SHA256,
+) -> Dict[str, Any]:
+    """校验 SHA-256 后从官方 Apache-Subversion x64 ZIP 中白名单裁剪提取 svn.exe 必需 18 个二进制与 Licenses/ 声明."""
+    if expected_sha256:
+        actual_sha = hashlib.sha256(raw_zip).hexdigest().lower()
+        if actual_sha != str(expected_sha256).strip().lower():
+            raise ValueError(
+                f"内置 SVN 归档 SHA-256 校验失败: 期望 {expected_sha256}，实际 {actual_sha}"
+            )
+
+    abs_dest = os.path.abspath(dest_dir)
+    os.makedirs(abs_dest, exist_ok=True)
+    lic_dest = os.path.join(abs_dest, "Licenses")
+
+    extracted_bins: set[str] = set()
+    extracted_licenses: List[str] = []
+    total_bytes = 0
+
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            raw_name = info.filename.replace("\\", "/").lstrip("/")
+            if not raw_name or ":" in raw_name:
+                continue
+            parts = [p for p in raw_name.split("/") if p]
+            if not parts or any(p in (".", "..") for p in parts):
+                continue
+
+            if len(parts) == 2 and parts[0].lower() == "bin":
+                fname = parts[1]
+                low_fname = fname.lower()
+                if low_fname not in BUNDLED_SVN_REQUIRED_BINARIES:
+                    continue
+                target_path = os.path.abspath(os.path.join(abs_dest, fname))
+                if os.path.dirname(target_path) != abs_dest:
+                    continue
+                data = zf.read(info)
+                with open(target_path, "wb") as fh:
+                    fh.write(data)
+                extracted_bins.add(low_fname)
+                total_bytes += len(data)
+            elif len(parts) == 2 and parts[0].lower() == "licenses":
+                fname = parts[1]
+                if not fname.lower().endswith(".txt"):
+                    continue
+                os.makedirs(lic_dest, exist_ok=True)
+                target_path = os.path.abspath(os.path.join(lic_dest, fname))
+                if os.path.dirname(target_path) != os.path.abspath(lic_dest):
+                    continue
+                data = zf.read(info)
+                with open(target_path, "wb") as fh:
+                    fh.write(data)
+                extracted_licenses.append(fname)
+                total_bytes += len(data)
+
+    missing_bins = sorted(BUNDLED_SVN_REQUIRED_BINARIES - extracted_bins)
+    if missing_bins:
+        raise RuntimeError(f"内置 SVN 归档缺失必需二进制文件: {missing_bins}")
+    if not extracted_licenses:
+        raise RuntimeError("内置 SVN 归档缺失 Licenses/ 开源许可声明文件")
+
+    return {
+        "binary_count": len(extracted_bins),
+        "license_count": len(extracted_licenses),
+        "total_bytes": total_bytes,
+        "svn_exe_path": os.path.join(abs_dest, "svn.exe"),
+    }
+
+
+def verify_bundled_svn_dir(
+    svn_dir: str,
+    *,
+    run_exe_probe: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """校验已落盘的精简内置 SVN 目录完整性，并在 Windows 上实测执行 svn.exe --version 核验 DLL 与协议模块."""
+    abs_dir = os.path.abspath(svn_dir)
+    if not os.path.isdir(abs_dir):
+        raise RuntimeError(f"内置 SVN 目录不存在: {abs_dir}")
+
+    existing_ci = {
+        entry.lower(): os.path.join(abs_dir, entry)
+        for entry in os.listdir(abs_dir)
+        if os.path.isfile(os.path.join(abs_dir, entry))
+    }
+    missing: List[str] = []
+    empty_files: List[str] = []
+    total_bytes = 0
+    for req in sorted(BUNDLED_SVN_REQUIRED_BINARIES):
+        fpath = existing_ci.get(req)
+        if not fpath:
+            missing.append(req)
+            continue
+        sz = os.path.getsize(fpath)
+        if sz <= 0:
+            empty_files.append(req)
+            continue
+        total_bytes += sz
+    if missing:
+        raise RuntimeError(f"内置 SVN 目录缺失必需文件: {missing}")
+    if empty_files:
+        raise RuntimeError(f"内置 SVN 目录存在空文件: {empty_files}")
+
+    lic_dir = os.path.join(abs_dir, "Licenses")
+    if not os.path.isdir(lic_dir):
+        raise RuntimeError("内置 SVN 目录缺失 Licenses/ 开源许可目录")
+    lic_files = [
+        f
+        for f in os.listdir(lic_dir)
+        if f.lower().endswith(".txt") and os.path.isfile(os.path.join(lic_dir, f))
+    ]
+    if not lic_files:
+        raise RuntimeError("内置 SVN Licenses/ 目录中未找到开源许可声明文件")
+    for lf in lic_files:
+        total_bytes += os.path.getsize(os.path.join(lic_dir, lf))
+    if not any(f.lower() == "apache subversion license.txt" for f in lic_files):
+        raise RuntimeError("内置 SVN Licenses/ 目录缺失 Apache Subversion License.txt")
+
+    ver_text = ""
+    eff_probe = (os.name == "nt") if run_exe_probe is None else bool(run_exe_probe)
+    if eff_probe:
+        svn_exe = existing_ci["svn.exe"]
+        proc_q = subprocess.run(
+            [svn_exe, "--version", "--quiet"],
+            cwd=abs_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if proc_q.returncode != 0 or not (proc_q.stdout or "").strip():
+            raise RuntimeError(
+                f"内置 svn.exe --version --quiet 探活失败 (exit={proc_q.returncode}): {proc_q.stderr or proc_q.stdout}"
+            )
+        ver_text = (proc_q.stdout or "").strip().splitlines()[0].strip()
+
+        proc_full = subprocess.run(
+            [svn_exe, "--version"],
+            cwd=abs_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        if proc_full.returncode != 0:
+            raise RuntimeError(
+                f"内置 svn.exe --version 探活失败 (exit={proc_full.returncode}): {proc_full.stderr or proc_full.stdout}"
+            )
+        full_out = (proc_full.stdout or "").lower()
+        for mod_token in ("ra_serf", "ra_svn", "ra_local"):
+            if mod_token not in full_out:
+                raise RuntimeError(f"内置 svn.exe 缺少必需协议模块 {mod_token}")
+
+    return {
+        "ok": True,
+        "version": ver_text,
+        "binary_count": len(BUNDLED_SVN_REQUIRED_BINARIES),
+        "license_count": len(lic_files),
+        "total_bytes": total_bytes,
+    }
+
+
+def _acquire_bundled_svn_zip_bytes(
+    *,
+    svn_zip_path: str = "",
+    cache_dir: str = "",
+) -> bytes:
+    """获取并校验官方 Apache-Subversion-1.15.0-x64.zip（支持本地离线包、缓存复用与带重试下载）."""
+    eff_zip = (svn_zip_path or os.environ.get("DATAOG_SVN_ZIP_PATH") or "").strip()
+    if eff_zip:
+        if not os.path.isfile(eff_zip):
+            raise FileNotFoundError(f"指定的内置 SVN 归档文件不存在: {eff_zip}")
+        with open(eff_zip, "rb") as fh:
+            raw = fh.read()
+        actual = hashlib.sha256(raw).hexdigest().lower()
+        if actual != BUNDLED_SVN_ZIP_SHA256.lower():
+            raise ValueError(
+                f"本地 SVN 归档 SHA-256 校验失败: 期望 {BUNDLED_SVN_ZIP_SHA256}，实际 {actual}"
+            )
+        print(f"[SVN] 已加载并校验本地离线归档: {eff_zip} ({len(raw) / (1024 * 1024):.2f} MB)")
+        return raw
+
+    eff_cache_dir = (
+        cache_dir
+        or os.environ.get("DATAOG_SVN_CACHE_DIR")
+        or os.path.join(tempfile.gettempdir(), "dataog_build_cache")
+    ).strip()
+    os.makedirs(eff_cache_dir, exist_ok=True)
+    cached_zip = os.path.join(eff_cache_dir, BUNDLED_SVN_ARCHIVE_NAME)
+    if os.path.isfile(cached_zip):
+        try:
+            with open(cached_zip, "rb") as fh:
+                raw = fh.read()
+            if hashlib.sha256(raw).hexdigest().lower() == BUNDLED_SVN_ZIP_SHA256.lower():
+                print(
+                    f"[SVN] 命中本地校验缓存: {cached_zip} ({len(raw) / (1024 * 1024):.2f} MB, SHA-256 OK)"
+                )
+                return raw
+        except OSError:
+            pass
+
+    last_err: Optional[Exception] = None
+    for attempt in range(1, 4):
+        try:
+            print(
+                f"[SVN] 正在下载官方 Apache Subversion {BUNDLED_SVN_VERSION} x64 ({attempt}/3): {BUNDLED_SVN_DOWNLOAD_URL}"
+            )
+            req = urllib.request.Request(
+                BUNDLED_SVN_DOWNLOAD_URL,
+                headers={"User-Agent": "DataOG-Builder/4.8.0"},
+            )
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw = resp.read()
+            actual = hashlib.sha256(raw).hexdigest().lower()
+            if actual != BUNDLED_SVN_ZIP_SHA256.lower():
+                raise ValueError(
+                    f"下载的 SVN 归档 SHA-256 校验失败: 期望 {BUNDLED_SVN_ZIP_SHA256}，实际 {actual}"
+                )
+            tmp_path = f"{cached_zip}.tmp_{os.getpid()}"
+            try:
+                with open(tmp_path, "wb") as fh:
+                    fh.write(raw)
+                os.replace(tmp_path, cached_zip)
+            except OSError:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+            print(
+                f"[SVN] 下载并校验通过: {len(raw) / (1024 * 1024):.2f} MB (SHA-256={actual[:16]}...)"
+            )
+            return raw
+        except Exception as exc:
+            last_err = exc
+            if attempt < 3:
+                time.sleep(2.0 * attempt)
+    raise RuntimeError(f"下载内置 Apache Subversion 归档失败: {last_err}") from last_err
+
+
+def stage_bundled_svn_runtime(
+    dist_bundle_dir: str,
+    *,
+    svn_zip_path: str = "",
+    cache_dir: str = "",
+) -> Dict[str, Any]:
+    """在 PyInstaller 完成后将精简版内置 SVN 落盘至 dist/DataOG/_internal/vcs_bin/svn/ 并完成核验."""
+    target_dir = os.path.join(dist_bundle_dir, "_internal", "vcs_bin", "svn")
+    _safe_rmtree(target_dir)
+    raw_zip = _acquire_bundled_svn_zip_bytes(svn_zip_path=svn_zip_path, cache_dir=cache_dir)
+    extract_minimal_svn_from_zip_bytes(raw_zip, target_dir, expected_sha256=BUNDLED_SVN_ZIP_SHA256)
+    summary = verify_bundled_svn_dir(target_dir)
+    print(
+        f"[SVN] 精简内置 SVN {summary.get('version') or BUNDLED_SVN_VERSION} 已就绪: "
+        f"{summary['binary_count']} 个二进制 + {summary['license_count']} 个许可文件 "
+        f"({summary['total_bytes'] / (1024 * 1024):.2f} MB)"
+    )
+    return summary
 
 def check_no_tests_bundled(dist_bundle_dir: str, project_tests_dir: str = "") -> List[str]:
     """校验客户发行包中严禁包含 tests/ 目录或开发期测试文件."""
@@ -129,13 +426,25 @@ def run_pre_build_tests(project_dir: str) -> None:
     print("[OK] 单元测试全部通过！\n")
 
 
-def build_executable(skip_tests: Optional[bool] = None) -> None:
+def build_executable(
+    skip_tests: Optional[bool] = None,
+    *,
+    bundle_svn: Optional[bool] = None,
+    svn_zip_path: str = "",
+    svn_cache_dir: str = "",
+) -> None:
     project_dir = os.path.dirname(os.path.abspath(__file__))
     os.chdir(project_dir)
 
     if skip_tests is None:
         env_skip = os.environ.get("DATAOG_SKIP_BUILD_TESTS", "").strip().lower()
         skip_tests = env_skip in ("1", "true", "yes", "on")
+
+    if bundle_svn is None:
+        env_skip_svn = os.environ.get("DATAOG_SKIP_BUNDLE_SVN", "").strip().lower()
+        eff_bundle_svn = (os.name == "nt") and env_skip_svn not in ("1", "true", "yes", "on")
+    else:
+        eff_bundle_svn = bool(bundle_svn)
 
     # 先于单元测试编译 C 原生激活校验防反编译护盾（避免 Windows 下 unittest 预先通过 ctypes 映射旧 DLL 造成文件锁）
     shield_bin_path = None
@@ -335,6 +644,14 @@ def build_executable(skip_tests: Optional[bool] = None) -> None:
                     if dname == "__pycache__":
                         _safe_rmtree(os.path.join(root, dname))
 
+        # 在 PyInstaller 完成后独立落位精简版内置 SVN（避免 PyInstaller 修改 Authenticode 签名或污染 _internal 根目录 DLL）
+        if eff_bundle_svn:
+            stage_bundled_svn_runtime(
+                dist_bundle_dir,
+                svn_zip_path=svn_zip_path,
+                cache_dir=svn_cache_dir,
+            )
+
         # Layer 1 无状态程序包铁律：绝不在打包产物目录中创建或携带 data/ 目录，确保全量覆盖升级绝不丢失用户数据
         legacy_dist_data = os.path.join(dist_bundle_dir, "data")
         if os.path.exists(legacy_dist_data):
@@ -384,9 +701,29 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="跳过打包前全量单元测试（适用于发布前已在本地通过全量单测的 CI 打包阶段）",
     )
+    parser.add_argument(
+        "--skip-bundle-svn",
+        action="store_true",
+        help="跳过在 Windows 发行包中内置精简版 Apache Subversion CLI",
+    )
+    parser.add_argument(
+        "--svn-zip",
+        default="",
+        help="指定本地预下载的 Apache-Subversion-1.15.0-x64.zip 路径（离线打包用，仍强制校验 SHA-256）",
+    )
+    parser.add_argument(
+        "--svn-cache-dir",
+        default="",
+        help="指定官方 Apache-Subversion 归档的本地缓存目录",
+    )
     return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
     cli_args = parse_args()
-    build_executable(skip_tests=True if cli_args.skip_tests else None)
+    build_executable(
+        skip_tests=True if cli_args.skip_tests else None,
+        bundle_svn=False if cli_args.skip_bundle_svn else None,
+        svn_zip_path=cli_args.svn_zip,
+        svn_cache_dir=cli_args.svn_cache_dir,
+    )

@@ -176,7 +176,7 @@ def _detect_platform_version() -> str:
             return ver
     except Exception:
         pass
-    return "4.7.5"
+    return "4.8.0"
 
 
 def get_plugin_sdk_meta(platform_version: str = "") -> Dict[str, Any]:

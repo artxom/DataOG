@@ -884,7 +884,7 @@ export class VcsSyncView {
       const tool = res?.tool || res?.tools?.[provider] || {};
       const ok = Boolean(tool.available);
       const msg = ok
-        ? `${provLabel} 已就绪${tool.version ? ` (${tool.version})` : ""}`
+        ? `${provLabel} ${tool.bundled ? "内置已就绪" : "已就绪"}${tool.version ? ` (${tool.version})` : ""}`
         : tool.message || `未检测到 ${provLabel} 命令行工具`;
       this.toolCheckFeedback = { ok, message: msg };
       if (ok) {
@@ -1787,7 +1787,9 @@ export class VcsSyncView {
                   value: d.cli_path,
                   placeholder:
                     d.provider === "svn"
-                      ? "如 C:\\Program Files\\TortoiseSVN\\bin\\svn.exe 或 bin 目录"
+                      ? tools?.svn?.bundled
+                        ? "留空自动使用程序内置 SVN（也可填写其他 svn.exe 或 bin 目录）"
+                        : "留空自动探测本机或内置 SVN（也可填写 svn.exe 或 bin 目录）"
                       : "如 C:\\Program Files\\Git\\cmd\\git.exe 或 bin 目录",
                   onInput: (e) => {
                     d.cli_path = e.target.value;
@@ -1931,7 +1933,9 @@ export class VcsSyncView {
                 "span",
                 { title: curTool.message || "" },
                 statusDot(
-                  curTool.available ? `${d.provider.toUpperCase()} 已就绪` : `${d.provider.toUpperCase()} 未安装`,
+                  curTool.available
+                    ? `${d.provider.toUpperCase()} ${curTool.bundled ? "内置已就绪" : "已就绪"}`
+                    : `${d.provider.toUpperCase()} 未安装`,
                   curTool.available ? "success" : "warn"
                 )
               )

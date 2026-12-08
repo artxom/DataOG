@@ -4109,6 +4109,287 @@ console.log("NODE_SVN_BRANCH_PREVIEW_OK");
         self.assertEqual(proc.returncode, 0, f"Node UI check failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         self.assertIn("NODE_SVN_BRANCH_PREVIEW_OK", proc.stdout)
 
+    def test_bundled_svn_fallback_priority_redaction_and_end_to_end_sync(self) -> None:
+        """验证内置 SVN 探测（DATAOG_BUNDLED_SVN_DIR / 冻结态 _MEIPASS）、系统优先兜底、自定义路径优先级、脱敏与端到端同步."""
+        from unittest import mock
+
+        from core.platform.vcs_sync import backends as vcs_backends
+        from core.platform.vcs_sync.backends import (
+            BUNDLED_SVN_ENV_OVERRIDE,
+            _resolve_cli_executable_with_source,
+            detect_vcs_tools,
+            find_bundled_cli_executable,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="dataog_bundled_svn_") as td:
+            home = os.path.join(td, "home")
+            svn_store = os.path.join(td, "svn_store")
+            os.makedirs(svn_store, exist_ok=True)
+
+            # 1. 构造内置 SVN 目录、系统 SVN 目录、自定义 SVN 目录与仅含 TortoiseProc.exe 的图形版目录
+            bundled_dir = os.path.join(td, "meipass_root", "vcs_bin", "svn")
+            system_dir = os.path.join(td, "sys_bin")
+            custom_dir = os.path.join(td, "custom_bin")
+            gui_only_dir = os.path.join(td, "TortoiseSVN", "bin")
+            for d in (bundled_dir, system_dir, custom_dir, gui_only_dir):
+                os.makedirs(d, exist_ok=True)
+
+            shim_src = _create_svn_shim_executable(td, svn_store)
+            bundled_svn = os.path.join(bundled_dir, "svn")
+            system_svn = os.path.join(system_dir, "svn")
+            custom_svn = os.path.join(custom_dir, "svn")
+            for dst in (bundled_svn, system_svn, custom_svn):
+                shutil.copy2(shim_src, dst)
+                os.chmod(dst, 0o755)
+            with open(os.path.join(gui_only_dir, "TortoiseProc.exe"), "wb") as fh:
+                fh.write(b"MZ_FAKE_GUI")
+
+            # 2. 验证冻结态 sys._MEIPASS/vcs_bin/svn 自动发现
+            with mock.patch.dict(os.environ, {BUNDLED_SVN_ENV_OVERRIDE: ""}, clear=False), \
+                 mock.patch.object(sys, "frozen", True, create=True), \
+                 mock.patch.object(sys, "_MEIPASS", os.path.join(td, "meipass_root"), create=True):
+                found_frozen = find_bundled_cli_executable("svn")
+                self.assertEqual(found_frozen, os.path.abspath(bundled_svn))
+                self.assertIsNone(find_bundled_cli_executable("git"))
+
+            # 3. 验证 DATAOG_BUNDLED_SVN_DIR 覆写 + 无系统 SVN（模拟仅安装 TortoiseSVN 图形版）自动兜底内置 SVN
+            real_isfile = os.path.isfile
+            sys_paths = {
+                "/opt/homebrew/bin/svn",
+                "/usr/local/bin/svn",
+                "/usr/bin/svn",
+                "/opt/local/bin/svn",
+            }
+
+            def _fake_isfile_no_sys_svn(p: str) -> bool:
+                if str(p) in sys_paths:
+                    return False
+                return real_isfile(p)
+
+            with mock.patch.dict(os.environ, {BUNDLED_SVN_ENV_OVERRIDE: bundled_dir}, clear=False):
+                # (a) 无系统 SVN -> 自动兜底内置 SVN
+                with mock.patch.object(vcs_backends.shutil, "which", return_value=None), \
+                     mock.patch.object(vcs_backends.os.path, "isfile", side_effect=_fake_isfile_no_sys_svn):
+                    exe_b, src_b, err_b = _resolve_cli_executable_with_source("svn", "")
+                    self.assertEqual(exe_b, os.path.abspath(bundled_svn))
+                    self.assertEqual(src_b, "bundled")
+                    self.assertEqual(err_b, "")
+
+                    # 显式传入无效 TortoiseSVN GUI 目录时绝不静默降级，同时保留原诊断关键词并给出清空使用内置提示
+                    exe_bad, src_bad, err_bad = _resolve_cli_executable_with_source("svn", gui_only_dir)
+                    self.assertIsNone(exe_bad)
+                    self.assertEqual(src_bad, "")
+                    self.assertIn("command line client tools", err_bad)
+                    self.assertIn("TortoiseSVN", err_bad)
+                    self.assertIn("程序内置 SVN", err_bad)
+
+                    # detect_vcs_tools 返回 source="bundled", bundled=True，且严禁暴露物理路径
+                    tools = detect_vcs_tools(force_refresh=True)
+                    svn_info = tools["svn"]
+                    self.assertTrue(svn_info["available"])
+                    self.assertEqual(svn_info["source"], "bundled")
+                    self.assertTrue(svn_info["bundled"])
+                    self.assertIn("内置", svn_info["message"])
+                    self.assertNotIn(td, svn_info["message"])
+                    self.assertNotIn("vcs_bin", svn_info["message"])
+
+                    # 端到端 VcsSyncHub 闭环：留空 cli_path 自动通过内置 SVN 完成 detect-tool / test / save_config / force_commit
+                    ctx = PlatformContext(private_root=home)
+                    try:
+                        _activate_ctx(ctx)
+                        cli = TestClient(create_app(ctx=ctx))
+                        r_det = cli.post("/api/platform/vcs/detect-tool", json={"provider": "svn", "cli_path": ""})
+                        self.assertEqual(r_det.status_code, 200)
+                        det_tool = r_det.json()["tool"]
+                        self.assertTrue(det_tool["available"])
+                        self.assertEqual(det_tool["source"], "bundled")
+                        self.assertTrue(det_tool["bundled"])
+                        self.assertNotIn(td, det_tool["message"])
+
+                        r_test = cli.post(
+                            "/api/platform/vcs/test",
+                            json={"provider": "svn", "repo_url": "https://svn.company.local/svn/dataog", "cli_path": ""},
+                        )
+                        self.assertEqual(r_test.status_code, 200, r_test.text)
+                        self.assertTrue(r_test.json()["ok"])
+
+                        r_save = cli.put(
+                            "/api/platform/vcs/config",
+                            json={
+                                "enabled": True,
+                                "provider": "svn",
+                                "repo_url": "https://svn.company.local/svn/dataog",
+                                "cli_path": "",
+                                "sync_immediately": True,
+                            },
+                        )
+                        self.assertEqual(r_save.status_code, 200, r_save.text)
+                        self.assertTrue(r_save.json()["tools"]["svn"]["bundled"])
+
+                        r_commit = cli.post(
+                            "/api/platform/vcs/commit",
+                            json={"message": "使用内置 SVN 兜底提交", "force": True},
+                        )
+                        self.assertEqual(r_commit.status_code, 200, r_commit.text)
+                        self.assertTrue(r_commit.json()["ok"])
+                    finally:
+                        ctx.close()
+
+                # (b) 优先级：system 优先于 bundled，custom 优先于 system
+                with mock.patch.object(vcs_backends.shutil, "which", return_value=system_svn):
+                    exe_sys, src_sys, _ = _resolve_cli_executable_with_source("svn", "")
+                    self.assertEqual(exe_sys, system_svn)
+                    self.assertEqual(src_sys, "system")
+
+                    exe_cus, src_cus, _ = _resolve_cli_executable_with_source("svn", custom_dir)
+                    self.assertEqual(exe_cus, os.path.abspath(custom_svn))
+                    self.assertEqual(src_cus, "custom")
+
+            # 4. Node.js 前端渲染校验：tools.svn.bundled=true 时显示「SVN 内置已就绪」与 handleDetectTool 文案
+            if shutil.which("node"):
+                project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class FakeNode {}
+class FakeText extends FakeNode {
+  constructor(t) { super(); this.textContent = String(t ?? ""); }
+}
+class FakeEl extends FakeNode {
+  constructor(tag) {
+    super();
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.style = {};
+    this.className = "";
+    this._text = "";
+    this.listeners = {};
+    this.value = "";
+    this.disabled = false;
+  }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "class") this.className = String(v); }
+  getAttribute(k) { return this.attrs[k]; }
+  appendChild(c) { this.children.push(c); c.parentNode = this; return c; }
+  replaceChildren(...kids) { this.children = []; for (const k of kids) this.appendChild(k); }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  removeEventListener() {}
+  contains(node) { return node === this || this.children.some((c) => c.contains?.(node)); }
+  set textContent(v) { this._text = String(v ?? ""); this.children = []; }
+  get textContent() { return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text; }
+}
+globalThis.Node = FakeNode;
+globalThis.document = {
+  createElement: (t) => new FakeEl(t),
+  createElementNS: (_ns, t) => new FakeEl(t),
+  createTextNode: (t) => new FakeText(t),
+  activeElement: null,
+};
+globalThis.window = { addEventListener() {}, removeEventListener() {} };
+globalThis.localStorage = { getItem: () => null, setItem: () => {} };
+
+const root = process.argv[1];
+const { VcsSyncView } = await import(pathToFileURL(path.join(root, "static/js/views/vcs_sync_view.js")).href);
+const view = new VcsSyncView();
+view.draft.provider = "svn";
+view.statusData = {
+  config: { ...view.draft },
+  state: { status: "disabled" },
+  tools: {
+    git: { available: true, version: "git 2.45", source: "system", bundled: false, message: "git 2.45" },
+    svn: { available: true, version: "1.15.0", source: "bundled", bundled: true, message: "程序内置 SVN 1.15.0（免额外安装命令行工具）" },
+  },
+  recent_events: [],
+};
+view.render();
+const allText = view.root.textContent;
+if (!allText.includes("SVN 内置已就绪")) {
+  throw new Error("Expected 'SVN 内置已就绪' in rendered VcsSyncView, got: " + allText.slice(0, 300));
+}
+view.destroy();
+console.log("NODE_BUNDLED_SVN_UI_OK");
+"""
+                proc = subprocess.run(
+                    ["node", "--input-type=module", "-e", node_script, project_root],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, f"Node UI check failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+                self.assertIn("NODE_BUNDLED_SVN_UI_OK", proc.stdout)
+
+    def test_build_exe_bundled_svn_extraction_pruning_and_verification(self) -> None:
+        """验证 build_exe 内置 SVN 的 SHA-256 强校验、18 文件白名单裁剪、Zip-Slip 拦截与完整性核验."""
+        import hashlib
+        import io
+        import zipfile
+
+        import build_exe
+
+        def _make_svn_zip(
+            *,
+            skip_binary: str = "",
+            include_licenses: bool = True,
+            extra_entries: dict[str, bytes] | None = None,
+        ) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for fname in sorted(build_exe.BUNDLED_SVN_REQUIRED_BINARIES):
+                    if fname == skip_binary:
+                        continue
+                    zf.writestr(f"bin/{fname}", f"MZ_FAKE_{fname}".encode("utf-8"))
+                # 应被裁剪剔除的无关服务端 exe 与未引用 C++ DLL
+                for prunable in ("svnadmin.exe", "svnserve.exe", "msvcp140.dll", "concrt140.dll"):
+                    zf.writestr(f"bin/{prunable}", b"PRUNE_ME")
+                if include_licenses:
+                    zf.writestr("Licenses/Apache Subversion License.txt", b"Apache License 2.0")
+                    zf.writestr("Licenses/Apache Subversion Notice.txt", b"Apache Subversion Notice")
+                for k, v in (extra_entries or {}).items():
+                    zf.writestr(k, v)
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory(prefix="dataog_svn_pkg_") as td:
+            # 1. 正常提取与白名单裁剪 + Zip-Slip 忽略
+            good_zip = _make_svn_zip(extra_entries={"../escape.exe": b"EVIL", "bin/../evil.dll": b"EVIL"})
+            good_sha = hashlib.sha256(good_zip).hexdigest()
+            dest = os.path.join(td, "staged_svn")
+            res = build_exe.extract_minimal_svn_from_zip_bytes(
+                good_zip, dest, expected_sha256=good_sha
+            )
+            self.assertEqual(res["binary_count"], len(build_exe.BUNDLED_SVN_REQUIRED_BINARIES))
+            self.assertEqual(res["license_count"], 2)
+            self.assertTrue(os.path.isfile(os.path.join(dest, "svn.exe")))
+            self.assertTrue(os.path.isfile(os.path.join(dest, "Licenses", "Apache Subversion License.txt")))
+            # 无关文件与 Zip-Slip 绝不落盘
+            for pruned in ("svnadmin.exe", "svnserve.exe", "msvcp140.dll", "concrt140.dll"):
+                self.assertFalse(os.path.exists(os.path.join(dest, pruned)))
+            self.assertFalse(os.path.exists(os.path.join(td, "escape.exe")))
+            self.assertFalse(os.path.exists(os.path.join(td, "evil.dll")))
+
+            # verify_bundled_svn_dir (run_exe_probe=False) 应通过
+            ver = build_exe.verify_bundled_svn_dir(dest, run_exe_probe=False)
+            self.assertTrue(ver["ok"])
+            self.assertEqual(ver["binary_count"], 18)
+
+            # 删除一个必需 DLL -> verify_bundled_svn_dir 报错
+            os.remove(os.path.join(dest, "libsvn_ra_serf-1.dll"))
+            with self.assertRaises(RuntimeError):
+                build_exe.verify_bundled_svn_dir(dest, run_exe_probe=False)
+
+            # 2. SHA-256 不匹配必须拒绝
+            with self.assertRaises(ValueError):
+                build_exe.extract_minimal_svn_from_zip_bytes(
+                    good_zip, os.path.join(td, "bad_sha"), expected_sha256="0" * 64
+                )
+
+            # 3. 归档缺失必需 DLL 必须拒绝
+            missing_zip = _make_svn_zip(skip_binary="libsvn_wc-1.dll")
+            with self.assertRaises(RuntimeError):
+                build_exe.extract_minimal_svn_from_zip_bytes(
+                    missing_zip, os.path.join(td, "missing_dll"), expected_sha256=None
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
