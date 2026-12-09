@@ -516,7 +516,7 @@ function renderWorkbenchCard(wb) {
         el("span", { className: "kv-key", text: "运行环境" }),
         el("span", {
           className: "kv-val muted-text",
-          text: wb.mode === "demo" ? "隔离演示目录（含启明银行双工作区）" : "本机默认正式目录",
+          text: wb.mode === "demo" ? "隔离演示目录（含国发银行双工作区）" : "本机默认正式目录",
         })
       )
     ),
@@ -979,7 +979,7 @@ function renderLicenseTab() {
       el("input", {
         type: "text",
         className: "input",
-        placeholder: "如：给张总演示笔记本 / 启明银行 PoC 测试",
+        placeholder: "如：给张总演示笔记本 / 国发银行 PoC 测试",
         value: f.note,
         onInput: (e) => {
           f.note = e.target.value;
@@ -1195,7 +1195,7 @@ function renderSandboxTab() {
     el(
       "div",
       { className: "card-head" },
-      el("h3", { className: "card-title", text: "启明商业银行三引擎 Docker 沙箱控制面板" }),
+      el("h3", { className: "card-title", text: "国发银行三引擎 Docker 沙箱控制面板" }),
       el(
         "div",
         { className: "btn-row" },
@@ -1485,7 +1485,7 @@ function renderShell() {
   const pageHeaders = {
     overview: ["总览与一键启停", "无需记忆任何命令行，直接一键拉起全部容器、装配工作区、自动激活并启动 Data.O.G。"],
     license: ["离线激活码签发中心", "可视化解析客户申请码、签发本机/客户/全局 Ed25519 激活码，并可一键写入本地工作台。"],
-    sandbox: ["启明银行三引擎沙箱与 DBeaver 速查", "集中管理华为DWS(PG16)、星环Inceptor(Spark)与核心MySQL，一键复制 DBeaver JDBC 连接信息。"],
+    sandbox: ["国发银行三引擎沙箱与 DBeaver 速查", "集中管理华为DWS(PG16)、星环Inceptor(Spark)与核心MySQL，一键复制 DBeaver JDBC 连接信息。"],
     playbook: ["高层演练 AI 提问剧本与管理员安全", "一键复制 5 个暗雷 AI 探查提问词与 4 道只读钓鱼测试词，以及修改控制台管理员密码。"],
   };
   const [title, desc] = pageHeaders[state.activeTab] || pageHeaders.overview;

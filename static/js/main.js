@@ -763,7 +763,18 @@ function initSpotlightDialog() {
     const kw = input.value.trim();
     try {
       const res = await platformApi.searchMetadata(kw, "", 50);
-      renderResults(res.tables || [], res.columns || []);
+      const hits = Array.isArray(res.hits) ? res.hits : [];
+      const tables = Array.isArray(res.tables)
+        ? res.tables
+        : hits
+            .filter((h) => h.hit_kind !== "COLUMN")
+            .map((h) => ({ ...h, table_comment: h.table_comment || h.comment || "" }));
+      const columns = Array.isArray(res.columns)
+        ? res.columns
+        : hits
+            .filter((h) => h.hit_kind === "COLUMN")
+            .map((h) => ({ ...h, column_comment: h.column_comment || h.comment || "" }));
+      renderResults(tables, columns);
     } catch (err) {
       clearEl(resultsEl, el("div", { className: "grid-empty", text: err.message }));
     }

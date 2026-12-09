@@ -22,16 +22,15 @@ description: >-
    - **新增独立功能特性或模块能力**：递增次版本号 `MINOR + 1, PATCH = 0`（例如 `v2.7.1` → `v2.8.0`）。
    - **架构或持久化结构重大升级**：递增主版本号 `MAJOR + 1, MINOR = 0, PATCH = 0`。
 
-## 2. 实景 Wiki 手册同步门禁 (`tools/wiki_studio/`)
+## 2. 实景 Wiki 手册按需同步规范 (`tools/wiki_studio/`)
 
-每次发版前必须核验实景操作手册 (`wiki/`) 与当前代码的一致性，杜绝手册与功能漂移：
+日常功能发版（无论 `PATCH`、`MINOR` 还是 `MAJOR`）**均不再自动重录或改动 `wiki/` 目录**，`wiki/` 保持上次真实录制的基线版本：
 
-- **`MINOR` / `MAJOR` 重要功能迭代或界面重构（强制更新 Wiki）**：
-  1. 执行 `python3 tools/wiki_studio/cli.py status`（基于 `tools/wiki_studio/chapter_map.json` 精准识别受影响的 1–2 个章节）；
-  2. 同步更新受影响章节的分镜动作/解说文案（新增大型模块时注册新章节），运行 `cli.py record --stale` 定向重录受影响章节（按文本哈希复用未改句配音缓存，单章约 70 秒）并执行 `verify_wiki_e2e.py` 双模式巡检；
-  3. 提交更新后的 `wiki/`、`tools/wiki_studio/manifests/` 与 `tools/wiki_studio/studio_state.json`。
-- **`PATCH` 修订版本（纯缺陷修复、性能优化、打包配置或无界面流程变更）**：
-  - 无需盲目重录大体积视频；执行 `python3 tools/wiki_studio/cli.py build-data --version X.Y.Z` 与 `python3 tools/wiki_studio/cli.py verify-assets` 同步版本元信息并校验资产完整性即可。
+- **日常发版（默认）**：无需重录视频/微视频，也无需刷新 `wiki/` 内版本号；仅保留 `wiki/` 原样随包发布。
+- **用户明确要求「录制 / 更新 Wiki」时**：
+  1. 执行 `python3 tools/wiki_studio/cli.py status`，自动读取 `CHANGELOG.md` 中自 `studio_state.json["last_filmed_version"]` 以来的全部新增版本记录，并结合 `git diff` 与 `chapter_map.json` 精准识别受影响的**应用串讲视频**与**功能操作页（步骤微视频）**；
+  2. 先向用户汇报建议重录清单及对应 CHANGELOG 依据，获确认后再更新脚本/文案并执行 `cli.py record --stale`（或 `--videos ... --chapters ...`）定向重录；
+  3. 重录完成后执行 `verify-assets` 与 `verify_wiki_e2e.py both` 双模式验收，并提交更新后的 `wiki/`、`tools/wiki_studio/manifests/` 与 `tools/wiki_studio/studio_state.json`。
 
 ## 3. 同步版本声明（必查清单）
 
@@ -39,7 +38,7 @@ description: >-
 
 1. `app.py` 与 `core/app_kernel.py`：`app.py` 中的 `BASE_APP_VERSION = "X.Y.Z"`，以及 `core/app_kernel.py` 中的 `APP_VERSION = "X.Y.Z"`（`FastAPI(version=APP_VERSION)` 与启动横幅共用该常量）。
 2. `core/platform/context.py` 与 `core/platform/plugin_sdk_exporter.py`：`self.app_version = "X.Y.Z"`、`build_platform_bootstrap()` 返回字典中的 `"version": "X.Y.Z"` 及兜底版本。
-3. `static/index.html`、`static/js/ui/system_menu.js`、`static/js/views/updates_view.js` 与 `wiki/index.html` / `wiki/assets/js/wiki_app.js` / `wiki/assets/js/wiki_data.js`：同步界面与手册版本元信息。
+3. `static/index.html`、`static/js/ui/system_menu.js` 与 `static/js/views/updates_view.js`：同步主工作台界面版本元信息（`wiki/` 版本号仅在按需重录 Wiki 时同步更新，日常发版不改动 `wiki/`）。
 4. `CHANGELOG.md`：将 `## [Unreleased]` 下已完成的变更归并至新建章节 `## [X.Y.Z] - YYYY-MM-DD`（同类型 `### Added` / `### Changed` / `### Fixed` / `### Security` 合并去重），并保留空的 `## [Unreleased]` 标题供下一次迭代使用。
 5. `README.md`：更新顶部一级标题 `Data.O.G vX.Y.Z`、目录速览中的 `app.py` 版本注释、「里程碑版本演进记录」表格（将新版本行标为 `当前正式版` 并移除上一版本的该标记），以及自动化测试总项数。
 6. `AGENTS.md`：更新第 5 节当前主干版本为 `vX.Y.Z` 与测试总数（单文件上限为 `10 MB`，不再设置 `24,000` 字节限制）。

@@ -48,14 +48,14 @@ class TestWikiManualAndSystemMenu(unittest.TestCase):
             self.assertEqual(r_data.status_code, 200)
 
             # 3. MP4 演示视频支持 HTTP Range (206 Partial Content) 拖动进度条
-            r_vid = client.get("/wiki/media/videos/ch00-overview.mp4", headers={"Range": "bytes=0-1023"})
+            r_vid = client.get("/wiki/media/videos/vid-overview.mp4", headers={"Range": "bytes=0-1023"})
             self.assertIn(r_vid.status_code, (200, 206))
             self.assertIn("video/mp4", (r_vid.headers.get("content-type") or "").lower())
             if r_vid.status_code == 206:
                 self.assertEqual(len(r_vid.content), 1024)
 
     def test_wiki_zero_xss_and_media_asset_completeness(self) -> None:
-        """校验 wiki/ 全量 HTML/JS 零 XSS 注入点、零内联脚本、零阻塞弹窗，且全部 14 支视频与截图资产真实齐备."""
+        """校验 wiki/ 全量 HTML/JS 零 XSS 注入点、零内联脚本、零阻塞弹窗，且 7 支串讲视频与 52 段步骤微视频真实齐备."""
         wiki_dir = resolve_wiki_dir()
         self.assertIsNotNone(wiki_dir)
         assert wiki_dir is not None
@@ -92,33 +92,39 @@ if (!data || !Array.isArray(data.chapters) || data.chapters.length < 13) {
 if (!data.overviewVideo || !data.overviewVideo.src) {
   throw new Error("Missing overviewVideo");
 }
+if (!Array.isArray(data.videos) || data.videos.length < 7) {
+  throw new Error("Expected at least 7 walkthrough videos, got " + (data?.videos?.length || 0));
+}
 const missing = [];
 const checkFile = (rel) => {
   if (!rel) return;
   const full = path.join(wikiDir, rel);
   if (!fs.existsSync(full) || fs.statSync(full).size < 1024) missing.push(rel);
 };
-checkFile(data.overviewVideo.src);
-checkFile(data.overviewVideo.poster);
-let shotCount = 0;
-let cueCount = (data.overviewVideo.cues || []).length;
-for (const ch of data.chapters) {
-  if (!ch.video || !ch.video.src) missing.push("video:" + ch.id);
+let cueCount = 0;
+for (const v of data.videos) {
+  if (!v.src) missing.push("video:" + v.id);
   else {
-    checkFile(ch.video.src);
-    checkFile(ch.video.poster);
-    cueCount += (ch.video.cues || []).length;
-    if (!(ch.video.cues || []).length) missing.push("cues:" + ch.id);
+    checkFile(v.src);
+    checkFile(v.poster);
+    cueCount += (v.cues || []).length;
+    if (!(v.cues || []).length) missing.push("cues:" + v.id);
   }
+}
+let clipCount = 0;
+for (const ch of data.chapters) {
   for (const st of ch.steps || []) {
-    if (st.screenshot) {
-      shotCount += 1;
-      checkFile(st.screenshot);
+    if (st.clip && st.clip.src) {
+      clipCount += 1;
+      checkFile(st.clip.src);
+      checkFile(st.clip.poster);
+    } else {
+      missing.push("clip:" + ch.id + ":" + st.title);
     }
   }
 }
 if (missing.length) throw new Error("Missing or empty wiki assets: " + missing.join(", "));
-console.log(JSON.stringify({ chapters: data.chapters.length, shots: shotCount, cues: cueCount }));
+console.log(JSON.stringify({ videos: data.videos.length, chapters: data.chapters.length, clips: clipCount, cues: cueCount }));
 """
             proc = subprocess.run(
                 ["node", "-e", node_check, wiki_dir],
@@ -133,8 +139,9 @@ console.log(JSON.stringify({ chapters: data.chapters.length, shots: shotCount, c
                 f"wiki_data.js 资产完整性校验失败:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}",
             )
             stats = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(stats["videos"], 7)
             self.assertGreaterEqual(stats["chapters"], 13)
-            self.assertGreaterEqual(stats["shots"], 40)
+            self.assertGreaterEqual(stats["clips"], 50)
             self.assertGreaterEqual(stats["cues"], 100)
 
     def test_system_menu_wiki_entry_and_packaging_isolation(self) -> None:
@@ -263,7 +270,7 @@ console.log("SYSTEM_MENU_WIKI_OK");
                 self.assertIn("script-src 'self'", r_guide.headers.get("content-security-policy") or "")
 
                 # 3. 缺省态请求子资源返回 404 JSON
-                r_missing = client.get("/wiki/media/videos/ch00-overview.mp4")
+                r_missing = client.get("/wiki/media/videos/vid-overview.mp4")
                 self.assertEqual(r_missing.status_code, 404)
 
                 # 4. 模拟运行期直接解压放入 wiki/（不重建 app 实例，零重启秒融合！）
@@ -302,10 +309,10 @@ console.log("SYSTEM_MENU_WIKI_OK");
                 self.assertIn("如何打开与融合至DataOG.txt", names)
                 self.assertIn("wiki/index.html", names)
                 self.assertIn("wiki/assets/js/wiki_data.js", names)
-                self.assertIn("wiki/media/videos/ch00-overview.mp4", names)
+                self.assertIn("wiki/media/videos/vid-overview.mp4", names)
                 # MP4 / WebP 采用 ZIP_STORED 秒级免二次重压，HTML 采用 ZIP_DEFLATED
                 self.assertEqual(
-                    zf.getinfo("wiki/media/videos/ch00-overview.mp4").compress_type,
+                    zf.getinfo("wiki/media/videos/vid-overview.mp4").compress_type,
                     zipfile.ZIP_STORED,
                 )
                 self.assertEqual(
@@ -343,29 +350,59 @@ console.log("SYSTEM_MENU_WIKI_OK");
 
         # 1. 仅改动文档/单测/构建脚本时，不误报章节过时
         clean_rep = ws_cli.compute_stale_report(
-            changed_files=["README.md", "CHANGELOG.md", "tests/test_core.py", "build_exe.py", "installer/DataOG.iss"]
+            changed_files=["README.md", "CHANGELOG.md", "tests/test_core.py", "build_exe.py", "installer/DataOG.iss"],
+            use_changelog=False,
         )
         self.assertFalse(clean_rep["needs_rerecord"])
         self.assertEqual(clean_rep["stale_chapters"], [])
+        self.assertEqual(clean_rep["stale_videos"], [])
 
-        # 2. 改动 XML 改写与数据探查编辑弹窗时，精准命中 ch09 与 ch10（其余 12 章保持最新）
+        # 2. 改动 XML 改写与数据探查编辑弹窗时，精准命中 ch09/ch10 与对应应用串讲视频
         stale_rep = ws_cli.compute_stale_report(
             changed_files=[
                 "modules/standard_migrator/xml_rewriter.py",
                 "static/js/views/explorer/data_editor_modals.js",
-            ]
+            ],
+            use_changelog=False,
         )
         self.assertTrue(stale_rep["needs_rerecord"])
         stale_ids = [x["id"] for x in stale_rep["stale_chapters"]]
         self.assertEqual(stale_ids, ["ch09-code-adjust", "ch10-sql-editor"])
-        self.assertEqual(len(stale_rep["fresh_chapters"]), 12)
+        self.assertEqual(len(stale_rep["fresh_chapters"]), 11)
+        stale_vids = [x["id"] for x in stale_rep["stale_videos"]]
+        self.assertIn("vid-standard", stale_vids)
+        self.assertIn("vid-explorer", stale_vids)
+        self.assertIn("vid-overview", stale_vids)
 
-        # 3. 零依赖校验 wiki/ 全量媒体资产零缺失、零孤立、零 XSS
+        # 3. 基于近期 CHANGELOG 新增版本条目的智能判定测试（5.0.0 -> 5.1.0）
+        fake_cl = (
+            "# Changelog\n\n"
+            "## [5.1.0] - 2026-12-20\n"
+            "### Added\n"
+            "- **数据比对新增白名单模板与一致性核对导出增强**：支持自定义白名单复用。\n\n"
+            "## [5.0.0] - 2026-12-09\n"
+            "### Added\n"
+            "- 既有版本基线。\n"
+        )
+        cl_rep = ws_cli.compute_stale_report(
+            since_version="5.0.0",
+            changed_files=[],
+            changelog_text=fake_cl,
+            use_changelog=True,
+        )
+        self.assertTrue(cl_rep["needs_rerecord"])
+        self.assertEqual(cl_rep["changelog_versions"], ["5.1.0"])
+        self.assertEqual([x["id"] for x in cl_rep["stale_chapters"]], ["ch08-cross-compare"])
+        self.assertEqual([x["id"] for x in cl_rep["stale_videos"]], ["vid-comparator"])
+
+        # 4. 零依赖校验 wiki/ 全量媒体资产零缺失、零孤立、零 XSS、零制作提示词与旧银行名
         audit = ws_cli.verify_wiki_assets()
         self.assertTrue(audit["ok"], f"wiki 资产自检失败: {audit}")
         self.assertEqual(audit["missing"], [])
         self.assertEqual(audit["orphans"], [])
-        self.assertEqual(audit["referenced_media"], 78)
+        self.assertEqual(audit["videos_count"], 7)
+        self.assertEqual(audit["clips_count"], 52)
+        self.assertEqual(audit["referenced_media"], 118)
 
         # 4. 校验 tools/wiki_studio/ 严禁硬编码个人目录路径
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

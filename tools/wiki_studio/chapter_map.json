@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "ignored_paths": [
     "AGENTS.md",
     "CHANGELOG.md",
@@ -19,26 +19,104 @@
     "knowledge_packs/**",
     "plugins/**"
   ],
-  "chapters": [
+  "videos": [
     {
-      "id": "ch00-overview",
-      "title": "全功能实景全景导览预告片",
-      "part": "film_part1",
-      "function": "film_ch00_overview",
-      "manifest": "manifest_part1.json",
-      "trigger_on_major_redesign": true,
+      "id": "vid-overview",
+      "title": "全景导览：国发银行一天的数据治理全流程",
+      "part": "film_videos",
+      "function": "film_vid_overview",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [],
       "watch_patterns": [
         "static/index.html",
         "static/js/main.js",
         "static/js/apps/index.js"
+      ],
+      "changelog_keywords": [
+        "全新独立",
+        "Dock",
+        "主界面重构",
+        "桌面布局",
+        "新应用"
       ]
     },
     {
+      "id": "vid-settings",
+      "title": "系统配置：连库、工作区协作与平台工具",
+      "part": "film_videos",
+      "function": "film_vid_settings",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch01-desktop",
+        "ch02-connections",
+        "ch03-workspaces",
+        "ch04-ai-kb-plugins"
+      ]
+    },
+    {
+      "id": "vid-standard",
+      "title": "数据标准：管字典、做贯标、查回滚与改代码",
+      "part": "film_videos",
+      "function": "film_vid_standard",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch05-std-dict",
+        "ch06-std-migrate",
+        "ch07-changelog-rollback",
+        "ch09-code-adjust"
+      ]
+    },
+    {
+      "id": "vid-comparator",
+      "title": "数据比对：新旧表结构对照、血缘梳理与全量对数",
+      "part": "film_videos",
+      "function": "film_vid_comparator",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch08-cross-compare"
+      ]
+    },
+    {
+      "id": "vid-explorer",
+      "title": "数据探查：写 SQL、改数据与 AI 自然语言查数",
+      "part": "film_videos",
+      "function": "film_vid_explorer",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch10-sql-editor",
+        "ch11-ai-explorer"
+      ]
+    },
+    {
+      "id": "vid-polyglot",
+      "title": "多邻国：中文起表名与跨库建表/视图转换",
+      "part": "film_videos",
+      "function": "film_vid_polyglot",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch12-polyglot"
+      ]
+    },
+    {
+      "id": "vid-ai-assistant",
+      "title": "Data.O.G 智能助手：问数、调优、方案确认与自动拆任务",
+      "part": "film_videos",
+      "function": "film_vid_ai_assistant",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch13-ai-assistant"
+      ]
+    }
+  ],
+  "chapters": [
+    {
       "id": "ch01-desktop",
-      "title": "01. 离线授权、macOS 桌面与全局效率工具",
-      "part": "film_part1",
-      "function": "film_ch01_desktop",
-      "manifest": "manifest_part1.json",
+      "title": "01. 激活软件与桌面快捷操作",
+      "app_video_id": "vid-settings",
+      "app_video_scene": "激活与桌面操作",
+      "part": "film_clips_part1",
+      "function": "record_ch01_desktop_clips",
+      "manifest": "manifest_clips_part1.json",
       "watch_patterns": [
         "core/app_kernel.py",
         "core/platform/desktop_runtime.py",
@@ -50,14 +128,27 @@
         "static/js/ui/restart_manager.js",
         "static/js/ui/spotlight.js",
         "static/js/core/app_registry.js"
+      ],
+      "changelog_keywords": [
+        "激活",
+        "授权",
+        "桌面",
+        "系统菜单",
+        "Spotlight",
+        "快捷键",
+        "重启后台",
+        "Dock",
+        "最小化"
       ]
     },
     {
       "id": "ch02-connections",
-      "title": "02. 多源数据库连接、JDBC 驱动与外观定制",
-      "part": "film_part1",
-      "function": "film_ch02_connections",
-      "manifest": "manifest_part1.json",
+      "title": "02. 连接数据库、配驱动与换主题",
+      "app_video_id": "vid-settings",
+      "app_video_scene": "连接三套数据库与外观",
+      "part": "film_clips_part1",
+      "function": "record_ch02_connections_clips",
+      "manifest": "manifest_clips_part1.json",
       "watch_patterns": [
         "core/platform/connection_hub.py",
         "core/platform/driver_manager.py",
@@ -67,14 +158,26 @@
         "core/platform/routes/appearance_and_llm.py",
         "static/js/views/connections_view.js",
         "static/js/views/settings_view.js"
+      ],
+      "changelog_keywords": [
+        "数据库连接",
+        "连接档案",
+        "JDBC",
+        "驱动",
+        "壁纸",
+        "图标",
+        "外观",
+        "忽略 Schema"
       ]
     },
     {
       "id": "ch03-workspaces",
-      "title": "03. 三层存储、零密钥工作区与 Git/SVN 分片同步",
-      "part": "film_part1",
-      "function": "film_ch03_workspaces",
-      "manifest": "manifest_part1.json",
+      "title": "03. 多工作区切换与 Git/SVN 团队同步",
+      "app_video_id": "vid-settings",
+      "app_video_scene": "团队工作区与版本同步",
+      "part": "film_clips_part1",
+      "function": "record_ch03_workspaces_clips",
+      "manifest": "manifest_clips_part1.json",
       "watch_patterns": [
         "core/platform/workspace_hub.py",
         "core/platform/storage_paths.py",
@@ -85,14 +188,25 @@
         "static/js/views/workspace_view.js",
         "static/js/views/workspace_merge_wizard.js",
         "static/js/views/vcs_sync_view.js"
+      ],
+      "changelog_keywords": [
+        "工作区",
+        "增量合并",
+        "版本同步",
+        "VCS",
+        "Git",
+        "SVN",
+        "分片同步"
       ]
     },
     {
       "id": "ch04-ai-kb-plugins",
-      "title": "04. AI 探查、离线知识库、4.0 插件与运维中枢",
-      "part": "film_part1",
-      "function": "film_ch04_ai_kb_plugins",
-      "manifest": "manifest_part1.json",
+      "title": "04. 接大模型、建知识库、装插件与升级诊断",
+      "app_video_id": "vid-settings",
+      "app_video_scene": "大模型、知识库与插件运维",
+      "part": "film_clips_part1",
+      "function": "record_ch04_ai_kb_plugins_clips",
+      "manifest": "manifest_clips_part1.json",
       "watch_patterns": [
         "core/platform/llm_hub.py",
         "core/platform/knowledge_hub.py",
@@ -111,28 +225,48 @@
         "static/js/views/plugins_view.js",
         "static/js/views/updates_view.js",
         "static/js/views/diagnostics_view.js"
+      ],
+      "changelog_keywords": [
+        "大模型",
+        "LLM",
+        "知识库",
+        "插件",
+        "SDK",
+        "增量升级",
+        "诊断",
+        "体检"
       ]
     },
     {
       "id": "ch05-std-dict",
-      "title": "05. Step 1 全行 46 列标准字典中枢",
-      "part": "film_part2",
-      "function": "film_ch05_std_dict",
-      "manifest": "manifest_part2.json",
+      "title": "05. 第 1 步：导入与维护数据标准字典",
+      "app_video_id": "vid-standard",
+      "app_video_scene": "导入与检索标准字典",
+      "part": "film_clips_part2",
+      "function": "record_ch05_std_dict_clips",
+      "manifest": "manifest_clips_part2.json",
       "watch_patterns": [
         "core/platform/standard_catalog.py",
         "core/platform/excel_io.py",
         "core/excel_formula.py",
         "core/platform/routes/standards.py",
         "static/js/views/standard_dict_view.js"
+      ],
+      "changelog_keywords": [
+        "标准字典",
+        "Excel 导入",
+        "字典检索",
+        "StandardCatalog"
       ]
     },
     {
       "id": "ch06-std-migrate",
-      "title": "06. Step 2 单库落标核验、动态适配与保序贯标",
-      "part": "film_part2",
-      "function": "film_ch06_std_migrate",
-      "manifest": "manifest_part2.json",
+      "title": "06. 第 2 步：查落标差异并一键改表",
+      "app_video_id": "vid-standard",
+      "app_video_scene": "检查落标并执行改表",
+      "part": "film_clips_part2",
+      "function": "record_ch06_std_migrate_clips",
+      "manifest": "manifest_clips_part2.json",
       "watch_patterns": [
         "core/dws_engine.py",
         "core/platform/dialects/adaptation.py",
@@ -143,38 +277,71 @@
         "static/js/views/standard_view.js",
         "static/js/views/standard_migrator_view.js",
         "static/js/views/standard_migrator/adaptation_modal.js"
+      ],
+      "changelog_keywords": [
+        "落标",
+        "贯标",
+        "动态适配",
+        "保序重建",
+        "单库改造",
+        "离线报告",
+        "改表"
       ]
     },
     {
       "id": "ch07-changelog-rollback",
-      "title": "07. 变更风险分级、5-Sheet 审计 Excel 与 Checkpoint 回滚",
-      "part": "film_part2",
-      "function": "film_ch07_changelog_rollback",
-      "manifest": "manifest_part2.json",
+      "title": "07. 查改表记录、导审计报表与一键还原",
+      "app_video_id": "vid-standard",
+      "app_video_scene": "审计清单与还原点回滚",
+      "part": "film_clips_part2",
+      "function": "record_ch07_changelog_rollback_clips",
+      "manifest": "manifest_clips_part2.json",
       "watch_patterns": [
         "modules/standard_migrator/changelog_mixin.py",
         "modules/standard_migrator/changelog_excel.py",
         "static/js/views/standard_migrator/changelog_panel.js",
         "static/js/views/standard_migrator/changelog_modals.js"
+      ],
+      "changelog_keywords": [
+        "变更记录",
+        "审计",
+        "Checkpoint",
+        "还原点",
+        "回滚",
+        "风险分级"
       ]
     },
     {
       "id": "ch08-cross-compare",
-      "title": "08. 独立「数据比对」：结构诊断、血缘解析与全量数据核对",
-      "part": "film_part2",
-      "function": "film_ch08_cross_compare",
-      "manifest": "manifest_part2.json",
+      "title": "08. 跨库结构对照、血缘梳理与全量对数",
+      "app_video_id": "vid-comparator",
+      "app_video_scene": "新建链路与结构诊断",
+      "part": "film_clips_part2",
+      "function": "record_ch08_cross_compare_clips",
+      "manifest": "manifest_clips_part2.json",
       "watch_patterns": [
         "modules/cross_comparator/**",
         "static/js/apps/comparator/**"
+      ],
+      "changelog_keywords": [
+        "数据比对",
+        "跨环境比对",
+        "comparator",
+        "全量核对",
+        "一致性核对",
+        "白名单",
+        "血缘解析",
+        "N:1"
       ]
     },
     {
       "id": "ch09-code-adjust",
-      "title": "09. Step 3 贯标后 SQL 与 XML 代码自动调整",
-      "part": "film_part2",
-      "function": "film_ch09_code_adjust",
-      "manifest": "manifest_part2.json",
+      "title": "09. 第 3 步：改完表后自动修改 SQL 与 XML 代码",
+      "app_video_id": "vid-standard",
+      "app_video_scene": "SQL 与 XML 自动改写",
+      "part": "film_clips_part2",
+      "function": "record_ch09_code_adjust_clips",
+      "manifest": "manifest_clips_part2.json",
       "watch_patterns": [
         "modules/standard_migrator/sql_rewriter.py",
         "modules/standard_migrator/sql_rewrite_llm.py",
@@ -183,14 +350,23 @@
         "modules/standard_migrator/xml_rewrite_mixin.py",
         "static/js/views/code_adjust_view.js",
         "static/js/views/code_adjust/**"
+      ],
+      "changelog_keywords": [
+        "代码调整",
+        "SQL 改写",
+        "XML",
+        "MyBatis",
+        "JBO"
       ]
     },
     {
       "id": "ch10-sql-editor",
-      "title": "10. SQL 自由查询与 DBeaver 级在线数据编辑",
-      "part": "film_part3",
-      "function": "film_ch10_sql_editor",
-      "manifest": "manifest_part3.json",
+      "title": "10. 查表写 SQL 与表格直接改数据",
+      "app_video_id": "vid-explorer",
+      "app_video_scene": "查表结构与在线改数",
+      "part": "film_clips_part3",
+      "function": "record_ch10_sql_editor_clips",
+      "manifest": "manifest_clips_part3.json",
       "watch_patterns": [
         "core/platform/query_engine.py",
         "core/platform/metadata_hub.py",
@@ -201,43 +377,79 @@
         "static/js/ui/sidebar_resizer.js",
         "static/js/views/sql_console_view.js",
         "static/js/views/explorer/**"
+      ],
+      "changelog_keywords": [
+        "SQL 查询",
+        "在线编辑",
+        "数据编辑",
+        "验证码",
+        "目录树",
+        "建表 DDL"
       ]
     },
     {
       "id": "ch11-ai-explorer",
-      "title": "11. AI 只读探查与四道硬件防线",
-      "part": "film_part3",
-      "function": "film_ch11_ai_explorer",
-      "manifest": "manifest_part3.json",
+      "title": "11. 用大白话让 AI 安全查数",
+      "app_video_id": "vid-explorer",
+      "app_video_scene": "AI 自然语言只读查数",
+      "part": "film_clips_part3",
+      "function": "record_ch11_ai_explorer_clips",
+      "manifest": "manifest_clips_part3.json",
       "watch_patterns": [
         "core/platform/readonly_guard.py",
         "modules/data_explorer/service.py",
         "modules/data_explorer/schemas.py",
         "static/js/views/explorer_ai_pane.js"
+      ],
+      "changelog_keywords": [
+        "AI 探查",
+        "只读探查",
+        "只读守卫",
+        "readonly"
       ]
     },
     {
       "id": "ch12-polyglot",
-      "title": "12. 多邻国：智能数仓命名与四层视图血缘穿透",
-      "part": "film_part3",
-      "function": "film_ch12_polyglot",
-      "manifest": "manifest_part3.json",
+      "title": "12. 中文起表名与跨库建表/视图翻译",
+      "app_video_id": "vid-polyglot",
+      "app_video_scene": "智能起名与跨库视图翻译",
+      "part": "film_clips_part3",
+      "function": "record_ch12_polyglot_clips",
+      "manifest": "manifest_clips_part3.json",
       "watch_patterns": [
         "core/platform/dialects/**",
         "modules/ddl_translator/**",
         "static/js/views/ddl_translator_view.js"
+      ],
+      "changelog_keywords": [
+        "多邻国",
+        "智能命名",
+        "视图穿透",
+        "方言转换",
+        "DDL 翻译"
       ]
     },
     {
       "id": "ch13-ai-assistant",
-      "title": "13. Data.O.G 智能数据助手：深度思考、受控变更与 Goal 闭环",
-      "part": "film_part3",
-      "function": "film_ch13_ai_assistant",
-      "manifest": "manifest_part3.json",
+      "title": "13. 用智能助手深度分析、改表把关与自动做复杂任务",
+      "app_video_id": "vid-ai-assistant",
+      "app_video_scene": "深度思考、方案把关与 Goal 任务",
+      "part": "film_clips_part3",
+      "function": "record_ch13_ai_assistant_clips",
+      "manifest": "manifest_clips_part3.json",
       "watch_patterns": [
         "core/platform/sql_risk_guard.py",
         "modules/ai_assistant/**",
         "static/js/apps/ai_assistant/**"
+      ],
+      "changelog_keywords": [
+        "智能助手",
+        "AI 助手",
+        "Goal",
+        "深度思考",
+        "SQL 诊断",
+        "EXPLAIN",
+        "审批卡片"
       ]
     }
   ]

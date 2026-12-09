@@ -1,0 +1,150 @@
+[
+  {
+    "chapter_id": "ch01-desktop",
+    "clips": [
+      {
+        "clip_id": "ch01_step01_license",
+        "title": "查看授权有效期与手动锁屏",
+        "src": "media/clips/ch01_step01_license.mp4",
+        "poster": "media/clips/ch01_step01_license.webp",
+        "duration": 5.75,
+        "size_bytes": 533809
+      },
+      {
+        "clip_id": "ch01_step02_window_dock",
+        "title": "放大窗口、暂存到底部栏并一键还原",
+        "src": "media/clips/ch01_step02_window_dock.mp4",
+        "poster": "media/clips/ch01_step02_window_dock.webp",
+        "duration": 7.45,
+        "size_bytes": 856729
+      },
+      {
+        "clip_id": "ch01_step03_spotlight",
+        "title": "按 ⌘K 跨库快速搜表和字段",
+        "src": "media/clips/ch01_step03_spotlight.mp4",
+        "poster": "media/clips/ch01_step03_spotlight.webp",
+        "duration": 4.85,
+        "size_bytes": 275677
+      },
+      {
+        "clip_id": "ch01_step04_system_menu",
+        "title": "查日志、切深浅主题与打开系统菜单",
+        "src": "media/clips/ch01_step04_system_menu.mp4",
+        "poster": "media/clips/ch01_step04_system_menu.webp",
+        "duration": 9.0,
+        "size_bytes": 778379
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch02-connections",
+    "clips": [
+      {
+        "clip_id": "ch02_step01_test_conns",
+        "title": "一键测通三套国发银行数据库",
+        "src": "media/clips/ch02_step01_test_conns.mp4",
+        "poster": "media/clips/ch02_step01_test_conns.webp",
+        "duration": 5.55,
+        "size_bytes": 101280
+      },
+      {
+        "clip_id": "ch02_step02_edit_conn",
+        "title": "编辑连接信息与本机密码隔离",
+        "src": "media/clips/ch02_step02_edit_conn.mp4",
+        "poster": "media/clips/ch02_step02_edit_conn.webp",
+        "duration": 3.65,
+        "size_bytes": 101260
+      },
+      {
+        "clip_id": "ch02_step03_jdbc",
+        "title": "按需上传达梦/Oracle 自定义驱动包",
+        "src": "media/clips/ch02_step03_jdbc.mp4",
+        "poster": "media/clips/ch02_step03_jdbc.webp",
+        "duration": 3.45,
+        "size_bytes": 85998
+      },
+      {
+        "clip_id": "ch02_step04_appearance",
+        "title": "切换桌面壁纸预设与自定义图标",
+        "src": "media/clips/ch02_step04_appearance.mp4",
+        "poster": "media/clips/ch02_step04_appearance.webp",
+        "duration": 5.25,
+        "size_bytes": 130101
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch03-workspaces",
+    "clips": [
+      {
+        "clip_id": "ch03_step01_workspaces",
+        "title": "多工作区管理与无密码导出",
+        "src": "media/clips/ch03_step01_workspaces.mp4",
+        "poster": "media/clips/ch03_step01_workspaces.webp",
+        "duration": 2.55,
+        "size_bytes": 91332
+      },
+      {
+        "clip_id": "ch03_step02_merge_wizard",
+        "title": "打开向导合并同事发来的工作区",
+        "src": "media/clips/ch03_step02_merge_wizard.mp4",
+        "poster": "media/clips/ch03_step02_merge_wizard.webp",
+        "duration": 4.2,
+        "size_bytes": 184101
+      },
+      {
+        "clip_id": "ch03_step03_vcs_sync",
+        "title": "配置 Git/SVN 团队自动同步",
+        "src": "media/clips/ch03_step03_vcs_sync.mp4",
+        "poster": "media/clips/ch03_step03_vcs_sync.webp",
+        "duration": 4.55,
+        "size_bytes": 200570
+      },
+      {
+        "clip_id": "ch03_step04_vcs_history",
+        "title": "查看提交历史并支持按版本回退",
+        "src": "media/clips/ch03_step04_vcs_history.mp4",
+        "poster": "media/clips/ch03_step04_vcs_history.webp",
+        "duration": 3.65,
+        "size_bytes": 99773
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch04-ai-kb-plugins",
+    "clips": [
+      {
+        "clip_id": "ch04_step01_llm_probe",
+        "title": "测试大模型连通并自动识别档位",
+        "src": "media/clips/ch04_step01_llm_probe.mp4",
+        "poster": "media/clips/ch04_step01_llm_probe.webp",
+        "duration": 4.7,
+        "size_bytes": 107557
+      },
+      {
+        "clip_id": "ch04_step02_kb_search",
+        "title": "在离线参考知识库里秒搜语法规范",
+        "src": "media/clips/ch04_step02_kb_search.mp4",
+        "poster": "media/clips/ch04_step02_kb_search.webp",
+        "duration": 3.05,
+        "size_bytes": 159451
+      },
+      {
+        "clip_id": "ch04_step03_plugins_sdk",
+        "title": "管理扩展插件与一键创建新工具项目",
+        "src": "media/clips/ch04_step03_plugins_sdk.mp4",
+        "poster": "media/clips/ch04_step03_plugins_sdk.webp",
+        "duration": 5.1,
+        "size_bytes": 246423
+      },
+      {
+        "clip_id": "ch04_step04_updates_diag",
+        "title": "查看增量升级与一键运行系统体检",
+        "src": "media/clips/ch04_step04_updates_diag.mp4",
+        "poster": "media/clips/ch04_step04_updates_diag.webp",
+        "duration": 6.75,
+        "size_bytes": 266863
+      }
+    ]
+  }
+]

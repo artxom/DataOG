@@ -4504,13 +4504,13 @@ view.destroy();
                     "db_type": "DWS",
                     "host": "127.0.0.1",
                     "port": 15432,
-                    "dbname": "qiming_dws",
+                    "dbname": "guofa_dws",
                     "default_schema": "dwd_bank",
                 }
             )
             ctx.standard_catalog.upsert_item(
                 {
-                    "std_code": "QM_ACCT_001",
+                    "std_code": "GF_ACCT_001",
                     "cn_name": "新主账号",
                     "en_abbr": "acct_no",
                     "type_dws": "VARCHAR(32)",
@@ -4518,7 +4518,7 @@ view.destroy();
             )
             ctx.standard_catalog.upsert_item(
                 {
-                    "std_code": "QM_ACCT_002",
+                    "std_code": "GF_ACCT_002",
                     "cn_name": "历史老账号",
                     "en_abbr": "acct_legacy_no",
                     "type_dws": "VARCHAR(32)",
@@ -4540,8 +4540,8 @@ view.destroy();
             ctx.standard_catalog.upsert_field_bindings(
                 prof.connection_id,
                 [
-                    {"schema_name": "dwd_bank", "table_name": "dwd_acct_swap_demo", "column_name": "acct_code", "std_code": "QM_ACCT_001"},
-                    {"schema_name": "dwd_bank", "table_name": "dwd_acct_swap_demo", "column_name": "acct_no", "std_code": "QM_ACCT_002"},
+                    {"schema_name": "dwd_bank", "table_name": "dwd_acct_swap_demo", "column_name": "acct_code", "std_code": "GF_ACCT_001"},
+                    {"schema_name": "dwd_bank", "table_name": "dwd_acct_swap_demo", "column_name": "acct_no", "std_code": "GF_ACCT_002"},
                 ],
             )
             ctx.store.replace_all_items(
@@ -4626,8 +4626,8 @@ view.destroy();
             )
             self.assertEqual(set(binds.keys()), {"acct_no", "acct_legacy_no"})
             self.assertNotIn("acct_code", binds)
-            self.assertEqual(binds["acct_no"]["std_code"], "QM_ACCT_001")
-            self.assertEqual(binds["acct_legacy_no"]["std_code"], "QM_ACCT_002")
+            self.assertEqual(binds["acct_no"]["std_code"], "GF_ACCT_001")
+            self.assertEqual(binds["acct_legacy_no"]["std_code"], "GF_ACCT_002")
 
     def test_single_db_report_schema_filter_and_only_bound_tables(self) -> None:
         """验证单库落标贯标报告支持 Schema 选择与表级仅含已绑标表（探查前剪枝+探查后兜底）."""

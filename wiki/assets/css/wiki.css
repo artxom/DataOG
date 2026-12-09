@@ -745,7 +745,7 @@ button, input {
   color: var(--accent);
 }
 
-/* ---------- 启明银行演示沙箱基线卡片 ---------- */
+/* ---------- 国发银行演示场景基线卡片 ---------- */
 .sandbox-card {
   padding: 22px 24px;
   border-radius: var(--radius-lg);
@@ -1169,6 +1169,250 @@ button, input {
 
 .shot-frame:hover .shot-zoom-badge {
   opacity: 1;
+}
+
+/* 章节顶部「所属应用串讲」轻入口条 */
+.chapter-video-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-card);
+  flex-wrap: wrap;
+}
+
+.chapter-video-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.chapter-video-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.chapter-video-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.chapter-video-sub {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+/* 国发银行场景故事卡片 */
+.case-story-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px 20px;
+  margin-bottom: 8px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.case-story-label {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #ffffff;
+  margin-top: 1px;
+}
+
+.case-story-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+
+/* 应用卡片内的「看应用串讲」快捷按钮 */
+.app-watch-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.14s ease;
+}
+
+.app-watch-btn:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.app-watch-btn-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 静音循环步骤轨迹微视频画框 */
+.clip-frame {
+  position: relative;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: #0b1120;
+  box-shadow: var(--shadow-bezel);
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.clip-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  background: #0b1120;
+  cursor: pointer;
+}
+
+.clip-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #0b1120;
+}
+
+.clip-live-pill {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(12, 18, 30, 0.72);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+.clip-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+}
+
+.clip-frame.is-paused .clip-live-dot {
+  background: #fbbf24;
+}
+
+.clip-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.16);
+  pointer-events: none;
+}
+
+.clip-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #38bdf8, #0071e3);
+  transition: width 0.12s linear;
+}
+
+.clip-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #101726;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.clip-toolbar-left,
+.clip-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clip-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.clip-ctrl-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.clip-ctrl-btn.is-primary {
+  background: rgba(0, 113, 227, 0.85);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #ffffff;
+}
+
+.clip-ctrl-btn.is-primary:hover {
+  background: #0071e3;
+}
+
+.clip-dur-text {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+.lightbox-video {
+  max-width: 100%;
+  max-height: 68vh;
+  border-radius: 10px;
+  background: #090d16;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
+}
+
+/* 全景页嵌入式串讲剧院 */
+.overview-theatre-wrap {
+  margin-top: 22px;
 }
 
 /* ---------- 演练数据与上下章导航 ---------- */

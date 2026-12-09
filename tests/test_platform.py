@@ -2729,7 +2729,7 @@ class TestDataOGPlatformFoundation(unittest.TestCase):
                     "db_type": "DWS",
                     "host": "127.0.0.1",
                     "port": 15432,
-                    "dbname": "qiming_dws",
+                    "dbname": "guofa_dws",
                     "default_schema": "dwd_bank",
                 }
             )
@@ -2753,15 +2753,15 @@ class TestDataOGPlatformFoundation(unittest.TestCase):
                 ),
             )
             bindings_with_ghosts = [
-                ("acct_no", "QM_ACCT_001", "COMPLIANT"),
-                ("acct_legacy_no", "QM_ACCT_002", "COMPLIANT"),
-                ("cust_id", "QM_CUST_001", "COMPLIANT"),
-                ("acct_bal_amt", "QM_ACCT_008", "COMPLIANT"),
-                ("open_dt", "QM_ACCT_006", "COMPLIANT"),
-                ("branch_id", "QM_ORG_001", "COMPLIANT"),
+                ("acct_no", "GF_ACCT_001", "COMPLIANT"),
+                ("acct_legacy_no", "GF_ACCT_002", "COMPLIANT"),
+                ("cust_id", "GF_CUST_001", "COMPLIANT"),
+                ("acct_bal_amt", "GF_ACCT_008", "COMPLIANT"),
+                ("open_dt", "GF_ACCT_006", "COMPLIANT"),
+                ("branch_id", "GF_ORG_001", "COMPLIANT"),
                 # 改名前残留的 2 条僵尸行
-                ("acct_code", "QM_ACCT_001", "NON_COMPLIANT"),
-                ("open_dt_txt", "QM_ACCT_006", "NON_COMPLIANT"),
+                ("acct_code", "GF_ACCT_001", "NON_COMPLIANT"),
+                ("open_dt_txt", "GF_ACCT_006", "NON_COMPLIANT"),
             ]
             cat.upsert_field_bindings(
                 cid,
@@ -2796,7 +2796,7 @@ class TestDataOGPlatformFoundation(unittest.TestCase):
                         "schema_name": "dwd_bank",
                         "table_name": "uncached_table",
                         "column_name": "col_x",
-                        "std_code": "QM_CUST_001",
+                        "std_code": "GF_CUST_001",
                     }
                 ],
             )
@@ -2832,10 +2832,10 @@ class TestDataOGPlatformFoundation(unittest.TestCase):
             cat.upsert_field_bindings(
                 cid,
                 [
-                    {"schema_name": "dwd_bank", "table_name": "swap_chain_tbl", "column_name": "acct_code", "std_code": "QM_ACCT_001"},
-                    {"schema_name": "dwd_bank", "table_name": "swap_chain_tbl", "column_name": "acct_no", "std_code": "QM_ACCT_002"},
-                    {"schema_name": "dwd_bank", "table_name": "swap_chain_tbl", "column_name": "col_a", "std_code": "QM_SWAP_A"},
-                    {"schema_name": "dwd_bank", "table_name": "swap_chain_tbl", "column_name": "col_b", "std_code": "QM_SWAP_B"},
+                    {"schema_name": "dwd_bank", "table_name": "swap_chain_tbl", "column_name": "acct_code", "std_code": "GF_ACCT_001"},
+                    {"schema_name": "dwd_bank", "table_name": "swap_chain_tbl", "column_name": "acct_no", "std_code": "GF_ACCT_002"},
+                    {"schema_name": "dwd_bank", "table_name": "swap_chain_tbl", "column_name": "col_a", "std_code": "GF_SWAP_A"},
+                    {"schema_name": "dwd_bank", "table_name": "swap_chain_tbl", "column_name": "col_b", "std_code": "GF_SWAP_B"},
                 ],
             )
             moved = cat.migrate_renamed_column_bindings(
@@ -2852,10 +2852,10 @@ class TestDataOGPlatformFoundation(unittest.TestCase):
             self.assertEqual(moved, 4)
             after_swap = cat.get_table_field_bindings(cid, "dwd_bank", "swap_chain_tbl")
             self.assertEqual(set(after_swap.keys()), {"acct_legacy_no", "acct_no", "col_b", "col_a"})
-            self.assertEqual(after_swap["acct_no"]["std_code"], "QM_ACCT_001")
-            self.assertEqual(after_swap["acct_legacy_no"]["std_code"], "QM_ACCT_002")
-            self.assertEqual(after_swap["col_b"]["std_code"], "QM_SWAP_A")
-            self.assertEqual(after_swap["col_a"]["std_code"], "QM_SWAP_B")
+            self.assertEqual(after_swap["acct_no"]["std_code"], "GF_ACCT_001")
+            self.assertEqual(after_swap["acct_legacy_no"]["std_code"], "GF_ACCT_002")
+            self.assertEqual(after_swap["col_b"]["std_code"], "GF_SWAP_A")
+            self.assertEqual(after_swap["col_a"]["std_code"], "GF_SWAP_B")
 
     def test_evaluate_column_compliance_partial_alt_standard(self) -> None:
         """验证字段名符合但物理类型不符当前落标标准、却满足其他可选落标标准时区分判定为 PARTIAL_COMPLIANT."""

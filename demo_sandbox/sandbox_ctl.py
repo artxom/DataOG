@@ -1,4 +1,4 @@
-"""启明商业银行信创数仓治理演示沙箱一键运维控制台 (sandbox_ctl.py).
+"""国发银行信创数仓治理演示沙箱一键运维控制台 (sandbox_ctl.py).
 
 支持子命令：
   up                 启动三引擎 Docker 容器 -> 等待就绪 -> 灌入金融样本与五大暗雷 -> 采集生成双工作区
@@ -78,7 +78,7 @@ def _wait_for_engines(timeout_sec: int = 120) -> None:
                 with _open_dws_conn() as c, c.cursor() as cur:
                     cur.execute("SELECT 1;")
                 ready["dws"] = True
-                print("  [OK] qiming-dws (PostgreSQL 16 @ 127.0.0.1:15432) 已就绪")
+                print("  [OK] guofa-dws (PostgreSQL 16 @ 127.0.0.1:15432) 已就绪")
             except Exception:
                 pass
 
@@ -87,7 +87,7 @@ def _wait_for_engines(timeout_sec: int = 120) -> None:
                 with _open_mysql_conn() as mc, mc.cursor() as mcur:
                     mcur.execute("SELECT 1;")
                 ready["mysql"] = True
-                print("  [OK] qiming-mysql (MySQL 8.0 @ 127.0.0.1:13306) 已就绪")
+                print("  [OK] guofa-mysql (MySQL 8.0 @ 127.0.0.1:13306) 已就绪")
             except Exception:
                 pass
 
@@ -96,7 +96,7 @@ def _wait_for_engines(timeout_sec: int = 120) -> None:
                 with _open_inceptor_client("default") as ic:
                     ic.execute_query("SELECT 1")
                 ready["inceptor"] = True
-                print("  [OK] qiming-inceptor (Spark Thrift @ 127.0.0.1:11000) 已就绪")
+                print("  [OK] guofa-inceptor (Spark Thrift @ 127.0.0.1:11000) 已就绪")
             except Exception:
                 pass
 
@@ -110,7 +110,7 @@ def _wait_for_engines(timeout_sec: int = 120) -> None:
 
 def _print_connection_card(anomalies: Optional[Dict[str, Any]] = None) -> None:
     print("\n" + "=" * 72)
-    print("  启明商业银行信创数仓演示沙箱 · 连接与暗雷速查卡")
+    print("  国发银行信创数仓演示沙箱 · 连接与暗雷速查卡")
     print("=" * 72)
     print(f"  1) 华为 DWS (仿真)     | db_type=DWS      | {DWS_HOST}:{DWS_PORT}/{DWS_DB}")
     print(f"     账号/密码/默认Schema | {DWS_USER} / {DWS_PASSWORD} / dwd_bank")
@@ -136,7 +136,7 @@ def _print_connection_card(anomalies: Optional[Dict[str, Any]] = None) -> None:
 
 def cmd_up(args: argparse.Namespace) -> int:
     if not args.skip_docker:
-        print("[1/4] 正在启动启明银行三引擎 Docker 沙箱容器...")
+        print("[1/4] 正在启动国发银行三引擎 Docker 沙箱容器...")
         _compose_cmd(["up", "-d"], registry_prefix=args.registry_prefix or "")
     print("[2/4] 正在等待三引擎就绪...")
     _wait_for_engines(timeout_sec=args.timeout)
@@ -166,9 +166,9 @@ def cmd_reset(args: argparse.Namespace) -> int:
 def cmd_status(_args: argparse.Namespace) -> int:
     states = {}
     for name, probe in (
-        ("qiming-dws (PG16:15432)", lambda: _open_dws_conn().close()),
-        ("qiming-mysql (MySQL8:13306)", lambda: _open_mysql_conn().close()),
-        ("qiming-inceptor (Spark:11000)", lambda: _open_inceptor_client("default").close()),
+        ("guofa-dws (PG16:15432)", lambda: _open_dws_conn().close()),
+        ("guofa-mysql (MySQL8:13306)", lambda: _open_mysql_conn().close()),
+        ("guofa-inceptor (Spark:11000)", lambda: _open_inceptor_client("default").close()),
     ):
         try:
             probe()
@@ -200,8 +200,8 @@ def cmd_generate_assets(args: argparse.Namespace) -> int:
 def cmd_bootstrap_demo_home(args: argparse.Namespace) -> int:
     home_dir = os.path.abspath(args.home_dir or str(DEFAULT_DEMO_HOME))
     out_dir = Path(args.output_dir or DEFAULT_OUTPUT_DIR)
-    live_ws = out_dir / "qiming_live_sandbox.dataog.db"
-    ent_ws = out_dir / "qiming_enterprise_150tables.dataog.db"
+    live_ws = out_dir / "guofa_live_sandbox.dataog.db"
+    ent_ws = out_dir / "guofa_enterprise_150tables.dataog.db"
     if not live_ws.is_file() or not ent_ws.is_file():
         print("[提示] 尚未生成工作区文件，先执行离线生成...")
         build_all_workspaces(str(out_dir), live_probe=False)
@@ -217,14 +217,14 @@ def cmd_bootstrap_demo_home(args: argparse.Namespace) -> int:
     ent_res = ctx.workspace_hub.import_workspace_as_new(
         filename=ent_ws.name,
         raw_bytes=ent_ws.read_bytes(),
-        name="启明银行 · 全行150表信创中台工作区",
+        name="国发银行 · 全行150表信创中台工作区",
         description="156星环表 × 162 DWS表，适合百表检索与离线大报告演示",
         switch_immediately=False,
     )
     live_res = ctx.workspace_hub.import_workspace_as_new(
         filename=live_ws.name,
         raw_bytes=live_ws.read_bytes(),
-        name="启明银行 · 活库现场演练工作区",
+        name="国发银行 · 活库现场演练工作区",
         description="直连本地 Docker 华为DWS/星环Inceptor/MySQL 活库",
         switch_immediately=True,
     )
@@ -242,7 +242,7 @@ def cmd_down(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="启明商业银行信创数仓治理演示沙箱运维工具")
+    parser = argparse.ArgumentParser(description="国发银行信创数仓治理演示沙箱运维工具")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser("up", help="启动 Docker 三引擎并灌入金融样本数据与工作区")

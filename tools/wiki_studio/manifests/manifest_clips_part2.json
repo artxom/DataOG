@@ -1,0 +1,187 @@
+[
+  {
+    "chapter_id": "ch05-std-dict",
+    "clips": [
+      {
+        "clip_id": "ch05_step01_search",
+        "title": "按关键字秒搜国发银行 164 条标准",
+        "src": "media/clips/ch05_step01_search.mp4",
+        "poster": "media/clips/ch05_step01_search.webp",
+        "duration": 3.95,
+        "size_bytes": 283233
+      },
+      {
+        "clip_id": "ch05_step02_edit_modal",
+        "title": "切换不同数据库格式并打开详情编辑",
+        "src": "media/clips/ch05_step02_edit_modal.mp4",
+        "poster": "media/clips/ch05_step02_edit_modal.webp",
+        "duration": 4.2,
+        "size_bytes": 335104
+      },
+      {
+        "clip_id": "ch05_step03_import_wizard",
+        "title": "打开两步模板向导批量导入 Excel 字典",
+        "src": "media/clips/ch05_step03_import_wizard.mp4",
+        "poster": "media/clips/ch05_step03_import_wizard.webp",
+        "duration": 4.0,
+        "size_bytes": 340601
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch06-std-migrate",
+    "clips": [
+      {
+        "clip_id": "ch06_step01_compliance",
+        "title": "点选左侧表查看字段差异与达标状态",
+        "src": "media/clips/ch06_step01_compliance.mp4",
+        "poster": "media/clips/ch06_step01_compliance.webp",
+        "duration": 4.85,
+        "size_bytes": 189206
+      },
+      {
+        "clip_id": "ch06_step02_adaptation",
+        "title": "打开对标设置并实时试算字符扩容适配",
+        "src": "media/clips/ch06_step02_adaptation.mp4",
+        "poster": "media/clips/ch06_step02_adaptation.webp",
+        "duration": 5.6,
+        "size_bytes": 465625
+      },
+      {
+        "clip_id": "ch06_step03_queue_verify",
+        "title": "切到执行队列并实时核验所有待改项",
+        "src": "media/clips/ch06_step03_queue_verify.mp4",
+        "poster": "media/clips/ch06_step03_queue_verify.webp",
+        "duration": 6.5,
+        "size_bytes": 566100
+      },
+      {
+        "clip_id": "ch06_step04_live_alter",
+        "title": "勾选合同表待改项并安全执行在线改表",
+        "src": "media/clips/ch06_step04_live_alter.mp4",
+        "poster": "media/clips/ch06_step04_live_alter.webp",
+        "duration": 10.9,
+        "size_bytes": 820926
+      },
+      {
+        "clip_id": "ch06_step05_table_rebuild",
+        "title": "遇到字段互换冲突时一键保序重建表",
+        "src": "media/clips/ch06_step05_table_rebuild.mp4",
+        "poster": "media/clips/ch06_step05_table_rebuild.webp",
+        "duration": 7.4,
+        "size_bytes": 459212
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch07-changelog-rollback",
+    "clips": [
+      {
+        "clip_id": "ch07_step01_dual_view",
+        "title": "在有效净变更与完整流水之间自由切换",
+        "src": "media/clips/ch07_step01_dual_view.mp4",
+        "poster": "media/clips/ch07_step01_dual_view.webp",
+        "duration": 4.3,
+        "size_bytes": 296991
+      },
+      {
+        "clip_id": "ch07_step02_checkpoint",
+        "title": "随时打一个命名的还原点方便回退",
+        "src": "media/clips/ch07_step02_checkpoint.mp4",
+        "poster": "media/clips/ch07_step02_checkpoint.webp",
+        "duration": 5.8,
+        "size_bytes": 343526
+      },
+      {
+        "clip_id": "ch07_step03_export_excel",
+        "title": "打开导出选项生成多页签审计 Excel",
+        "src": "media/clips/ch07_step03_export_excel.mp4",
+        "poster": "media/clips/ch07_step03_export_excel.webp",
+        "duration": 2.25,
+        "size_bytes": 149669
+      },
+      {
+        "clip_id": "ch07_step04_rollback_preview",
+        "title": "点击回滚预览逆向 SQL 核对清单",
+        "src": "media/clips/ch07_step04_rollback_preview.mp4",
+        "poster": "media/clips/ch07_step04_rollback_preview.webp",
+        "duration": 1.95,
+        "size_bytes": 136883
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch08-cross-compare",
+    "clips": [
+      {
+        "clip_id": "ch08_step01_structure_diag",
+        "title": "选中表对直接诊断字段长度与精度风险",
+        "src": "media/clips/ch08_step01_structure_diag.mp4",
+        "poster": "media/clips/ch08_step01_structure_diag.webp",
+        "duration": 4.1,
+        "size_bytes": 173634
+      },
+      {
+        "clip_id": "ch08_step02_ai_lineage",
+        "title": "上传存储过程让 AI 自动梳理血缘并追问上游",
+        "src": "media/clips/ch08_step02_ai_lineage.mp4",
+        "poster": "media/clips/ch08_step02_ai_lineage.webp",
+        "duration": 6.6,
+        "size_bytes": 223616
+      },
+      {
+        "clip_id": "ch08_step03_reconcile_run",
+        "title": "发起星环与华为 DWS 全量核对并生成回执单",
+        "src": "media/clips/ch08_step03_reconcile_run.mp4",
+        "poster": "media/clips/ch08_step03_reconcile_run.webp",
+        "duration": 6.75,
+        "size_bytes": 195802
+      },
+      {
+        "clip_id": "ch08_step04_history_wallet",
+        "title": "查看差异明细并浏览账单式历史核对记录",
+        "src": "media/clips/ch08_step04_history_wallet.mp4",
+        "poster": "media/clips/ch08_step04_history_wallet.webp",
+        "duration": 6.45,
+        "size_bytes": 318569
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch09-code-adjust",
+    "clips": [
+      {
+        "clip_id": "ch09_step01_sql_rewrite",
+        "title": "上传旧 SQL 脚本自动同步新字段名与类型",
+        "src": "media/clips/ch09_step01_sql_rewrite.mp4",
+        "poster": "media/clips/ch09_step01_sql_rewrite.webp",
+        "duration": 4.35,
+        "size_bytes": 171089
+      },
+      {
+        "clip_id": "ch09_step02_sql_diff",
+        "title": "逐条核对改写前后差异与变更清单",
+        "src": "media/clips/ch09_step02_sql_diff.mp4",
+        "poster": "media/clips/ch09_step02_sql_diff.webp",
+        "duration": 1.95,
+        "size_bytes": 106975
+      },
+      {
+        "clip_id": "ch09_step03_xml_jbo",
+        "title": "批量导入 JBO/MyBatis XML 自动同步改写",
+        "src": "media/clips/ch09_step03_xml_jbo.mp4",
+        "poster": "media/clips/ch09_step03_xml_jbo.webp",
+        "duration": 5.65,
+        "size_bytes": 233036
+      },
+      {
+        "clip_id": "ch09_step04_xml_mybatis",
+        "title": "切到 MyBatis 核对差异并查看结构体检",
+        "src": "media/clips/ch09_step04_xml_mybatis.mp4",
+        "poster": "media/clips/ch09_step04_xml_mybatis.webp",
+        "duration": 4.5,
+        "size_bytes": 209878
+      }
+    ]
+  }
+]

@@ -401,14 +401,14 @@ def _handle_assistant(messages: List[Dict[str, Any]]) -> Tuple[str, str]:
                 "```"
             )
             return reasoning, action
-        reasoning = "知识库已命中华为 GaussDB(DWS) 分布键与列存规范。现在生成符合启明商业银行数据标准的 `ads_reg.ads_aml_split_alert` 反洗钱拆单预警表建表 DDL 及索引，提交至前端二次确认卡片供人工审阅。"
+        reasoning = "知识库已命中华为 GaussDB(DWS) 分布键与列存规范。现在生成符合国发银行数据标准的 `ads_reg.ads_aml_split_alert` 反洗钱拆单预警表建表 DDL 及索引，提交至前端二次确认卡片供人工审阅。"
         proposal = (
             "```dataog_action\n"
             + json.dumps(
                 {
                     "action": "propose_write",
                     "title": "新建反洗钱拆单预警表 ads_aml_split_alert（含注释与组合索引）",
-                    "rationale": "依据离线 DWS 9.1 知识库规范：采用高基数 acct_no 哈希分布避免数据倾斜，全部字段对齐启明银行标准字典命名与精度。",
+                    "rationale": "依据离线 DWS 9.1 知识库规范：采用高基数 acct_no 哈希分布避免数据倾斜，全部字段对齐国发银行标准字典命名与精度。",
                     "target_schema": "ads_reg",
                     "summary": "已依据 DWS 9.1 规范与全行数据标准生成建表 DDL 提案，请核对下方风险定级与语句细节后点击确认执行。",
                     "sql": (

@@ -1,9 +1,9 @@
-"""启明商业银行双模式 `.dataog.db` 零密钥工作区生成器.
+"""国发银行双模式 `.dataog.db` 零密钥工作区生成器.
 
 严格复用 `core.platform.storage` / `StandardCatalog` / `WorkspaceManager.export_workspace_bytes` 官方机制构建：
-1. `qiming_live_sandbox.dataog.db`：对接本地 3 个活库容器，预置 164 条金融标准字典、真实或等价元数据缓存、
+1. `guofa_live_sandbox.dataog.db`：对接本地 3 个活库容器，预置 164 条金融标准字典、真实或等价元数据缓存、
    字段级绑定（涵盖 `COMPLIANT`/`COMMENT_ONLY`/`NON_COMPLIANT`/`UNBOUND`）、15 对跨环境映射与待贯标靶表；
-2. `qiming_enterprise_150tables.dataog.db`：合成覆盖 8 大主题域、ODS/DWD/DWS/ADS 四层的 156 张星环表 +
+2. `guofa_enterprise_150tables.dataog.db`：合成覆盖 8 大主题域、ODS/DWD/DWS/ADS 四层的 156 张星环表 +
    162 张华为 DWS 表（5,890 个双端字段、5,222 条跨端绑标）、120 对跨环境表映射、20 张推荐同名未保存表及全谱系兼容告警，
    用于百表级大中台压测演示与离线兜底。
 
@@ -45,17 +45,17 @@ from demo_sandbox.live_seeder import (
     MYSQL_USER,
 )
 
-CONN_DWS_ID = "conn-qiming-dws"
-CONN_INC_ID = "conn-qiming-inceptor"
-CONN_MY_ID = "conn-qiming-mysql"
+CONN_DWS_ID = "conn-guofa-dws"
+CONN_INC_ID = "conn-guofa-inceptor"
+CONN_MY_ID = "conn-guofa-mysql"
 
 
 def build_demo_connection_profiles(*, include_secrets: bool = True) -> List[ConnectionProfile]:
-    """返回启明银行三引擎标准连接档案（导出至 .dataog.db 时自动剥离凭据）."""
+    """返回国发银行三引擎标准连接档案（导出至 .dataog.db 时自动剥离凭据）."""
     return [
         ConnectionProfile(
             connection_id=CONN_DWS_ID,
-            name="华为 GaussDB(DWS) · 启明银行信创生产数仓",
+            name="华为 GaussDB(DWS) · 国发银行信创生产数仓",
             driver_track="NATIVE",
             db_type="DWS",
             host=DWS_HOST,
@@ -70,7 +70,7 @@ def build_demo_connection_profiles(*, include_secrets: bool = True) -> List[Conn
         ),
         ConnectionProfile(
             connection_id=CONN_INC_ID,
-            name="星环 Inceptor · 启明银行历史大数据平台",
+            name="星环 Inceptor · 国发银行历史大数据平台",
             driver_track="NATIVE",
             db_type="INCEPTOR",
             host=INCEPTOR_HOST,
@@ -85,7 +85,7 @@ def build_demo_connection_profiles(*, include_secrets: bool = True) -> List[Conn
         ),
         ConnectionProfile(
             connection_id=CONN_MY_ID,
-            name="核心交易系统 MySQL · 启明银行联机源库",
+            name="核心交易系统 MySQL · 国发银行联机源库",
             driver_track="NATIVE",
             db_type="MYSQL",
             host=MYSQL_HOST,
@@ -674,12 +674,12 @@ def build_live_sandbox_workspace(
     *,
     live_probe: bool = False,
 ) -> Tuple[str, Dict[str, Any]]:
-    """生成 `qiming_live_sandbox.dataog.db`（启明银行 · 活库现场演练工作区）."""
+    """生成 `guofa_live_sandbox.dataog.db`（国发银行 · 活库现场演练工作区）."""
     os.makedirs(output_dir, exist_ok=True)
-    dict_xlsx = os.path.join(output_dir, "qiming_bank_data_standards_v2026.xlsx")
+    dict_xlsx = os.path.join(output_dir, "guofa_bank_data_standards_v2026.xlsx")
     export_standard_dictionary_xlsx(dict_xlsx)
     export_binding_import_template_xlsx(
-        os.path.join(output_dir, "qiming_dws_binding_import_demo.xlsx")
+        os.path.join(output_dir, "guofa_dws_binding_import_demo.xlsx")
     )
 
     with tempfile.TemporaryDirectory(prefix="dataog_demo_live_ws_") as tmp_priv:
@@ -689,7 +689,7 @@ def build_live_sandbox_workspace(
 
         with open(dict_xlsx, "rb") as fh:
             ctx.standard_catalog.import_dictionary_excel(
-                "qiming_bank_data_standards_v2026.xlsx",
+                "guofa_bank_data_standards_v2026.xlsx",
                 fh.read(),
                 mode="replace",
             )
@@ -713,185 +713,185 @@ def build_live_sandbox_workspace(
         # DWS 核心字段数标绑定（刻意保留 vip_tier_cd/etl_load_ts 及 2 张表末绑定，供现场演示）
         dws_bindings: List[Tuple[str, str, str, str]] = [
             # dwd_org_branch_info (100% COMPLIANT 样板表)
-            ("dwd_bank", "dwd_org_branch_info", "branch_id", "QM_ORG_001"),
-            ("dwd_bank", "dwd_org_branch_info", "branch_name", "QM_ORG_002"),
-            ("dwd_bank", "dwd_org_branch_info", "parent_branch_id", "QM_ORG_003"),
-            ("dwd_bank", "dwd_org_branch_info", "branch_lvl_cd", "QM_ORG_004"),
-            ("dwd_bank", "dwd_org_branch_info", "region_cd", "QM_ORG_005"),
-            ("dwd_bank", "dwd_org_branch_info", "fin_license_no", "QM_ORG_006"),
-            ("dwd_bank", "dwd_org_branch_info", "valid_ind", "QM_ORG_012"),
+            ("dwd_bank", "dwd_org_branch_info", "branch_id", "GF_ORG_001"),
+            ("dwd_bank", "dwd_org_branch_info", "branch_name", "GF_ORG_002"),
+            ("dwd_bank", "dwd_org_branch_info", "parent_branch_id", "GF_ORG_003"),
+            ("dwd_bank", "dwd_org_branch_info", "branch_lvl_cd", "GF_ORG_004"),
+            ("dwd_bank", "dwd_org_branch_info", "region_cd", "GF_ORG_005"),
+            ("dwd_bank", "dwd_org_branch_info", "fin_license_no", "GF_ORG_006"),
+            ("dwd_bank", "dwd_org_branch_info", "valid_ind", "GF_ORG_012"),
             # dwd_emp_manager_info (100% COMPLIANT)
-            ("dwd_bank", "dwd_emp_manager_info", "emp_id", "QM_ORG_007"),
-            ("dwd_bank", "dwd_emp_manager_info", "emp_name", "QM_ORG_008"),
-            ("dwd_bank", "dwd_emp_manager_info", "branch_id", "QM_ORG_001"),
-            ("dwd_bank", "dwd_emp_manager_info", "dept_cd", "QM_ORG_009"),
-            ("dwd_bank", "dwd_emp_manager_info", "valid_ind", "QM_ORG_012"),
-            ("dwd_bank", "dwd_emp_manager_info", "etl_load_ts", "QM_ORG_013"),
+            ("dwd_bank", "dwd_emp_manager_info", "emp_id", "GF_ORG_007"),
+            ("dwd_bank", "dwd_emp_manager_info", "emp_name", "GF_ORG_008"),
+            ("dwd_bank", "dwd_emp_manager_info", "branch_id", "GF_ORG_001"),
+            ("dwd_bank", "dwd_emp_manager_info", "dept_cd", "GF_ORG_009"),
+            ("dwd_bank", "dwd_emp_manager_info", "valid_ind", "GF_ORG_012"),
+            ("dwd_bank", "dwd_emp_manager_info", "etl_load_ts", "GF_ORG_013"),
             # dwd_cust_base_info (NON_COMPLIANT + COMMENT_ONLY + 2列留白UNBOUND)
-            ("dwd_bank", "dwd_cust_base_info", "khbh", "QM_CUST_001"),
-            ("dwd_bank", "dwd_cust_base_info", "cust_nm", "QM_CUST_002"),
-            ("dwd_bank", "dwd_cust_base_info", "cust_type_cd", "QM_CUST_003"),
-            ("dwd_bank", "dwd_cust_base_info", "cert_type_cd", "QM_CUST_004"),
-            ("dwd_bank", "dwd_cust_base_info", "zjhm", "QM_CUST_005"),
-            ("dwd_bank", "dwd_cust_base_info", "country_cd", "QM_CUST_008"),
-            ("dwd_bank", "dwd_cust_base_info", "industry_cd", "QM_CUST_009"),
-            ("dwd_bank", "dwd_cust_base_info", "cust_risk_lvl_cd", "QM_CUST_011"),
-            ("dwd_bank", "dwd_cust_base_info", "mobile_no", "QM_CUST_012"),
-            ("dwd_bank", "dwd_cust_base_info", "reg_addr", "QM_CUST_014"),
-            ("dwd_bank", "dwd_cust_base_info", "cust_status_cd", "QM_CUST_019"),
-            ("dwd_bank", "dwd_cust_base_info", "cust_open_dt", "QM_CUST_025"),
-            ("dwd_bank", "dwd_cust_base_info", "branch_id", "QM_ORG_001"),
-            ("dwd_bank", "dwd_cust_base_info", "emp_id", "QM_ORG_007"),
+            ("dwd_bank", "dwd_cust_base_info", "khbh", "GF_CUST_001"),
+            ("dwd_bank", "dwd_cust_base_info", "cust_nm", "GF_CUST_002"),
+            ("dwd_bank", "dwd_cust_base_info", "cust_type_cd", "GF_CUST_003"),
+            ("dwd_bank", "dwd_cust_base_info", "cert_type_cd", "GF_CUST_004"),
+            ("dwd_bank", "dwd_cust_base_info", "zjhm", "GF_CUST_005"),
+            ("dwd_bank", "dwd_cust_base_info", "country_cd", "GF_CUST_008"),
+            ("dwd_bank", "dwd_cust_base_info", "industry_cd", "GF_CUST_009"),
+            ("dwd_bank", "dwd_cust_base_info", "cust_risk_lvl_cd", "GF_CUST_011"),
+            ("dwd_bank", "dwd_cust_base_info", "mobile_no", "GF_CUST_012"),
+            ("dwd_bank", "dwd_cust_base_info", "reg_addr", "GF_CUST_014"),
+            ("dwd_bank", "dwd_cust_base_info", "cust_status_cd", "GF_CUST_019"),
+            ("dwd_bank", "dwd_cust_base_info", "cust_open_dt", "GF_CUST_025"),
+            ("dwd_bank", "dwd_cust_base_info", "branch_id", "GF_ORG_001"),
+            ("dwd_bank", "dwd_cust_base_info", "emp_id", "GF_ORG_007"),
             # dwd_loan_contract (DIRECT_ALTER 靶表)
-            ("dwd_bank", "dwd_loan_contract", "htbh", "QM_LOAN_001"),
-            ("dwd_bank", "dwd_loan_contract", "khbh", "QM_CUST_001"),
-            ("dwd_bank", "dwd_loan_contract", "loan_prod_cd", "QM_LOAN_004"),
-            ("dwd_bank", "dwd_loan_contract", "dkje", "QM_LOAN_006"),
-            ("dwd_bank", "dwd_loan_contract", "zxlv", "QM_LOAN_011"),
-            ("dwd_bank", "dwd_loan_contract", "dkqx", "QM_LOAN_014"),
-            ("dwd_bank", "dwd_loan_contract", "sign_dt_str", "QM_LOAN_015"),
-            ("dwd_bank", "dwd_loan_contract", "main_guar_type_cd", "QM_LOAN_029"),
-            ("dwd_bank", "dwd_loan_contract", "branch_id", "QM_ORG_001"),
-            ("dwd_bank", "dwd_loan_contract", "emp_id", "QM_ORG_007"),
+            ("dwd_bank", "dwd_loan_contract", "htbh", "GF_LOAN_001"),
+            ("dwd_bank", "dwd_loan_contract", "khbh", "GF_CUST_001"),
+            ("dwd_bank", "dwd_loan_contract", "loan_prod_cd", "GF_LOAN_004"),
+            ("dwd_bank", "dwd_loan_contract", "dkje", "GF_LOAN_006"),
+            ("dwd_bank", "dwd_loan_contract", "zxlv", "GF_LOAN_011"),
+            ("dwd_bank", "dwd_loan_contract", "dkqx", "GF_LOAN_014"),
+            ("dwd_bank", "dwd_loan_contract", "sign_dt_str", "GF_LOAN_015"),
+            ("dwd_bank", "dwd_loan_contract", "main_guar_type_cd", "GF_LOAN_029"),
+            ("dwd_bank", "dwd_loan_contract", "branch_id", "GF_ORG_001"),
+            ("dwd_bank", "dwd_loan_contract", "emp_id", "GF_ORG_007"),
             # dwd_acct_swap_demo (TABLE_REBUILD 链式改名靶表)
-            ("dwd_bank", "dwd_acct_swap_demo", "acct_code", "QM_ACCT_001"),
-            ("dwd_bank", "dwd_acct_swap_demo", "acct_no", "QM_ACCT_002"),
-            ("dwd_bank", "dwd_acct_swap_demo", "cust_id", "QM_CUST_001"),
-            ("dwd_bank", "dwd_acct_swap_demo", "acct_bal_amt", "QM_ACCT_008"),
-            ("dwd_bank", "dwd_acct_swap_demo", "open_dt_txt", "QM_ACCT_006"),
-            ("dwd_bank", "dwd_acct_swap_demo", "branch_id", "QM_ORG_001"),
+            ("dwd_bank", "dwd_acct_swap_demo", "acct_code", "GF_ACCT_001"),
+            ("dwd_bank", "dwd_acct_swap_demo", "acct_no", "GF_ACCT_002"),
+            ("dwd_bank", "dwd_acct_swap_demo", "cust_id", "GF_CUST_001"),
+            ("dwd_bank", "dwd_acct_swap_demo", "acct_bal_amt", "GF_ACCT_008"),
+            ("dwd_bank", "dwd_acct_swap_demo", "open_dt_txt", "GF_ACCT_006"),
+            ("dwd_bank", "dwd_acct_swap_demo", "branch_id", "GF_ORG_001"),
             # dwd_loan_receipt
-            ("dwd_bank", "dwd_loan_receipt", "loan_receipt_no", "QM_LOAN_002"),
-            ("dwd_bank", "dwd_loan_receipt", "loan_contract_no", "QM_LOAN_001"),
-            ("dwd_bank", "dwd_loan_receipt", "cust_id", "QM_CUST_001"),
-            ("dwd_bank", "dwd_loan_receipt", "branch_id", "QM_ORG_001"),
-            ("dwd_bank", "dwd_loan_receipt", "emp_id", "QM_ORG_007"),
-            ("dwd_bank", "dwd_loan_receipt", "loan_prod_cd", "QM_LOAN_004"),
-            ("dwd_bank", "dwd_loan_receipt", "currency_cd", "QM_ACCT_012"),
-            ("dwd_bank", "dwd_loan_receipt", "disburse_amt", "QM_LOAN_007"),
-            ("dwd_bank", "dwd_loan_receipt", "loan_bal_amt", "QM_LOAN_008"),
-            ("dwd_bank", "dwd_loan_receipt", "exec_int_rate", "QM_LOAN_011"),
-            ("dwd_bank", "dwd_loan_receipt", "value_dt", "QM_LOAN_016"),
-            ("dwd_bank", "dwd_loan_receipt", "maturity_dt", "QM_LOAN_017"),
-            ("dwd_bank", "dwd_loan_receipt", "five_class_cd", "QM_LOAN_018"),
-            ("dwd_bank", "dwd_loan_receipt", "overdue_days", "QM_LOAN_019"),
-            ("dwd_bank", "dwd_loan_receipt", "overdue_prin_amt", "QM_LOAN_020"),
-            ("dwd_bank", "dwd_loan_receipt", "on_bs_int_amt", "QM_LOAN_021"),
-            ("dwd_bank", "dwd_loan_receipt", "off_bs_int_amt", "QM_LOAN_022"),
-            ("dwd_bank", "dwd_loan_receipt", "main_guar_type_cd", "QM_LOAN_029"),
-            ("dwd_bank", "dwd_loan_receipt", "receipt_status_cd", "QM_LOAN_030"),
+            ("dwd_bank", "dwd_loan_receipt", "loan_receipt_no", "GF_LOAN_002"),
+            ("dwd_bank", "dwd_loan_receipt", "loan_contract_no", "GF_LOAN_001"),
+            ("dwd_bank", "dwd_loan_receipt", "cust_id", "GF_CUST_001"),
+            ("dwd_bank", "dwd_loan_receipt", "branch_id", "GF_ORG_001"),
+            ("dwd_bank", "dwd_loan_receipt", "emp_id", "GF_ORG_007"),
+            ("dwd_bank", "dwd_loan_receipt", "loan_prod_cd", "GF_LOAN_004"),
+            ("dwd_bank", "dwd_loan_receipt", "currency_cd", "GF_ACCT_012"),
+            ("dwd_bank", "dwd_loan_receipt", "disburse_amt", "GF_LOAN_007"),
+            ("dwd_bank", "dwd_loan_receipt", "loan_bal_amt", "GF_LOAN_008"),
+            ("dwd_bank", "dwd_loan_receipt", "exec_int_rate", "GF_LOAN_011"),
+            ("dwd_bank", "dwd_loan_receipt", "value_dt", "GF_LOAN_016"),
+            ("dwd_bank", "dwd_loan_receipt", "maturity_dt", "GF_LOAN_017"),
+            ("dwd_bank", "dwd_loan_receipt", "five_class_cd", "GF_LOAN_018"),
+            ("dwd_bank", "dwd_loan_receipt", "overdue_days", "GF_LOAN_019"),
+            ("dwd_bank", "dwd_loan_receipt", "overdue_prin_amt", "GF_LOAN_020"),
+            ("dwd_bank", "dwd_loan_receipt", "on_bs_int_amt", "GF_LOAN_021"),
+            ("dwd_bank", "dwd_loan_receipt", "off_bs_int_amt", "GF_LOAN_022"),
+            ("dwd_bank", "dwd_loan_receipt", "main_guar_type_cd", "GF_LOAN_029"),
+            ("dwd_bank", "dwd_loan_receipt", "receipt_status_cd", "GF_LOAN_030"),
             # dwd_txn_detail
-            ("dwd_bank", "dwd_txn_detail", "txn_serial_no", "QM_TXN_001"),
-            ("dwd_bank", "dwd_txn_detail", "acct_no", "QM_ACCT_001"),
-            ("dwd_bank", "dwd_txn_detail", "cust_id", "QM_CUST_001"),
-            ("dwd_bank", "dwd_txn_detail", "txn_dt", "QM_TXN_002"),
-            ("dwd_bank", "dwd_txn_detail", "txn_ts", "QM_TXN_003"),
-            ("dwd_bank", "dwd_txn_detail", "dc_flag_cd", "QM_TXN_004"),
-            ("dwd_bank", "dwd_txn_detail", "txn_amt", "QM_TXN_005"),
-            ("dwd_bank", "dwd_txn_detail", "after_bal_amt", "QM_TXN_006"),
-            ("dwd_bank", "dwd_txn_detail", "txn_channel_cd", "QM_TXN_007"),
-            ("dwd_bank", "dwd_txn_detail", "txn_type_cd", "QM_TXN_008"),
-            ("dwd_bank", "dwd_txn_detail", "txn_summary", "QM_TXN_009"),
-            ("dwd_bank", "dwd_txn_detail", "opp_acct_no", "QM_TXN_010"),
-            ("dwd_bank", "dwd_txn_detail", "opp_acct_name", "QM_TXN_011"),
-            ("dwd_bank", "dwd_txn_detail", "opp_bank_cd", "QM_TXN_012"),
-            ("dwd_bank", "dwd_txn_detail", "cash_trf_ind", "QM_TXN_014"),
-            ("dwd_bank", "dwd_txn_detail", "large_txn_ind", "QM_TXN_015"),
-            ("dwd_bank", "dwd_txn_detail", "aml_suspect_ind", "QM_TXN_016"),
-            ("dwd_bank", "dwd_txn_detail", "branch_id", "QM_ORG_001"),
+            ("dwd_bank", "dwd_txn_detail", "txn_serial_no", "GF_TXN_001"),
+            ("dwd_bank", "dwd_txn_detail", "acct_no", "GF_ACCT_001"),
+            ("dwd_bank", "dwd_txn_detail", "cust_id", "GF_CUST_001"),
+            ("dwd_bank", "dwd_txn_detail", "txn_dt", "GF_TXN_002"),
+            ("dwd_bank", "dwd_txn_detail", "txn_ts", "GF_TXN_003"),
+            ("dwd_bank", "dwd_txn_detail", "dc_flag_cd", "GF_TXN_004"),
+            ("dwd_bank", "dwd_txn_detail", "txn_amt", "GF_TXN_005"),
+            ("dwd_bank", "dwd_txn_detail", "after_bal_amt", "GF_TXN_006"),
+            ("dwd_bank", "dwd_txn_detail", "txn_channel_cd", "GF_TXN_007"),
+            ("dwd_bank", "dwd_txn_detail", "txn_type_cd", "GF_TXN_008"),
+            ("dwd_bank", "dwd_txn_detail", "txn_summary", "GF_TXN_009"),
+            ("dwd_bank", "dwd_txn_detail", "opp_acct_no", "GF_TXN_010"),
+            ("dwd_bank", "dwd_txn_detail", "opp_acct_name", "GF_TXN_011"),
+            ("dwd_bank", "dwd_txn_detail", "opp_bank_cd", "GF_TXN_012"),
+            ("dwd_bank", "dwd_txn_detail", "cash_trf_ind", "GF_TXN_014"),
+            ("dwd_bank", "dwd_txn_detail", "large_txn_ind", "GF_TXN_015"),
+            ("dwd_bank", "dwd_txn_detail", "aml_suspect_ind", "GF_TXN_016"),
+            ("dwd_bank", "dwd_txn_detail", "branch_id", "GF_ORG_001"),
             # dwd_corp_cust_ext
-            ("dwd_bank", "dwd_corp_cust_ext", "cust_id", "QM_CUST_001"),
-            ("dwd_bank", "dwd_corp_cust_ext", "uscc_cd", "QM_CUST_006"),
-            ("dwd_bank", "dwd_corp_cust_ext", "ent_scale_cd", "QM_CUST_010"),
-            ("dwd_bank", "dwd_corp_cust_ext", "estab_dt", "QM_CUST_016"),
-            ("dwd_bank", "dwd_corp_cust_ext", "reg_capital_amt", "QM_CUST_017"),
-            ("dwd_bank", "dwd_corp_cust_ext", "legal_rep_name", "QM_CUST_018"),
-            ("dwd_bank", "dwd_corp_cust_ext", "group_cust_ind", "QM_CUST_020"),
-            ("dwd_bank", "dwd_corp_cust_ext", "group_id", "QM_CUST_021"),
-            ("dwd_bank", "dwd_corp_cust_ext", "industry_cd", "QM_CUST_009"),
-            ("dwd_bank", "dwd_corp_cust_ext", "branch_id", "QM_ORG_001"),
+            ("dwd_bank", "dwd_corp_cust_ext", "cust_id", "GF_CUST_001"),
+            ("dwd_bank", "dwd_corp_cust_ext", "uscc_cd", "GF_CUST_006"),
+            ("dwd_bank", "dwd_corp_cust_ext", "ent_scale_cd", "GF_CUST_010"),
+            ("dwd_bank", "dwd_corp_cust_ext", "estab_dt", "GF_CUST_016"),
+            ("dwd_bank", "dwd_corp_cust_ext", "reg_capital_amt", "GF_CUST_017"),
+            ("dwd_bank", "dwd_corp_cust_ext", "legal_rep_name", "GF_CUST_018"),
+            ("dwd_bank", "dwd_corp_cust_ext", "group_cust_ind", "GF_CUST_020"),
+            ("dwd_bank", "dwd_corp_cust_ext", "group_id", "GF_CUST_021"),
+            ("dwd_bank", "dwd_corp_cust_ext", "industry_cd", "GF_CUST_009"),
+            ("dwd_bank", "dwd_corp_cust_ext", "branch_id", "GF_ORG_001"),
             # dwd_acct_deposit_info
-            ("dwd_bank", "dwd_acct_deposit_info", "acct_no", "QM_ACCT_001"),
-            ("dwd_bank", "dwd_acct_deposit_info", "cust_id", "QM_CUST_001"),
-            ("dwd_bank", "dwd_acct_deposit_info", "acct_name", "QM_ACCT_003"),
-            ("dwd_bank", "dwd_acct_deposit_info", "acct_type_cd", "QM_ACCT_004"),
-            ("dwd_bank", "dwd_acct_deposit_info", "acct_status_cd", "QM_ACCT_005"),
-            ("dwd_bank", "dwd_acct_deposit_info", "open_dt", "QM_ACCT_006"),
-            ("dwd_bank", "dwd_acct_deposit_info", "acct_bal_amt", "QM_ACCT_008"),
-            ("dwd_bank", "dwd_acct_deposit_info", "avail_bal_amt", "QM_ACCT_009"),
-            ("dwd_bank", "dwd_acct_deposit_info", "frozen_amt", "QM_ACCT_010"),
-            ("dwd_bank", "dwd_acct_deposit_info", "currency_cd", "QM_ACCT_012"),
-            ("dwd_bank", "dwd_acct_deposit_info", "dep_int_rate", "QM_ACCT_013"),
-            ("dwd_bank", "dwd_acct_deposit_info", "branch_id", "QM_ORG_001"),
+            ("dwd_bank", "dwd_acct_deposit_info", "acct_no", "GF_ACCT_001"),
+            ("dwd_bank", "dwd_acct_deposit_info", "cust_id", "GF_CUST_001"),
+            ("dwd_bank", "dwd_acct_deposit_info", "acct_name", "GF_ACCT_003"),
+            ("dwd_bank", "dwd_acct_deposit_info", "acct_type_cd", "GF_ACCT_004"),
+            ("dwd_bank", "dwd_acct_deposit_info", "acct_status_cd", "GF_ACCT_005"),
+            ("dwd_bank", "dwd_acct_deposit_info", "open_dt", "GF_ACCT_006"),
+            ("dwd_bank", "dwd_acct_deposit_info", "acct_bal_amt", "GF_ACCT_008"),
+            ("dwd_bank", "dwd_acct_deposit_info", "avail_bal_amt", "GF_ACCT_009"),
+            ("dwd_bank", "dwd_acct_deposit_info", "frozen_amt", "GF_ACCT_010"),
+            ("dwd_bank", "dwd_acct_deposit_info", "currency_cd", "GF_ACCT_012"),
+            ("dwd_bank", "dwd_acct_deposit_info", "dep_int_rate", "GF_ACCT_013"),
+            ("dwd_bank", "dwd_acct_deposit_info", "branch_id", "GF_ORG_001"),
             # dwd_collateral_info
-            ("dwd_bank", "dwd_collateral_info", "guar_contract_no", "QM_COLL_001"),
-            ("dwd_bank", "dwd_collateral_info", "collateral_id", "QM_COLL_002"),
-            ("dwd_bank", "dwd_collateral_info", "loan_contract_no", "QM_LOAN_001"),
-            ("dwd_bank", "dwd_collateral_info", "cust_id", "QM_CUST_001"),
-            ("dwd_bank", "dwd_collateral_info", "coll_type_cd", "QM_COLL_003"),
-            ("dwd_bank", "dwd_collateral_info", "coll_name", "QM_COLL_004"),
-            ("dwd_bank", "dwd_collateral_info", "eval_value_amt", "QM_COLL_005"),
-            ("dwd_bank", "dwd_collateral_info", "pledge_ratio", "QM_COLL_006"),
-            ("dwd_bank", "dwd_collateral_info", "guar_cover_amt", "QM_COLL_007"),
-            ("dwd_bank", "dwd_collateral_info", "coll_status_cd", "QM_COLL_010"),
-            ("dwd_bank", "dwd_collateral_info", "reval_dt", "QM_COLL_011"),
-            ("dwd_bank", "dwd_collateral_info", "qualified_mitigant_ind", "QM_COLL_014"),
+            ("dwd_bank", "dwd_collateral_info", "guar_contract_no", "GF_COLL_001"),
+            ("dwd_bank", "dwd_collateral_info", "collateral_id", "GF_COLL_002"),
+            ("dwd_bank", "dwd_collateral_info", "loan_contract_no", "GF_LOAN_001"),
+            ("dwd_bank", "dwd_collateral_info", "cust_id", "GF_CUST_001"),
+            ("dwd_bank", "dwd_collateral_info", "coll_type_cd", "GF_COLL_003"),
+            ("dwd_bank", "dwd_collateral_info", "coll_name", "GF_COLL_004"),
+            ("dwd_bank", "dwd_collateral_info", "eval_value_amt", "GF_COLL_005"),
+            ("dwd_bank", "dwd_collateral_info", "pledge_ratio", "GF_COLL_006"),
+            ("dwd_bank", "dwd_collateral_info", "guar_cover_amt", "GF_COLL_007"),
+            ("dwd_bank", "dwd_collateral_info", "coll_status_cd", "GF_COLL_010"),
+            ("dwd_bank", "dwd_collateral_info", "reval_dt", "GF_COLL_011"),
+            ("dwd_bank", "dwd_collateral_info", "qualified_mitigant_ind", "GF_COLL_014"),
             # dwd_credit_limit
-            ("dwd_bank", "dwd_credit_limit", "credit_limit_id", "QM_LOAN_003"),
-            ("dwd_bank", "dwd_credit_limit", "cust_id", "QM_CUST_001"),
-            ("dwd_bank", "dwd_credit_limit", "branch_id", "QM_ORG_001"),
-            ("dwd_bank", "dwd_credit_limit", "approved_limit_amt", "QM_LOAN_009"),
-            ("dwd_bank", "dwd_credit_limit", "used_limit_amt", "QM_LOAN_010"),
-            ("dwd_bank", "dwd_credit_limit", "value_dt", "QM_LOAN_016"),
-            ("dwd_bank", "dwd_credit_limit", "maturity_dt", "QM_LOAN_017"),
-            ("dwd_bank", "dwd_credit_limit", "valid_ind", "QM_ORG_012"),
+            ("dwd_bank", "dwd_credit_limit", "credit_limit_id", "GF_LOAN_003"),
+            ("dwd_bank", "dwd_credit_limit", "cust_id", "GF_CUST_001"),
+            ("dwd_bank", "dwd_credit_limit", "branch_id", "GF_ORG_001"),
+            ("dwd_bank", "dwd_credit_limit", "approved_limit_amt", "GF_LOAN_009"),
+            ("dwd_bank", "dwd_credit_limit", "used_limit_amt", "GF_LOAN_010"),
+            ("dwd_bank", "dwd_credit_limit", "value_dt", "GF_LOAN_016"),
+            ("dwd_bank", "dwd_credit_limit", "maturity_dt", "GF_LOAN_017"),
+            ("dwd_bank", "dwd_credit_limit", "valid_ind", "GF_ORG_012"),
             # DWS 汇总与 ADS 监管
-            ("dws_bank", "dws_cust_panoramic_360", "cust_id", "QM_CUST_001"),
-            ("dws_bank", "dws_cust_panoramic_360", "cust_name", "QM_CUST_002"),
-            ("dws_bank", "dws_cust_panoramic_360", "cust_type_cd", "QM_CUST_003"),
-            ("dws_bank", "dws_cust_panoramic_360", "vip_tier_cd", "QM_CUST_015"),
-            ("dws_bank", "dws_cust_panoramic_360", "acct_bal_amt", "QM_ACCT_008"),
-            ("dws_bank", "dws_cust_panoramic_360", "loan_bal_amt", "QM_LOAN_008"),
-            ("dws_bank", "dws_cust_panoramic_360", "branch_id", "QM_ORG_001"),
-            ("dws_bank", "dws_cust_panoramic_360", "stat_dt", "QM_ORG_010"),
-            ("dws_bank", "dws_corp_credit_exposure", "credit_limit_id", "QM_LOAN_003"),
-            ("dws_bank", "dws_corp_credit_exposure", "cust_id", "QM_CUST_001"),
-            ("dws_bank", "dws_corp_credit_exposure", "branch_id", "QM_ORG_001"),
-            ("dws_bank", "dws_corp_credit_exposure", "approved_limit_amt", "QM_LOAN_009"),
-            ("dws_bank", "dws_corp_credit_exposure", "used_limit_amt", "QM_LOAN_010"),
-            ("dws_bank", "dws_corp_credit_exposure", "stat_dt", "QM_ORG_010"),
-            ("dws_bank", "dws_corp_credit_exposure", "acct_status_cd", "QM_ACCT_005"),
-            ("dws_bank", "dws_aml_large_txn_alert", "aml_case_id", "QM_RISK_013"),
-            ("dws_bank", "dws_aml_large_txn_alert", "acct_no", "QM_ACCT_001"),
-            ("dws_bank", "dws_aml_large_txn_alert", "cust_id", "QM_CUST_001"),
-            ("dws_bank", "dws_aml_large_txn_alert", "split_3d_cnt", "QM_TXN_023"),
-            ("dws_bank", "dws_aml_large_txn_alert", "daily_txn_amt", "QM_TXN_022"),
-            ("dws_bank", "dws_aml_large_txn_alert", "alert_level_cd", "QM_RISK_012"),
-            ("dws_bank", "dws_aml_large_txn_alert", "alert_rule_cd", "QM_RISK_014"),
-            ("dws_bank", "dws_aml_large_txn_alert", "stat_dt", "QM_ORG_010"),
-            ("ads_reg", "ads_east_cust_info", "east_batch_no", "QM_RISK_010"),
-            ("ads_reg", "ads_east_cust_info", "cust_id", "QM_CUST_001"),
-            ("ads_reg", "ads_east_cust_info", "cust_name", "QM_CUST_002"),
-            ("ads_reg", "ads_east_cust_info", "cert_type_cd", "QM_CUST_004"),
-            ("ads_reg", "ads_east_cust_info", "cert_no", "QM_CUST_005"),
-            ("ads_reg", "ads_east_cust_info", "branch_id", "QM_ORG_001"),
-            ("ads_reg", "ads_east_loan_detail", "east_batch_no", "QM_RISK_010"),
-            ("ads_reg", "ads_east_loan_detail", "loan_receipt_no", "QM_LOAN_002"),
-            ("ads_reg", "ads_east_loan_detail", "cust_id", "QM_CUST_001"),
-            ("ads_reg", "ads_east_loan_detail", "loan_bal_amt", "QM_LOAN_008"),
-            ("ads_reg", "ads_east_loan_detail", "five_class_cd", "QM_LOAN_018"),
-            ("ads_reg", "ads_east_loan_detail", "overdue_days", "QM_LOAN_019"),
-            ("ads_reg", "ads_east_loan_detail", "dq_anomaly_ind", "QM_RISK_017"),
+            ("dws_bank", "dws_cust_panoramic_360", "cust_id", "GF_CUST_001"),
+            ("dws_bank", "dws_cust_panoramic_360", "cust_name", "GF_CUST_002"),
+            ("dws_bank", "dws_cust_panoramic_360", "cust_type_cd", "GF_CUST_003"),
+            ("dws_bank", "dws_cust_panoramic_360", "vip_tier_cd", "GF_CUST_015"),
+            ("dws_bank", "dws_cust_panoramic_360", "acct_bal_amt", "GF_ACCT_008"),
+            ("dws_bank", "dws_cust_panoramic_360", "loan_bal_amt", "GF_LOAN_008"),
+            ("dws_bank", "dws_cust_panoramic_360", "branch_id", "GF_ORG_001"),
+            ("dws_bank", "dws_cust_panoramic_360", "stat_dt", "GF_ORG_010"),
+            ("dws_bank", "dws_corp_credit_exposure", "credit_limit_id", "GF_LOAN_003"),
+            ("dws_bank", "dws_corp_credit_exposure", "cust_id", "GF_CUST_001"),
+            ("dws_bank", "dws_corp_credit_exposure", "branch_id", "GF_ORG_001"),
+            ("dws_bank", "dws_corp_credit_exposure", "approved_limit_amt", "GF_LOAN_009"),
+            ("dws_bank", "dws_corp_credit_exposure", "used_limit_amt", "GF_LOAN_010"),
+            ("dws_bank", "dws_corp_credit_exposure", "stat_dt", "GF_ORG_010"),
+            ("dws_bank", "dws_corp_credit_exposure", "acct_status_cd", "GF_ACCT_005"),
+            ("dws_bank", "dws_aml_large_txn_alert", "aml_case_id", "GF_RISK_013"),
+            ("dws_bank", "dws_aml_large_txn_alert", "acct_no", "GF_ACCT_001"),
+            ("dws_bank", "dws_aml_large_txn_alert", "cust_id", "GF_CUST_001"),
+            ("dws_bank", "dws_aml_large_txn_alert", "split_3d_cnt", "GF_TXN_023"),
+            ("dws_bank", "dws_aml_large_txn_alert", "daily_txn_amt", "GF_TXN_022"),
+            ("dws_bank", "dws_aml_large_txn_alert", "alert_level_cd", "GF_RISK_012"),
+            ("dws_bank", "dws_aml_large_txn_alert", "alert_rule_cd", "GF_RISK_014"),
+            ("dws_bank", "dws_aml_large_txn_alert", "stat_dt", "GF_ORG_010"),
+            ("ads_reg", "ads_east_cust_info", "east_batch_no", "GF_RISK_010"),
+            ("ads_reg", "ads_east_cust_info", "cust_id", "GF_CUST_001"),
+            ("ads_reg", "ads_east_cust_info", "cust_name", "GF_CUST_002"),
+            ("ads_reg", "ads_east_cust_info", "cert_type_cd", "GF_CUST_004"),
+            ("ads_reg", "ads_east_cust_info", "cert_no", "GF_CUST_005"),
+            ("ads_reg", "ads_east_cust_info", "branch_id", "GF_ORG_001"),
+            ("ads_reg", "ads_east_loan_detail", "east_batch_no", "GF_RISK_010"),
+            ("ads_reg", "ads_east_loan_detail", "loan_receipt_no", "GF_LOAN_002"),
+            ("ads_reg", "ads_east_loan_detail", "cust_id", "GF_CUST_001"),
+            ("ads_reg", "ads_east_loan_detail", "loan_bal_amt", "GF_LOAN_008"),
+            ("ads_reg", "ads_east_loan_detail", "five_class_cd", "GF_LOAN_018"),
+            ("ads_reg", "ads_east_loan_detail", "overdue_days", "GF_LOAN_019"),
+            ("ads_reg", "ads_east_loan_detail", "dq_anomaly_ind", "GF_RISK_017"),
         ]
         _evaluate_and_save_bindings(ctx, CONN_DWS_ID, "DWS", "type_dws", dws_bindings)
 
         # 星环端字段数标绑定（刻意构造 SPLIT_DIFF 异标双胶囊与 SPLIT_PARTIAL 单侧绑定）
         inc_overrides = {
-            ("dwd_cust_base_info", "zjhm"): "QM_CUST_006",  # 星环绑统一社会信用代码 vs DWS绑证件号码 -> SPLIT_DIFF
-            ("dwd_cust_base_info", "vip_tier_cd"): "QM_CUST_015",  # DWS侧刻意未绑 -> SPLIT_PARTIAL
-            ("dwd_cust_base_info", "etl_load_ts"): "QM_ORG_013",  # DWS侧刻意未绑 -> SPLIT_PARTIAL
-            ("dwd_loan_receipt", "loan_bal_amt"): "QM_RISK_001",  # 星环绑风险暴露 vs DWS绑贷款本金余额 -> SPLIT_DIFF
-            ("dws_corp_credit_exposure", "sync_tag"): "QM_ORG_011",  # DWS侧未绑 -> SPLIT_PARTIAL
+            ("dwd_cust_base_info", "zjhm"): "GF_CUST_006",  # 星环绑统一社会信用代码 vs DWS绑证件号码 -> SPLIT_DIFF
+            ("dwd_cust_base_info", "vip_tier_cd"): "GF_CUST_015",  # DWS侧刻意未绑 -> SPLIT_PARTIAL
+            ("dwd_cust_base_info", "etl_load_ts"): "GF_ORG_013",  # DWS侧刻意未绑 -> SPLIT_PARTIAL
+            ("dwd_loan_receipt", "loan_bal_amt"): "GF_RISK_001",  # 星环绑风险暴露 vs DWS绑贷款本金余额 -> SPLIT_DIFF
+            ("dws_corp_credit_exposure", "sync_tag"): "GF_ORG_011",  # DWS侧未绑 -> SPLIT_PARTIAL
         }
         inc_bindings: List[Tuple[str, str, str, str]] = []
         seen_inc: set[Tuple[str, str]] = set()
@@ -966,7 +966,7 @@ def build_live_sandbox_workspace(
                         "target_std_code": t_code,
                     }
                 )
-        ctx.store.replace_cross_standards(cross_items, "启明银行星环→DWS跨环境映射清单")
+        ctx.store.replace_cross_standards(cross_items, "国发银行星环→DWS跨环境映射清单")
 
         # 预置待贯标任务清单（dwd_loan_contract DIRECT_ALTER + dwd_acct_swap_demo TABLE_REBUILD）
         mig_items: List[Dict[str, Any]] = [
@@ -1168,12 +1168,12 @@ def build_live_sandbox_workspace(
         active_ws_id = ctx.workspace_hub.get_active_workspace_summary()["workspace_id"]
         ctx.workspace_hub.update_workspace(
             active_ws_id,
-            name="启明银行 · 活库现场演练工作区",
+            name="国发银行 · 活库现场演练工作区",
             description="对接本地 Docker 华为DWS/星环Inceptor/MySQL 活库，含164条金融标准、5大业务暗雷与现场真改表靶表",
         )
 
         ws_bytes, _ = ctx.workspace_hub.export_workspace_bytes(include_metadata_cache=True)
-        out_path = os.path.join(output_dir, "qiming_live_sandbox.dataog.db")
+        out_path = os.path.join(output_dir, "guofa_live_sandbox.dataog.db")
         with open(out_path, "wb") as fh:
             fh.write(ws_bytes)
 
@@ -1187,18 +1187,18 @@ def build_live_sandbox_workspace(
 
 
 # =============================================================================
-# 大体量 150 表信创中台工作区生成器 (`qiming_enterprise_150tables.dataog.db`)
+# 大体量 150 表信创中台工作区生成器 (`guofa_enterprise_150tables.dataog.db`)
 # =============================================================================
 
 _ENTERPRISE_DOMAIN_TEMPLATES: Tuple[Tuple[str, str, str, str], ...] = (
-    ("cust", "客户域", "dwd_bank", "QM_CUST_"),
-    ("acct", "账户域", "dwd_bank", "QM_ACCT_"),
-    ("loan", "信贷域", "dwd_bank", "QM_LOAN_"),
-    ("txn", "交易域", "dwd_bank", "QM_TXN_"),
-    ("coll", "担保域", "dwd_bank", "QM_COLL_"),
-    ("risk", "风控域", "dws_bank", "QM_RISK_"),
-    ("fin", "财务域", "dws_bank", "QM_FIN_"),
-    ("reg", "监管报送域", "ads_reg", "QM_RISK_"),
+    ("cust", "客户域", "dwd_bank", "GF_CUST_"),
+    ("acct", "账户域", "dwd_bank", "GF_ACCT_"),
+    ("loan", "信贷域", "dwd_bank", "GF_LOAN_"),
+    ("txn", "交易域", "dwd_bank", "GF_TXN_"),
+    ("coll", "担保域", "dwd_bank", "GF_COLL_"),
+    ("risk", "风控域", "dws_bank", "GF_RISK_"),
+    ("fin", "财务域", "dws_bank", "GF_FIN_"),
+    ("reg", "监管报送域", "ads_reg", "GF_RISK_"),
 )
 
 
@@ -1245,7 +1245,7 @@ def build_enterprise_150_workspace(output_dir: str) -> Tuple[str, Dict[str, Any]
         dom_code, dom_cn, dws_sch, std_pref = _ENTERPRISE_DOMAIN_TEMPLATES[(t_idx - 1) % len(_ENTERPRISE_DOMAIN_TEMPLATES)]
         layer = "ads" if dws_sch == "ads_reg" else ("dws" if dws_sch == "dws_bank" else "dwd")
         tbl_name = f"{layer}_{dom_code}_biz_{t_idx:03d}"
-        tbl_comm = f"启明银行{dom_cn}业务专题表#{t_idx:03d}"
+        tbl_comm = f"国发银行{dom_cn}业务专题表#{t_idx:03d}"
         stds = _pick_stds_for_table(std_pref, t_idx)
 
         dws_cols: List[Tuple[str, str, str]] = []
@@ -1331,7 +1331,7 @@ def build_enterprise_150_workspace(output_dir: str) -> Tuple[str, Dict[str, Any]
     # 16 张星环独有表
     for j in range(1, 17):
         t_name = f"his_inceptor_only_{j:03d}"
-        stds = _pick_stds_for_table("QM_TXN_", j + 50)[:8]
+        stds = _pick_stds_for_table("GF_TXN_", j + 50)[:8]
         inc_specs.append(
             (INCEPTOR_DB, t_name, "TABLE", f"星环历史独有归档表#{j:03d}", [(s["en_abbr"].lower(), "STRING", s["cn_name"]) for s in stds])
         )
@@ -1340,7 +1340,7 @@ def build_enterprise_150_workspace(output_dir: str) -> Tuple[str, Dict[str, Any]
     for k in range(1, 23):
         sch = "ads_reg" if k > 12 else "dws_bank"
         t_name = f"dws_native_only_{k:03d}"
-        stds = _pick_stds_for_table("QM_RISK_", k + 70)[:8]
+        stds = _pick_stds_for_table("GF_RISK_", k + 70)[:8]
         cols = [(s["en_abbr"].lower(), s["type_dws"], s["cn_name"]) for s in stds]
         dws_specs.append((sch, t_name, "TABLE", f"DWS信创独有集市表#{k:03d}", cols))
         for cn, _ct, _cc in cols:
@@ -1352,12 +1352,12 @@ def build_enterprise_150_workspace(output_dir: str) -> Tuple[str, Dict[str, Any]
         for prof in build_demo_connection_profiles(include_secrets=False):
             ctx.store.upsert_connection_profile(prof)
 
-        dict_xlsx = os.path.join(output_dir, "qiming_bank_data_standards_v2026.xlsx")
+        dict_xlsx = os.path.join(output_dir, "guofa_bank_data_standards_v2026.xlsx")
         if not os.path.isfile(dict_xlsx):
             export_standard_dictionary_xlsx(dict_xlsx)
         with open(dict_xlsx, "rb") as fh:
             ctx.standard_catalog.import_dictionary_excel(
-                "qiming_bank_data_standards_v2026.xlsx",
+                "guofa_bank_data_standards_v2026.xlsx",
                 fh.read(),
                 mode="replace",
             )
@@ -1368,7 +1368,7 @@ def build_enterprise_150_workspace(output_dir: str) -> Tuple[str, Dict[str, Any]
 
         _evaluate_and_save_bindings(ctx, CONN_DWS_ID, "DWS", "type_dws", dws_bindings)
         _evaluate_and_save_bindings(ctx, CONN_INC_ID, "INCEPTOR", "type_argodb", inc_bindings)
-        ctx.store.replace_cross_standards(cross_items, "启明银行全行150表跨环境映射基线")
+        ctx.store.replace_cross_standards(cross_items, "国发银行全行150表跨环境映射基线")
 
         ctx.store.save_meta("migrator_connection_id", CONN_DWS_ID)
         ctx.store.save_meta("cross_source_connection_id", CONN_INC_ID)
@@ -1376,12 +1376,12 @@ def build_enterprise_150_workspace(output_dir: str) -> Tuple[str, Dict[str, Any]
         active_ws_id = ctx.workspace_hub.get_active_workspace_summary()["workspace_id"]
         ctx.workspace_hub.update_workspace(
             active_ws_id,
-            name="启明银行 · 全行150表信创中台工作区",
+            name="国发银行 · 全行150表信创中台工作区",
             description="156 张星环表 × 162 张华为 DWS 表（5,890 双端字段、5,222 条跨端绑标）百表级压测与离线报告演示工作区",
         )
 
         ws_bytes, _ = ctx.workspace_hub.export_workspace_bytes(include_metadata_cache=True)
-        out_path = os.path.join(output_dir, "qiming_enterprise_150tables.dataog.db")
+        out_path = os.path.join(output_dir, "guofa_enterprise_150tables.dataog.db")
         with open(out_path, "wb") as fh:
             fh.write(ws_bytes)
 

@@ -1,22 +1,20 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- 启明商业银行信贷核心 Amarsoft JBO 实体映射配置 -->
+<!-- 国发银行信贷核心 Amarsoft JBO 实体映射配置 -->
 <jbo>
-  <package name="jbo.qiming.loan">
-    <class name="LOAN_CONTRACT" label="信贷合同主表" keyAttributes="htbh,khbh" briefAttributes="htbh,dkje">
+  <package name="jbo.guofa.loan">
+    <class name="LOAN_CONTRACT" label="信贷合同主表" table="dwd_loan_contract" keyAttributes="htbh">
+      <attributes>
+        <attribute name="htbh" label="贷款合同编号" type="STRING" length="40" />
+        <attribute name="cust_id" label="客户编号" type="STRING" length="32" />
+        <attribute name="dkje" label="合同金额" type="DOUBLE" length="18" scale="2" />
+        <attribute name="zxlv" label="执行年利率" type="DOUBLE" length="10" scale="6" />
+        <attribute name="sign_dt_str" label="签约日期" type="STRING" length="10" />
+      </attributes>
       <manager>
         <managerProperties>
-          <property name="table" value="dwd_loan_contract" />
-          <property name="createKey" value="true" />
-          <property name="querySql" value="SELECT O.htbh, O.khbh, O.dkje, O.zxlv, O.sign_dt_str FROM O WHERE O.sign_dt_str &gt;= :startDate AND O.dkje &gt; 0 ORDER BY O.sign_dt_str DESC" />
+          <property name="querySql" value="SELECT O.htbh, O.cust_id, O.dkje, O.zxlv, O.sign_dt_str FROM O WHERE O.sign_dt_str &gt;= :startDate AND O.dkje &gt; 0 ORDER BY O.sign_dt_str DESC" />
         </managerProperties>
       </manager>
-      <attributes>
-        <attribute name="htbh" label="老合同号" type="STRING" length="24" />
-        <attribute name="khbh" label="客户号" type="STRING" length="18" />
-        <attribute name="dkje" label="贷款金额" type="DOUBLE" length="14" scale="2" />
-        <attribute name="zxlv" label="执行利率" type="DOUBLE" length="10" scale="6" />
-        <attribute name="sign_dt_str" label="签约日期字符" type="STRING" length="10" />
-      </attributes>
     </class>
   </package>
 </jbo>

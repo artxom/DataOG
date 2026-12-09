@@ -180,12 +180,12 @@ class TestAdminConsole(unittest.TestCase):
             with mock.patch("tools.admin_console.service.subprocess.run", return_value=_ProcRes()) as m_run:
                 r_issue = client.post(
                     "/api/license/issue",
-                    json={"mode": "request", "request_code": req_code, "days": 180, "note": "启明银行PoC"},
+                    json={"mode": "request", "request_code": req_code, "days": 180, "note": "国发银行PoC"},
                 )
                 self.assertEqual(r_issue.status_code, 200)
                 rec = r_issue.json()["record"]
                 self.assertEqual(rec["activation_code"], sample_code)
-                self.assertEqual(rec["note"], "启明银行PoC")
+                self.assertEqual(rec["note"], "国发银行PoC")
                 called_cmd = m_run.call_args[0][0]
                 self.assertEqual(called_cmd[0], fake_keygen)
                 self.assertIn("--request", called_cmd)
@@ -231,18 +231,18 @@ class TestAdminConsole(unittest.TestCase):
             r_dbv = client.get("/api/sandbox/dbeaver")
             self.assertEqual(r_dbv.status_code, 200)
             conns = {c["id"]: c for c in r_dbv.json()["connections"]}
-            self.assertEqual(set(conns.keys()), {"qiming-dws", "qiming-inceptor", "qiming-mysql"})
+            self.assertEqual(set(conns.keys()), {"guofa-dws", "guofa-inceptor", "guofa-mysql"})
             self.assertEqual(
-                conns["qiming-dws"]["jdbc_url"],
-                "jdbc:postgresql://127.0.0.1:15432/qiming_dws?currentSchema=dwd_bank",
+                conns["guofa-dws"]["jdbc_url"],
+                "jdbc:postgresql://127.0.0.1:15432/guofa_dws?currentSchema=dwd_bank",
             )
             self.assertEqual(
-                conns["qiming-inceptor"]["jdbc_url"],
+                conns["guofa-inceptor"]["jdbc_url"],
                 "jdbc:hive2://127.0.0.1:11000/bank_inceptor",
             )
-            self.assertNotIn("auth=noSasl", conns["qiming-inceptor"]["jdbc_url"])
-            self.assertIn("allowPublicKeyRetrieval=true", conns["qiming-mysql"]["jdbc_url"])
-            self.assertIn("useSSL=false", conns["qiming-mysql"]["jdbc_url"])
+            self.assertNotIn("auth=noSasl", conns["guofa-inceptor"]["jdbc_url"])
+            self.assertIn("allowPublicKeyRetrieval=true", conns["guofa-mysql"]["jdbc_url"])
+            self.assertIn("useSSL=false", conns["guofa-mysql"]["jdbc_url"])
 
             # 2. 演练剧本提问词完整性校验
             r_prm = client.get("/api/sandbox/prompts")

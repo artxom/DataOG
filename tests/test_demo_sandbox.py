@@ -1,4 +1,4 @@
-"""启明商业银行信创数仓演示沙箱 (demo_sandbox) 零 Docker 自动化测试."""
+"""国发银行信创数仓演示沙箱 (demo_sandbox) 零 Docker 自动化测试."""
 
 from __future__ import annotations
 
@@ -59,8 +59,8 @@ class TestDemoSandboxAssets(unittest.TestCase):
             priv_root = os.path.join(tmpdir, "priv_home")
             res = build_all_workspaces(out_dir, live_probe=False)
 
-            dict_xlsx = Path(out_dir) / "qiming_bank_data_standards_v2026.xlsx"
-            bind_xlsx = Path(out_dir) / "qiming_dws_binding_import_demo.xlsx"
+            dict_xlsx = Path(out_dir) / "guofa_bank_data_standards_v2026.xlsx"
+            bind_xlsx = Path(out_dir) / "guofa_dws_binding_import_demo.xlsx"
             live_ws = Path(res["live_workspace"])
             ent_ws = Path(res["enterprise_workspace"])
             self.assertTrue(dict_xlsx.is_file())
