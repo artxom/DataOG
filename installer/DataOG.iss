@@ -5,7 +5,7 @@
 ; 3. 若用户此前已将 DataOG-Wiki-Offline-*.zip 的 wiki/ 文件夹解压至安装目录，覆盖升级自动完整保留。
 
 #ifndef AppVersion
-  #define AppVersion "4.9.1"
+  #define AppVersion "5.0.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\DataOG"

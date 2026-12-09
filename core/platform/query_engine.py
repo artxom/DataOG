@@ -14,7 +14,7 @@ import decimal
 import re
 import threading
 import time
-from typing import Any, List, Sequence, Tuple
+from typing import Any, Generator, List, Optional, Sequence, Tuple
 
 from core.platform.connection_hub import ConnectionHub
 from core.platform.diagnostics_hub import annotate_current_span, trace_span
@@ -594,3 +594,220 @@ class QueryEngine:
             return q_cols, rows, truncated
         finally:
             cur.close()
+
+    # =========================================================================
+    # 物理级只读流式全量通道（供数据比对引擎：保留原始值精度 + 分批 fetchmany + 协同取消）
+    # =========================================================================
+
+    def execute_readonly_aggregate(
+        self,
+        connection_id: str,
+        sql: str,
+        *,
+        timeout_sec: int = 120,
+        max_rows: int = 1000,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Tuple[List[QueryColumn], List[List[Any]]]:
+        """在硬件只读会话中执行单条聚合/分桶统计查询，保留 Decimal/datetime 原始类型精度."""
+        all_cols: List[QueryColumn] = []
+        all_rows: List[List[Any]] = []
+        cap = max(1, min(10000, int(max_rows or 1000)))
+        for cols, batch in self.iter_readonly_batches(
+            connection_id,
+            sql,
+            batch_size=min(cap, 1000),
+            max_total_rows=cap,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+        ):
+            if cols and not all_cols:
+                all_cols = cols
+            all_rows.extend(batch)
+            if len(all_rows) >= cap:
+                all_rows = all_rows[:cap]
+                break
+        return all_cols, all_rows
+
+    def iter_readonly_batches(
+        self,
+        connection_id: str,
+        sql: str,
+        *,
+        batch_size: int = 2000,
+        max_total_rows: int = 0,
+        timeout_sec: int = 120,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> Generator[Tuple[List[QueryColumn], List[List[Any]]], None, None]:
+        """在 100% 物理只读通道中分批流式拉取查询结果（双模态词法白名单 + 硬件只读事务 + 无条件回滚）.
+
+        与 `execute_readonly_sql` 不同：
+        - 不强制 200 行 AI 采样上限，支持全量流式读取（通过 `fetchmany(batch_size)` 控制内存 O(1)）；
+        - 保留原始 Python/Decimal/datetime 值以供异构差异白名单精确归一化；
+        - 支持 `cancel_event` 协同取消与 `timeout_sec` 超时保护。
+        """
+        profile = self.connection_hub.require_profile(connection_id)
+        validated_sql = validate_readonly_sql(sql, db_type=profile.db_type)
+        safe_batch = max(100, min(10000, int(batch_size or 2000)))
+        safe_timeout = max(5, min(600, int(timeout_sec or 120)))
+        row_cap = max(0, int(max_total_rows or 0))
+
+        with trace_span(
+            "query",
+            "iter_readonly_batches",
+            {"db_type": profile.db_type, "batch_size": safe_batch, "timeout_sec": safe_timeout},
+        ):
+            with self.connection_hub.readonly_session(
+                connection_id, timeout_sec=min(30, safe_timeout)
+            ) as conn:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+
+                if isinstance(conn, InceptorThriftClient):
+                    eff_sql = (
+                        self._build_bounded_select_sql(validated_sql, profile.db_type, row_cap)
+                        if row_cap > 0
+                        else validated_sql
+                    )
+                    cols_meta, raw_rows, _trunc = conn.execute_query_with_meta(
+                        eff_sql, max_rows=(row_cap if row_cap > 0 else 5_000_000)
+                    )
+                    q_cols = [
+                        QueryColumn(name=c.column_name, data_type=c.data_type)
+                        for c in cols_meta
+                    ]
+                    if not raw_rows:
+                        yield q_cols, []
+                        return
+                    for idx in range(0, len(raw_rows), safe_batch):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        chunk = [list(r) for r in raw_rows[idx : idx + safe_batch]]
+                        yield q_cols, chunk
+                    return
+
+                if isinstance(conn, JdbcConnectionAdapter):
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            validated_sql,
+                            timeout_sec=safe_timeout,
+                            max_rows=(row_cap if row_cap > 0 else 0),
+                        )
+                        if not cur.description:
+                            yield [], []
+                            return
+                        q_cols = [
+                            QueryColumn(name=str(d[0]), data_type=str(d[1] or ""))
+                            for d in cur.description
+                        ]
+                        yielded_any = False
+                        total_seen = 0
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                return
+                            want = safe_batch
+                            if row_cap > 0:
+                                remain = row_cap - total_seen
+                                if remain <= 0:
+                                    break
+                                want = min(want, remain)
+                            batch = cur.fetchmany(want)
+                            if not batch:
+                                break
+                            yielded_any = True
+                            total_seen += len(batch)
+                            yield q_cols, [list(r) for r in batch]
+                        if not yielded_any:
+                            yield q_cols, []
+                    return
+
+                if profile.db_type == "SQLITE":
+                    timed_out = threading.Event()
+
+                    def _interrupt_sqlite() -> None:
+                        timed_out.set()
+                        try:
+                            conn.interrupt()
+                        except Exception:
+                            pass
+
+                    timer = threading.Timer(float(safe_timeout), _interrupt_sqlite)
+                    timer.daemon = True
+                    timer.start()
+                    try:
+                        cur = conn.execute(validated_sql)
+                        try:
+                            if not cur.description:
+                                yield [], []
+                                return
+                            q_cols = [QueryColumn(name=str(d[0]), data_type="") for d in cur.description]
+                            yielded_any = False
+                            total_seen = 0
+                            while True:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    return
+                                want = safe_batch
+                                if row_cap > 0:
+                                    remain = row_cap - total_seen
+                                    if remain <= 0:
+                                        break
+                                    want = min(want, remain)
+                                batch = cur.fetchmany(want)
+                                if not batch:
+                                    break
+                                yielded_any = True
+                                total_seen += len(batch)
+                                yield q_cols, [list(r) for r in batch]
+                            if not yielded_any:
+                                yield q_cols, []
+                        finally:
+                            cur.close()
+                    except Exception as exc:
+                        if timed_out.is_set():
+                            raise TimeoutError(
+                                f"SQLite 流式只读查询超过 {safe_timeout} 秒超时上限已自动中断"
+                            ) from exc
+                        raise
+                    finally:
+                        timer.cancel()
+                    return
+
+                # DB-API (psycopg2 for DWS/PGSQL/Kingbase, PyMySQL for MySQL/OB/Doris/StarRocks/TiDB)
+                cur = conn.cursor()
+                try:
+                    if profile.db_type in ("DWS", "PGSQL", "KINGBASE"):
+                        try:
+                            cur.execute(f"SET LOCAL statement_timeout = {int(safe_timeout) * 1000};")
+                        except Exception:
+                            pass
+                    cur.execute(validated_sql)
+                    if not cur.description:
+                        yield [], []
+                        return
+                    q_cols = [
+                        QueryColumn(
+                            name=str(d[0]),
+                            data_type=str(d[1].__name__ if hasattr(d[1], "__name__") else ""),
+                        )
+                        for d in cur.description
+                    ]
+                    yielded_any = False
+                    total_seen = 0
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        want = safe_batch
+                        if row_cap > 0:
+                            remain = row_cap - total_seen
+                            if remain <= 0:
+                                break
+                            want = min(want, remain)
+                        batch = cur.fetchmany(want)
+                        if not batch:
+                            break
+                        yielded_any = True
+                        total_seen += len(batch)
+                        yield q_cols, [list(r) for r in batch]
+                    if not yielded_any:
+                        yield q_cols, []
+                finally:
+                    cur.close()

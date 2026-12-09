@@ -54,6 +54,9 @@ class _CrossIoAndReportMixin:
             "目标表名",
             "目标字段名",
             "目标数据项编号(选填)",
+            "是否对齐键(选填)",
+            "加工逻辑/映射说明(选填)",
+            "过滤条件(选填)",
         ]
         ws.append(headers)
 
@@ -109,14 +112,17 @@ class _CrossIoAndReportMixin:
                 tc = dr.get("target_col") or {}
                 prefilled.append(
                     [
-                        s_sch,
-                        s_tbl,
+                        dr.get("source_schema_override") or s_sch,
+                        dr.get("source_table_override") or s_tbl,
                         sc.get("column_name", ""),
                         dr.get("source_std_code", ""),
                         t_sch,
                         t_tbl,
                         tc.get("column_name", ""),
                         dr.get("target_std_code", ""),
+                        "是" if dr.get("is_key") else "",
+                        dr.get("transform_expr", ""),
+                        tb.get("filter_sql", ""),
                     ]
                 )
 
@@ -125,8 +131,9 @@ class _CrossIoAndReportMixin:
                 ws.append(sanitize_excel_row(r))
         else:
             for r in (
-                ["ods", "ods_cust_info", "cust_no", "CUST000101", "dwd", "dwd_cust_info", "cust_id", "CUST000101"],
-                ["ods", "ods_cust_info", "open_date", "ACCT000205", "dwd", "dwd_cust_info", "open_dt", "ACCT000205"],
+                ["ods", "ods_cust_info", "cust_no", "", "dwd", "dwd_cust_info", "cust_id", "", "是", "主键直取", "etl_dt = '${biz_date}'"],
+                ["ods", "ods_cust_info", "cust_name", "", "dwd", "dwd_cust_info", "cust_nm", "", "", "TRIM(cust_name)", ""],
+                ["ods", "ods_cust_ext", "risk_lvl", "", "dwd", "dwd_cust_info", "risk_level", "", "", "多源表 JOIN 示例", ""],
             ):
                 ws.append(r)
 
@@ -144,9 +151,10 @@ class _CrossIoAndReportMixin:
         ws_note = wb.create_sheet(title="填写说明")
         ws_note.append(["列名称", "是否必填", "填写说明"])
         for n in (
-            ["来源模式名 / 来源表名 / 来源字段名", "必填", "来源库对应的 Schema、表名（或视图名）与字段名"],
-            ["目标模式名 / 目标表名 / 目标字段名", "必填", "目标库对应的 Schema、表名与字段名"],
-            ["来源/目标数据项编号", "选填", "填写第 1 步「标准字典」中的数据项编号；若两库在「落标绑定」中已绑定数标，可留空自动继承，也可在此处直接指定或覆盖"],
+            ["来源模式名 / 来源表名 / 来源字段名", "必填", "来源库或上游 Schema 对应的模式、表名与字段名；支持同一目标表由多张来源表汇聚（N:1 同库/跨库血缘）"],
+            ["目标模式名 / 目标表名 / 目标字段名", "必填", "目标库或下游 Schema 对应的模式、表名与字段名"],
+            ["来源/目标数据项编号", "选填", "无需数据标准即可直接建立上下游字段映射；若需要数标校验可填写或留空自动继承"],
+            ["是否对齐键 / 加工逻辑 / 过滤条件", "选填", "对齐键填「是/Y/1」用于全量数据核对主键关联；加工逻辑可记录转换说明；过滤条件支持 ${biz_date} 参数"],
         ):
             ws_note.append(n)
         for c_i in range(1, 4):
@@ -160,21 +168,17 @@ class _CrossIoAndReportMixin:
         wb.save(buf)
         return buf.getvalue()
 
-    def upload_pairings_excel(
+    def _parse_pairings_excel_groups(
         self,
         *,
         filename: str,
         content: bytes,
-        format_profile: str = "AUTO",
-        source_format_profile: str = "AUTO",
-        target_format_profile: str = "AUTO",
         progress_cb: Optional[ProgressCallback] = None,
-    ) -> Dict[str, Any]:
-        """批量上传跨环境对应关系铺底表（自动提取公式最终值、识别 #N/A 为空）."""
+    ) -> Tuple[Dict[str, Dict[str, Any]], int]:
+        """解析跨库/同库字段映射铺底 Excel（兼容 8 列旧模板及 v5.0 N:1 多源表/对齐键/加工逻辑扩展列）."""
         report = progress_cb or noop_progress
-        report(15.0, "校验与读取工作簿", "正在读取跨环境映射表（提取公式计算结果并过滤 #N/A）...", 0, 0)
+        report(15.0, "校验与读取工作簿", "正在读取字段映射表（提取公式计算结果并过滤 #N/A）...", 0, 0)
         validate_xlsx_bytes(filename, content)
-        self.ctx.standard_catalog.purge_invalid_error_bindings()
 
         def _norm(v: Any) -> str:
             return (
@@ -187,14 +191,17 @@ class _CrossIoAndReportMixin:
             )
 
         aliases = {
-            "source_schema": {"来源模式名", "来源库模式", "源模式", "sourceschema"},
-            "source_table": {"来源表名", "来源库表名", "源表名", "sourcetable"},
-            "source_col": {"来源字段名", "来源库绑定字段", "源字段名", "sourcecol", "sourcecolumn"},
+            "source_schema": {"来源模式名", "来源库模式", "源模式", "上游模式", "上游模式名", "sourceschema"},
+            "source_table": {"来源表名", "来源库表名", "源表名", "上游表", "上游表名", "sourcetable"},
+            "source_col": {"来源字段名", "来源库绑定字段", "源字段名", "上游字段", "上游字段名", "sourcecol", "sourcecolumn"},
             "source_std": {"来源数据项编号(选填)", "来源数据项编号", "来源标准编号", "sourcestdcode"},
-            "target_schema": {"目标模式名", "目标库模式", "targetschema"},
-            "target_table": {"目标表名", "目标库表名", "targettable"},
-            "target_col": {"目标字段名", "目标库绑定字段", "targetcol", "targetcolumn"},
+            "target_schema": {"目标模式名", "目标库模式", "下游模式", "下游模式名", "targetschema"},
+            "target_table": {"目标表名", "目标库表名", "下游表", "下游表名", "targettable"},
+            "target_col": {"目标字段名", "目标库绑定字段", "下游字段", "下游字段名", "targetcol", "targetcolumn"},
             "target_std": {"目标数据项编号(选填)", "目标数据项编号", "目标标准编号", "targetstdcode"},
+            "is_key": {"是否对齐键(选填)", "是否对齐键", "是否主键(选填)", "是否主键", "主键", "iskey", "pk"},
+            "transform_expr": {"加工逻辑/映射说明(选填)", "加工逻辑(选填)", "加工逻辑", "映射说明", "转换逻辑", "transformexpr", "transform"},
+            "filter_sql": {"过滤条件(选填)", "过滤条件", "where条件", "filtersql"},
         }
 
         matched_sheets: List[Tuple[int, Dict[str, int], List[List[Any]]]] = []
@@ -255,7 +262,7 @@ class _CrossIoAndReportMixin:
                     pct = 36.0 + (22.0 * scanned / max(1, total_scan_target))
                     report(
                         pct,
-                        "解析跨环境字段映射",
+                        "解析字段映射",
                         f"已扫描 {scanned} / {total_scan_target} 行，解析有效映射 {total_rows} 条...",
                         scanned,
                         total_scan_target,
@@ -279,6 +286,11 @@ class _CrossIoAndReportMixin:
                 t_col = clean_identifier_input(_cell("target_col"))
                 t_std = _cell("target_std")
 
+                is_key_raw = _cell("is_key").strip().lower()
+                is_key = is_key_raw in ("1", "y", "yes", "true", "是", "pk", "key", "主键")
+                tx_expr = _cell("transform_expr").strip()[:300]
+                flt_sql = _cell("filter_sql").strip()
+
                 if "." in s_tbl and not raw_s_sch:
                     ps, pt = s_tbl.split(".", 1)
                     raw_s_sch = clean_identifier_input(ps)
@@ -300,11 +312,16 @@ class _CrossIoAndReportMixin:
                         "source_table": s_tbl,
                         "target_schema": raw_t_sch if t_tbl else "",
                         "target_table": t_tbl,
+                        "filter_sql": "",
+                        "source_table_counts": {},
                         "pairings": [],
                     },
                 )
-                if s_tbl and not grp["source_table"]:
-                    grp["source_table"] = s_tbl
+                if s_tbl:
+                    st_k = (raw_s_sch, s_tbl)
+                    grp["source_table_counts"][st_k] = grp["source_table_counts"].get(st_k, 0) + 1
+                    if not grp["source_table"]:
+                        grp["source_table"] = s_tbl
                 if raw_s_sch and (s_tbl or not grp["source_schema"]):
                     if not grp["source_schema"]:
                         grp["source_schema"] = raw_s_sch
@@ -313,10 +330,17 @@ class _CrossIoAndReportMixin:
                 if raw_t_sch and (t_tbl or not grp["target_schema"]):
                     if not grp["target_schema"]:
                         grp["target_schema"] = raw_t_sch
+                if flt_sql and not grp["filter_sql"]:
+                    grp["filter_sql"] = flt_sql
 
                 p_item: Dict[str, Any] = {
                     "source_col": s_col,
                     "target_col": t_col,
+                    "row_source_schema": raw_s_sch,
+                    "row_source_table": s_tbl,
+                    "is_key": is_key,
+                    "transform_expr": tx_expr,
+                    "lineage_source": "excel",
                 }
                 if s_std:
                     p_item["source_std_code"] = s_std
@@ -328,12 +352,122 @@ class _CrossIoAndReportMixin:
         if not grouped:
             raise ValueError("未能从上传表中解析出有效映射关系行")
 
-        src_cid = str(self.ctx.store.get_meta("cross_source_connection_id", "") or "")
-        tgt_cid = str(self.ctx.store.get_meta("cross_target_connection_id", "") or "")
+        # 为 N:1 多源表选定主来源表并标注其余来源表 override
+        for grp in grouped.values():
+            st_counts = grp.get("source_table_counts") or {}
+            if st_counts:
+                (prim_s, prim_t) = max(st_counts.items(), key=lambda kv: kv[1])[0]
+                if prim_t:
+                    grp["source_table"] = prim_t
+                if prim_s:
+                    grp["source_schema"] = prim_s
+            prim_s_l = (grp.get("source_schema") or "").lower()
+            prim_t_l = (grp.get("source_table") or "").lower()
+            for p in grp["pairings"]:
+                rs = (p.get("row_source_schema") or "").strip()
+                rt = (p.get("row_source_table") or "").strip()
+                if rt and (rt.lower() != prim_t_l or (rs and prim_s_l and rs.lower() != prim_s_l)):
+                    p["source_schema_override"] = rs
+                    p["source_table_override"] = rt
+                else:
+                    p["source_schema_override"] = ""
+                    p["source_table_override"] = ""
+
+        return grouped, total_rows
+
+    def preview_pairings_excel(
+        self,
+        *,
+        filename: str,
+        content: bytes,
+        link_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """阶段一 Excel 映射上传前预览（不落库，返回表对统计、N:1 多源标记与库内表存在性快检）."""
+        grouped, total_rows = self._parse_pairings_excel_groups(filename=filename, content=content)
+        active_lk = self.resolve_active_link(link_id)
+        src_cid = str(active_lk.get("source_connection_id") or "")
+        tgt_cid = str(active_lk.get("target_connection_id") or "")
+        src_tbls_set: Set[str] = set()
+        tgt_tbls_set: Set[str] = set()
+        if src_cid:
+            try:
+                cat = self.ctx.metadata_hub.get_catalog_tree(src_cid, auto_refresh=False)
+                src_tbls_set = {clean_identifier_input(str(t.get("table_name") or "")).lower() for t in (cat.get("tables") or [])}
+            except Exception:
+                pass
+        if tgt_cid:
+            try:
+                cat = self.ctx.metadata_hub.get_catalog_tree(tgt_cid, auto_refresh=False)
+                tgt_tbls_set = {clean_identifier_input(str(t.get("table_name") or "")).lower() for t in (cat.get("tables") or [])}
+            except Exception:
+                pass
+
+        preview_tables: List[Dict[str, Any]] = []
+        for tk, grp in grouped.items():
+            src_tables_list = sorted({f"{s}.{t}".strip(".") for (s, t) in (grp.get("source_table_counts") or {}).keys() if t})
+            key_cols = [p["source_col"] for p in grp["pairings"] if p.get("is_key") and p.get("source_col")]
+            preview_tables.append(
+                {
+                    "std_table_key": tk,
+                    "source_schema": grp.get("source_schema") or active_lk.get("default_source_schema") or "public",
+                    "source_table": grp.get("source_table") or "",
+                    "target_schema": grp.get("target_schema") or active_lk.get("default_target_schema") or "public",
+                    "target_table": grp.get("target_table") or "",
+                    "column_count": len(grp["pairings"]),
+                    "key_columns": key_cols,
+                    "filter_sql": grp.get("filter_sql") or "",
+                    "source_tables": src_tables_list,
+                    "is_multi_source": len(src_tables_list) > 1,
+                    "source_found_in_cache": (
+                        clean_identifier_input(grp.get("source_table") or "").lower() in src_tbls_set
+                        if src_tbls_set
+                        else None
+                    ),
+                    "target_found_in_cache": (
+                        clean_identifier_input(grp.get("target_table") or "").lower() in tgt_tbls_set
+                        if tgt_tbls_set
+                        else None
+                    ),
+                    "sample_pairings": grp["pairings"][:8],
+                }
+            )
+        return {
+            "ok": True,
+            "filename": filename,
+            "link_id": active_lk.get("link_id") or "",
+            "table_count": len(preview_tables),
+            "row_count": total_rows,
+            "tables": preview_tables,
+        }
+
+    def upload_pairings_excel(
+        self,
+        *,
+        filename: str,
+        content: bytes,
+        format_profile: str = "AUTO",
+        source_format_profile: str = "AUTO",
+        target_format_profile: str = "AUTO",
+        link_id: Optional[str] = None,
+        progress_cb: Optional[ProgressCallback] = None,
+    ) -> Dict[str, Any]:
+        """批量上传跨库/同库对应关系铺底表（自动提取公式最终值、识别 #N/A、支持 N:1 多源表与对齐键）."""
+        report = progress_cb or noop_progress
+        self.ctx.standard_catalog.purge_invalid_error_bindings()
+        grouped, total_rows = self._parse_pairings_excel_groups(
+            filename=filename, content=content, progress_cb=report
+        )
+
+        active_lk = self.resolve_active_link(link_id)
+        eff_link_id = active_lk.get("link_id") or ""
+        meta_src_cid = str(self.ctx.store.get_meta("cross_source_connection_id", "") or "")
+        meta_tgt_cid = str(self.ctx.store.get_meta("cross_target_connection_id", "") or "")
+        src_cid = str((active_lk.get("source_connection_id") if link_id else meta_src_cid) or active_lk.get("source_connection_id") or meta_src_cid or "")
+        tgt_cid = str((active_lk.get("target_connection_id") if link_id else meta_tgt_cid) or active_lk.get("target_connection_id") or meta_tgt_cid or "")
         src_prof = self.ctx.connection_hub.get_profile(src_cid) if src_cid else None
         tgt_prof = self.ctx.connection_hub.get_profile(tgt_cid) if tgt_cid else None
-        src_def_sch = src_prof.effective_default_schema() if src_prof else "public"
-        tgt_def_sch = tgt_prof.effective_default_schema() if tgt_prof else "public"
+        src_def_sch = (src_prof.effective_default_schema() if src_prof else "") or active_lk.get("default_source_schema") or "public"
+        tgt_def_sch = (tgt_prof.effective_default_schema() if tgt_prof else "") or active_lk.get("default_target_schema") or "public"
         tgt_db_type = tgt_prof.db_type if tgt_prof else "DWS"
         eff_tgt_fmt = self._resolve_side_format_profile(
             {"standard_format": getattr(tgt_prof, "standard_format", "AUTO")} if tgt_prof else {},
@@ -366,6 +500,11 @@ class _CrossIoAndReportMixin:
             t_sch = (grp["target_schema"] or "").strip() or tgt_def_sch
             t_tbl = (grp["target_table"] or "").strip() or (grp["source_table"] or "").strip() or t_key
             std_tbl_name = clean_identifier_input(t_tbl or s_tbl or t_key) or t_key
+            key_cols_list = [
+                clean_identifier_input(p.get("source_col") or "")
+                for p in grp["pairings"]
+                if p.get("is_key") and p.get("source_col")
+            ]
 
             tbl_upsert_rows.append(
                 (
@@ -377,6 +516,12 @@ class _CrossIoAndReportMixin:
                     s_tbl,
                     t_sch,
                     t_tbl,
+                    eff_link_id,
+                    src_cid,
+                    tgt_cid,
+                    json.dumps(list(dict.fromkeys(key_cols_list)), ensure_ascii=False),
+                    str(grp.get("filter_sql") or ""),
+                    "excel",
                     now,
                 )
             )
@@ -417,6 +562,8 @@ class _CrossIoAndReportMixin:
                     std_col_comm = ""
                     orig_col_name = t_col
 
+                ovr_s = clean_identifier_input(str(p.get("source_schema_override") or ""))
+                ovr_t = clean_identifier_input(str(p.get("source_table_override") or ""))
                 col_rows_all.append(
                     (
                         t_key,
@@ -431,10 +578,15 @@ class _CrossIoAndReportMixin:
                         t_col,
                         s_code,
                         t_code,
+                        ovr_s,
+                        ovr_t,
+                        str(p.get("transform_expr") or "")[:300],
+                        "excel",
+                        1 if p.get("is_key") else 0,
                         now,
                     )
                 )
-                if src_cid and s_col and s_tbl and "source_std_code" in p:
+                if src_cid and s_col and s_tbl and not ovr_t and "source_std_code" in p:
                     src_sync_batch.append(
                         {
                             "schema_name": s_sch,
@@ -455,7 +607,7 @@ class _CrossIoAndReportMixin:
 
         report(
             62.0,
-            "保存双列映射与同步标准绑定",
+            "保存映射与可选标准绑定",
             f"正在批量持久化 {len(grouped)} 张表共 {len(col_rows_all)} 条字段映射...",
             0,
             max(1, len(col_rows_all)),
@@ -466,13 +618,21 @@ class _CrossIoAndReportMixin:
                 """
                 INSERT INTO cross_table_bindings (
                     std_table_key, std_schema_name, std_table_name, std_table_comment,
-                    source_schema, source_table, target_schema, target_table, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    source_schema, source_table, target_schema, target_table,
+                    link_id, source_connection_id, target_connection_id,
+                    key_columns_json, filter_sql, lineage_mode, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(std_table_key) DO UPDATE SET
                     source_schema = excluded.source_schema,
                     source_table = excluded.source_table,
                     target_schema = excluded.target_schema,
                     target_table = excluded.target_table,
+                    link_id = CASE WHEN excluded.link_id != '' THEN excluded.link_id ELSE cross_table_bindings.link_id END,
+                    source_connection_id = CASE WHEN excluded.source_connection_id != '' THEN excluded.source_connection_id ELSE cross_table_bindings.source_connection_id END,
+                    target_connection_id = CASE WHEN excluded.target_connection_id != '' THEN excluded.target_connection_id ELSE cross_table_bindings.target_connection_id END,
+                    key_columns_json = CASE WHEN excluded.key_columns_json != '[]' THEN excluded.key_columns_json ELSE cross_table_bindings.key_columns_json END,
+                    filter_sql = CASE WHEN excluded.filter_sql != '' THEN excluded.filter_sql ELSE cross_table_bindings.filter_sql END,
+                    lineage_mode = excluded.lineage_mode,
                     updated_at = excluded.updated_at
                 """,
                 tbl_upsert_rows,
@@ -487,8 +647,10 @@ class _CrossIoAndReportMixin:
                         orig_col_name, orig_col_type, orig_col_comment,
                         std_col_name, std_col_type, std_col_comment,
                         bound_source_col, bound_target_col,
-                        source_std_code, target_std_code, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        source_std_code, target_std_code,
+                        source_schema_override, source_table_override,
+                        transform_expr, lineage_source, is_key, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     batch_c,
                 )
@@ -496,8 +658,8 @@ class _CrossIoAndReportMixin:
                 pct = 62.0 + 20.0 * (done_c / max(1, len(col_rows_all)))
                 report(
                     pct,
-                    "保存双列映射与同步标准绑定",
-                    f"已写入跨环境映射 {done_c} / {len(col_rows_all)} 条（共 {len(grouped)} 张表）...",
+                    "保存字段映射",
+                    f"已写入映射 {done_c} / {len(col_rows_all)} 条（共 {len(grouped)} 张表）...",
                     done_c,
                     len(col_rows_all),
                 )
@@ -525,8 +687,8 @@ class _CrossIoAndReportMixin:
 
         self.ctx.store.add_log(
             "INFO",
-            "跨环境映射批量铺底",
-            f"已从 [{filename}] 批量保存 {len(grouped)} 张表共 {len(col_rows_all)} 行双列映射与数标绑定",
+            "Excel 映射批量导入",
+            f"已从 [{filename}] 批量保存 {len(grouped)} 张表共 {len(col_rows_all)} 行字段映射",
         )
         report(96.0, "加载当前对比视图", f"正在读取表 [{last_key}] 对照预览...", total_rows, total_rows)
         state = self.get_overview_state(
@@ -534,6 +696,7 @@ class _CrossIoAndReportMixin:
             format_profile=format_profile,
             source_format_profile=source_format_profile,
             target_format_profile=target_format_profile,
+            link_id=eff_link_id,
         )
         state["imported_count"] = total_rows
         state["message"] = f"已从 [{filename}] 铺底导入 {len(grouped)} 张表共 {total_rows} 条字段映射关系"

@@ -59,6 +59,7 @@ RESERVED_PLUGIN_IDS = frozenset(
         "settings",
         "explorer",
         "standard",
+        "comparator",
         "polyglot",
         "platform",
         "core",

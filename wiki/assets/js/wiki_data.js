@@ -1,6 +1,6 @@
 /* Data.O.G 功能操作手册与演示中心数据清单 (自动编译生成，兼容 file:// 与 CSP script-src 'self') */
 window.DATAOG_WIKI_DATA = {
-  "version": "4.9.1",
+  "version": "5.0.0",
   "groups": [
     {
       "id": "desktop",
@@ -12,15 +12,19 @@ window.DATAOG_WIKI_DATA = {
     },
     {
       "id": "standard",
-      "title": "二、数据标准治理四步闭环"
+      "title": "二、数据标准治理三步闭环"
+    },
+    {
+      "id": "comparator",
+      "title": "三、独立「数据比对」与全量核对"
     },
     {
       "id": "explorer",
-      "title": "三、数据探查与在线编辑"
+      "title": "四、数据探查与在线编辑"
     },
     {
       "id": "ai",
-      "title": "四、多邻国与智能数据助手"
+      "title": "五、多邻国与智能数据助手"
     }
   ],
   "apps": [
@@ -40,15 +44,24 @@ window.DATAOG_WIKI_DATA = {
     {
       "id": "standard",
       "title": "数据标准",
-      "subtitle": "字典·落标·比对·改代码",
+      "subtitle": "字典 · 落标 · 调码",
       "icon": "layers",
       "gradient": "linear-gradient(145deg, #4f46e5, #7c3aed)",
       "chapterIds": [
         "ch05-std-dict",
         "ch06-std-migrate",
         "ch07-changelog-rollback",
-        "ch08-cross-compare",
         "ch09-code-adjust"
+      ]
+    },
+    {
+      "id": "comparator",
+      "title": "数据比对",
+      "subtitle": "结构诊断 · 血缘解析 · 全量核对",
+      "icon": "swap",
+      "gradient": "linear-gradient(145deg, #2563eb, #0284c7)",
+      "chapterIds": [
+        "ch08-cross-compare"
       ]
     },
     {
@@ -100,130 +113,130 @@ window.DATAOG_WIKI_DATA = {
   "overviewVideo": {
     "src": "media/videos/ch00-overview.mp4",
     "poster": "media/posters/ch00-overview.webp",
-    "duration": 70.42,
-    "sizeBytes": 2975094,
+    "duration": 72.33,
+    "sizeBytes": 3752323,
     "chapters": [
       {
         "time": 1.5,
-        "label": "macOS 桌面与五大应用坞"
+        "label": "macOS 桌面与六大应用坞"
       },
       {
-        "time": 15.04,
+        "time": 15.59,
         "label": "数据标准与单库保序贯标"
       },
       {
-        "time": 29.18,
-        "label": "星环与 DWS 五虚拟列跨环境比对"
+        "time": 29.72,
+        "label": "独立「数据比对」与全量一致性核对"
       },
       {
-        "time": 41.97,
+        "time": 44.05,
         "label": "数据探查在线编辑与多邻国翻译"
       },
       {
-        "time": 54.4,
+        "time": 56.48,
         "label": "智能数据助手与 Git/SVN 团队同步"
       }
     ],
     "cues": [
       {
         "start": 1.5,
-        "end": 4.179,
-        "text": "欢迎来到 Data.O.G",
-        "scene": "macOS 桌面与五大应用坞"
+        "end": 4.935,
+        "text": "欢迎来到 Data.O.G 5.0",
+        "scene": "macOS 桌面与六大应用坞"
       },
       {
-        "start": 4.179,
-        "end": 8.095,
+        "start": 4.935,
+        "end": 8.773,
         "text": "这是一款以 macOS 桌面美学打造的",
-        "scene": "macOS 桌面与五大应用坞"
+        "scene": "macOS 桌面与六大应用坞"
       },
       {
-        "start": 8.095,
-        "end": 11.393,
+        "start": 8.773,
+        "end": 12.006,
         "text": "离线数据工程与信创治理一体化平台",
-        "scene": "macOS 桌面与五大应用坞"
+        "scene": "macOS 桌面与六大应用坞"
       },
       {
-        "start": 11.393,
-        "end": 14.484,
-        "text": "底部应用坞汇聚五大独立核心模块",
-        "scene": "macOS 桌面与五大应用坞"
+        "start": 12.006,
+        "end": 15.036,
+        "text": "底部应用坞汇聚六大独立核心模块",
+        "scene": "macOS 桌面与六大应用坞"
       },
       {
-        "start": 15.04,
-        "end": 16.625,
+        "start": 15.587,
+        "end": 17.172,
         "text": "在数据标准中枢",
         "scene": "数据标准与单库保序贯标"
       },
       {
-        "start": 16.625,
-        "end": 21.606,
+        "start": 17.172,
+        "end": 22.153,
         "text": "我们以启明商业银行一百六十四条金融标准为底座",
         "scene": "数据标准与单库保序贯标"
       },
       {
-        "start": 21.606,
-        "end": 25.454,
+        "start": 22.153,
+        "end": 26.001,
         "text": "自动核验华为 DWS 库表落标状态",
         "scene": "数据标准与单库保序贯标"
       },
       {
-        "start": 25.454,
-        "end": 28.624,
+        "start": 26.001,
+        "end": 29.171,
         "text": "并支持原地改表与保序原子重建",
         "scene": "数据标准与单库保序贯标"
       },
       {
-        "start": 29.177,
-        "end": 33.053,
-        "text": "跨环境比对将星环 Inceptor 与",
-        "scene": "星环与 DWS 五虚拟列跨环境比对"
+        "start": 29.724,
+        "end": 33.993,
+        "text": "全新独立的「数据比对」应用支持免数标直连映射",
+        "scene": "独立「数据比对」与全量一致性核对"
       },
       {
-        "start": 33.053,
-        "end": 36.929,
-        "text": "华为 DWS 拉到同一张五栏防重叠看板",
-        "scene": "星环与 DWS 五虚拟列跨环境比对"
+        "start": 33.993,
+        "end": 38.649,
+        "text": "存储过程 AI 血缘追问与异构全量数据一致性核对",
+        "scene": "独立「数据比对」与全量一致性核对"
       },
       {
-        "start": 36.929,
-        "end": 41.417,
-        "text": "一眼识别异标绑定，位长不足与小数精度截断隐患",
-        "scene": "星环与 DWS 五虚拟列跨环境比对"
+        "start": 38.649,
+        "end": 43.5,
+        "text": "带白名单豁免与 Apple Pay 风格清晰回执单",
+        "scene": "独立「数据比对」与全量一致性核对"
       },
       {
-        "start": 41.969,
-        "end": 45.512,
+        "start": 44.053,
+        "end": 47.596,
         "text": "数据探查兼具 DBeaver 级在",
         "scene": "数据探查在线编辑与多邻国翻译"
       },
       {
-        "start": 45.512,
-        "end": 48.847,
+        "start": 47.596,
+        "end": 50.931,
         "text": "线编辑与四道硬件只读 AI 探查",
         "scene": "数据探查在线编辑与多邻国翻译"
       },
       {
-        "start": 48.847,
-        "end": 53.849,
+        "start": 50.931,
+        "end": 55.933,
         "text": "多邻国支持中文智能命名与四层嵌套视图血缘穿透翻译",
         "scene": "数据探查在线编辑与多邻国翻译"
       },
       {
-        "start": 54.401,
-        "end": 59.938,
+        "start": 56.483,
+        "end": 62.02,
         "text": "旗舰智能数据助手融合深度思考流式输出与受控写确认门禁",
         "scene": "智能数据助手与 Git/SVN 团队同步"
       },
       {
-        "start": 59.938,
-        "end": 64.836,
+        "start": 62.02,
+        "end": 66.918,
         "text": "配合三层分离工作区与 Git/SVN 分片同步",
         "scene": "智能数据助手与 Git/SVN 团队同步"
       },
       {
-        "start": 64.836,
-        "end": 67.817,
+        "start": 66.918,
+        "end": 69.899,
         "text": "打造零密钥泄露的团队协作闭环",
         "scene": "智能数据助手与 Git/SVN 团队同步"
       }
@@ -598,7 +611,7 @@ window.DATAOG_WIKI_DATA = {
         },
         {
           "title": "品牌视觉全栈持久化",
-          "desc": "内置四款明暗壁纸预设，支持自定义壁纸、主 Logo（联动 Favicon）与五大模块图标。"
+          "desc": "内置四款明暗壁纸预设，支持自定义壁纸、主 Logo（联动 Favicon）与六大模块图标。"
         }
       ],
       "steps": [
@@ -1299,8 +1312,8 @@ window.DATAOG_WIKI_DATA = {
       "video": {
         "src": "media/videos/ch06-std-migrate.mp4",
         "poster": "media/posters/ch06-std-migrate.webp",
-        "duration": 91.62,
-        "sizeBytes": 5009334,
+        "duration": 104.38,
+        "sizeBytes": 4503259,
         "chapters": [
           {
             "time": 1.5,
@@ -1349,116 +1362,116 @@ window.DATAOG_WIKI_DATA = {
             "scene": "左侧目录树与三维落标核验"
           },
           {
-            "start": 17.75,
-            "end": 20.291,
+            "start": 17.749,
+            "end": 20.29,
             "text": "展开右上角对标设置抽屉",
             "scene": "对标设置抽屉与动态适配策略试算"
           },
           {
-            "start": 20.291,
-            "end": 24.218,
+            "start": 20.29,
+            "end": 24.217,
             "text": "可按库切换标准格式与统计口径双开关",
             "scene": "对标设置抽屉与动态适配策略试算"
           },
           {
-            "start": 24.218,
-            "end": 26.99,
+            "start": 24.217,
+            "end": 26.989,
             "text": "更能配置库级动态适配策略",
             "scene": "对标设置抽屉与动态适配策略试算"
           },
           {
-            "start": 26.99,
-            "end": 29.993,
+            "start": 26.989,
+            "end": 29.992,
             "text": "在官方字典保持原样的前提下",
             "scene": "对标设置抽屉与动态适配策略试算"
           },
           {
-            "start": 29.993,
-            "end": 33.458,
+            "start": 29.992,
+            "end": 33.457,
             "text": "实时试算字符三倍扩容或原长直转",
             "scene": "对标设置抽屉与动态适配策略试算"
           },
           {
-            "start": 33.458,
-            "end": 36.23,
+            "start": 33.457,
+            "end": 36.229,
             "text": "NVARCHAR2 效果",
             "scene": "对标设置抽屉与动态适配策略试算"
           },
           {
-            "start": 36.784,
-            "end": 40.718,
+            "start": 36.78,
+            "end": 40.714,
             "text": "支持按 Schema 范围导出断网可交互的",
             "scene": "库级离线报告与全局持久化队列"
           },
           {
-            "start": 40.718,
-            "end": 44.464,
+            "start": 40.714,
+            "end": 44.46,
             "text": "库级 HTML 与单页 Excel 报告",
             "scene": "库级离线报告与全局持久化队列"
           },
           {
-            "start": 44.464,
-            "end": 46.338,
+            "start": 44.46,
+            "end": 46.334,
             "text": "切至贯标改造执行队列",
             "scene": "库级离线报告与全局持久化队列"
           },
           {
-            "start": 46.338,
-            "end": 48.773,
+            "start": 46.334,
+            "end": 48.769,
             "text": "系统已自动按 L1 改名至",
             "scene": "库级离线报告与全局持久化队列"
           },
           {
-            "start": 48.773,
-            "end": 51.208,
+            "start": 48.769,
+            "end": 51.204,
             "text": "L4 安全四级危险标色排程",
             "scene": "库级离线报告与全局持久化队列"
           },
           {
-            "start": 51.761,
-            "end": 56.375,
+            "start": 51.757,
+            "end": 56.371,
             "text": "勾选贷款合同表的四条待改规则并点击执行",
             "scene": "真实执行原地 ALTER 贯标"
           },
           {
-            "start": 56.375,
-            "end": 60.26,
+            "start": 56.371,
+            "end": 60.256,
             "text": "在执行前汇总确认并自动创建还原点",
             "scene": "真实执行原地 ALTER 贯标"
           },
           {
-            "start": 60.26,
-            "end": 66.574,
+            "start": 60.256,
+            "end": 66.57,
             "text": "系统在真实华为 DWS 活库事务中完成改名与类型转换",
             "scene": "真实执行原地 ALTER 贯标"
           },
           {
-            "start": 66.574,
-            "end": 70.217,
+            "start": 66.57,
+            "end": 70.213,
             "text": "自动核验达标并三秒绿光渐隐退场",
             "scene": "真实执行原地 ALTER 贯标"
           },
           {
-            "start": 70.77,
-            "end": 74.559,
+            "start": 70.768,
+            "end": 74.557,
             "text": "遇到字段互换占名或分布列改类型时",
             "scene": "链式占名冲突与 DWS 物理列保序重建"
           },
           {
-            "start": 74.559,
-            "end": 77.4,
+            "start": 74.557,
+            "end": 77.398,
             "text": "引擎自动切换保序重建策略",
             "scene": "链式占名冲突与 DWS 物理列保序重建"
           },
           {
-            "start": 77.4,
-            "end": 82.847,
+            "start": 77.398,
+            "end": 82.845,
             "text": "预览按原始物理列序生成影子表的完整事务 SQL",
             "scene": "链式占名冲突与 DWS 物理列保序重建"
           },
           {
-            "start": 82.847,
-            "end": 88.53,
+            "start": 82.845,
+            "end": 88.528,
             "text": "一键原子迁移数据，确保行数零丢失，下游查询零错位",
             "scene": "链式占名冲突与 DWS 物理列保序重建"
           }
@@ -1727,7 +1740,7 @@ window.DATAOG_WIKI_DATA = {
             "「有效变更」模式将同一列的多次变更折叠为净映射，每行用三行紧凑 Diff 对比改名、改类型与中文注释变化。",
             "切至「完整流水」可按状态（已生效 / 已回滚 / 回滚事件）与风险级别（L1–L4）筛选，并支持在线编辑每条业务备注。"
           ],
-          "tip": "点击顶栏「代码调整 →」即可把当前筛选后的变更净台账直接推送给 Step 4 做 SQL 与 XML 脚本自动改写。"
+          "tip": "点击顶栏「代码调整 →」即可把当前筛选后的变更净台账直接推送给 Step 3 做 SQL 与 XML 脚本自动改写。"
         },
         {
           "title": "创建命名 Checkpoint 安全还原点",
@@ -1747,7 +1760,7 @@ window.DATAOG_WIKI_DATA = {
           "bullets": [
             "导出包含 5 个精美页签的工作簿：变更总览（动态公式 + 按表超链接）、有效变更清单、完整变更流水、还原点与元数据。",
             "有效变更清单严格零合并单元格，自动差异高亮并预留人工复核状态下拉框与条件格式，发给业务评审后可直接回导复放。",
-            "同时支持导出标准 JSON 变更台账，供离线环境或跨机器 Step 4 代码改写底座导入消费。"
+            "同时支持导出标准 JSON 变更台账，供离线环境或跨机器 Step 3 代码改写底座导入消费。"
           ],
           "tip": "导出的 Excel 附带初始缓存值，即使在未打开 Excel 重算的只读预览器里也能立刻看到准确汇总数字。"
         },
@@ -1784,229 +1797,247 @@ window.DATAOG_WIKI_DATA = {
     },
     {
       "id": "ch08-cross-compare",
-      "groupId": "standard",
+      "groupId": "comparator",
       "badge": "第 08 章",
-      "moduleLabel": "数据标准 · Step 3 跨环境比对",
-      "accent": "#7c3aed",
-      "shortTitle": "08. Step 3 五虚拟列跨环境比对",
-      "title": "Step 3：星环 vs 华为 DWS 五虚拟列跨环境比对",
-      "summary": "macOS Sequoia 五虚拟列防重叠工作台，一眼穿透星环与华为 DWS 两侧异标冲突、位长精度截断隐患，并实测 150 表百表大中台热切换。",
+      "moduleLabel": "独立应用 · 数据比对 (v5.0)",
+      "accent": "#2563eb",
+      "shortTitle": "08. 独立「数据比对」与全量核对",
+      "title": "数据比对：结构诊断、两阶段血缘与全量数据核对",
+      "summary": "v5.0.0 全新独立桌面应用！彻底解除数据标准强制前置，支持跨库与同库多链路管理、Excel/存储过程 AI 追问血缘、异构全量白名单数据核对与 Apple Pay 回执审计。",
       "video": {
         "src": "media/videos/ch08-cross-compare.mp4",
         "poster": "media/posters/ch08-cross-compare.webp",
-        "duration": 76.25,
-        "sizeBytes": 3042101,
+        "duration": 89.08,
+        "sizeBytes": 3133825,
         "chapters": [
           {
             "time": 1.5,
-            "label": "五虚拟列防重叠图形化看板"
+            "label": "免数标直连映射与精准结构容量诊断"
           },
           {
-            "time": 21.33,
-            "label": "位长不足、精度不足与类型转换诊断"
+            "time": 23.3,
+            "label": "Excel 映射导入与存储过程 AI 血缘追问"
           },
           {
-            "time": 38.54,
-            "label": "一键热切换 150 表信创中台压测工作区"
+            "time": 43.27,
+            "label": "异构全量数据一致性核对与白名单豁免"
           },
           {
-            "time": 56.27,
-            "label": "24 列库级离线交互报告导出"
+            "time": 66.45,
+            "label": "差异下钻与 Apple Wallet 历史回执审计"
           }
         ],
         "cues": [
           {
             "start": 1.5,
-            "end": 6.906,
-            "text": "跨环境比对采用 macOS 五虚拟列防重叠布局",
-            "scene": "五虚拟列防重叠图形化看板"
+            "end": 4.27,
+            "text": "Data.O.G 5.0",
+            "scene": "免数标直连映射与精准结构容量诊断"
           },
           {
-            "start": 6.906,
-            "end": 11.841,
-            "text": "将星环与华为 DWS 两侧字段拉入同一画布",
-            "scene": "五虚拟列防重叠图形化看板"
+            "start": 4.27,
+            "end": 7.503,
+            "text": "将数据比对升级为独立桌面应用",
+            "scene": "免数标直连映射与精准结构容量诊断"
           },
           {
-            "start": 11.841,
-            "end": 14.191,
-            "text": "统一单卡代表同标一致",
-            "scene": "五虚拟列防重叠图形化看板"
+            "start": 7.503,
+            "end": 11.197,
+            "text": "左侧按比对链路管理跨库与同库表对",
+            "scene": "免数标直连映射与精准结构容量诊断"
           },
           {
-            "start": 14.191,
-            "end": 17.482,
-            "text": "异标双胶囊瞬间暴露证件号码错",
-            "scene": "五虚拟列防重叠图形化看板"
+            "start": 11.197,
+            "end": 16.276,
+            "text": "右侧直连矩阵无需强制绑标即可精准标出位长不足",
+            "scene": "免数标直连映射与精准结构容量诊断"
           },
           {
-            "start": 17.482,
-            "end": 20.772,
-            "text": "绑统一社会信用代码的隐蔽隐患",
-            "scene": "五虚拟列防重叠图形化看板"
+            "start": 16.276,
+            "end": 19.277,
+            "text": "小数精度缩窄与类型转换隐患",
+            "scene": "免数标直连映射与精准结构容量诊断"
           },
           {
-            "start": 21.326,
-            "end": 27.044,
-            "text": "切换至借据明细表，目标字段胶囊自动标注位长不足",
-            "scene": "位长不足、精度不足与类型转换诊断"
+            "start": 19.277,
+            "end": 22.74,
+            "text": "并支持一键设定主键与多源表标注",
+            "scene": "免数标直连映射与精准结构容量诊断"
           },
           {
-            "start": 27.044,
-            "end": 31.518,
-            "text": "小数精度缩窄以及浮点转定点等跨库风险",
-            "scene": "位长不足、精度不足与类型转换诊断"
+            "start": 23.298,
+            "end": 26.712,
+            "text": "血缘解析工作台支持第一阶段升级版",
+            "scene": "Excel 映射导入与存储过程 AI 血缘追问"
           },
           {
-            "start": 31.518,
-            "end": 35.993,
-            "text": "点击顶部分段胶囊即可一键聚焦高危字段",
-            "scene": "位长不足、精度不足与类型转换诊断"
+            "start": 26.712,
+            "end": 29.699,
+            "text": "Excel 映射一键预览导入",
+            "scene": "Excel 映射导入与存储过程 AI 血缘追问"
           },
           {
-            "start": 35.993,
-            "end": 37.982,
-            "text": "彻底杜绝迁库截断",
-            "scene": "位长不足、精度不足与类型转换诊断"
+            "start": 29.699,
+            "end": 33.539,
+            "text": "以及第二阶段存储过程 AI 血缘穿透",
+            "scene": "Excel 映射导入与存储过程 AI 血缘追问"
           },
           {
-            "start": 38.536,
-            "end": 40.571,
-            "text": "点击顶栏工作区胶囊",
-            "scene": "一键热切换 150 表信创中台压测工作区"
+            "start": 33.539,
+            "end": 37.38,
+            "text": "上传风控存储过程后自动折算中间临时表",
+            "scene": "Excel 映射导入与存储过程 AI 血缘追问"
           },
           {
-            "start": 40.571,
-            "end": 44.189,
-            "text": "热切换至包含一百五十六张星环表与",
-            "scene": "一键热切换 150 表信创中台压测工作区"
+            "start": 37.38,
+            "end": 42.714,
+            "text": "并主动弹出追问卡片索要缺失上游表代码或一键标记终点",
+            "scene": "Excel 映射导入与存储过程 AI 血缘追问"
           },
           {
-            "start": 44.189,
-            "end": 46.902,
-            "text": "一百六十二张 DWS 表",
-            "scene": "一键热切换 150 表信创中台压测工作区"
+            "start": 43.265,
+            "end": 47.523,
+            "text": "切至数据核对，可配置统一或分库过滤条件",
+            "scene": "异构全量数据一致性核对与白名单豁免"
           },
           {
-            "start": 46.902,
-            "end": 50.746,
-            "text": "近六千个字段的百表级信创中台工作区",
-            "scene": "一键热切换 150 表信创中台压测工作区"
+            "start": 47.523,
+            "end": 51.78,
+            "text": "参数占位与空串转空，去尾空格，数值尾零",
+            "scene": "异构全量数据一致性核对与白名单豁免"
           },
           {
-            "start": 50.746,
-            "end": 55.72,
-            "text": "左上角映射选择器依旧支持表名与字段名毫秒秒搜",
-            "scene": "一键热切换 150 表信创中台压测工作区"
+            "start": 51.78,
+            "end": 54.021,
+            "text": "日期对齐等白名单规则",
+            "scene": "异构全量数据一致性核对与白名单豁免"
           },
           {
-            "start": 56.272,
-            "end": 61.068,
-            "text": "支持按 Schema 筛选一键导出二十四列单页",
-            "scene": "24 列库级离线交互报告导出"
+            "start": 54.021,
+            "end": 58.726,
+            "text": "自适应双引擎在硬件只读会话下流式完成星环与",
+            "scene": "异构全量数据一致性核对与白名单豁免"
           },
           {
-            "start": 61.068,
-            "end": 64.196,
-            "text": "Excel 与离线交互网页报告",
-            "scene": "24 列库级离线交互报告导出"
+            "start": 58.726,
+            "end": 61.191,
+            "text": "华为 DWS 全量核对",
+            "scene": "异构全量数据一致性核对与白名单豁免"
           },
           {
-            "start": 64.196,
-            "end": 66.489,
-            "text": "既含全量已映射表对诊断",
-            "scene": "24 列库级离线交互报告导出"
+            "start": 61.191,
+            "end": 65.897,
+            "text": "并呈现 Apple Pay 风格清晰回执单",
+            "scene": "异构全量数据一致性核对与白名单豁免"
           },
           {
-            "start": 66.489,
-            "end": 69.409,
-            "text": "也贴心列出同名推荐未配对清单",
-            "scene": "24 列库级离线交互报告导出"
+            "start": 66.45,
+            "end": 71.511,
+            "text": "点开任意表的差异明细即可逐行核对来源与目标原值",
+            "scene": "差异下钻与 Apple Wallet 历史回执审计"
           },
           {
-            "start": 69.409,
-            "end": 72.328,
-            "text": "断网发给开发团队即可逐项整改",
-            "scene": "24 列库级离线交互报告导出"
+            "start": 71.511,
+            "end": 74.592,
+            "text": "查看列级指纹与 SQL 存证",
+            "scene": "差异下钻与 Apple Wallet 历史回执审计"
+          },
+          {
+            "start": 74.592,
+            "end": 78.993,
+            "text": "并导出五页签 Excel 或离线网页回执",
+            "scene": "差异下钻与 Apple Wallet 历史回执审计"
+          },
+          {
+            "start": 78.993,
+            "end": 82.293,
+            "text": "全部核对批次沉淀至历史回执账单",
+            "scene": "差异下钻与 Apple Wallet 历史回执审计"
+          },
+          {
+            "start": 82.293,
+            "end": 84.714,
+            "text": "随时一键复跑或追溯审计",
+            "scene": "差异下钻与 Apple Wallet 历史回执审计"
           }
         ]
       },
       "highlights": [
         {
-          "title": "五虚拟列防重叠图形看板",
-          "desc": "左待选 | 左已绑 | 中央标准卡 | 右已绑 | 右待选，统一单卡与异标双胶囊一目了然。"
+          "title": "免数标直连映射与多源诊断",
+          "desc": "支持 1:1 跨库卸装与 N:1 同库加工映射，自动标出位长不足、精度缩窄与类型转换，数标按需选挂。"
         },
         {
-          "title": "位长/精度包络与类型转换雷达",
-          "desc": "自动检出 VARCHAR 200→60 位长不足、DECIMAL 20,4→18,2 精度不足与 DOUBLE→NUMERIC 转换。"
+          "title": "两阶段血缘解析工作台",
+          "desc": "阶段一升级版 Excel 预览导入；阶段二上传存储过程由 AI 穿透临时表并主动追问缺失上游脚本。"
         },
         {
-          "title": "百表大中台毫秒热切换",
-          "desc": "实测 156 星环表 × 162 DWS 表（5,890 字段）秒级搜表搜字段，一键出 24 列离线报告。"
+          "title": "异构全量一致性自适应核对",
+          "desc": "硬件只读双引擎（临时 SQLite 零排序错位流式比对 + 主键分桶下钻），内置空串↔NULL 等白名单豁免。"
         }
       ],
       "steps": [
         {
-          "title": "五虚拟列看板识别异标双胶囊与单侧绑标",
-          "path": "数据标准 → 3. 跨环境比对 → 左上角映射选择器 → dwd_cust_base_info",
-          "screenshot": "media/screenshots/ch08_cross_five_columns.webp",
+          "title": "免数标直连映射矩阵与精准结构容量诊断",
+          "path": "底部 Dock → 数据比对 → 映射与结构",
+          "screenshot": "media/screenshots/ch08_cmp_mapping_structure.webp",
           "bullets": [
-            "自动继承 Step 2 按库持久化的落标标准格式与字段绑定，顶部双端甲板清晰展示来源库（星环）与目标库（DWS）。",
-            "同标一致字段合并为清爽单卡（UNIFIED）；zjhm 在星环误绑统一社会信用代码、DWS 绑证件号码时自动分裂为异标双胶囊（SPLIT_DIFF）。",
-            "待选字段可直接拖拽或点选至中栏标准卡片快速建立跨端映射，支持「智能配对」一键完成高置信度自动配对。"
+            "左侧边栏按「比对链路」组织跨库比对（如星环 → DWS、Oracle → DWS）与同库上下游比对，支持自由拖拽调宽与搜索。",
+            "右侧极简 Apple HIG 直连矩阵清晰呈现「来源字段 | 结构兼容与映射诊断 | 目标字段」，无需先绑数据标准即可立即检出位长不足（200→60）、精度不足（4→2）与浮点转定点风险。",
+            "点击行首钥匙图标即可设定数据核对对齐键，按需开启「显示数标」仍可保留数据标准联动与一键「推送待贯标 → 数据标准」。"
           ],
-          "tip": "点击底部目标字段的「推送贯标 →」可将差异直接送入 Step 2 贯标队列闭环整改。"
+          "tip": "历史旧工作区的跨环境映射会在升级后自动无损迁移至默认链路，零数据丢失。"
         },
         {
-          "title": "位长不足、小数精度缩窄与类型转换精准过滤",
-          "path": "映射选择器 → dwd_loan_receipt → 中栏「位长/精度不足」胶囊",
-          "screenshot": "media/screenshots/ch08_cross_compat_alerts.webp",
+          "title": "两阶段血缘解析：Excel 预览导入与存储过程 AI 追问",
+          "path": "数据比对 → 血缘解析 → Excel 映射导入 / 存储过程 AI 血缘解析",
+          "screenshot": "media/screenshots/ch08_cmp_lineage_studio.webp",
           "bullets": [
-            "在 dwd_cust_base_info 标红 cust_nm（位长不足 200→60）与 reg_addr（位长不足 无界→120），防迁库字符串截断。",
-            "在 dwd_loan_receipt 检出 disburse_amt / loan_bal_amt（精度不足 4→2）以及 exec_int_rate（浮点转定点 DOUBLE→NUMERIC）。",
-            "利用中栏吸顶毛玻璃分段筛选胶囊（全部 / 一致 / 差异 / 单侧 / 位长精度不足 / 类型转换）秒级聚焦高危迁移风险。"
+            "阶段一（Excel 导入）：下载多源映射模板（支持跨库 1:1、同库 N:1 汇聚、主键标记与过滤条件，无需数标列），上传后先干跑预览再落盘。",
+            "阶段二（存储过程 AI 血缘）：上传 PL/pgSQL、Oracle PL/SQL 或 Hive/Inceptor 脚本，引擎自动穿透临时表与 CTE 折算端到端字段血缘。",
+            "发现缺失上游加工逻辑时，界面呈现结构化追问卡片，支持逐表「补充存储过程」继续追溯或一键「以此为终点」收敛提交至链路。"
           ],
-          "tip": "兼容包络算法同时校验定点数整数位与小数位双维容量，比单纯比字符串长度更贴近真实金融账务精度要求。"
+          "tip": "同时预留了第三阶段（多 Schema AI Goal 自主探索）数据契约与接口扩展位，平滑演进至后续版本。"
         },
         {
-          "title": "热切换 150 表信创中台压测工作区秒搜体验",
-          "path": "顶栏工作区胶囊 → 切换「全行150表信创中台工作区」→ 左上角映射表对选择器",
-          "screenshot": "media/screenshots/ch08_cross_150tables_picker.webp",
+          "title": "异构全量数据一致性核对、白名单豁免与 Apple Pay 回执",
+          "path": "数据比对 → 数据核对 → 配置条件与白名单 → 开始核对",
+          "screenshot": "media/screenshots/ch08_cmp_reconcile_receipt.webp",
           "bullets": [
-            "一键热切换至包含 156 张星环表 × 162 张 DWS 表、5,890 个双端字段、5,222 条跨端绑标与 120 对映射表的大体量工作区。",
-            "左上角 .cross-pair-picker 支持输入表名或任意字段名毫秒级模糊检索定位对应映射表对，并完整保护中文输入法组合态。",
-            "60 秒温连接池与双库并发预热保证大工作区切表顺滑如丝。"
+            "支持单表或链路内批量多表核对，提供统一 WHERE（自动映射 A/B 字段名 + ${biz_date} 参数防注入替换）与分库独立条件。",
+            "内置五大异构白名单预设（如空串 ↔ NULL、去尾空格、数值尾零、日期时间对齐、浮点容差、自定义 NULL 占位符等），完整记录每项豁免次数。",
+            "全部查询严格经由硬件只读通道与流式分批读取执行；完成后呈现 Apple Pay 风格清晰回执单，附带全量一致率、差异计数、白名单豁免明细与 SHA-256 存证摘要。"
           ],
-          "tip": "对外汇报或客户现场演示时，可用 150 表中台快照展示生产级性能，再秒切回活库工作区执行真实 SQL 与改表。"
+          "tip": "小于 50 万行自动走临时 SQLite 零排序错位流式比对（免疫异构库 ORDER BY 规则差异），超大表自动切换主键区间分桶下钻。"
         },
         {
-          "title": "24 列库级离线交互 HTML 与单 Sheet Excel 报告",
-          "path": "3. 跨环境比对 → 导出报告",
-          "screenshot": "media/screenshots/ch08_cross_export_report.webp",
+          "title": "差异明细下钻、5-Sheet Excel/离线 HTML 导出与历史账单",
+          "path": "数据核对回执 → 差异明细 / 历史回执",
+          "screenshot": "media/screenshots/ch08_cmp_history_wallet.webp",
           "bullets": [
-            "导出弹窗支持勾选来源/目标 Schema 并默认聚焦已配对范围，免手工逐表勾选直接生成全库级报告。",
-            "输出 24 列单 Sheet Excel 与断网可交互 HTML 报告（内嵌五栏看板筛选与单 Sheet Excel 导出器）。",
-            "报告同步附带「推荐同名未配对表」清单供人工复核，严格只推荐不擅自写脏数据。"
+            "点击任意表行的「差异明细」「列级指纹」或「SQL 存证」，在原生弹窗内按值差异/仅来源/仅目标筛选并检索来源与目标原值。",
+            "一键导出 5-Sheet 审计 Excel（回执总览 / 表级汇总 / 列级指纹 / 差异明细 / SQL 存证）与零外链离线交互 HTML 回执单。",
+            "「历史回执」页签采用 Apple Wallet 账单式列表沉淀历次核对记录，支持点选查阅完整回执、仅重试异常表或复载条件再次核对。"
           ],
-          "tip": "生成的离线 .html 报告为纯单文件，直接通过内网即时通讯发给甲方开发组即可双击打开逐表筛选整改。"
+          "tip": "回执记录保存在本机私有保险箱，不污染团队共享 .dataog.db 工作区体积。"
         }
       ],
       "scenarioFacts": [
         {
-          "label": "活库跨端对比",
-          "value": "星环 Inceptor (26 对象) vs 华为 DWS (31 对象) · 15 对映射"
+          "label": "独立应用形态",
+          "value": "顶部 4 分段聚焦：映射与结构 · 血缘解析 · 数据核对 · 历史回执"
         },
         {
-          "label": "百表压测中台",
-          "value": "156 星环表 × 162 DWS 表 · 5,890 字段 · 120 已映射对 + 20 推荐对"
+          "label": "全量核对引擎",
+          "value": "自适应双引擎（零排序错位流式 Diff + 主键区间分桶下钻）· 100% 硬件只读"
         },
         {
-          "label": "兼容诊断维度",
-          "value": "字符串位长包络 · 定点整/小双维精度 · 显式跨类型转换"
+          "label": "异构白名单预设",
+          "value": "通用异构 / Oracle→DWS / 星环→DWS / MySQL→DWS / 严格精确"
         },
         {
-          "label": "报告交付物",
-          "value": "24 列库级单 Sheet .xlsx + 自包含离线交互 .html"
+          "label": "双类交付回执",
+          "value": "结构报告 (24列 .xlsx/.html) + 数据核对回执 (5-Sheet .xlsx / 离线 .html)"
         }
       ]
     },
@@ -2014,128 +2045,128 @@ window.DATAOG_WIKI_DATA = {
       "id": "ch09-code-adjust",
       "groupId": "standard",
       "badge": "第 09 章",
-      "moduleLabel": "数据标准 · Step 4 代码自动调整",
+      "moduleLabel": "数据标准 · Step 3 代码自动调整",
       "accent": "#2563eb",
-      "shortTitle": "09. Step 4 SQL 与 XML 代码改写",
-      "title": "Step 4：贯标后 SQL 与 XML 代码自动调整",
+      "shortTitle": "09. Step 3 SQL 与 XML 代码改写",
+      "title": "Step 3：贯标后 SQL 与 XML 代码自动调整",
       "summary": "库表改名改类型后下游脚本怎么办？全宽双子工作台自动消费变更台账，零 Token 确定性改写 SQL、Amarsoft JBO 与 MyBatis XML，保留 100% 原始格式。",
       "video": {
         "src": "media/videos/ch09-code-adjust.mp4",
         "poster": "media/posters/ch09-code-adjust.webp",
-        "duration": 71.17,
-        "sizeBytes": 2740572,
+        "duration": 68.17,
+        "sizeBytes": 2317542,
         "chapters": [
           {
             "time": 1.5,
             "label": "SQL 脚本确定性改名与 ANSI 类型转换"
           },
           {
-            "time": 19.02,
+            "time": 18.95,
             "label": "Myers Diff 逐条勾选与变更底座溯源"
           },
           {
-            "time": 34.8,
+            "time": 34.72,
             "label": "Amarsoft JBO XML 零损 Exact-Span 改写"
           },
           {
-            "time": 53.59,
+            "time": 53.51,
             "label": "MyBatis 桥接改写与八类结构体检"
           }
         ],
         "cues": [
           {
             "start": 1.5,
-            "end": 6.858,
-            "text": "库表贯标完成后，第四步自动承接共享工作区变更台账",
+            "end": 6.836,
+            "text": "库表贯标完成后，第三步自动承接共享工作区变更台账",
             "scene": "SQL 脚本确定性改名与 ANSI 类型转换"
           },
           {
-            "start": 6.858,
-            "end": 10.654,
+            "start": 6.836,
+            "end": 10.615,
             "text": "上传启明银行信贷日终 ETL 脚本",
             "scene": "SQL 脚本确定性改名与 ANSI 类型转换"
           },
           {
-            "start": 10.654,
-            "end": 15.789,
+            "start": 10.615,
+            "end": 15.728,
             "text": "零 Token 确定性引擎精准改写全部 CTE",
             "scene": "SQL 脚本确定性改名与 ANSI 类型转换"
           },
           {
-            "start": 15.789,
-            "end": 18.468,
+            "start": 15.728,
+            "end": 18.396,
             "text": "联表条件与字面量日期强转",
             "scene": "SQL 脚本确定性改名与 ANSI 类型转换"
           },
           {
-            "start": 19.023,
-            "end": 25.017,
+            "start": 18.95,
+            "end": 24.944,
             "text": "每一处代码改写都在交互式 Diff 面板清晰标绿标红",
             "scene": "Myers Diff 逐条勾选与变更底座溯源"
           },
           {
-            "start": 25.017,
-            "end": 29.398,
+            "start": 24.944,
+            "end": 29.325,
             "text": "支持人工逐条勾选采纳，点开生效变更映射",
             "scene": "Myers Diff 逐条勾选与变更底座溯源"
           },
           {
-            "start": 29.398,
-            "end": 34.239,
+            "start": 29.325,
+            "end": 34.166,
             "text": "可随时核对上游表字段的改名与类型变更净清单",
             "scene": "Myers Diff 逐条勾选与变更底座溯源"
           },
           {
-            "start": 34.796,
-            "end": 38.289,
+            "start": 34.719,
+            "end": 38.212,
             "text": "一键切换至 XML 映射改写子工作台",
             "scene": "Amarsoft JBO XML 零损 Exact-Span 改写"
           },
           {
-            "start": 38.289,
-            "end": 43.14,
+            "start": 38.212,
+            "end": 43.063,
             "text": "同时导入 JBO 实体与 MyBatis 配置文件",
             "scene": "Amarsoft JBO XML 零损 Exact-Span 改写"
           },
           {
-            "start": 43.14,
-            "end": 47.409,
+            "start": 43.063,
+            "end": 47.332,
             "text": "Exact-Span 引擎百分百保留原始换行",
             "scene": "Amarsoft JBO XML 零损 Exact-Span 改写"
           },
           {
-            "start": 47.409,
-            "end": 48.379,
+            "start": 47.332,
+            "end": 48.302,
             "text": "缩进与注释",
             "scene": "Amarsoft JBO XML 零损 Exact-Span 改写"
           },
           {
-            "start": 48.379,
-            "end": 53.036,
+            "start": 48.302,
+            "end": 52.959,
             "text": "连 JBO 内嵌 SQL 与主键属性一并精准同步",
             "scene": "Amarsoft JBO XML 零损 Exact-Span 改写"
           },
           {
-            "start": 53.594,
-            "end": 56.638,
+            "start": 53.513,
+            "end": 56.557,
             "text": "切到 MyBatis Mapper",
             "scene": "MyBatis 桥接改写与八类结构体检"
           },
           {
-            "start": 56.638,
-            "end": 61.293,
+            "start": 56.557,
+            "end": 61.212,
             "text": "ResultMap 字段与动态 SQL 片段协同更新",
             "scene": "MyBatis 桥接改写与八类结构体检"
           },
           {
-            "start": 61.293,
-            "end": 63.979,
+            "start": 61.212,
+            "end": 63.898,
             "text": "配合八类结构体检与良构实时校验",
             "scene": "MyBatis 桥接改写与八类结构体检"
           },
           {
-            "start": 63.979,
-            "end": 67.202,
+            "start": 63.898,
+            "end": 67.121,
             "text": "最终可一键打包导出全套审计包交付投产",
             "scene": "MyBatis 桥接改写与八类结构体检"
           }
@@ -2158,7 +2189,7 @@ window.DATAOG_WIKI_DATA = {
       "steps": [
         {
           "title": "SQL 脚本确定性改名与 ANSI 标准类型转换",
-          "path": "数据标准 → 4. 贯标后代码调整 → SQL 脚本改写 → 上传 SQL → 开始分析与改写",
+          "path": "数据标准 → 3. 贯标后代码调整 → SQL 脚本改写 → 上传 SQL → 开始分析与改写",
           "screenshot": "media/screenshots/ch09_sql_rewrite_diff.webp",
           "bullets": [
             "自动读取共享工作区变更底座（支持按连接、Checkpoint 增量筛选，或导入离线 changelog.json），无需重复配置。",
@@ -2180,7 +2211,7 @@ window.DATAOG_WIKI_DATA = {
         },
         {
           "title": "Amarsoft JBO XML 零损 Exact-Span 改写",
-          "path": "4. 贯标后代码调整 → XML 映射/脚本改写 → 上传 XML",
+          "path": "3. 贯标后代码调整 → XML 映射/脚本改写 → 上传 XML",
           "screenshot": "media/screenshots/ch09_xml_jbo_diff.webp",
           "bullets": [
             "切至 XML 子工作台共享同一套变更底座，批量上传 Amarsoft JBO 实体配置 jbo_loan_contract.xml 与 MyBatis Mapper。",

@@ -88,6 +88,7 @@ const DEFAULT_RESERVED_IDS = new Set([
   "settings",
   "explorer",
   "standard",
+  "comparator",
   "polyglot",
   "platform",
   "core",
@@ -121,7 +122,7 @@ export function openAboutDialog() {
     typeof document !== "undefined"
       ? document.querySelector?.('meta[name="dataog-ui-version"]')?.getAttribute?.("content")
       : "";
-  const ver = String(store.state.version || metaVer || "4.9.1");
+  const ver = String(store.state.version || metaVer || "5.0.0");
   const abi = String(store.state.platformAbi || "4.0");
   const about = store.state.about || {};
   const author = String(about.author || "artxom");

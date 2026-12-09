@@ -1083,9 +1083,9 @@ const { migratorApi } = await imp("static/js/api/migrator_api.js");
 await imp("static/js/apps/index.js");
 const { getDesktopApp, resolveAppRoute } = await imp("static/js/core/app_registry.js");
 
-// 0. Verify apps/index.js standard summary & legacyRoutes for Step 4
+// 0. Verify apps/index.js standard summary & legacyRoutes for Step 3 (v5.0 decoupled comparator)
 const stdApp = getDesktopApp("standard");
-if (!stdApp || stdApp.defaultSummary !== "字典 · 落标 · 比对 · 调码") {
+if (!stdApp || stdApp.defaultSummary !== "字典 · 落标 · 调码") {
   throw new Error(`Unexpected standard defaultSummary: ${stdApp?.defaultSummary}`);
 }
 const rAdj = resolveAppRoute("code_adjust");
@@ -1116,14 +1116,14 @@ if (xmlBox.downloadLabel !== ".xml" || !xmlBox.mimeType.includes("application/xm
   throw new Error(`SqlCodeBox XML config mismatch: label=${xmlBox.downloadLabel}, mime=${xmlBox.mimeType}`);
 }
 
-// 3. StandardView 4-step tabs & lazy _codeAdjustPane & Step 2 -> Step 4 shortcut
+// 3. StandardView 3-step tabs & lazy _codeAdjustPane & Step 2 -> Step 3 shortcut
 const sv = new StandardView();
 if (sv._codeAdjustPane !== null) {
   throw new Error("StandardView must lazily instantiate _codeAdjustPane");
 }
 const hdr = sv.getHeaderParts();
 const tabTexts = hdr.center.children.map((b) => b.textContent);
-if (tabTexts.length !== 4 || tabTexts[3] !== "4. 贯标后代码调整") {
+if (tabTexts.length !== 3 || tabTexts[2] !== "3. 贯标后代码调整") {
   throw new Error(`Unexpected StandardView tabs: ${JSON.stringify(tabTexts)}`);
 }
 

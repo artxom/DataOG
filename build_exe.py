@@ -395,7 +395,7 @@ def build_windows_setup_installer(
             "未检测到 Inno Setup 6 编译器 (ISCC.exe)。请安装 Inno Setup 6 或设置环境变量 INNO_SETUP_ISCC。"
         )
 
-    clean_ver = str(version or "").strip().lstrip("v") or "4.9.1"
+    clean_ver = str(version or "").strip().lstrip("v") or "5.0.0"
     abs_out_dir = os.path.abspath(output_dir)
     os.makedirs(abs_out_dir, exist_ok=True)
     out_base = (base_filename or f"DataOG-Setup-Windows-x64-v{clean_ver}").strip()
@@ -934,7 +934,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--build-wiki-zip",
         default="",
-        help="同时将 wiki/ 打包为独立离线可融合压缩包到指定路径（例如 DataOG-Wiki-Offline-v4.9.1.zip）",
+        help="同时将 wiki/ 打包为独立离线可融合压缩包到指定路径（例如 DataOG-Wiki-Offline-v5.0.0.zip）",
     )
     parser.add_argument(
         "--wiki-zip-only",
@@ -968,7 +968,7 @@ def _detect_app_version(project_dir: str) -> str:
             m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', fh.read(), re.M)
         if m:
             return m.group(1).strip()
-    return "4.9.1"
+    return "5.0.0"
 
 
 if __name__ == "__main__":

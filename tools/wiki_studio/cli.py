@@ -60,7 +60,7 @@ def _detect_app_version() -> str:
         m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', kernel.read_text(encoding="utf-8"), re.M)
         if m:
             return m.group(1).strip()
-    return "4.9.1"
+    return "5.0.0"
 
 
 def _match_glob(rel_path: str, pattern: str) -> bool:

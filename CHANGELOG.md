@@ -8,6 +8,36 @@
 
 ---
 
+## [5.0.0] - 2026-12-09
+
+> **里程碑大版本：全新独立「数据比对」桌面应用、异构全量数据一致性核对引擎与两阶段血缘解析**：将原「数据标准 → 3. 跨环境比对」彻底拆离并按 Apple HIG 极简行动线重构为独立 Dock 应用 **「数据比对」(`comparator`)**；解除“必须先绑数据标准”的前置限制，引入**跨库/同库比对链路 (`cmp_links`)** 与 **N:1 多源字段映射**；自研 **100% 硬件只读自适应双引擎全量数据一致性核对系统**（支持统一/分库 `WHERE` 与 `${param}` 参数防注入替换、空串↔NULL 等异构差异白名单、零排序错位临时 SQLite 流式比对与超大表主键分桶下钻、SVG 环形总进度与 Apple Pay 清晰回执单及 5-Sheet Excel/离线 HTML 导出）；推出 **两阶段血缘解析工作台**（阶段一升级版 Excel 映射预览导入 + 阶段二存储过程 AI 血缘穿透与可控多轮追问缺失上游脚本，并预留阶段三多 Schema AI Goal 扩展契约）；「数据标准」收敛为聚焦的 **3 步治理闭环**，同步重录实景 Wiki 手册对应章节。
+
+### Added
+- **全新独立 macOS Dock 应用「数据比对」(`static/js/apps/comparator/`, `static/js/apps/index.js`)**：
+  - 独立注册于底部 Dock 栏紧邻「数据标准」（`id: "comparator"`, `order: 35`, 接管 `legacyRoutes: { cross_comparator: {} }`），全前端零 Node 构建、零 `innerHTML`、零阻塞弹窗；
+  - 严格遵循 Apple HIG 极简行动线：左侧可拖拽调宽边栏（复用 `SidebarResizer`）统一管理 **「比对链路 (`cmp_links`) × 表对清单」**，顶栏居中 4 分段聚焦切换 **`映射与结构` · `血缘解析` · `数据核对` · `历史回执`**；
+  - **映射与结构 (`mapping_pane.js`)**：直连呈现 `来源字段 | 结构兼容与映射诊断 | 目标字段`，无需强制绑定数据标准即可精准展示位长不足（如 `120→64`）、小数精度缩窄（`4→2`）与跨类型转换诊断，支持行首一键设定对齐主键、`N:1` 多源来源表徽章、可折叠未配对抽屉 + 智能自动配对，以及按需开启「显示数标」联动原数据标准与「推送待贯标 → 数据标准」。
+- **跨库/同库比对链路与免数标双层拓扑 (`core/platform/storage/schema.py`, `modules/cross_comparator/storage_mixin.py`, `workspace_hub.py`, `vcs_sync/sharded_bundle.py`)**：
+  - 在 `WORKSPACE_BUSINESS_TABLES` 新增 `cmp_links` 并幂等扩展 `cross_table_bindings` / `cross_column_bindings`（新增 `link_id`、`key_columns_json`、`filter_sql`、`source_schema_override`/`source_table_override`、`transform_expr`、`lineage_source`、`is_key`、`ignore_in_data_diff`、`col_whitelist_json`、`confidence`、`evidence_ref`），**严格维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变**，旧工作区跨环境映射自动无损迁移至默认链路并完整纳入 `.dataog.db` 导出/合并与 Git/SVN 分片同步；
+  - 在 Layer 2 私有库注册 `cmp_reconcile_runs`、`cmp_reconcile_items`、`cmp_lineage_sessions`，核对回执与代码解析会话严禁污染团队共享工作区体积。
+- **异构全量数据一致性核对引擎与差异白名单 (`core/platform/query_engine.py`, `modules/cross_comparator/reconcile_engine.py`, `whitelist.py`, `reconcile_export.py`)**：
+  - `QueryEngine` 新增 `execute_readonly_aggregate()` 与 `iter_readonly_batches()`，全链路强制经过 `validate_readonly_sql` 双模态词法白名单 + 硬件级 `readonly_session` + 退出无条件 `rollback()` + 协作取消信号与 `fetchmany(2000)` 恒定内存流式拉取；
+  - **自适应双引擎**：阶段一并发下推聚合快检（行数、非空数、数值 `SUM/MIN/MAX`、文本/日期极值）；阶段二对中小表（≤ `500,000` 行）走**临时 SQLite 零排序错位流式比对**（免疫异构库 `ORDER BY` 排序规则与 `NULLS FIRST/LAST` 差异，同时支持有主键与无主键全列多重集比对），对超大表走**跨方言确定性主键区间分桶下钻**（仅对差异桶拉取流式比对）；
+  - **分层差异白名单与统一过滤条件**：内置 5 套异构预设（通用异构、`Oracle → DWS`、`星环 → DWS`、`MySQL → DWS`、严格精确），覆盖空串↔NULL、去首尾空格、数值尾零与浮点容差、日期时间对齐、布尔等价、忽略大小写、自定义 NULL 占位符（如 `\N`）、自定义值映射表及忽略审计列，透明统计每类豁免次数；支持统一 `WHERE` 自动跨端列名翻译 + `${param}` 防注入替换及展开式 `A/B 独立 WHERE`；
+  - **执行态与回执交付**：SSE 实时推送驱动居中 SVG 环形总进度与胶囊队列；完成收敛为 Apple Pay 风格清晰回执单（KPI 瓷砖、白名单豁免明细、逐表差异明细/列级指纹/SQL 存证弹窗、SHA-256 摘要、仅重试异常项），支持一键导出 **5-Sheet 审计 Excel** 与 **零外链离线 HTML 回执单**，全部历史批次收纳至 Apple Wallet 风格「历史回执」。
+- **两阶段血缘解析工作台 (`modules/cross_comparator/lineage_service.py`, `static/js/apps/comparator/lineage_pane.js`)**：
+  - **阶段一（Excel 映射导入）**：升级版模板支持跨库 1:1、同库 N:1 多源汇聚、主键标记、加工规则与过滤条件（不再强求数据标准列），新增 `/pairings/preview` 干跑预览与确认入库；
+  - **阶段二（存储过程 AI 血缘解析与可控多轮追问）**：支持上传/粘贴 PL/pgSQL、Oracle PL/SQL、Hive/Inceptor 等脚本，先静态预解析表读写与临时表，再由大模型穿透中间临时表折算端到端字段血缘，对缺失上游加工代码的表渲染结构化追问卡片（支持逐表「补充存储过程」继续追溯、「以此为终点」快速收敛、自然语言纠偏、活库元数据实测核验与一键写入链路）；预留阶段三 `lineage_source="goal_ai"` 扩展契约。
+
+### Changed
+- **「数据标准」(`standard`) 聚焦为三步治理闭环 (`static/js/views/standard_view.js`, `static/js/views/standard_dict_view.js`, `static/js/apps/index.js`)**：
+  - 移除原「3. 跨环境比对」页签，清爽保留 **`1. 标准字典` · `2. 落标绑定与贯标` · `3. 贯标后代码调整`**（摘要更新为 `字典 · 落标 · 调码`）；历史深链 `openApp("standard", { mode: "comparator" })` 自动无缝跳转至独立「数据比对」应用。
+- **实景 Wiki 手册与版本回归同步 (`wiki/`, `tools/wiki_studio/`, `tests/test_comparator_v5.py`)**：
+  - 定向重录并视觉验收 `ch00-overview`、`ch06-std-migrate`、`ch08-cross-compare`（全实景演示独立「数据比对」、存储过程 AI 血缘追问与星环 vs DWS 真实全量核对回执）、`ch09-code-adjust` 四大章节，全站 78 项媒体资产完整且零误差通过离线/内嵌双模式 E2E 校验；
+  - 新增 `tests/test_comparator_v5.py` 覆盖链路、无损工作区导出、免数标 N:1 结构比对、白名单引擎、全量有键/无键/分桶只读核对、两阶段 Excel/AI 追问血缘与前端 ES Module 自检；全量 **204 项**自动化单元测试与 `--smoke-test` 100% 通过。
+
+---
+
 ## [4.9.1] - 2026-12-09
 
 > **轻量化发行包拆分、Windows 免管理员权限安装包与实景 Wiki 自动化同步产线**：精简仅程序版减重至 ~25 MB 并同时提供 **Windows 免 UAC 安装包 (`.exe`) + 绿色便携 ZIP**，离线功能演示手册拆分为独立可融合压缩包（按需下载解压至程序同级目录即可零重启激活左上角菜单），并固化 `tools/wiki_studio/` 代码变更感知与按章增量重录工具链及发版门禁。
