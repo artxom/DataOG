@@ -51,13 +51,12 @@ function registerBuiltinDesktopApps() {
   registerDesktopApp({
     id: "standard",
     title: "数据标准",
-    defaultSummary: "字典 · 落标 · 比对 · 调码",
+    defaultSummary: "字典 · 落标 · 调码",
     iconName: "standard",
     order: 30,
     resetOnWorkspaceSwitch: true,
     legacyRoutes: {
       standard_migrator: { mode: "migrator" },
-      cross_comparator: { mode: "comparator" },
       code_adjust: { mode: "code_adjust" },
       sql_rewrite: { mode: "code_adjust", tab: "sql" },
       xml_rewrite: { mode: "code_adjust", tab: "xml" },
@@ -87,5 +86,6 @@ function registerBuiltinDesktopApps() {
 
 registerBuiltinDesktopApps();
 
-// 3.0 独立功能模块插件（按需懒加载）
+// 3.0 / 5.0 独立功能模块插件（按需懒加载）
+import "./comparator/register.js";
 import "./ai_assistant/register.js";

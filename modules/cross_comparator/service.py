@@ -25,6 +25,8 @@ from core.platform.import_progress import ProgressCallback, noop_progress
 from core.platform.models import ColumnMeta, TableMeta
 from modules.cross_comparator.io_and_report_mixin import _CrossIoAndReportMixin
 from modules.cross_comparator.search_and_push_mixin import _CrossSearchAndPushMixin
+from modules.cross_comparator.storage_mixin import _ComparatorV5StorageMixin
+from modules.cross_comparator.whitelist import list_whitelist_presets, parse_json_safe
 
 
 def _supports_kwarg(fn: Any, kw: str) -> bool:
@@ -38,11 +40,12 @@ def _supports_kwarg(fn: Any, kw: str) -> bool:
 
 
 
-class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
-    """跨环境数标比对中心核心服务."""
+class CrossComparatorService(_ComparatorV5StorageMixin, _CrossSearchAndPushMixin, _CrossIoAndReportMixin):
+    """数据比对中心核心服务（跨库/同库链路管理、无标准直连映射、结构比对、全量数据核对与血缘解析）."""
 
     def __init__(self, ctx: PlatformContext) -> None:
         self.ctx = ctx
+        self._ensure_v5_tables()
 
     def _meta_key_for_role(self, role: str) -> str:
         r = (role or "").strip().lower()
@@ -164,6 +167,24 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
         report(18.0, "校验连接档案", f"正在绑定{side_label}连接...", 0, 0)
         prof = self.ctx.connection_hub.require_profile(connection_id)
         self.ctx.store.save_meta(meta_key, prof.connection_id)
+        try:
+            active_lk = self.resolve_active_link()
+            if active_lk and active_lk.get("link_id"):
+                is_src = (role or "").strip().lower() == "source"
+                upd_payload = (
+                    {
+                        "source_connection_id": prof.connection_id,
+                        "default_source_schema": prof.effective_default_schema(),
+                    }
+                    if is_src
+                    else {
+                        "target_connection_id": prof.connection_id,
+                        "default_target_schema": prof.effective_default_schema(),
+                    }
+                )
+                self.update_link(active_lk["link_id"], upd_payload)
+        except Exception:
+            pass
         warning = ""
         if auto_refresh:
             report(30.0, "刷新目录缓存", f"正在采集 [{prof.name}] 库表目录...", 0, 0)
@@ -318,10 +339,16 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
         format_profile: str = "AUTO",
         source_format_profile: str = "AUTO",
         target_format_profile: str = "AUTO",
+        link_id: Optional[str] = None,
         progress_cb: ProgressCallback = noop_progress,
     ) -> Dict[str, Any]:
         report = progress_cb or noop_progress
-        report(10.0, "加载配置与连接", "正在读取跨环境连接与已保存表对...", 0, 0)
+        report(10.0, "加载配置与连接", "正在读取比对链路、数据源连接与映射表对...", 0, 0)
+        active_link = self.resolve_active_link(link_id)
+        if link_id and active_link.get("link_id") == link_id:
+            self.activate_link(link_id)
+        all_links = self.list_links()
+
         tables, active_key, lookup_key, load_saved_binding = self._resolve_comparison_target(
             selected_table_key=selected_table_key,
             source_schema=source_schema,
@@ -329,6 +356,16 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
             target_schema=target_schema,
             target_table=target_table,
         )
+        link_pairs = self.list_link_pairs(active_link.get("link_id"))
+        if link_id and not selected_table_key and not (source_table or target_table):
+            if link_pairs:
+                active_key = str(link_pairs[0]["std_table_key"])
+                lookup_key = active_key
+                load_saved_binding = True
+            else:
+                active_key = ""
+                lookup_key = ""
+                load_saved_binding = False
 
         src_conn = self.get_role_connection_info("source")
         tgt_conn = self.get_role_connection_info("target")
@@ -358,10 +395,14 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                 progress_cb=report,
             )
         else:
-            report(92.0, "构建比对视图", "跨环境配置加载完成", 0, 0)
+            report(92.0, "构建比对视图", "比对配置加载完成", 0, 0)
 
         return {
             "ok": True,
+            "links": all_links,
+            "active_link": active_link,
+            "link_pairs": link_pairs,
+            "whitelist_presets": list_whitelist_presets(),
             "connections": self.ctx.connection_hub.list_profiles(),
             "source_connection": src_conn,
             "target_connection": tgt_conn,
@@ -1145,7 +1186,33 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
         used_src: set[str] = set()
         used_tgt: set[str] = set()
 
-        # 1. 先消费显式保存的配对/拆解记录
+        # 1. 先消费显式保存的配对/拆解记录（支持 N:1 多源表来源覆盖与加工表达式）
+        extra_src_col_maps: Dict[Tuple[str, str], Dict[str, ColumnMeta]] = {}
+        extra_src_tables_seen: List[str] = []
+        if src_cid:
+            needed_extra_refs: Set[Tuple[str, str]] = set()
+            for sc in saved_cols:
+                ovr_t = clean_identifier_input(str(sc.get("source_table_override") or ""))
+                ovr_s = clean_identifier_input(str(sc.get("source_schema_override") or "")) or src_schema
+                if ovr_t and (
+                    ovr_t.lower() != clean_identifier_input(src_table).lower()
+                    or ovr_s.lower() != clean_identifier_input(src_schema).lower()
+                ):
+                    needed_extra_refs.add((ovr_s, ovr_t))
+            for es, et in sorted(needed_extra_refs):
+                extra_src_tables_seen.append(f"{es}.{et}".strip("."))
+                try:
+                    em = self.ctx.metadata_hub.get_table_metadata(src_cid, es, et, force_refresh=False)
+                    if em.exists:
+                        cmap: Dict[str, ColumnMeta] = {}
+                        for c in em.columns:
+                            ck = (clean_identifier_input(c.column_name) or c.column_name).lower()
+                            cmap[ck] = c
+                            cmap[c.column_name.lower()] = c
+                        extra_src_col_maps[(es.lower(), et.lower())] = cmap
+                except Exception:
+                    pass
+
         for sc in saved_cols:
             sc_name = str(sc.get("std_col_name") or "")
             b_src = clean_identifier_input(sc.get("bound_source_col") or "")
@@ -1156,7 +1223,18 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                 if not b_tgt:
                     b_tgt = clean_identifier_input(sc_name or sc.get("orig_col_name") or "")
 
-            src_obj = src_col_map.get(b_src.lower()) if b_src else None
+            ovr_s = clean_identifier_input(str(sc.get("source_schema_override") or ""))
+            ovr_t = clean_identifier_input(str(sc.get("source_table_override") or ""))
+            if ovr_t and (
+                ovr_t.lower() != clean_identifier_input(src_table).lower()
+                or (ovr_s and ovr_s.lower() != clean_identifier_input(src_schema).lower())
+            ):
+                eff_os = ovr_s or src_schema
+                src_obj = extra_src_col_maps.get((eff_os.lower(), ovr_t.lower()), {}).get(b_src.lower()) if b_src else None
+                is_extra_src = True
+            else:
+                src_obj = src_col_map.get(b_src.lower()) if b_src else None
+                is_extra_src = False
             tgt_obj = tgt_col_map.get(b_tgt.lower()) if b_tgt else None
 
             eff_src_name = (
@@ -1172,8 +1250,9 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
             if not eff_src_name and not eff_tgt_name:
                 continue
 
-            # 若该列名已在物理库中存在则用真实列对象，否则展示占位列信息（如 Excel 离线配置尚未建表）
-            if eff_src_name and eff_src_name.lower() in used_src:
+            # 若为主源表列则去重；多源表列按 (table, col) 允许与其他表同名列共存
+            src_dedup_key = f"{ovr_s.lower()}.{ovr_t.lower()}.{eff_src_name.lower()}" if is_extra_src else eff_src_name.lower()
+            if eff_src_name and src_dedup_key in used_src:
                 eff_src_name = ""
                 src_obj = None
             if eff_tgt_name and eff_tgt_name.lower() in used_tgt:
@@ -1183,7 +1262,7 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                 continue
 
             if eff_src_name:
-                used_src.add(eff_src_name.lower())
+                used_src.add(src_dedup_key)
             if eff_tgt_name:
                 used_tgt.add(eff_tgt_name.lower())
 
@@ -1202,6 +1281,15 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                     "fallback_std_name": "" if sc_name.startswith("__unpaired_") else sc_name,
                     "fallback_std_type": str(sc.get("std_col_type") or "").strip(),
                     "fallback_std_comment": str(sc.get("std_col_comment") or "").strip(),
+                    "source_schema_override": ovr_s if is_extra_src else "",
+                    "source_table_override": ovr_t if is_extra_src else "",
+                    "transform_expr": str(sc.get("transform_expr") or "").strip(),
+                    "lineage_source": str(sc.get("lineage_source") or "manual").strip() or "manual",
+                    "is_key": bool(int(sc.get("is_key") or 0)),
+                    "ignore_in_data_diff": bool(int(sc.get("ignore_in_data_diff") or 0)),
+                    "col_whitelist": parse_json_safe(sc.get("col_whitelist_json"), {}),
+                    "confidence": float(sc.get("confidence") if sc.get("confidence") is not None else 1.0),
+                    "evidence_ref": str(sc.get("evidence_ref") or "").strip(),
                 }
             )
 
@@ -1485,9 +1573,19 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                     "fallback_std_name": rp["fallback_std_name"],
                     "fallback_std_type": rp["fallback_std_type"],
                     "fallback_std_comment": rp["fallback_std_comment"],
+                    "source_schema_override": rp.get("source_schema_override", ""),
+                    "source_table_override": rp.get("source_table_override", ""),
+                    "transform_expr": rp.get("transform_expr", ""),
+                    "lineage_source": rp.get("lineage_source", "auto_name" if paired and not rp.get("saved_src_std") else "manual"),
+                    "is_key": bool(rp.get("is_key", False)),
+                    "ignore_in_data_diff": bool(rp.get("ignore_in_data_diff", False)),
+                    "col_whitelist": rp.get("col_whitelist") or {},
+                    "confidence": float(rp.get("confidence", 1.0)),
+                    "evidence_ref": rp.get("evidence_ref", ""),
                 }
             )
 
+        bk_summary["extra_source_tables"] = len(extra_src_tables_seen)
         return dual_rows, bk_summary
 
     def save_pairings(
@@ -1505,19 +1603,29 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
         force_refresh: bool = False,
         sync_to_field_bindings: bool = True,
         return_overview: bool = True,
+        link_id: Optional[str] = None,
+        lineage_mode: Optional[str] = None,
+        key_columns: Optional[List[str]] = None,
+        filter_sql: Optional[str] = None,
+        source_filter_sql: Optional[str] = None,
+        target_filter_sql: Optional[str] = None,
         progress_cb: ProgressCallback = noop_progress,
     ) -> Dict[str, Any]:
-        """保存双列拖拽调整后的字段映射关系与两侧数标，并可选双向回写第 2 步数据源绑定."""
+        """保存字段直连映射、N:1 多源表信息、对齐键与可选数标绑定（无数标时零污染落盘）."""
         report = progress_cb or noop_progress
         report(
             18.0,
             "校验映射规则",
-            f"正在整理 {len(pairings)} 条字段映射与数据标准...",
+            f"正在整理 {len(pairings)} 条字段映射关系...",
             0,
             len(pairings),
         )
-        src_cid = str(self.ctx.store.get_meta("cross_source_connection_id", "") or "")
-        tgt_cid = str(self.ctx.store.get_meta("cross_target_connection_id", "") or "")
+        active_lk = self.resolve_active_link(link_id)
+        eff_link_id = active_lk.get("link_id") or ""
+        meta_src_cid = str(self.ctx.store.get_meta("cross_source_connection_id", "") or "")
+        meta_tgt_cid = str(self.ctx.store.get_meta("cross_target_connection_id", "") or "")
+        src_cid = str((active_lk.get("source_connection_id") if link_id else meta_src_cid) or active_lk.get("source_connection_id") or meta_src_cid or "")
+        tgt_cid = str((active_lk.get("target_connection_id") if link_id else meta_tgt_cid) or active_lk.get("target_connection_id") or meta_tgt_cid or "")
         src_prof = self.ctx.connection_hub.get_profile(src_cid) if src_cid else None
         tgt_prof = self.ctx.connection_hub.get_profile(tgt_cid) if tgt_cid else None
         src_def_sch = src_prof.effective_default_schema() if src_prof else "public"
@@ -1547,6 +1655,16 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
         if not eff_key:
             raise ValueError("请先在来源库或目标库中选择要映射的表或视图")
 
+        derived_keys: List[str] = []
+        if isinstance(key_columns, list):
+            derived_keys = [clean_identifier_input(str(k)) for k in key_columns if str(k).strip()]
+        else:
+            for p in pairings:
+                if p.get("is_key") and p.get("source_col"):
+                    sc_k = clean_identifier_input(str(p.get("source_col")))
+                    if sc_k and sc_k not in derived_keys:
+                        derived_keys.append(sc_k)
+
         self.ctx.store.upsert_cross_table_binding(
             eff_key,
             std_schema_name=t_sch or s_sch,
@@ -1554,6 +1672,18 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
             source_table=s_tbl or eff_key,
             target_schema=t_sch,
             target_table=t_tbl or eff_key,
+            link_id=eff_link_id,
+            source_connection_id=src_cid,
+            target_connection_id=tgt_cid,
+            key_columns_json=(
+                __import__("json").dumps(derived_keys, ensure_ascii=False)
+                if (isinstance(key_columns, list) or derived_keys)
+                else None
+            ),
+            filter_sql=filter_sql,
+            source_filter_sql=source_filter_sql,
+            target_filter_sql=target_filter_sql,
+            lineage_mode=lineage_mode,
         )
 
         tgt_db_type = tgt_prof.db_type if tgt_prof else "DWS"
@@ -1617,6 +1747,24 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                 std_col_comm = ""
                 orig_col_name = t_col
 
+            ovr_s = clean_identifier_input(str(p.get("source_schema_override") or ""))
+            ovr_t = clean_identifier_input(str(p.get("source_table_override") or ""))
+            tx_expr = str(p.get("transform_expr") or "").strip()[:300]
+            lin_src = str(p.get("lineage_source") or ("standard" if (s_code or t_code) else "manual")).strip()[:32]
+            is_key_i = 1 if p.get("is_key") else 0
+            ign_i = 1 if p.get("ignore_in_data_diff") else 0
+            col_wl_raw = p.get("col_whitelist")
+            col_wl_s = (
+                __import__("json").dumps(col_wl_raw, ensure_ascii=False)
+                if isinstance(col_wl_raw, dict) and col_wl_raw
+                else ""
+            )
+            try:
+                conf_v = max(0.0, min(1.0, float(p.get("confidence", 1.0))))
+            except (TypeError, ValueError):
+                conf_v = 1.0
+            ev_ref = str(p.get("evidence_ref") or "").strip()[:120]
+
             col_rows_to_insert.append(
                 (
                     eff_key,
@@ -1631,12 +1779,21 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                     t_col,
                     s_code,
                     t_code,
+                    ovr_s,
+                    ovr_t,
+                    tx_expr,
+                    lin_src,
+                    is_key_i,
+                    ign_i,
+                    col_wl_s,
+                    conf_v,
+                    ev_ref,
                     now,
                 )
             )
 
             if sync_to_field_bindings:
-                if src_cid and s_col and s_tbl and "source_std_code" in p:
+                if src_cid and s_col and s_tbl and not ovr_t and "source_std_code" in p:
                     src_sync_batch.append(
                         {
                             "schema_name": s_sch,
@@ -1672,8 +1829,11 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
                         orig_col_name, orig_col_type, orig_col_comment,
                         std_col_name, std_col_type, std_col_comment,
                         bound_source_col, bound_target_col,
-                        source_std_code, target_std_code, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        source_std_code, target_std_code,
+                        source_schema_override, source_table_override,
+                        transform_expr, lineage_source, is_key, ignore_in_data_diff,
+                        col_whitelist_json, confidence, evidence_ref, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     col_rows_to_insert,
                 )
@@ -1699,19 +1859,20 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
 
         self.ctx.store.add_log(
             "INFO",
-            f"跨环境双列映射 [{eff_key}]",
-            f"已保存 {len(col_rows_to_insert)} 行字段映射与书签绑定（来源 {s_sch}.{s_tbl or eff_key} ↔ 目标 {t_sch}.{t_tbl or eff_key}）",
+            f"数据比对映射 [{eff_key}]",
+            f"已保存 {len(col_rows_to_insert)} 行字段映射（来源 {s_sch}.{s_tbl or eff_key} ↔ 目标 {t_sch}.{t_tbl or eff_key}）",
         )
         if not return_overview:
             return {
                 "ok": True,
+                "active_table_key": eff_key,
                 "std_table_key": eff_key,
                 "saved_count": len(col_rows_to_insert),
             }
         report(
             74.0,
             "刷新比对视图",
-            f"正在重新校验 [{eff_key}] 落标状态...",
+            f"正在重新校验 [{eff_key}] 结构与兼容状态...",
             0,
             0,
         )
@@ -1721,9 +1882,10 @@ class CrossComparatorService(_CrossSearchAndPushMixin, _CrossIoAndReportMixin):
             format_profile=format_profile,
             source_format_profile=source_format_profile,
             target_format_profile=target_format_profile,
+            link_id=eff_link_id,
             progress_cb=report,
         )
-        state["message"] = "已保存双列映射与书签绑定"
+        state["message"] = "已保存字段映射关系"
         return state
 
     def save_bindings(

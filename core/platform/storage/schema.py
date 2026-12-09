@@ -47,6 +47,7 @@ WORKSPACE_BUSINESS_TABLES: Tuple[str, ...] = (
     "field_standard_bindings",
     "cross_table_bindings",
     "cross_column_bindings",
+    "cmp_links",
     "migration_items",
     "migration_change_logs",
     "migration_checkpoints",
@@ -251,6 +252,16 @@ CREATE TABLE IF NOT EXISTS cross_table_bindings (
     source_table TEXT NOT NULL DEFAULT '',
     target_schema TEXT NOT NULL DEFAULT '',
     target_table TEXT NOT NULL DEFAULT '',
+    link_id TEXT NOT NULL DEFAULT '',
+    source_connection_id TEXT NOT NULL DEFAULT '',
+    target_connection_id TEXT NOT NULL DEFAULT '',
+    key_columns_json TEXT NOT NULL DEFAULT '[]',
+    filter_sql TEXT NOT NULL DEFAULT '',
+    source_filter_sql TEXT NOT NULL DEFAULT '',
+    target_filter_sql TEXT NOT NULL DEFAULT '',
+    whitelist_override_json TEXT NOT NULL DEFAULT '',
+    lineage_mode TEXT NOT NULL DEFAULT 'manual',
+    notes TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
 
@@ -268,10 +279,36 @@ CREATE TABLE IF NOT EXISTS cross_column_bindings (
     bound_target_col TEXT NOT NULL DEFAULT '',
     source_std_code TEXT NOT NULL DEFAULT '',
     target_std_code TEXT NOT NULL DEFAULT '',
+    source_schema_override TEXT NOT NULL DEFAULT '',
+    source_table_override TEXT NOT NULL DEFAULT '',
+    transform_expr TEXT NOT NULL DEFAULT '',
+    lineage_source TEXT NOT NULL DEFAULT 'manual',
+    is_key INTEGER NOT NULL DEFAULT 0,
+    ignore_in_data_diff INTEGER NOT NULL DEFAULT 0,
+    col_whitelist_json TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    evidence_ref TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cross_col_tbl_key
     ON cross_column_bindings (std_table_key, row_index);
+
+CREATE TABLE IF NOT EXISTS cmp_links (
+    link_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    link_mode TEXT NOT NULL DEFAULT 'cross_db',
+    source_connection_id TEXT NOT NULL DEFAULT '',
+    target_connection_id TEXT NOT NULL DEFAULT '',
+    default_source_schema TEXT NOT NULL DEFAULT '',
+    default_target_schema TEXT NOT NULL DEFAULT '',
+    whitelist_json TEXT NOT NULL DEFAULT '{}',
+    default_filter_sql TEXT NOT NULL DEFAULT '',
+    default_params_json TEXT NOT NULL DEFAULT '{}',
+    notes TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS standard_dictionary (
     std_code TEXT PRIMARY KEY,
@@ -600,6 +637,16 @@ class _SchemaColumnMixin:
                 ("source_table", "TEXT NOT NULL DEFAULT ''"),
                 ("target_schema", "TEXT NOT NULL DEFAULT ''"),
                 ("target_table", "TEXT NOT NULL DEFAULT ''"),
+                ("link_id", "TEXT NOT NULL DEFAULT ''"),
+                ("source_connection_id", "TEXT NOT NULL DEFAULT ''"),
+                ("target_connection_id", "TEXT NOT NULL DEFAULT ''"),
+                ("key_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("filter_sql", "TEXT NOT NULL DEFAULT ''"),
+                ("source_filter_sql", "TEXT NOT NULL DEFAULT ''"),
+                ("target_filter_sql", "TEXT NOT NULL DEFAULT ''"),
+                ("whitelist_override_json", "TEXT NOT NULL DEFAULT ''"),
+                ("lineage_mode", "TEXT NOT NULL DEFAULT 'manual'"),
+                ("notes", "TEXT NOT NULL DEFAULT ''"),
             ],
             "cross_column_bindings": [
                 ("orig_col_name", "TEXT NOT NULL DEFAULT ''"),
@@ -611,6 +658,15 @@ class _SchemaColumnMixin:
                 ("bound_target_col", "TEXT NOT NULL DEFAULT ''"),
                 ("source_std_code", "TEXT NOT NULL DEFAULT ''"),
                 ("target_std_code", "TEXT NOT NULL DEFAULT ''"),
+                ("source_schema_override", "TEXT NOT NULL DEFAULT ''"),
+                ("source_table_override", "TEXT NOT NULL DEFAULT ''"),
+                ("transform_expr", "TEXT NOT NULL DEFAULT ''"),
+                ("lineage_source", "TEXT NOT NULL DEFAULT 'manual'"),
+                ("is_key", "INTEGER NOT NULL DEFAULT 0"),
+                ("ignore_in_data_diff", "INTEGER NOT NULL DEFAULT 0"),
+                ("col_whitelist_json", "TEXT NOT NULL DEFAULT ''"),
+                ("confidence", "REAL NOT NULL DEFAULT 1.0"),
+                ("evidence_ref", "TEXT NOT NULL DEFAULT ''"),
             ],
             "standard_dictionary": [
                 ("reg_category", "TEXT NOT NULL DEFAULT ''"),

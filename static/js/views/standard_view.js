@@ -1,32 +1,30 @@
 /**
  * Data.O.G 桌面模块 3：数据标准 (StandardView)
- * 窗口顶栏通过 macOS 分段控制器整合四步递进闭环：
- * 1. 标准字典 -> 2. 落标绑定与贯标 -> 3. 跨环境比对 -> 4. 贯标后代码调整
+ * 窗口顶栏通过 macOS 分段控制器整合三步递进闭环：
+ * 1. 标准字典 -> 2. 落标绑定与贯标 -> 3. 贯标后代码调整
+ * （原「跨环境比对」已独立升级为 Data.O.G v5.0 独立桌面应用「数据比对」）
  */
 
 import { clearEl, el } from "../core/dom.js";
 import { store } from "../core/state.js";
 import { CodeAdjustView } from "./code_adjust_view.js";
-import { CrossComparatorView } from "./cross_comparator_view.js";
 import { StandardDictView } from "./standard_dict_view.js";
 import { StandardMigratorView } from "./standard_migrator_view.js";
 
 const MODE_LABELS = {
   dictionary: "1. 标准字典",
   migrator: "2. 落标绑定与贯标",
-  comparator: "3. 跨环境比对",
-  code_adjust: "4. 贯标后代码调整",
+  code_adjust: "3. 贯标后代码调整",
 };
 
-const VALID_MODES = ["dictionary", "migrator", "comparator", "code_adjust"];
+const VALID_MODES = ["dictionary", "migrator", "code_adjust"];
 
 export class StandardView {
   constructor() {
-    this.mode = "dictionary"; // dictionary | migrator | comparator | code_adjust
+    this.mode = "dictionary"; // dictionary | migrator | code_adjust
     this.refreshHeader = null;
     this._dictPane = null;
     this._migratorPane = null;
-    this._comparatorPane = null;
     this._codeAdjustPane = null;
 
     this.root = el("div", {
@@ -72,22 +70,6 @@ export class StandardView {
     return this._migratorPane;
   }
 
-  get comparatorPane() {
-    if (!this._comparatorPane) {
-      this._comparatorPane = new CrossComparatorView({
-        onStateUpdate: () => this.refreshHeader?.(),
-        onPushToMigrator: async () => {
-          this.mode = "migrator";
-          this.migratorPane.subMode = "queue";
-          this.render();
-          this.refreshHeader?.();
-          await this.migratorPane.reloadState();
-        },
-      });
-    }
-    return this._comparatorPane;
-  }
-
   get codeAdjustPane() {
     if (!this._codeAdjustPane) {
       this._codeAdjustPane = new CodeAdjustView({
@@ -100,11 +82,9 @@ export class StandardView {
   destroy() {
     this._dictPane?.destroy?.();
     this._migratorPane?.destroy?.();
-    this._comparatorPane?.destroy?.();
     this._codeAdjustPane?.destroy?.();
     this._dictPane = null;
     this._migratorPane = null;
-    this._comparatorPane = null;
     this._codeAdjustPane = null;
   }
 
@@ -117,8 +97,7 @@ export class StandardView {
       [
         { id: "dictionary", label: "1. 标准字典" },
         { id: "migrator", label: "2. 落标绑定与贯标" },
-        { id: "comparator", label: "3. 跨环境比对" },
-        { id: "code_adjust", label: "4. 贯标后代码调整" },
+        { id: "code_adjust", label: "3. 贯标后代码调整" },
       ].map((tab) =>
         el("button", {
           type: "button",
@@ -130,7 +109,6 @@ export class StandardView {
             this.refreshHeader?.();
             if (this.mode === "dictionary") await this.dictPane.ensureLoaded();
             else if (this.mode === "migrator") await this.migratorPane.refreshOnActivate();
-            else if (this.mode === "comparator") await this.comparatorPane.refreshOnActivate();
             else await this.codeAdjustPane.refreshOnActivate();
           },
         })
@@ -142,8 +120,6 @@ export class StandardView {
         ? this.dictPane.renderHeaderActions()
         : this.mode === "migrator"
         ? this.migratorPane.renderHeaderActions()
-        : this.mode === "comparator"
-        ? this.comparatorPane.renderHeaderActions()
         : this.codeAdjustPane.renderHeaderActions();
 
     return { center, right };
@@ -151,13 +127,14 @@ export class StandardView {
 
   async mount(container, context = null, refreshHeader = null) {
     this.refreshHeader = refreshHeader;
+    if (context?.mode === "comparator") {
+      store.openApp("comparator", { tableKey: context?.tableKey || "" });
+      return;
+    }
     if (context?.mode && VALID_MODES.includes(context.mode)) {
       this.mode = context.mode;
     } else if (!context?.mode && (store.state.standardDictSummary?.total_count || 0) === 0) {
       this.mode = "dictionary";
-    }
-    if (context?.tableKey) {
-      this.comparatorPane.activeTableKey = context.tableKey;
     }
     const rawTargetTab = context?.tab || context?.subMode;
     const targetTab =
@@ -169,6 +146,9 @@ export class StandardView {
     if (this.mode === "code_adjust" && targetTab) {
       this.codeAdjustPane.activeTab = targetTab;
     }
+    if (this.mode === "migrator" && context?.subMode === "queue") {
+      this.migratorPane.subMode = "queue";
+    }
 
     clearEl(container, this.root);
     this.render();
@@ -178,8 +158,6 @@ export class StandardView {
       await this.dictPane.ensureLoaded();
     } else if (this.mode === "migrator") {
       await this.migratorPane.ensureLoaded();
-    } else if (this.mode === "comparator") {
-      await this.comparatorPane.ensureLoaded();
     } else {
       await this.codeAdjustPane.ensureLoaded();
     }
@@ -193,9 +171,6 @@ export class StandardView {
     } else if (this.mode === "migrator") {
       this.migratorPane.render();
       targetPane = this.migratorPane;
-    } else if (this.mode === "comparator") {
-      this.comparatorPane.render();
-      targetPane = this.comparatorPane;
     } else {
       this.codeAdjustPane.render();
       targetPane = this.codeAdjustPane;

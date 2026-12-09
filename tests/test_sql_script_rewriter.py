@@ -846,13 +846,13 @@ if (panel._getActiveResultFile() !== null) {
   throw new Error("Expected un-analyzed tab s2 NOT to inherit result from a.sql");
 }
 
-// Verify StandardView mounts Step 4 code_adjust cleanly
+// Verify StandardView mounts Step 3 code_adjust cleanly (v5.0 decoupled cross_comparator)
 const sv = new StandardView();
 sv.mode = "code_adjust";
 sv.render();
 const svHdr = sv.getHeaderParts();
-if (!svHdr.center || svHdr.center.children.length !== 4) {
-  throw new Error(`Expected 4 top step tabs in StandardView, got ${svHdr.center?.children?.length}`);
+if (!svHdr.center || svHdr.center.children.length !== 3) {
+  throw new Error(`Expected 3 top step tabs in StandardView, got ${svHdr.center?.children?.length}`);
 }
 
 sv.destroy();

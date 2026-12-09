@@ -222,6 +222,103 @@ def _handle_polyglot_naming(messages: List[Dict[str, Any]]) -> str:
     return json.dumps(items, ensure_ascii=False)
 
 
+def _handle_lineage_parser(_messages: List[Dict[str, Any]]) -> str:
+    return json.dumps(
+        {
+            "target_schema": "ads_reg",
+            "target_table": "ads_east_credit_daily",
+            "assistant_summary": "已穿透临时表 tmp_risk_agg，解析出 6 组多源字段血缘，尚需补充上游 2 张明细表加工逻辑。",
+            "resolved_mappings": [
+                {
+                    "source_schema": "dwd_bank",
+                    "source_table": "dwd_loan_receipt",
+                    "source_col": "branch_id",
+                    "target_col": "branch_id",
+                    "transform_expr": "直取",
+                    "intermediate_path": "dwd_loan_receipt -> base_receipt -> tmp_risk_agg -> ads_east_credit_daily",
+                    "is_key": True,
+                    "confidence": 0.99,
+                    "evidence_ref": "risk_audit_proc.sql:L36",
+                },
+                {
+                    "source_schema": "dwd_bank",
+                    "source_table": "dwd_loan_receipt",
+                    "source_col": "cust_id",
+                    "target_col": "cust_id",
+                    "transform_expr": "直取",
+                    "intermediate_path": "dwd_loan_receipt -> tmp_risk_agg -> ads_east_credit_daily",
+                    "is_key": True,
+                    "confidence": 0.99,
+                    "evidence_ref": "risk_audit_proc.sql:L37",
+                },
+                {
+                    "source_schema": "dwd_bank",
+                    "source_table": "dwd_cust_base_info",
+                    "source_col": "cust_nm",
+                    "target_col": "cust_nm",
+                    "transform_expr": "LEFT JOIN dwd_cust_base_info ON cust_id = khbh",
+                    "intermediate_path": "dwd_cust_base_info -> cust_dim -> tmp_risk_agg -> ads_east_credit_daily",
+                    "is_key": False,
+                    "confidence": 0.97,
+                    "evidence_ref": "risk_audit_proc.sql:L38",
+                },
+                {
+                    "source_schema": "dwd_bank",
+                    "source_table": "dwd_loan_receipt",
+                    "source_col": "receipt_no",
+                    "target_col": "receipt_cnt",
+                    "transform_expr": "COUNT(*)",
+                    "intermediate_path": "dwd_loan_receipt -> tmp_risk_agg -> ads_east_credit_daily",
+                    "is_key": False,
+                    "confidence": 0.96,
+                    "evidence_ref": "risk_audit_proc.sql:L39",
+                },
+                {
+                    "source_schema": "dwd_bank",
+                    "source_table": "dwd_loan_receipt",
+                    "source_col": "loan_bal_amt",
+                    "target_col": "total_bal_amt",
+                    "transform_expr": "SUM(b.loan_bal_amt)",
+                    "intermediate_path": "dwd_loan_receipt -> tmp_risk_agg -> ads_east_credit_daily",
+                    "is_key": False,
+                    "confidence": 0.98,
+                    "evidence_ref": "risk_audit_proc.sql:L40",
+                },
+                {
+                    "source_schema": "dwd_bank",
+                    "source_table": "dwd_loan_receipt",
+                    "source_col": "loan_bal_amt",
+                    "target_col": "hidden_npl_amt",
+                    "transform_expr": "SUM(CASE WHEN overdue_days > 180 AND five_class_cd = '10' THEN loan_bal_amt ELSE 0 END)",
+                    "intermediate_path": "dwd_loan_receipt -> tmp_risk_agg -> ads_east_credit_daily",
+                    "is_key": False,
+                    "confidence": 0.95,
+                    "evidence_ref": "risk_audit_proc.sql:L41",
+                },
+            ],
+            "pending_requests": [
+                {
+                    "table_ref": "dwd_bank.dwd_loan_receipt",
+                    "question": "请提供 dwd_bank.dwd_loan_receipt 的完整加工存储过程以继续向上追溯至 ODS 源头层",
+                    "affected_target_cols": ["branch_id", "cust_id", "receipt_cnt", "total_bal_amt", "hidden_npl_amt"],
+                    "reason": "该明细表为 5 个核心监管指标的直接上游来源，尚未抵达终点层",
+                },
+                {
+                    "table_ref": "dwd_bank.dwd_cust_base_info",
+                    "question": "请提供 dwd_bank.dwd_cust_base_info 的加工存储过程，或将其标记为追溯终点",
+                    "affected_target_cols": ["cust_nm"],
+                    "reason": "该客户维表通过 LEFT JOIN 关联客户名称，当前仅知 DWD 层",
+                },
+            ],
+            "table_edges": [
+                {"from": "dwd_bank.dwd_loan_receipt", "to": "ads_reg.ads_east_credit_daily", "via_temp": ["tmp_risk_agg"]},
+                {"from": "dwd_bank.dwd_cust_base_info", "to": "ads_reg.ads_east_credit_daily", "via_temp": ["tmp_risk_agg"]},
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+
 def _handle_polyglot_dialect(messages: List[Dict[str, Any]]) -> str:
     user_txt = "\n".join(_user_texts(messages))
     m = re.search(r"【AST 引擎生成的目标方言基准草稿[^】]*】:\s*(.*)", user_txt, re.S)
@@ -441,11 +538,19 @@ class MockLLMHandler(BaseHTTPRequestHandler):
         sys_p = _sys_text(messages)
         all_p = _all_text(messages)
 
-        # 1. 模型探查探测 (probe-model)
-        if "ping" in all_p.lower() or "pong" in all_p.lower() or "PROBE_OK" in all_p or "JSON" in all_p and len(all_p) < 350:
+        # 1. Comparator Stage 2 Lineage Parser（必须在 ping 探针前判断，避免 "mapping" 命中 ping 子串）
+        if "金融数据仓库血缘解析专家" in sys_p or "pending_requests" in sys_p:
+            reasoning = ""
+            content = _handle_lineage_parser(messages)
+        # 2. 模型探查探测 (probe-model)
+        elif (
+            re.search(r"\b(ping|pong)\b", all_p, re.I)
+            or "PROBE_OK" in all_p
+            or ("JSON" in all_p and len(all_p) < 350)
+        ):
             reasoning = ""
             content = '{"status":"ok","ok":true,"probe":"pass"}'
-        # 2. Data Explorer
+        # 3. Data Explorer
         elif "首席数据探查与数据治理分析专家" in sys_p:
             reasoning = ""
             content = _handle_explorer(messages)

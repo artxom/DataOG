@@ -472,114 +472,104 @@ def film_ch08_cross_compare() -> Dict[str, Any]:
     shots = WIKI_MEDIA / "screenshots"
 
     def setup(page: Any, cur: CursorHelper) -> None:
-        _open_dock(page, cur, "standard", 600)
-        _switch_std_tab(page, cur, "3. 跨环境比对", 950)
+        _open_dock(page, cur, "comparator", 900)
 
     def s1(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
-        # 通过左上角 .cross-pair-picker 选择 dwd_cust_base_info 展示 UNIFIED / SPLIT_DIFF / SPLIT_PARTIAL + 位长不足
-        picker = vis.locator(".cross-pair-picker button").first
-        if picker.count() > 0:
-            cur.click(picker, 550)
-            s_in = vis.locator(".cross-pair-popover input:visible").first
-            if s_in.count() > 0:
-                s_in.fill("dwd_cust_base_info")
-                page.wait_for_timeout(450)
-            item = vis.locator(".cross-pair-option:visible", has_text="dwd_cust_base_info").first
-            if item.count() > 0:
-                cur.click(item, 900)
-            else:
-                page.keyboard.press("Escape")
-        cur.screenshot_webp(str(shots / "ch08_cross_five_columns.webp"))
+        # 在左侧表对列表定位 dwd_loan_receipt（含精度不足 4→2 与浮点→定点诊断）
+        pair_item = vis.locator(".mac-sidebar .cmp-pair-item", has_text="dwd_loan_receipt").first
+        if pair_item.count() == 0:
+            pair_item = vis.locator(".mac-sidebar .cmp-pair-item", has_text="dwd_cust_base_info").first
+        if pair_item.count() > 0:
+            cur.click(pair_item, 850)
+        # 按需点亮「显示数标」或保持免数标直连清爽态
+        cur.move_xy(740, 380, steps=16)
+        cur.screenshot_webp(str(shots / "ch08_cmp_mapping_structure.webp"))
 
     def s2(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
-        # 切换至 dwd_loan_receipt 展示「精度不足 4→2」与「转: 浮点→定点」兼容诊断胶囊，并点选状态筛选胶囊
-        picker = vis.locator(".cross-pair-picker button").first
-        if picker.count() > 0:
-            cur.click(picker, 500)
-            s_in = vis.locator(".cross-pair-popover input:visible").first
-            if s_in.count() > 0:
-                s_in.fill("dwd_loan_receipt")
-                page.wait_for_timeout(450)
-            item = vis.locator(".cross-pair-option:visible", has_text="dwd_loan_receipt").first
-            if item.count() > 0:
-                cur.click(item, 900)
-            else:
-                page.keyboard.press("Escape")
-        compat_pill = vis.locator("button", has_text="位长/精度不足").first
-        if compat_pill.count() > 0:
-            cur.click(compat_pill, 650)
-            cur.screenshot_webp(str(shots / "ch08_cross_compat_alerts.webp"))
-            all_pill = vis.locator("button", has_text="全部").first
-            if all_pill.count() > 0:
-                cur.click(all_pill, 450)
-        else:
-            cur.screenshot_webp(str(shots / "ch08_cross_compat_alerts.webp"))
+        # 切换至「血缘解析」工作台，展示 Stage 1 Excel 与 Stage 2 存储过程 AI 血缘解析与追问
+        lin_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="血缘解析").first
+        cur.click(lin_tab, 600)
+        ai_sub = vis.locator(".seg-btn", has_text="存储过程 AI 血缘解析").first
+        if ai_sub.count() > 0:
+            cur.click(ai_sub, 500)
+        # 上传启明银行风控存储过程 risk_audit_proc.sql 并启动 AI 血缘解析
+        file_in = vis.locator('input[type="file"]').first
+        if file_in.count() > 0:
+            file_in.set_input_files(str(DEMO_FILES / "risk_audit_proc.sql"))
+            page.wait_for_timeout(450)
+        run_btn = vis.locator("button.mac-btn-primary", has_text="开始血缘解析").first
+        if run_btn.count() > 0:
+            cur.click(run_btn, 1400)
+            try:
+                page.wait_for_selector(".cmp-req-card", timeout=8000)
+            except Exception:
+                pass
+            page.wait_for_timeout(450)
+        cur.screenshot_webp(str(shots / "ch08_cmp_lineage_studio.webp"))
 
     def s3(page: Any, cur: CursorHelper, _d: float) -> None:
-        # 热切换至「启明银行 · 全行150表信创中台工作区」展示百表压测级秒切与搜索！
-        cur.click(page.locator("#btn-menubar-workspace"), 700)
         vis = _active_win(page)
-        sw_btn = vis.locator("xpath=//div[.//text()[contains(., '150表')]]/following-sibling::div//button[contains(., '切换')]").first
-        if sw_btn.count() == 0:
-            sw_btn = vis.locator("button.mac-btn-primary", has_text="切换").last
-        if sw_btn.count() > 0:
-            cur.click(sw_btn, 1300)
-        _open_dock(page, cur, "standard", 700)
-        _switch_std_tab(page, cur, "3. 跨环境比对", 1100)
-        vis2 = _active_win(page)
-        picker2 = vis2.locator(".cross-pair-picker button").first
-        if picker2.count() > 0:
-            cur.click(picker2, 650)
-            cur.screenshot_webp(str(shots / "ch08_cross_150tables_picker.webp"))
-            page.wait_for_timeout(750)
-            page.keyboard.press("Escape")
+        # 选中 dwd_cust_base_info 并切至「数据核对」执行真实星环 Inceptor vs 华为 DWS 全量数据核对！
+        cust_pair = vis.locator(".mac-sidebar .cmp-pair-item", has_text="dwd_cust_base_info").first
+        if cust_pair.count() > 0:
+            cur.click(cust_pair, 650)
+        rec_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="数据核对").first
+        cur.click(rec_tab, 700)
+        cur.move_xy(720, 420, steps=12)
+        start_btn = vis.locator(".cmp-card button.mac-btn-primary", has_text="开始核对").first
+        if start_btn.count() > 0:
+            cur.click(start_btn, 700)
+            try:
+                page.wait_for_selector(".cmp-receipt-hero", timeout=15000)
+            except Exception:
+                pass
+            page.wait_for_timeout(500)
+        cur.screenshot_webp(str(shots / "ch08_cmp_reconcile_receipt.webp"))
 
     def s4(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
-        exp_b = vis.locator("button", has_text="导出报告").first
-        if exp_b.count() > 0:
-            cur.click(exp_b, 700)
-            cur.screenshot_webp(str(shots / "ch08_cross_export_report.webp"))
-            page.wait_for_timeout(900)
-            cur.close_modal_if_open(350)
-        # 切回「启明银行 · 活库实战演练工作区」供后续章节继续使用！
-        cur.click(page.locator("#btn-menubar-workspace"), 650)
-        vis_ws = _active_win(page)
-        live_sw = vis_ws.locator("xpath=//div[.//text()[contains(., '活库')]]/following-sibling::div//button[contains(., '切换')]").first
-        if live_sw.count() > 0:
-            cur.click(live_sw, 950)
+        # 优先快速预览一次差异明细弹窗（如有差异），再切至 Apple Wallet 风格「历史回执」
+        diff_btn = vis.locator("button", has_text="差异明细").first
+        if diff_btn.count() > 0:
+            cur.click(diff_btn, 850)
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(350)
+        hist_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="历史回执").first
+        if hist_tab.count() > 0:
+            cur.click(hist_tab, 750)
+        cur.screenshot_webp(str(shots / "ch08_cmp_history_wallet.webp"))
 
     return _record_chapter(
         chapter_id="ch08-cross-compare",
-        chapter_badge="第 08 章 · 数据标准 Step 3",
-        chapter_title="星环 vs 华为 DWS 五虚拟列跨环境比对",
-        chapter_subtitle="五虚拟列防重叠工作台 · 异标双胶囊与位长精度包络告警 · 150 表百表大中台热切换",
+        chapter_badge="第 08 章 · 独立数据比对应用",
+        chapter_title="数据比对：结构诊断、AI 血缘与全量数据核对",
+        chapter_subtitle="免数标直连映射 · 存储过程 AI 血缘追问 · 异构全量白名单核对 · Apple Pay 回执单",
         setup_fn=setup,
         scenes=[
             SceneSpec(
-                "five_columns",
-                "五虚拟列防重叠图形化看板",
-                "跨环境比对采用 macOS 五虚拟列防重叠布局，将星环与华为 DWS 两侧字段拉入同一画布。统一单卡代表同标一致，异标双胶囊瞬间暴露证件号码错绑统一社会信用代码的隐蔽隐患。",
+                "mapping_structure",
+                "免数标直连映射与精准结构容量诊断",
+                "Data.O.G 5.0 将数据比对升级为独立桌面应用。左侧按比对链路管理跨库与同库表对，右侧直连矩阵无需强制绑标即可精准标出位长不足、小数精度缩窄与类型转换隐患，并支持一键设定主键与多源表标注。",
                 action=s1,
             ),
             SceneSpec(
-                "compat_alerts",
-                "位长不足、精度不足与类型转换诊断",
-                "切换至借据明细表，目标字段胶囊自动标注位长不足、小数精度缩窄以及浮点转定点等跨库风险，点击顶部分段胶囊即可一键聚焦高危字段，彻底杜绝迁库截断。",
+                "lineage_studio",
+                "Excel 映射导入与存储过程 AI 血缘追问",
+                "血缘解析工作台支持第一阶段升级版 Excel 映射一键预览导入，以及第二阶段存储过程 AI 血缘穿透：上传风控存储过程后自动折算中间临时表，并主动弹出追问卡片索要缺失上游表代码或一键标记终点。",
                 action=s2,
             ),
             SceneSpec(
-                "hot_switch_150",
-                "一键热切换 150 表信创中台压测工作区",
-                "点击顶栏工作区胶囊，热切换至包含一百五十六张星环表与一百六十二张 DWS 表、近六千个字段的百表级信创中台工作区，左上角映射选择器依旧支持表名与字段名毫秒秒搜。",
+                "full_reconcile",
+                "异构全量数据一致性核对与白名单豁免",
+                "切至数据核对，可配置统一或分库过滤条件、参数占位与空串转空、去尾空格、数值尾零、日期对齐等白名单规则。自适应双引擎在硬件只读会话下流式完成星环与华为 DWS 全量核对，并呈现 Apple Pay 风格清晰回执单。",
                 action=s3,
             ),
             SceneSpec(
-                "cross_report",
-                "24 列库级离线交互报告导出",
-                "支持按 Schema 筛选一键导出二十四列单页 Excel 与离线交互网页报告，既含全量已映射表对诊断，也贴心列出同名推荐未配对清单，断网发给开发团队即可逐项整改。",
+                "history_wallet",
+                "差异下钻与 Apple Wallet 历史回执审计",
+                "点开任意表的差异明细即可逐行核对来源与目标原值、查看列级指纹与 SQL 存证，并导出五页签 Excel 或离线网页回执；全部核对批次沉淀至历史回执账单，随时一键复跑或追溯审计。",
                 action=s4,
             ),
         ],
@@ -591,7 +581,7 @@ def film_ch09_code_adjust() -> Dict[str, Any]:
 
     def setup(page: Any, cur: CursorHelper) -> None:
         _open_dock(page, cur, "standard", 600)
-        _switch_std_tab(page, cur, "4. 贯标后代码调整", 850)
+        _switch_std_tab(page, cur, "3. 贯标后代码调整", 850)
 
     def s1(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
@@ -653,7 +643,7 @@ def film_ch09_code_adjust() -> Dict[str, Any]:
 
     return _record_chapter(
         chapter_id="ch09-code-adjust",
-        chapter_badge="第 09 章 · 数据标准 Step 4",
+        chapter_badge="第 09 章 · 数据标准 Step 3",
         chapter_title="贯标后 SQL 与 XML 代码自动调整",
         chapter_subtitle="消费真实变更台账 · ANSI 标准类型转换改写 · JBO/MyBatis Exact-Span 零损改写 · Myers Diff",
         setup_fn=setup,
@@ -661,7 +651,7 @@ def film_ch09_code_adjust() -> Dict[str, Any]:
             SceneSpec(
                 "sql_rewrite",
                 "SQL 脚本确定性改名与 ANSI 类型转换",
-                "库表贯标完成后，第四步自动承接共享工作区变更台账。上传启明银行信贷日终 ETL 脚本，零 Token 确定性引擎精准改写全部 CTE、联表条件与字面量日期强转。",
+                "库表贯标完成后，第三步自动承接共享工作区变更台账。上传启明银行信贷日终 ETL 脚本，零 Token 确定性引擎精准改写全部 CTE、联表条件与字面量日期强转。",
                 action=s1,
             ),
             SceneSpec(

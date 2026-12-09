@@ -152,9 +152,13 @@ def film_ch00_overview() -> Dict[str, Any]:
         cur.move_xy(720, 420, steps=16)
 
     def s3(page: Any, cur: CursorHelper, _d: float) -> None:
+        _open_dock(page, cur, "comparator", 950)
         vis = _active_win(page)
-        cur.click(vis.locator(".win-titlebar-center button", has_text="3. 跨环境比对"), 950)
-        cur.move_xy(720, 460, steps=18)
+        cur.move_xy(720, 420, steps=14)
+        rec_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="数据核对").first
+        if rec_tab.count() > 0:
+            cur.click(rec_tab, 650)
+            cur.move_xy(720, 460, steps=12)
 
     def s4(page: Any, cur: CursorHelper, _d: float) -> None:
         _open_dock(page, cur, "explorer", 750)
@@ -175,14 +179,14 @@ def film_ch00_overview() -> Dict[str, Any]:
 
     return _record_chapter(
         chapter_id="ch00-overview",
-        chapter_badge="Data.O.G v4.8.1 全景导览",
+        chapter_badge="Data.O.G v5.0.0 全景导览",
         chapter_title="企业级信创数仓治理一体化桌面",
-        chapter_subtitle="无状态程序包 × 本地私有保险箱 × 团队零密钥协作工作区",
+        chapter_subtitle="六大核心应用坞 × 独立数据比对与全量核对 × 团队零密钥工作区",
         scenes=[
             SceneSpec(
                 "hero",
-                "macOS 桌面与五大应用坞",
-                "欢迎来到 Data.O.G。这是一款以 macOS 桌面美学打造的离线数据工程与信创治理一体化平台，底部应用坞汇聚五大独立核心模块。",
+                "macOS 桌面与六大应用坞",
+                "欢迎来到 Data.O.G 5.0。这是一款以 macOS 桌面美学打造的离线数据工程与信创治理一体化平台，底部应用坞汇聚六大独立核心模块。",
                 action=s1,
             ),
             SceneSpec(
@@ -193,8 +197,8 @@ def film_ch00_overview() -> Dict[str, Any]:
             ),
             SceneSpec(
                 "cross_compare",
-                "星环与 DWS 五虚拟列跨环境比对",
-                "跨环境比对将星环 Inceptor 与华为 DWS 拉到同一张五栏防重叠看板，一眼识别异标绑定、位长不足与小数精度截断隐患。",
+                "独立「数据比对」与全量一致性核对",
+                "全新独立的「数据比对」应用支持免数标直连映射、存储过程 AI 血缘追问与异构全量数据一致性核对，带白名单豁免与 Apple Pay 风格清晰回执单。",
                 action=s3,
             ),
             SceneSpec(

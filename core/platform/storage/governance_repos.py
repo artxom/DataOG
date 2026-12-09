@@ -801,6 +801,16 @@ class _GovernanceReposMixin:
         target_schema: str = "",
         target_table: str = "",
         std_table_comment: str = "",
+        link_id: Optional[str] = None,
+        source_connection_id: Optional[str] = None,
+        target_connection_id: Optional[str] = None,
+        key_columns_json: Optional[str] = None,
+        filter_sql: Optional[str] = None,
+        source_filter_sql: Optional[str] = None,
+        target_filter_sql: Optional[str] = None,
+        whitelist_override_json: Optional[str] = None,
+        lineage_mode: Optional[str] = None,
+        notes: Optional[str] = None,
     ) -> Dict[str, Any]:
         quote_chars = '"\'“”‘’`「」『』 \t\r\n\u200b\u3000\ufeff'
         clean_std_table = str(std_table_name or "").strip(quote_chars)
@@ -814,6 +824,43 @@ class _GovernanceReposMixin:
                 (t_key,),
             ).fetchone()
             if existing:
+                ex_d = dict(existing)
+                eff_link_id = str(link_id if link_id is not None else ex_d.get("link_id") or "")
+                eff_src_cid = str(
+                    source_connection_id
+                    if source_connection_id is not None
+                    else ex_d.get("source_connection_id") or ""
+                )
+                eff_tgt_cid = str(
+                    target_connection_id
+                    if target_connection_id is not None
+                    else ex_d.get("target_connection_id") or ""
+                )
+                eff_keys_json = str(
+                    key_columns_json
+                    if key_columns_json is not None
+                    else ex_d.get("key_columns_json") or "[]"
+                )
+                eff_filter = str(filter_sql if filter_sql is not None else ex_d.get("filter_sql") or "")
+                eff_src_filter = str(
+                    source_filter_sql
+                    if source_filter_sql is not None
+                    else ex_d.get("source_filter_sql") or ""
+                )
+                eff_tgt_filter = str(
+                    target_filter_sql
+                    if target_filter_sql is not None
+                    else ex_d.get("target_filter_sql") or ""
+                )
+                eff_wl = str(
+                    whitelist_override_json
+                    if whitelist_override_json is not None
+                    else ex_d.get("whitelist_override_json") or ""
+                )
+                eff_lineage = str(
+                    lineage_mode if lineage_mode is not None else ex_d.get("lineage_mode") or "manual"
+                )
+                eff_notes = str(notes if notes is not None else ex_d.get("notes") or "")
                 conn.execute(
                     """
                     UPDATE cross_table_bindings
@@ -822,6 +869,16 @@ class _GovernanceReposMixin:
                         target_schema = ?,
                         target_table = ?,
                         std_table_comment = CASE WHEN ? != '' THEN ? ELSE std_table_comment END,
+                        link_id = ?,
+                        source_connection_id = ?,
+                        target_connection_id = ?,
+                        key_columns_json = ?,
+                        filter_sql = ?,
+                        source_filter_sql = ?,
+                        target_filter_sql = ?,
+                        whitelist_override_json = ?,
+                        lineage_mode = ?,
+                        notes = ?,
                         updated_at = ?
                     WHERE std_table_key = ?
                     """,
@@ -832,6 +889,16 @@ class _GovernanceReposMixin:
                         str(target_table).strip(quote_chars),
                         std_table_comment,
                         std_table_comment,
+                        eff_link_id,
+                        eff_src_cid,
+                        eff_tgt_cid,
+                        eff_keys_json,
+                        eff_filter,
+                        eff_src_filter,
+                        eff_tgt_filter,
+                        eff_wl,
+                        eff_lineage,
+                        eff_notes,
                         now,
                         t_key,
                     ),
@@ -841,8 +908,11 @@ class _GovernanceReposMixin:
                     """
                     INSERT INTO cross_table_bindings (
                         std_table_key, std_schema_name, std_table_name, std_table_comment,
-                        source_schema, source_table, target_schema, target_table, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        source_schema, source_table, target_schema, target_table,
+                        link_id, source_connection_id, target_connection_id,
+                        key_columns_json, filter_sql, source_filter_sql, target_filter_sql,
+                        whitelist_override_json, lineage_mode, notes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         t_key,
@@ -853,6 +923,16 @@ class _GovernanceReposMixin:
                         str(source_table).strip(quote_chars) or clean_std_table,
                         str(target_schema).strip(quote_chars) or str(std_schema_name or "public").strip(quote_chars),
                         str(target_table).strip(quote_chars) or clean_std_table,
+                        str(link_id or ""),
+                        str(source_connection_id or ""),
+                        str(target_connection_id or ""),
+                        str(key_columns_json or "[]"),
+                        str(filter_sql or ""),
+                        str(source_filter_sql or ""),
+                        str(target_filter_sql or ""),
+                        str(whitelist_override_json or ""),
+                        str(lineage_mode or "manual"),
+                        str(notes or ""),
                         now,
                     ),
                 )

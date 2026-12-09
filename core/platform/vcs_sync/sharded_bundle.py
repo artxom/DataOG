@@ -346,6 +346,10 @@ def export_sqlite_conn_to_shards(
     if ccb_rows:
         _put_shard("cross_env/cross_column_bindings.jsonl", _encode_jsonl_rows(ccb_rows), len(ccb_rows))
 
+    cl_rows = _query_table_dicts("cmp_links", skip_auto_id=False, order_cols=("sort_order", "link_id"))
+    if cl_rows:
+        _put_shard("cross_env/cmp_links.jsonl", _encode_jsonl_rows(cl_rows), len(cl_rows))
+
     mig_rows = _query_table_dicts(
         "migration_items",
         skip_auto_id=True,
@@ -772,6 +776,8 @@ def reconstruct_workspace_bytes_from_shards(
                     _insert_jsonl("cross_table_bindings", raw_b, skip_auto_id=True)
                 elif norm_rel == "cross_env/cross_column_bindings.jsonl":
                     _insert_jsonl("cross_column_bindings", raw_b, skip_auto_id=True)
+                elif norm_rel == "cross_env/cmp_links.jsonl":
+                    _insert_jsonl("cmp_links", raw_b, skip_auto_id=False)
                 elif norm_rel == "migrations/migration_items.jsonl":
                     _insert_jsonl("migration_items", raw_b, skip_auto_id=True)
                 elif norm_rel == "migrations/migration_change_logs.jsonl":

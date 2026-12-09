@@ -420,8 +420,8 @@ const {
 } = await imp("static/js/core/app_registry.js");
 const { renderAppSquircle } = await imp("static/js/core/dom.js");
 
-if (DESKTOP_APPS.length !== 5) {
-  throw new Error(`Expected 5 desktop apps (4 builtin + v3.0 ai_assistant), got ${DESKTOP_APPS.length}`);
+if (DESKTOP_APPS.length !== 6) {
+  throw new Error(`Expected 6 desktop apps (4 builtin + v3.0 ai_assistant + v5.0 comparator), got ${DESKTOP_APPS.length}`);
 }
 
 // 验证全部已注册桌面应用均可通过懒加载动态 import 正常实例化并销毁
@@ -455,7 +455,7 @@ const manifest = registerDesktopApp({
   },
 });
 
-if (DESKTOP_APPS.length !== 6 || !getDesktopApp("dq_studio")) {
+if (DESKTOP_APPS.length !== 7 || !getDesktopApp("dq_studio")) {
   throw new Error("DESKTOP_APPS did not dynamically include dq_studio");
 }
 
@@ -476,7 +476,7 @@ if (inst1.appId !== "dq_studio" || loaderCalls !== 2) {
 const dqLinks = headNode.children.filter(
   (c) => c.getAttribute("href") === "/js/apps/dq_studio/style.css"
 );
-if (headNode.children.length !== 2 || dqLinks.length !== 1) {
+if (headNode.children.length !== 3 || dqLinks.length !== 1) {
   throw new Error("Stylesheet injection should be idempotent and appended once");
 }
 

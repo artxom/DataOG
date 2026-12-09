@@ -750,7 +750,7 @@ export class StandardDictView {
           el("h3", { style: { margin: "0 0 8px 0", fontSize: "15px" }, text: "从维护统一数据标准字典开始" }),
           el("p", {
             style: { margin: "0 0 18px 0", fontSize: "12.5px", color: "var(--os-text-secondary)", lineHeight: "1.6" },
-            text: "请先下载 46 列标准字典系统模板并导入最新企业数据字典；完成后即可进入「2. 落标绑定与贯标」与「3. 跨环境比对」。",
+            text: "请先下载 46 列标准字典系统模板并导入最新企业数据字典；完成后即可进入「2. 落标绑定与贯标」与「3. 贯标后代码调整」。",
           }),
           el(
             "div",

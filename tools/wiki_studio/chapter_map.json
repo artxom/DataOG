@@ -160,19 +160,18 @@
     },
     {
       "id": "ch08-cross-compare",
-      "title": "08. Step 3 五虚拟列跨环境比对与 150 表压测",
+      "title": "08. 独立「数据比对」：结构诊断、血缘解析与全量数据核对",
       "part": "film_part2",
       "function": "film_ch08_cross_compare",
       "manifest": "manifest_part2.json",
       "watch_patterns": [
         "modules/cross_comparator/**",
-        "static/js/views/cross_comparator_view.js",
-        "static/js/views/cross_comparator/**"
+        "static/js/apps/comparator/**"
       ]
     },
     {
       "id": "ch09-code-adjust",
-      "title": "09. Step 4 贯标后 SQL 与 XML 代码自动调整",
+      "title": "09. Step 3 贯标后 SQL 与 XML 代码自动调整",
       "part": "film_part2",
       "function": "film_ch09_code_adjust",
       "manifest": "manifest_part2.json",

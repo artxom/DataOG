@@ -43,15 +43,16 @@ def _video_obj(manifests: Dict[str, Dict[str, Any]], cid: str) -> Optional[Dict[
     }
 
 
-def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
+def build_wiki_data(version: str = "5.0.0") -> Dict[str, Any]:
     manifests = _load_manifests()
 
     groups = [
         {"id": "desktop", "title": "零、快速上手与桌面体系"},
         {"id": "platform", "title": "一、平台底座与团队协作"},
-        {"id": "standard", "title": "二、数据标准治理四步闭环"},
-        {"id": "explorer", "title": "三、数据探查与在线编辑"},
-        {"id": "ai", "title": "四、多邻国与智能数据助手"},
+        {"id": "standard", "title": "二、数据标准治理三步闭环"},
+        {"id": "comparator", "title": "三、独立「数据比对」与全量核对"},
+        {"id": "explorer", "title": "四、数据探查与在线编辑"},
+        {"id": "ai", "title": "五、多邻国与智能数据助手"},
     ]
 
     apps = [
@@ -66,16 +67,23 @@ def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
         {
             "id": "standard",
             "title": "数据标准",
-            "subtitle": "字典·落标·比对·改代码",
+            "subtitle": "字典 · 落标 · 调码",
             "icon": "layers",
             "gradient": "linear-gradient(145deg, #4f46e5, #7c3aed)",
             "chapterIds": [
                 "ch05-std-dict",
                 "ch06-std-migrate",
                 "ch07-changelog-rollback",
-                "ch08-cross-compare",
                 "ch09-code-adjust",
             ],
+        },
+        {
+            "id": "comparator",
+            "title": "数据比对",
+            "subtitle": "结构诊断 · 血缘解析 · 全量核对",
+            "icon": "swap",
+            "gradient": "linear-gradient(145deg, #2563eb, #0284c7)",
+            "chapterIds": ["ch08-cross-compare"],
         },
         {
             "id": "explorer",
@@ -202,7 +210,7 @@ def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
             "highlights": [
                 {"title": "双轨驱动零环境负担", "desc": "原生 Python 驱动免 JRE 直连 DWS/PG/星环/MySQL/SQLite；上传 .jar 后按需懒加载 JVM。"},
                 {"title": "端点指纹自动匹配凭据", "desc": "连接拓扑随 .dataog.db 团队共享，个人账号密码锁定在本机保险箱，切换工作区自动免密对齐。"},
-                {"title": "品牌视觉全栈持久化", "desc": "内置四款明暗壁纸预设，支持自定义壁纸、主 Logo（联动 Favicon）与五大模块图标。"},
+                {"title": "品牌视觉全栈持久化", "desc": "内置四款明暗壁纸预设，支持自定义壁纸、主 Logo（联动 Favicon）与六大模块图标。"},
             ],
             "steps": [
                 {
@@ -559,7 +567,7 @@ def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
                         "「有效变更」模式将同一列的多次变更折叠为净映射，每行用三行紧凑 Diff 对比改名、改类型与中文注释变化。",
                         "切至「完整流水」可按状态（已生效 / 已回滚 / 回滚事件）与风险级别（L1–L4）筛选，并支持在线编辑每条业务备注。",
                     ],
-                    "tip": "点击顶栏「代码调整 →」即可把当前筛选后的变更净台账直接推送给 Step 4 做 SQL 与 XML 脚本自动改写。",
+                    "tip": "点击顶栏「代码调整 →」即可把当前筛选后的变更净台账直接推送给 Step 3 做 SQL 与 XML 脚本自动改写。",
                 },
                 {
                     "title": "创建命名 Checkpoint 安全还原点",
@@ -579,7 +587,7 @@ def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
                     "bullets": [
                         "导出包含 5 个精美页签的工作簿：变更总览（动态公式 + 按表超链接）、有效变更清单、完整变更流水、还原点与元数据。",
                         "有效变更清单严格零合并单元格，自动差异高亮并预留人工复核状态下拉框与条件格式，发给业务评审后可直接回导复放。",
-                        "同时支持导出标准 JSON 变更台账，供离线环境或跨机器 Step 4 代码改写底座导入消费。",
+                        "同时支持导出标准 JSON 变更台账，供离线环境或跨机器 Step 3 代码改写底座导入消费。",
                     ],
                     "tip": "导出的 Excel 附带初始缓存值，即使在未打开 Excel 重算的只读预览器里也能立刻看到准确汇总数字。",
                 },
@@ -605,70 +613,70 @@ def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
         # ---------------- Ch08 ----------------
         {
             "id": "ch08-cross-compare",
-            "groupId": "standard",
+            "groupId": "comparator",
             "badge": "第 08 章",
-            "moduleLabel": "数据标准 · Step 3 跨环境比对",
-            "accent": "#7c3aed",
-            "shortTitle": "08. Step 3 五虚拟列跨环境比对",
-            "title": "Step 3：星环 vs 华为 DWS 五虚拟列跨环境比对",
-            "summary": "macOS Sequoia 五虚拟列防重叠工作台，一眼穿透星环与华为 DWS 两侧异标冲突、位长精度截断隐患，并实测 150 表百表大中台热切换。",
+            "moduleLabel": "独立应用 · 数据比对 (v5.0)",
+            "accent": "#2563eb",
+            "shortTitle": "08. 独立「数据比对」与全量核对",
+            "title": "数据比对：结构诊断、两阶段血缘与全量数据核对",
+            "summary": "v5.0.0 全新独立桌面应用！彻底解除数据标准强制前置，支持跨库与同库多链路管理、Excel/存储过程 AI 追问血缘、异构全量白名单数据核对与 Apple Pay 回执审计。",
             "video": _video_obj(manifests, "ch08-cross-compare"),
             "highlights": [
-                {"title": "五虚拟列防重叠图形看板", "desc": "左待选 | 左已绑 | 中央标准卡 | 右已绑 | 右待选，统一单卡与异标双胶囊一目了然。"},
-                {"title": "位长/精度包络与类型转换雷达", "desc": "自动检出 VARCHAR 200→60 位长不足、DECIMAL 20,4→18,2 精度不足与 DOUBLE→NUMERIC 转换。"},
-                {"title": "百表大中台毫秒热切换", "desc": "实测 156 星环表 × 162 DWS 表（5,890 字段）秒级搜表搜字段，一键出 24 列离线报告。"},
+                {"title": "免数标直连映射与多源诊断", "desc": "支持 1:1 跨库卸装与 N:1 同库加工映射，自动标出位长不足、精度缩窄与类型转换，数标按需选挂。"},
+                {"title": "两阶段血缘解析工作台", "desc": "阶段一升级版 Excel 预览导入；阶段二上传存储过程由 AI 穿透临时表并主动追问缺失上游脚本。"},
+                {"title": "异构全量一致性自适应核对", "desc": "硬件只读双引擎（临时 SQLite 零排序错位流式比对 + 主键分桶下钻），内置空串↔NULL 等白名单豁免。"},
             ],
             "steps": [
                 {
-                    "title": "五虚拟列看板识别异标双胶囊与单侧绑标",
-                    "path": "数据标准 → 3. 跨环境比对 → 左上角映射选择器 → dwd_cust_base_info",
-                    "screenshot": _shot("ch08_cross_five_columns.webp"),
+                    "title": "免数标直连映射矩阵与精准结构容量诊断",
+                    "path": "底部 Dock → 数据比对 → 映射与结构",
+                    "screenshot": _shot("ch08_cmp_mapping_structure.webp"),
                     "bullets": [
-                        "自动继承 Step 2 按库持久化的落标标准格式与字段绑定，顶部双端甲板清晰展示来源库（星环）与目标库（DWS）。",
-                        "同标一致字段合并为清爽单卡（UNIFIED）；zjhm 在星环误绑统一社会信用代码、DWS 绑证件号码时自动分裂为异标双胶囊（SPLIT_DIFF）。",
-                        "待选字段可直接拖拽或点选至中栏标准卡片快速建立跨端映射，支持「智能配对」一键完成高置信度自动配对。",
+                        "左侧边栏按「比对链路」组织跨库比对（如星环 → DWS、Oracle → DWS）与同库上下游比对，支持自由拖拽调宽与搜索。",
+                        "右侧极简 Apple HIG 直连矩阵清晰呈现「来源字段 | 结构兼容与映射诊断 | 目标字段」，无需先绑数据标准即可立即检出位长不足（200→60）、精度不足（4→2）与浮点转定点风险。",
+                        "点击行首钥匙图标即可设定数据核对对齐键，按需开启「显示数标」仍可保留数据标准联动与一键「推送待贯标 → 数据标准」。",
                     ],
-                    "tip": "点击底部目标字段的「推送贯标 →」可将差异直接送入 Step 2 贯标队列闭环整改。",
+                    "tip": "历史旧工作区的跨环境映射会在升级后自动无损迁移至默认链路，零数据丢失。",
                 },
                 {
-                    "title": "位长不足、小数精度缩窄与类型转换精准过滤",
-                    "path": "映射选择器 → dwd_loan_receipt → 中栏「位长/精度不足」胶囊",
-                    "screenshot": _shot("ch08_cross_compat_alerts.webp"),
+                    "title": "两阶段血缘解析：Excel 预览导入与存储过程 AI 追问",
+                    "path": "数据比对 → 血缘解析 → Excel 映射导入 / 存储过程 AI 血缘解析",
+                    "screenshot": _shot("ch08_cmp_lineage_studio.webp"),
                     "bullets": [
-                        "在 dwd_cust_base_info 标红 cust_nm（位长不足 200→60）与 reg_addr（位长不足 无界→120），防迁库字符串截断。",
-                        "在 dwd_loan_receipt 检出 disburse_amt / loan_bal_amt（精度不足 4→2）以及 exec_int_rate（浮点转定点 DOUBLE→NUMERIC）。",
-                        "利用中栏吸顶毛玻璃分段筛选胶囊（全部 / 一致 / 差异 / 单侧 / 位长精度不足 / 类型转换）秒级聚焦高危迁移风险。",
+                        "阶段一（Excel 导入）：下载多源映射模板（支持跨库 1:1、同库 N:1 汇聚、主键标记与过滤条件，无需数标列），上传后先干跑预览再落盘。",
+                        "阶段二（存储过程 AI 血缘）：上传 PL/pgSQL、Oracle PL/SQL 或 Hive/Inceptor 脚本，引擎自动穿透临时表与 CTE 折算端到端字段血缘。",
+                        "发现缺失上游加工逻辑时，界面呈现结构化追问卡片，支持逐表「补充存储过程」继续追溯或一键「以此为终点」收敛提交至链路。",
                     ],
-                    "tip": "兼容包络算法同时校验定点数整数位与小数位双维容量，比单纯比字符串长度更贴近真实金融账务精度要求。",
+                    "tip": "同时预留了第三阶段（多 Schema AI Goal 自主探索）数据契约与接口扩展位，平滑演进至后续版本。",
                 },
                 {
-                    "title": "热切换 150 表信创中台压测工作区秒搜体验",
-                    "path": "顶栏工作区胶囊 → 切换「全行150表信创中台工作区」→ 左上角映射表对选择器",
-                    "screenshot": _shot("ch08_cross_150tables_picker.webp"),
+                    "title": "异构全量数据一致性核对、白名单豁免与 Apple Pay 回执",
+                    "path": "数据比对 → 数据核对 → 配置条件与白名单 → 开始核对",
+                    "screenshot": _shot("ch08_cmp_reconcile_receipt.webp"),
                     "bullets": [
-                        "一键热切换至包含 156 张星环表 × 162 张 DWS 表、5,890 个双端字段、5,222 条跨端绑标与 120 对映射表的大体量工作区。",
-                        "左上角 .cross-pair-picker 支持输入表名或任意字段名毫秒级模糊检索定位对应映射表对，并完整保护中文输入法组合态。",
-                        "60 秒温连接池与双库并发预热保证大工作区切表顺滑如丝。",
+                        "支持单表或链路内批量多表核对，提供统一 WHERE（自动映射 A/B 字段名 + ${biz_date} 参数防注入替换）与分库独立条件。",
+                        "内置五大异构白名单预设（如空串 ↔ NULL、去尾空格、数值尾零、日期时间对齐、浮点容差、自定义 NULL 占位符等），完整记录每项豁免次数。",
+                        "全部查询严格经由硬件只读通道与流式分批读取执行；完成后呈现 Apple Pay 风格清晰回执单，附带全量一致率、差异计数、白名单豁免明细与 SHA-256 存证摘要。",
                     ],
-                    "tip": "对外汇报或客户现场演示时，可用 150 表中台快照展示生产级性能，再秒切回活库工作区执行真实 SQL 与改表。",
+                    "tip": "小于 50 万行自动走临时 SQLite 零排序错位流式比对（免疫异构库 ORDER BY 规则差异），超大表自动切换主键区间分桶下钻。",
                 },
                 {
-                    "title": "24 列库级离线交互 HTML 与单 Sheet Excel 报告",
-                    "path": "3. 跨环境比对 → 导出报告",
-                    "screenshot": _shot("ch08_cross_export_report.webp"),
+                    "title": "差异明细下钻、5-Sheet Excel/离线 HTML 导出与历史账单",
+                    "path": "数据核对回执 → 差异明细 / 历史回执",
+                    "screenshot": _shot("ch08_cmp_history_wallet.webp"),
                     "bullets": [
-                        "导出弹窗支持勾选来源/目标 Schema 并默认聚焦已配对范围，免手工逐表勾选直接生成全库级报告。",
-                        "输出 24 列单 Sheet Excel 与断网可交互 HTML 报告（内嵌五栏看板筛选与单 Sheet Excel 导出器）。",
-                        "报告同步附带「推荐同名未配对表」清单供人工复核，严格只推荐不擅自写脏数据。",
+                        "点击任意表行的「差异明细」「列级指纹」或「SQL 存证」，在原生弹窗内按值差异/仅来源/仅目标筛选并检索来源与目标原值。",
+                        "一键导出 5-Sheet 审计 Excel（回执总览 / 表级汇总 / 列级指纹 / 差异明细 / SQL 存证）与零外链离线交互 HTML 回执单。",
+                        "「历史回执」页签采用 Apple Wallet 账单式列表沉淀历次核对记录，支持点选查阅完整回执、仅重试异常表或复载条件再次核对。",
                     ],
-                    "tip": "生成的离线 .html 报告为纯单文件，直接通过内网即时通讯发给甲方开发组即可双击打开逐表筛选整改。",
+                    "tip": "回执记录保存在本机私有保险箱，不污染团队共享 .dataog.db 工作区体积。",
                 },
             ],
             "scenarioFacts": [
-                {"label": "活库跨端对比", "value": "星环 Inceptor (26 对象) vs 华为 DWS (31 对象) · 15 对映射"},
-                {"label": "百表压测中台", "value": "156 星环表 × 162 DWS 表 · 5,890 字段 · 120 已映射对 + 20 推荐对"},
-                {"label": "兼容诊断维度", "value": "字符串位长包络 · 定点整/小双维精度 · 显式跨类型转换"},
-                {"label": "报告交付物", "value": "24 列库级单 Sheet .xlsx + 自包含离线交互 .html"},
+                {"label": "独立应用形态", "value": "顶部 4 分段聚焦：映射与结构 · 血缘解析 · 数据核对 · 历史回执"},
+                {"label": "全量核对引擎", "value": "自适应双引擎（零排序错位流式 Diff + 主键区间分桶下钻）· 100% 硬件只读"},
+                {"label": "异构白名单预设", "value": "通用异构 / Oracle→DWS / 星环→DWS / MySQL→DWS / 严格精确"},
+                {"label": "双类交付回执", "value": "结构报告 (24列 .xlsx/.html) + 数据核对回执 (5-Sheet .xlsx / 离线 .html)"},
             ],
         },
         # ---------------- Ch09 ----------------
@@ -676,10 +684,10 @@ def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
             "id": "ch09-code-adjust",
             "groupId": "standard",
             "badge": "第 09 章",
-            "moduleLabel": "数据标准 · Step 4 代码自动调整",
+            "moduleLabel": "数据标准 · Step 3 代码自动调整",
             "accent": "#2563eb",
-            "shortTitle": "09. Step 4 SQL 与 XML 代码改写",
-            "title": "Step 4：贯标后 SQL 与 XML 代码自动调整",
+            "shortTitle": "09. Step 3 SQL 与 XML 代码改写",
+            "title": "Step 3：贯标后 SQL 与 XML 代码自动调整",
             "summary": "库表改名改类型后下游脚本怎么办？全宽双子工作台自动消费变更台账，零 Token 确定性改写 SQL、Amarsoft JBO 与 MyBatis XML，保留 100% 原始格式。",
             "video": _video_obj(manifests, "ch09-code-adjust"),
             "highlights": [
@@ -690,7 +698,7 @@ def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
             "steps": [
                 {
                     "title": "SQL 脚本确定性改名与 ANSI 标准类型转换",
-                    "path": "数据标准 → 4. 贯标后代码调整 → SQL 脚本改写 → 上传 SQL → 开始分析与改写",
+                    "path": "数据标准 → 3. 贯标后代码调整 → SQL 脚本改写 → 上传 SQL → 开始分析与改写",
                     "screenshot": _shot("ch09_sql_rewrite_diff.webp"),
                     "bullets": [
                         "自动读取共享工作区变更底座（支持按连接、Checkpoint 增量筛选，或导入离线 changelog.json），无需重复配置。",
@@ -712,7 +720,7 @@ def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
                 },
                 {
                     "title": "Amarsoft JBO XML 零损 Exact-Span 改写",
-                    "path": "4. 贯标后代码调整 → XML 映射/脚本改写 → 上传 XML",
+                    "path": "3. 贯标后代码调整 → XML 映射/脚本改写 → 上传 XML",
                     "screenshot": _shot("ch09_xml_jbo_diff.webp"),
                     "bullets": [
                         "切至 XML 子工作台共享同一套变更底座，批量上传 Amarsoft JBO 实体配置 jbo_loan_contract.xml 与 MyBatis Mapper。",

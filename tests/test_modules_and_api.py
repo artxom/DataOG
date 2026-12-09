@@ -2811,7 +2811,7 @@ class TestModulesAndFastApiWorkbench(unittest.TestCase):
         self.assertIsNotNone(mig_header)
         self.assertNotIn("formatSelect", mig_header.group("body"))
 
-        # Iter2 回归防线：dirty 状态通知、不复用旧 activeTableKey、跨页签状态同步
+        # Iter2 & v5.0 回归防线：StandardView 拆分为 3 步闭环，Comparator 独立挂载于 apps/comparator/
         with open(os.path.join(static_dir, "js", "views", "standard_view.js"), "r", encoding="utf-8") as f:
             std_view_js = f.read()
         self.assertIn("_markDirty()", cross_js)
@@ -2822,13 +2822,16 @@ class TestModulesAndFastApiWorkbench(unittest.TestCase):
         self.assertIn("_deriveSaveTableKey", cross_js)
         self.assertIn("refreshOnActivate", std_view_js)
         self.assertIn("store.subscribe", cross_js)
-        self.assertIn("comparatorPane?.destroy", std_view_js)
+        self.assertNotIn("3. 跨环境比对", std_view_js)
+        self.assertIn('store.openApp("comparator"', std_view_js)
 
         with tempfile.TemporaryDirectory() as tmp:
             app = create_app(db_path=os.path.join(tmp, "state.db"))
             client = TestClient(app)
             self.assertEqual(client.get("/").status_code, 200)
             self.assertEqual(client.get("/js/views/cross_comparator_view.js").status_code, 200)
+            self.assertEqual(client.get("/js/apps/comparator/view.js").status_code, 200)
+            self.assertEqual(client.get("/js/apps/comparator/style.css").status_code, 200)
 
     def test_cross_compare_pair_lightweight_prefetch_and_task_activity_contracts(self) -> None:
         """验证 /compare-pair 轻量切表、/prefetch-pairs 批量预热、跨模块 X-Task-Id 缩略日志与前端 TaskActivityBar 契约."""
@@ -6902,15 +6905,15 @@ const imp = (rel) => import(pathToFileURL(path.join(root, rel)).href);
 const { StandardView } = await imp("static/js/views/standard_view.js");
 const { StandardDictView } = await imp("static/js/views/standard_dict_view.js");
 
-// A. StandardView 惰性实例化兄弟页面
+// A. StandardView 惰性实例化兄弟页面（v5.0 仅保留 3 步：标准字典 / 落标贯标 / 代码调整）
 const sv = new StandardView();
-if (sv._migratorPane !== null || sv._comparatorPane !== null) {
-  throw new Error("StandardView should lazily instantiate migratorPane and comparatorPane");
+if (sv._migratorPane !== null || sv._codeAdjustPane !== null) {
+  throw new Error("StandardView should lazily instantiate migratorPane and codeAdjustPane");
 }
 const host = new MockNode("div");
 await sv.mount(host, { mode: "dictionary" }, () => {});
-if (sv._migratorPane !== null || sv._comparatorPane !== null) {
-  throw new Error("Mounting dictionary mode must NOT instantiate migratorPane or comparatorPane");
+if (sv._migratorPane !== null || sv._codeAdjustPane !== null) {
+  throw new Error("Mounting dictionary mode must NOT instantiate migratorPane or codeAdjustPane");
 }
 
 // B. StandardDictView 首次加载带 summary，搜索/翻页带 include_summary=false，不触发冗余 onStateUpdate 且不重建 DOM
