@@ -37,7 +37,7 @@ import psycopg2  # noqa: F401
 import pymysql  # noqa: F401
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -59,7 +59,7 @@ from core.platform.storage_paths import (
     resolve_private_storage_layout,
 )
 
-APP_VERSION = "4.9.0"
+APP_VERSION = "4.9.1"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
@@ -105,7 +105,16 @@ def resolve_static_dir() -> str:
 
 
 def resolve_wiki_dir() -> Optional[str]:
-    """按优先级探测内置离线功能演示手册 (wiki/) 静态站点目录."""
+    """按优先级动态探测离线功能演示手册 (wiki/) 静态站点目录（支持将独立离线包解压至程序同级目录即刻无重启融合）."""
+    env_override = os.environ.get("DATAOG_WIKI_DIR")
+    if env_override is not None:
+        cleaned = env_override.strip()
+        if not cleaned or cleaned == "__DISABLED__":
+            return None
+        if os.path.isdir(cleaned) and os.path.isfile(os.path.join(cleaned, "index.html")):
+            return cleaned
+        return None
+
     candidates: List[str] = []
     if getattr(sys, "frozen", False):
         exe_dir = os.path.dirname(os.path.abspath(sys.executable))
@@ -120,6 +129,53 @@ def resolve_wiki_dir() -> Optional[str]:
         if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "index.html")):
             return cand
     return None
+
+
+def _render_wiki_not_installed_html(version: str) -> str:
+    """精简仅程序版尚未放置独立 wiki/ 目录时呈现的 Apple HIG 零脚本融合引导页."""
+    ver = str(version or APP_VERSION).strip()
+    pkg_name = f"DataOG-Wiki-Offline-v{ver}.zip"
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="zh-CN">\n<head>\n'
+        '  <meta charset="UTF-8" />\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1.0" />\n'
+        '  <meta name="color-scheme" content="light dark" />\n'
+        "  <title>Data.O.G 离线功能演示手册 · 按需融合引导</title>\n"
+        '  <link rel="icon" href="/favicon.ico" />\n'
+        "  <style>\n"
+        "    :root { --bg:#f5f5f7; --card:#ffffff; --fg:#1d1d1f; --muted:#6e6e73; --line:rgba(0,0,0,.08); --accent:#0071e3; --soft:rgba(0,113,227,.08); }\n"
+        "    @media (prefers-color-scheme: dark) { :root { --bg:#161618; --card:#222226; --fg:#f5f5f7; --muted:#a1a1a6; --line:rgba(255,255,255,.10); --accent:#0a84ff; --soft:rgba(10,132,255,.15); } }\n"
+        "    * { box-sizing:border-box; }\n"
+        "    body { margin:0; min-height:100vh; display:grid; place-items:center; padding:24px; background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif; }\n"
+        "    .card { width:min(560px,100%); background:var(--card); border:1px solid var(--line); border-radius:20px; padding:32px; box-shadow:0 18px 50px rgba(0,0,0,.08); }\n"
+        "    .pill { display:inline-block; padding:4px 10px; border-radius:999px; background:var(--soft); color:var(--accent); font-size:12px; font-weight:600; }\n"
+        "    h1 { margin:14px 0 8px; font-size:22px; letter-spacing:-.02em; }\n"
+        "    p.sub { margin:0 0 22px; color:var(--muted); font-size:14px; line-height:1.6; }\n"
+        "    ol { margin:0 0 24px; padding:0; list-style:none; border:1px solid var(--line); border-radius:14px; overflow:hidden; }\n"
+        "    li { display:flex; gap:12px; align-items:flex-start; padding:14px 16px; font-size:14px; line-height:1.55; border-bottom:1px solid var(--line); }\n"
+        "    li:last-child { border-bottom:none; }\n"
+        "    .num { flex:0 0 22px; height:22px; border-radius:999px; background:var(--accent); color:#fff; font-size:12px; font-weight:700; display:grid; place-items:center; margin-top:1px; }\n"
+        "    code { padding:2px 6px; border-radius:6px; background:var(--soft); color:var(--accent); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12.5px; }\n"
+        "    .actions { display:flex; gap:10px; flex-wrap:wrap; }\n"
+        "    a.btn { display:inline-flex; align-items:center; justify-content:center; padding:10px 18px; border-radius:10px; font-size:14px; font-weight:600; text-decoration:none; border:1px solid var(--line); color:var(--fg); }\n"
+        "    a.btn.primary { background:var(--accent); border-color:transparent; color:#fff; }\n"
+        "  </style>\n</head>\n<body>\n"
+        '  <main class="card">\n'
+        f'    <span class="pill">Data.O.G v{ver} · 精简仅程序版</span>\n'
+        "    <h1>尚未检测到本地离线演示手册</h1>\n"
+        "    <p class=\"sub\">当前为精简仅程序包（免下载大体积演示视频）。如需在软件内观看 14 支高清中文配音实景视频与 50 张分步截图，只需一步放入离线手册包即可零重启生效：</p>\n"
+        "    <ol>\n"
+        f'      <li><span class="num">1</span><span>下载同版本独立离线手册包 <code>{pkg_name}</code>。</span></li>\n'
+        '      <li><span class="num">2</span><span>将其中的 <code>wiki/</code> 文件夹解压至 <code>DataOG.exe</code> 同级目录（绿包与免权限安装目录均支持，后续升级自动保留）。</span></li>\n'
+        '      <li><span class="num">3</span><span>点击下方「重新检测手册」立即进入全功能平行演示系统，也可直接双击 <code>wiki/index.html</code> 离线观看。</span></li>\n'
+        "    </ol>\n"
+        '    <div class="actions">\n'
+        '      <a class="btn primary" href="/wiki/index.html">重新检测手册</a>\n'
+        '      <a class="btn" href="/">返回工作台</a>\n'
+        "    </div>\n"
+        "  </main>\n</body>\n</html>\n"
+    )
 
 
 def get_runtime_data_dir() -> str:
@@ -671,9 +727,50 @@ def create_app(
 
     mimetypes.add_type("video/mp4", ".mp4")
     mimetypes.add_type("image/webp", ".webp")
-    wiki_dir = resolve_wiki_dir()
-    if wiki_dir and os.path.isdir(wiki_dir):
-        app.mount("/wiki", StaticFiles(directory=wiki_dir, html=True), name="wiki")
+    _WIKI_MIME_MAP = {
+        **_PLUGIN_MIME_MAP,
+        ".mp4": "video/mp4",
+        ".ico": "image/x-icon",
+    }
+
+    @app.api_route("/wiki", methods=["GET", "HEAD"], include_in_schema=False)
+    async def route_wiki_root_redirect() -> Response:
+        return RedirectResponse(url="/wiki/index.html", status_code=307)
+
+    @app.api_route("/wiki/{wiki_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def route_wiki_asset(request: Request, wiki_path: str) -> Response:
+        clean_rel = str(wiki_path or "").strip().lstrip("/")
+        if not clean_rel:
+            clean_rel = "index.html"
+        wiki_dir = resolve_wiki_dir()
+        if not wiki_dir:
+            if clean_rel == "index.html":
+                return HTMLResponse(
+                    content=_render_wiki_not_installed_html(APP_VERSION),
+                    status_code=200,
+                    headers={"X-Content-Type-Options": "nosniff"},
+                )
+            return JSONResponse(
+                status_code=404,
+                content={"ok": False, "error": "本地未安装离线功能演示手册 (wiki/)"},
+            )
+        if "\\" in clean_rel or "\x00" in clean_rel:
+            return JSONResponse(status_code=404, content={"ok": False, "error": "非法手册资源路径"})
+        parts = clean_rel.split("/")
+        if any(not p or p in (".", "..") or p.startswith(".") for p in parts):
+            return JSONResponse(status_code=404, content={"ok": False, "error": "禁止目录穿越"})
+        candidate = os.path.join(wiki_dir, *parts)
+        real_base = os.path.realpath(wiki_dir)
+        real_target = os.path.realpath(candidate)
+        if not real_target.startswith(real_base + os.sep) or not os.path.isfile(real_target):
+            return JSONResponse(status_code=404, content={"ok": False, "error": "手册资源不存在"})
+        ext = os.path.splitext(real_target)[1].lower()
+        media_type = _WIKI_MIME_MAP.get(ext) or mimetypes.guess_type(real_target)[0] or "application/octet-stream"
+        return FileResponse(
+            real_target,
+            media_type=media_type,
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     app.mount("/", StaticFiles(directory=static_dir, html=True), name="static")
     return app

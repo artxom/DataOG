@@ -1,0 +1,245 @@
+{
+  "schema_version": "1.0",
+  "ignored_paths": [
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "README.md",
+    "docs/**",
+    "tests/**",
+    "tools/**",
+    "installer/**",
+    ".github/**",
+    ".agents/**",
+    "wiki/**",
+    "build_exe.py",
+    "build_update_pack.py",
+    "build_windows.bat",
+    "requirements.txt",
+    "demo_sandbox/**",
+    "knowledge_packs/**",
+    "plugins/**"
+  ],
+  "chapters": [
+    {
+      "id": "ch00-overview",
+      "title": "全功能实景全景导览预告片",
+      "part": "film_part1",
+      "function": "film_ch00_overview",
+      "manifest": "manifest_part1.json",
+      "trigger_on_major_redesign": true,
+      "watch_patterns": [
+        "static/index.html",
+        "static/js/main.js",
+        "static/js/apps/index.js"
+      ]
+    },
+    {
+      "id": "ch01-desktop",
+      "title": "01. 离线授权、macOS 桌面与全局效率工具",
+      "part": "film_part1",
+      "function": "film_ch01_desktop",
+      "manifest": "manifest_part1.json",
+      "watch_patterns": [
+        "core/app_kernel.py",
+        "core/platform/desktop_runtime.py",
+        "core/platform/license_hub.py",
+        "core/platform/routes/auth_and_system.py",
+        "static/index.html",
+        "static/js/main.js",
+        "static/js/ui/system_menu.js",
+        "static/js/ui/restart_manager.js",
+        "static/js/ui/spotlight.js",
+        "static/js/core/app_registry.js"
+      ]
+    },
+    {
+      "id": "ch02-connections",
+      "title": "02. 多源数据库连接、JDBC 驱动与外观定制",
+      "part": "film_part1",
+      "function": "film_ch02_connections",
+      "manifest": "manifest_part1.json",
+      "watch_patterns": [
+        "core/platform/connection_hub.py",
+        "core/platform/driver_manager.py",
+        "core/platform/inceptor_client.py",
+        "core/platform/asset_store.py",
+        "core/platform/routes/data_sources.py",
+        "core/platform/routes/appearance_and_llm.py",
+        "static/js/views/connections_view.js",
+        "static/js/views/settings_view.js"
+      ]
+    },
+    {
+      "id": "ch03-workspaces",
+      "title": "03. 三层存储、零密钥工作区与 Git/SVN 分片同步",
+      "part": "film_part1",
+      "function": "film_ch03_workspaces",
+      "manifest": "manifest_part1.json",
+      "watch_patterns": [
+        "core/platform/workspace_hub.py",
+        "core/platform/storage_paths.py",
+        "core/platform/storage/**",
+        "core/platform/vcs_sync/**",
+        "core/platform/routes/workspaces.py",
+        "core/platform/routes/vcs_sync.py",
+        "static/js/views/workspace_view.js",
+        "static/js/views/workspace_merge_wizard.js",
+        "static/js/views/vcs_sync_view.js"
+      ]
+    },
+    {
+      "id": "ch04-ai-kb-plugins",
+      "title": "04. AI 探查、离线知识库、4.0 插件与运维中枢",
+      "part": "film_part1",
+      "function": "film_ch04_ai_kb_plugins",
+      "manifest": "manifest_part1.json",
+      "watch_patterns": [
+        "core/platform/llm_hub.py",
+        "core/platform/knowledge_hub.py",
+        "core/platform/builtin_dialect_kb.py",
+        "core/platform/plugin_hub.py",
+        "core/platform/plugin_package.py",
+        "core/platform/plugin_sdk_exporter.py",
+        "core/platform/plugin_sdk_templates.py",
+        "core/platform/update_hub.py",
+        "core/platform/diagnostics_hub.py",
+        "core/platform/routes/knowledge.py",
+        "core/platform/routes/plugins.py",
+        "core/platform/routes/updates.py",
+        "core/platform/routes/diagnostics.py",
+        "static/js/views/knowledge_view.js",
+        "static/js/views/plugins_view.js",
+        "static/js/views/updates_view.js",
+        "static/js/views/diagnostics_view.js"
+      ]
+    },
+    {
+      "id": "ch05-std-dict",
+      "title": "05. Step 1 全行 46 列标准字典中枢",
+      "part": "film_part2",
+      "function": "film_ch05_std_dict",
+      "manifest": "manifest_part2.json",
+      "watch_patterns": [
+        "core/platform/standard_catalog.py",
+        "core/platform/excel_io.py",
+        "core/excel_formula.py",
+        "core/platform/routes/standards.py",
+        "static/js/views/standard_dict_view.js"
+      ]
+    },
+    {
+      "id": "ch06-std-migrate",
+      "title": "06. Step 2 单库落标核验、动态适配与保序贯标",
+      "part": "film_part2",
+      "function": "film_ch06_std_migrate",
+      "manifest": "manifest_part2.json",
+      "watch_patterns": [
+        "core/dws_engine.py",
+        "core/platform/dialects/adaptation.py",
+        "core/platform/offline_report/**",
+        "modules/standard_migrator/service.py",
+        "modules/standard_migrator/router.py",
+        "modules/standard_migrator/schemas.py",
+        "static/js/views/standard_view.js",
+        "static/js/views/standard_migrator_view.js",
+        "static/js/views/standard_migrator/adaptation_modal.js"
+      ]
+    },
+    {
+      "id": "ch07-changelog-rollback",
+      "title": "07. 变更风险分级、5-Sheet 审计 Excel 与 Checkpoint 回滚",
+      "part": "film_part2",
+      "function": "film_ch07_changelog_rollback",
+      "manifest": "manifest_part2.json",
+      "watch_patterns": [
+        "modules/standard_migrator/changelog_mixin.py",
+        "modules/standard_migrator/changelog_excel.py",
+        "static/js/views/standard_migrator/changelog_panel.js",
+        "static/js/views/standard_migrator/changelog_modals.js"
+      ]
+    },
+    {
+      "id": "ch08-cross-compare",
+      "title": "08. Step 3 五虚拟列跨环境比对与 150 表压测",
+      "part": "film_part2",
+      "function": "film_ch08_cross_compare",
+      "manifest": "manifest_part2.json",
+      "watch_patterns": [
+        "modules/cross_comparator/**",
+        "static/js/views/cross_comparator_view.js",
+        "static/js/views/cross_comparator/**"
+      ]
+    },
+    {
+      "id": "ch09-code-adjust",
+      "title": "09. Step 4 贯标后 SQL 与 XML 代码自动调整",
+      "part": "film_part2",
+      "function": "film_ch09_code_adjust",
+      "manifest": "manifest_part2.json",
+      "watch_patterns": [
+        "modules/standard_migrator/sql_rewriter.py",
+        "modules/standard_migrator/sql_rewrite_llm.py",
+        "modules/standard_migrator/xml_rewriter.py",
+        "modules/standard_migrator/xml_rewrite_llm.py",
+        "modules/standard_migrator/xml_rewrite_mixin.py",
+        "static/js/views/code_adjust_view.js",
+        "static/js/views/code_adjust/**"
+      ]
+    },
+    {
+      "id": "ch10-sql-editor",
+      "title": "10. SQL 自由查询与 DBeaver 级在线数据编辑",
+      "part": "film_part3",
+      "function": "film_ch10_sql_editor",
+      "manifest": "manifest_part3.json",
+      "watch_patterns": [
+        "core/platform/query_engine.py",
+        "core/platform/metadata_hub.py",
+        "modules/data_explorer/data_editor_sql.py",
+        "modules/data_explorer/data_editor_service.py",
+        "modules/data_explorer/router.py",
+        "static/js/ui/database_tree.js",
+        "static/js/ui/sidebar_resizer.js",
+        "static/js/views/sql_console_view.js",
+        "static/js/views/explorer/**"
+      ]
+    },
+    {
+      "id": "ch11-ai-explorer",
+      "title": "11. AI 只读探查与四道硬件防线",
+      "part": "film_part3",
+      "function": "film_ch11_ai_explorer",
+      "manifest": "manifest_part3.json",
+      "watch_patterns": [
+        "core/platform/readonly_guard.py",
+        "modules/data_explorer/service.py",
+        "modules/data_explorer/schemas.py",
+        "static/js/views/explorer_ai_pane.js"
+      ]
+    },
+    {
+      "id": "ch12-polyglot",
+      "title": "12. 多邻国：智能数仓命名与四层视图血缘穿透",
+      "part": "film_part3",
+      "function": "film_ch12_polyglot",
+      "manifest": "manifest_part3.json",
+      "watch_patterns": [
+        "core/platform/dialects/**",
+        "modules/ddl_translator/**",
+        "static/js/views/ddl_translator_view.js"
+      ]
+    },
+    {
+      "id": "ch13-ai-assistant",
+      "title": "13. Data.O.G 智能数据助手：深度思考、受控变更与 Goal 闭环",
+      "part": "film_part3",
+      "function": "film_ch13_ai_assistant",
+      "manifest": "manifest_part3.json",
+      "watch_patterns": [
+        "core/platform/sql_risk_guard.py",
+        "modules/ai_assistant/**",
+        "static/js/apps/ai_assistant/**"
+      ]
+    }
+  ]
+}

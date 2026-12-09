@@ -1,0 +1,1056 @@
+"""将 Part 1/2/3 实景录制清单与精炼全场景操作说明编织生成 wiki/assets/js/wiki_data.js."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from tools.wiki_studio.paths import MANIFESTS_DIR, REPO_ROOT, STUDIO_DIR, WIKI_DIR
+
+
+def _load_manifests() -> Dict[str, Dict[str, Any]]:
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for name in ("manifest_part1.json", "manifest_part2.json", "manifest_part3.json"):
+        p = MANIFESTS_DIR / name
+        if p.is_file():
+            for item in json.loads(p.read_text(encoding="utf-8")):
+                by_id[item["chapter_id"]] = item
+    return by_id
+
+
+def _shot(fname: str) -> Optional[str]:
+    rel = f"media/screenshots/{fname}"
+    if (WIKI_DIR / rel).is_file():
+        return rel
+    return None
+
+
+def _video_obj(manifests: Dict[str, Dict[str, Any]], cid: str) -> Optional[Dict[str, Any]]:
+    m = manifests.get(cid)
+    v_rel = f"media/videos/{cid}.mp4"
+    p_rel = f"media/posters/{cid}.webp"
+    if not (WIKI_DIR / v_rel).is_file():
+        return None
+    return {
+        "src": v_rel,
+        "poster": p_rel if (WIKI_DIR / p_rel).is_file() else "",
+        "duration": float((m or {}).get("duration") or 0),
+        "sizeBytes": int((m or {}).get("size_bytes") or (WIKI_DIR / v_rel).stat().st_size),
+        "chapters": (m or {}).get("chapters") or [],
+        "cues": (m or {}).get("cues") or [],
+    }
+
+
+def build_wiki_data(version: str = "4.9.1") -> Dict[str, Any]:
+    manifests = _load_manifests()
+
+    groups = [
+        {"id": "desktop", "title": "零、快速上手与桌面体系"},
+        {"id": "platform", "title": "一、平台底座与团队协作"},
+        {"id": "standard", "title": "二、数据标准治理四步闭环"},
+        {"id": "explorer", "title": "三、数据探查与在线编辑"},
+        {"id": "ai", "title": "四、多邻国与智能数据助手"},
+    ]
+
+    apps = [
+        {
+            "id": "settings",
+            "title": "系统配置",
+            "subtitle": "十大底座与协同中枢",
+            "icon": "settings",
+            "gradient": "linear-gradient(145deg, #64748b, #334155)",
+            "chapterIds": ["ch01-desktop", "ch02-connections", "ch03-workspaces", "ch04-ai-kb-plugins"],
+        },
+        {
+            "id": "standard",
+            "title": "数据标准",
+            "subtitle": "字典·落标·比对·改代码",
+            "icon": "layers",
+            "gradient": "linear-gradient(145deg, #4f46e5, #7c3aed)",
+            "chapterIds": [
+                "ch05-std-dict",
+                "ch06-std-migrate",
+                "ch07-changelog-rollback",
+                "ch08-cross-compare",
+                "ch09-code-adjust",
+            ],
+        },
+        {
+            "id": "explorer",
+            "title": "数据探查",
+            "subtitle": "SQL 在线编辑 · AI 探查",
+            "icon": "compass",
+            "gradient": "linear-gradient(145deg, #0ea5e9, #2563eb)",
+            "chapterIds": ["ch10-sql-editor", "ch11-ai-explorer"],
+        },
+        {
+            "id": "polyglot",
+            "title": "多邻国",
+            "subtitle": "智能命名 · 视图血缘穿透",
+            "icon": "globe",
+            "gradient": "linear-gradient(145deg, #10b981, #059669)",
+            "chapterIds": ["ch12-polyglot"],
+        },
+        {
+            "id": "ai_assistant",
+            "title": "Data.O.G 助手",
+            "subtitle": "Thinking · EXPLAIN · Goal",
+            "icon": "sparkles",
+            "gradient": "linear-gradient(145deg, #6366f1, #a855f7)",
+            "chapterIds": ["ch13-ai-assistant"],
+        },
+    ]
+
+    sandbox = [
+        {
+            "title": "华为 GaussDB(DWS) 仿真活库",
+            "detail": "33,044 行金融明细与汇总样本（27 表 + 4 层视图），预置 dwd_loan_contract（1,500 行原地 ALTER 靶表）与 dwd_acct_swap_demo（200 行保序重建靶表）。",
+        },
+        {
+            "title": "星环 Inceptor + 核心 MySQL 活库",
+            "detail": "星环 26 对象（含 4 层递归视图 v_l4_east_credit_summary 与 48 笔反洗钱拆单流水）× 核心 MySQL 26,472 行（含 3,650 万元跨库授信对账差额）。",
+        },
+        {
+            "title": "164 条标准 + 150 表大中台 + Git 同步",
+            "detail": "覆盖 8 大金融域 46 列多库物理格式；另备 156×162 表（5,890 字段）压测工作区、9 篇离线方言知识包与真实本地 Git 分片仓库。",
+        },
+    ]
+
+    chapters: List[Dict[str, Any]] = [
+        # ---------------- Ch01 ----------------
+        {
+            "id": "ch01-desktop",
+            "groupId": "desktop",
+            "badge": "第 01 章",
+            "moduleLabel": "桌面外壳与安全授权",
+            "accent": "#0071e3",
+            "shortTitle": "01. 离线授权与桌面体系",
+            "title": "离线授权、macOS 桌面与全局效率工具",
+            "summary": "全面掌握 Ed25519 离线激活门禁、红黄绿窗口控制语义、Dock 无损最小化收纳、⌘K Spotlight 秒搜及左上角苹果风系统菜单。",
+            "video": _video_obj(manifests, "ch01-desktop"),
+            "highlights": [
+                {"title": "双层硬件级离线授权", "desc": "内嵌拆分 Ed25519 公钥与 C 编译态动态护盾，零联网验证机器码与单调时钟防回拨。"},
+                {"title": "红黄绿三键与无损收纳", "desc": "红键关闭销毁状态，绿键沉浸全屏并下沉 Dock，黄键收纳至 Dock 右侧 100% 保留编辑现场。"},
+                {"title": "左上角系统菜单一体化", "desc": "整合「关于」「功能演示手册」「开发新工具」「重启后台服务」与自动重连无缓存刷新。"},
+            ],
+            "steps": [
+                {
+                    "title": "离线非对称激活门禁与到期核验",
+                    "path": "顶栏右侧 → 授权至 YYYY-MM-DD 胶囊 / 登录拦截页",
+                    "screenshot": _shot("ch01_login_gate.webp"),
+                    "bullets": [
+                        "首次启动、授权到期或点击「锁定」后，全屏毛玻璃门禁自动拦截全部业务 API（Gate 1 + Gate 2 双重门禁）。",
+                        "页面自动采集本机机器码与 IP，点击「复制设备申请码」生成 REQ1 申请码交由管理员签发离线激活码。",
+                        "激活后顶栏常驻绿色授权胶囊，有效期内重开直达桌面；随时可点击胶囊查看有效期、在线续期或安全锁屏。",
+                    ],
+                    "tip": "设备专属激活码绑定机器码与 IP；需跨网段演示或移动办公时，可由管理员签发全局时效码。",
+                },
+                {
+                    "title": "红黄绿窗口生命周期与 Dock 右侧收纳",
+                    "path": "窗口左上角 🔴关闭 / 🟡最小化 / 🟢最大化 · 底部 Dock 栏",
+                    "screenshot": _shot("ch01_dock_minimized.webp"),
+                    "bullets": [
+                        "点击 🟢 最大化（或双击标题栏）进入全屏沉浸工作区，底部 Dock 自动下沉隐藏，鼠标贴近底边瞬时唤出。",
+                        "点击 🟡 最小化将当前窗口（含全部内置应用与已装外置插件）收纳至 Dock 竖线右侧，完整保留表单输入与滚动位置。",
+                        "点击 🔴 关闭则返回纯净桌面并重置该工具内存状态（已持久化至 SQLite 的配置与数据不受影响）。",
+                    ],
+                    "tip": "多模块协同（例如边看落标差异边在数据探查核数）时，用黄键收纳切换比反复关闭重开快 10 倍。",
+                },
+                {
+                    "title": "⌘K Spotlight 跨库表字段毫秒检索",
+                    "path": "快捷键 ⌘K / Ctrl+K 或顶栏放大镜按钮",
+                    "screenshot": _shot("ch01_spotlight_search.webp"),
+                    "bullets": [
+                        "任意页面按下 ⌘K 即刻呼出居中检索框，横跨全部数据源本地元数据缓存检索表名、视图名、字段名与中文注释。",
+                        "输入关键词（如 loan、cust_nm、借据）毫秒级呈现命中对象所属连接、Schema 与物理类型。",
+                        "点击结果项一键跳转至对应模块并定位焦点表，省去在数百张表目录树中层层翻找。",
+                    ],
+                    "tip": "MetadataHub 持久化缓存于工作区，断网离线状态下 ⌘K 检索依然全速响应。",
+                },
+                {
+                    "title": "运行审计日志与左上角系统菜单",
+                    "path": "顶栏日志图标 · 左上角 Data.O.G ▾ 系统菜单",
+                    "screenshot": _shot("ch01_system_menu.webp"),
+                    "bullets": [
+                        "顶栏日志弹窗集中审计所有 SQL 执行记录、告警与错误栈，支持按级别过滤并一键导出全量脱敏诊断包。",
+                        "点击左上角 Data.O.G ▾ 打开系统下拉菜单：查看「关于」、启动平行「功能演示手册 (Wiki)」、打开「开发新工具」向导。",
+                        "安装插件包或增量更新包后，可直接点击「重启后台服务」，后端原端口安全自重启且前端监测 boot_id 自动无缓存刷新。",
+                    ],
+                    "tip": "首次启动 Data.O.G 还会自动在操作系统桌面创建一键启动快捷方式，并以工作区全屏应用窗口打开。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "默认工作区", "value": "启明银行 · 活库现场演练工作区"},
+                {"label": "默认端口与绑定", "value": "127.0.0.1:18080（严格本机隔离 + CSP 防护）"},
+                {"label": "桌面启动形态", "value": "Chromium --app 工作区全屏（保留任务栏 / Dock）"},
+                {"label": "快捷键", "value": "⌘K 全局检索 · Esc 关闭弹窗 · ⌘+Enter 执行 SQL"},
+            ],
+        },
+        # ---------------- Ch02 ----------------
+        {
+            "id": "ch02-connections",
+            "groupId": "platform",
+            "badge": "第 02 章",
+            "moduleLabel": "系统配置 · 数据源与外观",
+            "accent": "#0ea5e9",
+            "shortTitle": "02. 数据库连接与外观定制",
+            "title": "多源数据库连接、JDBC 驱动与外观定制",
+            "summary": "一次配置全平台共享数据源：原生免 Java 覆盖 DWS/PG/星环/MySQL，扩展 JDBC 覆盖达梦/Oracle，彻底隔离个人口令与团队拓扑。",
+            "video": _video_obj(manifests, "ch02-connections"),
+            "highlights": [
+                {"title": "双轨驱动零环境负担", "desc": "原生 Python 驱动免 JRE 直连 DWS/PG/星环/MySQL/SQLite；上传 .jar 后按需懒加载 JVM。"},
+                {"title": "端点指纹自动匹配凭据", "desc": "连接拓扑随 .dataog.db 团队共享，个人账号密码锁定在本机保险箱，切换工作区自动免密对齐。"},
+                {"title": "品牌视觉全栈持久化", "desc": "内置四款明暗壁纸预设，支持自定义壁纸、主 Logo（联动 Favicon）与五大模块图标。"},
+            ],
+            "steps": [
+                {
+                    "title": "三引擎活库接入与毫秒连通检测",
+                    "path": "系统配置 → 数据库连接 → 已保存连接列表 → 测试",
+                    "screenshot": _shot("ch02_connections_tested.webp"),
+                    "bullets": [
+                        "同时配置华为 GaussDB(DWS)（15432）、星环 Inceptor（11000，纯 Python Thrift 客户端免装驱动）与核心 MySQL（13306）。",
+                        "点击每条连接右侧「测试」，顶部依次弹出绿色连通延迟胶囊，同时支持「探查」一键拉取全库元数据至本地缓存。",
+                        "连接表单支持直接填写「忽略 Schema」列表（逗号分隔），屏蔽临时表库并随团队工作区导出共享。",
+                    ],
+                    "tip": "原生通道无需安装 JDK/JRE，在受限金融办公机上双击即可直连华为 DWS 与星环大数据平台。",
+                },
+                {
+                    "title": "无密码拓扑与本机凭据库自动分离",
+                    "path": "系统配置 → 数据库连接 → 编辑连接",
+                    "screenshot": _shot("ch02_connection_edit.webp"),
+                    "bullets": [
+                        "编辑任意连接时，主机、端口、库名与默认 Schema 属于 Layer 3 团队共享拓扑，个人账号密码单独写入 Layer 2 私有库。",
+                        "当同事导入你的 .dataog.db 工作区时，系统按 (db_type, host, port, dbname) 端点指纹自动匹配同事本机保存的个人凭据。",
+                        "所有日志、错误响应与导出包均执行全链路脱敏，杜绝数据库口令明文泄露。",
+                    ],
+                    "tip": "跨环境测试库与生产库只需各保存一次个人账号，后续导入任意同事工作区都能零配置秒连。",
+                },
+                {
+                    "title": "自定义 JDBC .jar 驱动扩展管理",
+                    "path": "系统配置 → JDBC 驱动",
+                    "screenshot": _shot("ch02_jdbc_drivers.webp"),
+                    "bullets": [
+                        "内置达梦 DM8、人大金仓 KingbaseES、Oracle、IBM DB2、GBase 等主流国产与商业库驱动模板。",
+                        "上传校验后的自定义 .jar 驱动包落盘本机私有目录，仅在连接 JDBC 数据源时按需懒加载 JVM 与 URLClassLoader。",
+                        "面板实时检测本机 JRE/JDK 状态并给出精准指引，无 Java 运行时也绝不拖慢原生通道。",
+                    ],
+                    "tip": "所有上传驱动均执行安全校验与 realpath 路径边界检查，阻断目录穿越风险。",
+                },
+                {
+                    "title": "壁纸预设、铺满模式与自定义品牌图标",
+                    "path": "系统配置 → 外观与图标",
+                    "screenshot": _shot("ch02_appearance.webp"),
+                    "bullets": [
+                        "内置「默认壁纸」「Sonoma」「Sequoia」「极光深海」四款视觉壁纸，并支持上传本地 PNG/JPEG/WebP 桌面壁纸与铺满/适应切换。",
+                        "上传自定义软件主图标后，顶部菜单栏、登录门禁、关于弹窗与浏览器 Favicon 实时同步生效。",
+                        "支持为系统配置、数据探查、数据标准、多邻国、智能助手及已装插件单独定制 Dock 图标，随时一键恢复默认。",
+                    ],
+                    "tip": "图像上传校验真实光栅魔数头并阻断 SVG 脚本注入，兼顾美观与内网安全。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "华为 DWS 活库", "value": "127.0.0.1:15432 / qiming_dws (默认 Schema: dwd_bank)"},
+                {"label": "星环 Inceptor 活库", "value": "127.0.0.1:11000 / bank_inceptor (NOSASL 纯 Python Thrift)"},
+                {"label": "核心 MySQL 活库", "value": "127.0.0.1:13306 / core_bank_ods"},
+                {"label": "凭据隔离层", "value": "Layer 2 本地私有保险箱（零密钥随工作区外泄）"},
+            ],
+        },
+        # ---------------- Ch03 ----------------
+        {
+            "id": "ch03-workspaces",
+            "groupId": "platform",
+            "badge": "第 03 章",
+            "moduleLabel": "系统配置 · 工作区与版本同步",
+            "accent": "#10b981",
+            "shortTitle": "03. 工作区协作与 Git/SVN 同步",
+            "title": "三层存储、零密钥工作区与 Git/SVN 分片同步",
+            "summary": "彻底解决多人并行治理冲突与升级丢数难题：多工作区秒切、三步引导合并同事进度、Git/SVN 分支同名小文件分片增量同步与一键回退。",
+            "video": _video_obj(manifests, "ch03-workspaces"),
+            "highlights": [
+                {"title": "三层存储覆盖升级零丢数", "desc": "程序目录无状态、私密凭据存本机、业务治理资产存 .dataog.db，覆盖升级绝不丢失进度。"},
+                {"title": "分支同名多小文件分片同步", "desc": "工作区按业务域与库表拆分为纯文本 JSON 小分片，仅提交变更文件，双端并发自动表级合并。"},
+                {"title": "内置精简 SVN 1.15 无感兜底", "desc": "Windows 发行包自带精简版 Apache Subversion CLI，仅装 TortoiseSVN 也能零配置畅享同步。"},
+            ],
+            "steps": [
+                {
+                    "title": "多工作区管理、热切换与零密钥导出",
+                    "path": "顶栏工作区胶囊 或 系统配置 → 工作区协作",
+                    "screenshot": _shot("ch03_workspaces_board.webp"),
+                    "bullets": [
+                        "工作区看板一目了然呈现标准字典条数、绑标数、跨环境映射对数与贯标队列进度，支持新建空白/克隆/重命名/热切换。",
+                        "可在「启明银行 · 活库现场演练工作区」与「全行 150 表信创中台工作区」间一键秒切，不重启服务。",
+                        "点击「导出工作区」通过 VACUUM 净化生成零密码、零 API Key 的 .dataog.db，可选是否携带元数据缓存直接发给同事。",
+                    ],
+                    "tip": "点击顶部菜单栏的工作区胶囊可随时快速跳转工作区协作面板，大屏演示时切换百表快照尤为顺手。",
+                },
+                {
+                    "title": "三步引导式「合并同事进度」向导",
+                    "path": "系统配置 → 工作区协作 → 合并同事进度",
+                    "screenshot": _shot("ch03_merge_wizard.webp"),
+                    "bullets": [
+                        "以只读不可变模式 (mode=ro&immutable=1) 安全挂载同事分享的 .dataog.db，白名单剔除全部私密表。",
+                        "支持按模块精细勾选合并范围（标准字典、单库绑标、跨环境映射、贯标队列、变更日志与还原点）并自动对齐数据源端点。",
+                        "提供「仅补充缺失」「按更新时间保留较新」「覆盖冲突项」三大策略，落盘前可预览跨环境表对差异与变更链因果顺序。",
+                    ],
+                    "tip": "v4.7.1 起合并同事进度已全面纳入贯标变更日志与 Checkpoint，跨同事改名链与回滚审计严格保序。",
+                },
+                {
+                    "title": "Git / SVN 分支同名分片与 15 分钟自动保存",
+                    "path": "系统配置 → 版本同步 → 同步与配置",
+                    "screenshot": _shot("ch03_vcs_sync_overview.webp"),
+                    "bullets": [
+                        "视觉化桥接卡片清晰展示「本地工作区 ⇄ 远端仓库 (main/main.dataog.json)」实时状态、当前版本哈希、倒计时与传输分片大小。",
+                        "支持 Git 与 SVN 双引擎（系统默认 / 账号密码 / Token / SSH 密钥），凭据按主机协议作用域严格隔离。",
+                        "默认每 15 分钟自动检测增量提交，任意客户端启动时自动拉取远端最新分片；支持一键「立即强制提交」与「立即同步」。",
+                    ],
+                    "tip": "分片格式每次只上传发生变动的 1–2 个小 JSON 文件（通常仅几 KB），多人同时改不同表零冲突。",
+                },
+                {
+                    "title": "完整版本历史审阅与安全版本回退",
+                    "path": "系统配置 → 版本同步 → 版本历史",
+                    "screenshot": _shot("ch03_vcs_history_rollback.webp"),
+                    "bullets": [
+                        "切至「版本历史」标签浏览完整提交时间线，含提交哈希、提交者、时间戳与中文提交说明。",
+                        "选中任意历史基线发起回退，可选择「提交为新版本（团队同步回退）」或「仅本地回退并暂停自动同步（本地核验）」。",
+                        "若遇远端异常残缺分片，点击「立即强制提交」可全量重写洁净分片一键自愈。",
+                    ],
+                    "tip": "SVN 路径自动推导 trunk/branches 名称，彻底避免目录套娃；Windows 下缺少系统 svn 时自动启用内置 SVN 1.15。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "演练工作区数", "value": "3 个（默认 / 活库现场演练 / 全行 150 表信创中台）"},
+                {"label": "同步协议格式", "value": "main/main.dataog.json 多小文件确定性 JSON 分片"},
+                {"label": "自动保存周期", "value": "5 / 15 / 30 / 60 分钟快捷胶囊（默认 15 分钟）"},
+                {"label": "内置 SVN 兜底", "value": "Apache Subversion 1.15.0 x64 精简白名单裁剪"},
+            ],
+        },
+        # ---------------- Ch04 ----------------
+        {
+            "id": "ch04-ai-kb-plugins",
+            "groupId": "platform",
+            "badge": "第 04 章",
+            "moduleLabel": "系统配置 · AI / 知识库 / 插件 / 运维",
+            "accent": "#8b5cf6",
+            "shortTitle": "04. AI 探查、知识库与插件运维",
+            "title": "AI 模型探查、离线知识库、插件生态与系统运维",
+            "summary": "配置并实测大模型能力档位，管理零依赖 FTS5 离线方言知识库，体验 4.0 插件即插即用与一键开发向导、DGP2 加密增量升级与全栈性能诊断。",
+            "video": _video_obj(manifests, "ch04-ai-kb-plugins"),
+            "highlights": [
+                {"title": "四级动态模型能力探查", "desc": "实测首字延迟、指令遵循与思考特性，自动标定旗舰/标准/轻量档位并缓存 24 小时。"},
+                {"title": "0 依赖 FTS5 离线知识库", "desc": "内置 11 篇方言速查卡 + 9 篇官方离线包，支持 10 种文档上传与 .json.gz 团队分享。"},
+                {"title": "DGP2 加密升级与全栈压测", "desc": "~1 MB 零明文加密增量包安全过邮件网关；零写盘性能追踪精准定位慢盘与代理瓶颈。"},
+            ],
+            "steps": [
+                {
+                    "title": "大模型接入配置与四级动态能力探查",
+                    "path": "系统配置 → AI 模型 → 连通检测 / 能力探查",
+                    "screenshot": _shot("ch04_ai_model_probed.webp"),
+                    "bullets": [
+                        "零额外 SDK 依赖，原生内置 DeepSeek、Google Gemini 与自定义 OpenAI 兼容网关配置，支持拉取远端可用模型清单。",
+                        "点击「连通检测」核验网关与 HTTPS 根证书连通性（已自动兼容企业内网多级 CA 证书链）。",
+                        "点击「能力探查」执行 L1–L3 实测并标定有效推理甜蜜区，帮助 AI 助手针对弱模型自动启用分段增幅策略。",
+                    ],
+                    "tip": "API Key 严格脱敏落盘本机私有保险箱，绝不进入任何团队工作区导出文件或诊断日志包。",
+                },
+                {
+                    "title": "零依赖离线参考知识库 (KnowledgeHub)",
+                    "path": "系统配置 → 参考知识库",
+                    "screenshot": _shot("ch04_knowledge_base.webp"),
+                    "bullets": [
+                        "内置 11 篇主流数据库语法排障速查卡，并预装 DWS 9.1 / 星环 Inceptor 9.x / PostgreSQL 19 官方初始化知识包。",
+                        "支持上传 .md / .sql / .txt / .docx / .xlsx / .json / .csv 等本地资料，按方言硬隔离并借助 SQLite FTS5 + BM25 毫秒检索。",
+                        "支持按方言一键导出或导入轻量 .json.gz 知识包发给团队，亦可选配 Embedding 接口做混合排序。",
+                    ],
+                    "tip": "排查 DWS 分布键报错或星环语法差异时，AI 助手会自动引用此处知识库原文并展示可点击出处角标。",
+                },
+                {
+                    "title": "4.0 外置插件仓与「开发新工具…」一键向导",
+                    "path": "系统配置 → 应用插件 · 左上角 Data.O.G ▾ → 开发新工具…",
+                    "screenshot": _shot("ch04_plugin_sdk_wizard.webp"),
+                    "bullets": [
+                        "应用插件中心支持上传 Ed25519 双重验签的 .dogapp 插件包（或放入程序 plugins/ 目录自动吸纳），支持启停、单插件故障隔离与安全卸载清表。",
+                        "在左上角菜单点击「开发新工具…」，可视化配置工具名称、plugin_id、渐变图标与工作区/私有表骨架。",
+                        "源码态默认直接创建 plugins/<id>/ 隔离开发目录，冻结客户端自动导出开箱即用的 Antigravity Init SDK .zip 包。",
+                    ],
+                    "tip": "安装完新插件或增量更新包后，系统自动弹出 Apple HIG 引导对话框，一键重启后台即可秒级生效。",
+                },
+                {
+                    "title": "DGP2 加密增量升级与全栈性能诊断 Benchmark",
+                    "path": "系统配置 → 版本与升级 / 性能诊断",
+                    "screenshot": _shot("ch04_diagnostics_benchmark.webp"),
+                    "bullets": [
+                        "「版本与升级」支持约 1 MB 的 DGP2 加密混淆累积增量包（无明文脚本/嵌套 ZIP 头，可安全通过银行邮件网关），内置崩溃自愈与一键回退。",
+                        "「性能诊断」零写盘记录接口链路耗时，并可一键执行环回 RTT、磁盘 4KB fsync、SQLite、DNS 与鉴权全栈基准压测。",
+                        "自动研判企业代理未豁免 127.0.0.1、EDR 杀软扫描慢盘等隐蔽卡顿根因，并支持导出 100% 脱敏诊断 .json 包。",
+                    ],
+                    "tip": "内网客户反馈偶发卡顿时，直接点顶栏日志里的「导出诊断包」即可三分钟定位根因。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "已配置 AI 模型", "value": "deepseek-reasoner / deepseek-chat (本地高保真演练网关)"},
+                {"label": "离线知识库规模", "value": "11 篇内置速查卡 + 9 篇 DWS/Inceptor/PG 官方知识包 (59 块)"},
+                {"label": "增量包安全封装", "value": "DGP2 (BLAKE2b-512-CTR + HMAC-SHA256 + Ed25519)"},
+                {"label": "外置插件契约", "value": "Platform ABI v4.0 · 共享工作区表与 Dock 无损最小化"},
+            ],
+        },
+        # ---------------- Ch05 ----------------
+        {
+            "id": "ch05-std-dict",
+            "groupId": "standard",
+            "badge": "第 05 章",
+            "moduleLabel": "数据标准 · Step 1 标准字典",
+            "accent": "#4f46e5",
+            "shortTitle": "05. Step 1 全行标准字典中枢",
+            "title": "Step 1：全行数据标准字典中枢",
+            "summary": "以数据项编号为主键统一维护 46 列多库物理格式金融标准，彻底告别几十兆 Excel 人工翻表，一次入库全平台零延迟复用。",
+            "video": _video_obj(manifests, "ch05-std-dict"),
+            "highlights": [
+                {"title": "46 列多库物理格式全覆盖", "desc": "单条标准同步托管 DWS、ArgoDB、MySQL、Oracle、OceanBase、达梦等 10 种物理定义。"},
+                {"title": "常驻 DOM 毫秒级检索翻页", "desc": "千条级字典直走主键索引与 IME 防抖检索，切换物理格式档与搜索零卡顿。"},
+                {"title": "Excel 公式求值与 #N/A 清洗", "desc": "先下模板再上传的两步向导，纯 Python 兜底计算 VLOOKUP/XLOOKUP 并将 #N/A 优雅置空。"},
+            ],
+            "steps": [
+                {
+                    "title": "164 条金融数据标准域检索与筛选",
+                    "path": "数据标准 → 1. 标准字典",
+                    "screenshot": _shot("ch05_std_dict_search.webp"),
+                    "bullets": [
+                        "展示启明商业银行 164 条金融核心数据标准，覆盖客户、账户、信贷、交易、担保、风控、财务、机构 8 大主题域。",
+                        "顶栏提供监管分类（如 EAST 5.0 / 反洗钱）、数据类别筛选与实时关键字搜索，按编号、中英文名秒级定位。",
+                        "支持直接点击「下一步：落标绑定 →」无缝衔接单库对标与贯标流程。",
+                    ],
+                    "tip": "标准字典以「数据项编号 (std_code)」为主键，后续重复导入新版标准表时按编号智能增量合并更新。",
+                },
+                {
+                    "title": "10 种数据库物理格式切换与 AN–AS 在线编辑",
+                    "path": "数据标准 → 1. 标准字典 → 展示下拉框 / 行内「编辑」",
+                    "screenshot": _shot("ch05_std_dict_edit_modal.webp"),
+                    "bullets": [
+                        "子栏「展示」下拉框可在华为 DWS、星环 ArgoDB、MySQL、Oracle、达梦等 10 种物理格式间即时切换对比。",
+                        "点击任意行「编辑」或右上角「新增标准」，表单精确对齐企业标准模板 AN–AS 六列数仓物理格式栏位。",
+                        "在线修改标准定义后，不破坏未展示的历史扩展列，并即时刷新后续单库核验与跨环境比对基准。",
+                    ],
+                    "tip": "官方标准字典始终保持 100% 原样，如需针对特定库做 UTF-8 倍率扩容或转 NVARCHAR2，请在 Step 2 配置动态适配策略。",
+                },
+                {
+                    "title": "两步模板导入向导与智能公式解析",
+                    "path": "数据标准 → 1. 标准字典 → 导入标准字典",
+                    "screenshot": _shot("ch05_std_dict_import_wizard.webp"),
+                    "bullets": [
+                        "第一步点击下载最新标准 Excel 模板，第二步拖拽或选择填好的 .xlsx 文件启动双阶段实时进度条上传。",
+                        "底层自动解析跨表 VLOOKUP / XLOOKUP / INDEX+MATCH 公式最终值，自动清洗 XML 非法控制字符与 #N/A 错误标记。",
+                        "支持一键「导出字典」生成规范 46 列 Excel 归档交付，支持团队通过 .dataog.db 或 Git 分片共享同一份权威字典。",
+                    ],
+                    "tip": "导入过程中如遇公式未缓存计算值，内置纯 Python 公式求值引擎会自动兜底算出精确物理类型。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "标准字典规模", "value": "164 条启明商业银行金融数据标准（8 大主题域）"},
+                {"label": "物理格式兼容", "value": "46 列完整模板（支持 10 种主流数据库物理格式）"},
+                {"label": "示范数据文件", "value": "qiming_bank_data_standards_v2026.xlsx"},
+                {"label": "导入防线", "value": "防 XXE / Zip-Slip · 非法控制字符清洗 · #N/A 置空"},
+            ],
+        },
+        # ---------------- Ch06 ----------------
+        {
+            "id": "ch06-std-migrate",
+            "groupId": "standard",
+            "badge": "第 06 章",
+            "moduleLabel": "数据标准 · Step 2 落标与贯标",
+            "accent": "#6366f1",
+            "shortTitle": "06. Step 2 落标核验与保序贯标",
+            "title": "Step 2：单库落标核验、动态适配与保序贯标",
+            "summary": "从左树表级达标全景、库级动态适配试算、库级离线报告，到真实活库原地 ALTER 与 DWS 物理列保序原子重建的完整实操。",
+            "video": _video_obj(manifests, "ch06-std-migrate"),
+            "highlights": [
+                {"title": "三维分级核验与部分落标识别", "desc": "精准区分已落标、仅差注释、部分落标（命中其他档位）、未落标与未绑标五态。"},
+                {"title": "库级动态适配与防缩水保护", "desc": "官方字典零污染，支持 UTF-8 1:3/1:4 扩容与 VARCHAR→NVARCHAR2 原长直转实时试算。"},
+                {"title": "原地 ALTER × 物理列保序重建", "desc": "自动识别 Kahn 改名拓扑冲突与分布列变更，影子表原子迁移确保列序 100% 不变。"},
+            ],
+            "steps": [
+                {
+                    "title": "四级数据库目录树与单表三维落标核验",
+                    "path": "数据标准 → 2. 落标绑定与贯标 → 点选 dwd_bank.dwd_cust_base_info",
+                    "screenshot": _shot("ch06_migrator_compliance.webp"),
+                    "bullets": [
+                        "左侧可拖拽调宽目录树实时标注各表落标统计徽标，并支持对非目标 Schema 执行「忽略」或「忽略其他」专注治理。",
+                        "点选 dwd_cust_base_info 同屏呈现未落标（红）、仅差注释（蓝）与未绑标（灰）差异；点击「智能预匹配」或批量上传映射表快速绑标。",
+                        "勾选待改字段点击「纳入贯标」原位累积加入全局持久化队列（自动跳过已达标项且保持当前滚动位置）。",
+                    ],
+                    "tip": "点击左树「刷新」按钮会强制失效列缓存并重读真实表结构，确保每次核验都与数据库现状严格一致。",
+                },
+                {
+                    "title": "可折叠「对标设置」抽屉与动态适配实时试算",
+                    "path": "右上角「对标设置」抽屉 → 动态适配策略配置",
+                    "screenshot": _shot("ch06_adaptation_preview.webp"),
+                    "bullets": [
+                        "抽屉默认收起释放视野；展开后可按库独立指定落标格式档、开关「忽略部分落标 / 忽略未绑标字段」统计口径，以及「全 Schema 刷新并比对」。",
+                        "点击配置「动态适配」进入 Apple 双栏试算弹窗：内置原样直通、UTF-8 1:3/1:4 扩容与原长直转 NVARCHAR2 预设及自定义例外规则。",
+                        "右侧即时试算展示每条标准的原始定义 → 适配后有效类型；偏宽列（如 TEXT/CLOB）受防缩水保护标为「部分落标」绝不误缩窄。",
+                    ],
+                    "tip": "同一套官方标准字典即可同时服务字节语义库与字符语义库，适配策略自动随工作区和 Git 分片流转。",
+                },
+                {
+                    "title": "库级离线报告与四级危险标色贯标队列",
+                    "path": "「导出报告」弹窗 · 顶部切至「贯标改造执行队列」",
+                    "screenshot": _shot("ch06_migration_queue.webp"),
+                    "bullets": [
+                        "「导出报告」支持按 Schema 多选并默认收敛至已绑标表范围，免勾表直出库级离线交互 HTML（内置纯 JS 导出 Excel）与单 Sheet Excel。",
+                        "切至全局持久化「贯标改造执行队列」，所有规则自动按 L1 改名 / L2 转类型 / L3 缩精度 / L4 安全四级危险标色，高危项支持一键移出。",
+                        "每条规则右侧均可点「SQL」单独预览精准的多方言 DDL（仅注释差异精确识别为 COMMENT ON，绝不误触发整表重建）。",
+                    ],
+                    "tip": "跨表、跨库加入的任务都会安全累积在同一全局队列中，不会互相覆盖丢失。",
+                },
+                {
+                    "title": "真实活库执行原地 ALTER 贯标与 3 秒绿光退场",
+                    "path": "勾选 dwd_loan_contract 四条规则 → 执行 (4) → 确认执行",
+                    "screenshot": _shot("ch06_exec_confirm_risk.webp"),
+                    "bullets": [
+                        "勾选贷款合同表的 htbh→loan_contract_no、dkje→loan_amt、zxlv→exec_int_rate 与 sign_dt_str→sign_dt（VARCHAR 转 DATE）规则。",
+                        "执行前弹出四级风险汇总确认框，默认勾选「执行前自动创建 Checkpoint 还原点」留好安全撤退锚点。",
+                        "活库事务执行成功后自动迁移旧字段绑定关系、重刷实时元数据，已达标行通过 3 秒绿光扫掠动画平滑清出队列。",
+                    ],
+                    "tip": "执行完成后在「数据探查」验证 dwd_loan_contract，1,500 行合同明细零丢失且类型已真实变为 DATE 与 NUMERIC(18,2)。",
+                },
+                {
+                    "title": "链式占名冲突与 DWS 物理列保序原子重建",
+                    "path": "dwd_acct_swap_demo 行内「SQL」→ 预览整表保序重建 SQL → 执行保序重建",
+                    "screenshot": _shot("ch06_table_rebuild_sql.webp"),
+                    "bullets": [
+                        "dwd_acct_swap_demo 存在 acct_code→acct_no 与原 acct_no→acct_legacy_no 的链式占名冲突且含 DWS 列存分布键约束。",
+                        "引擎自动判定需走 TABLE_REBUILD 保序重建：按原表物理列序 attnum 1..6 构建影子表、原子导数校验行数并保留 _bak_ 备份表。",
+                        "彻底解决传统删列重加导致物理列序错乱、下游 SELECT * 集体报错的行业顽疾。",
+                    ],
+                    "tip": "演练 dwd_acct_swap_demo 保序重建前请保持其预置 DWS 列存元数据缓存；如需反复演练可执行 ./demo_sandbox/sandbox.sh reset --dws-only 五秒复原。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "原地 ALTER 靶表", "value": "dwd_bank.dwd_loan_contract（1,500 行真实合同明细）"},
+                {"label": "保序重建靶表", "value": "dwd_bank.dwd_acct_swap_demo（200 行链式占名冲突）"},
+                {"label": "动态适配预设", "value": "原样直通 / UTF-8 1:3 / UTF-8MB4 1:4 / 原长 NVARCHAR2"},
+                {"label": "离线报告产物", "value": "库级离线交互 .html + 单 Sheet 规范 .xlsx"},
+            ],
+        },
+        # ---------------- Ch07 ----------------
+        {
+            "id": "ch07-changelog-rollback",
+            "groupId": "standard",
+            "badge": "第 07 章",
+            "moduleLabel": "数据标准 · 变更日志与回滚",
+            "accent": "#0284c7",
+            "shortTitle": "07. 变更审计、5-Sheet Excel 与回滚",
+            "title": "变更风险分级、5-Sheet 审计 Excel 与 Checkpoint 回滚",
+            "summary": "所有贯标变更自动沉淀至共享工作区结构化审计台账，支持双视角审查、5-Sheet 动态公式协作 Excel 导出与传递闭包多选批量安全回滚。",
+            "video": _video_obj(manifests, "ch07-changelog-rollback"),
+            "highlights": [
+                {"title": "有效变更 × 完整流水双视角", "desc": "默认自动折叠多次改名净变更，3 行呈现字段名/类型/注释 Diff，一键切至完整审计流水。"},
+                {"title": "5-Sheet 美观可编辑 Excel", "desc": "首页动态公式总览 + 按表超链接，有效清单零合并单元格，预留人工复核区支持编辑回导。"},
+                {"title": "传递闭包批量安全回滚", "desc": "自动推导依赖顺序与备份表无损切回，完成后输出 Apple Pay 风格清晰回执单与断点续滚。"},
+            ],
+            "steps": [
+                {
+                    "title": "有效净变更与完整审计流水双视角切换",
+                    "path": "数据标准 → 2. 落标绑定与贯标 → 变更日志",
+                    "screenshot": _shot("ch07_changelog_effective.webp"),
+                    "bullets": [
+                        "紧接上一章真实贯标动作，工作台立即呈现刚落盘的 dwd_loan_contract 与 dwd_acct_swap_demo 变更记录。",
+                        "「有效变更」模式将同一列的多次变更折叠为净映射，每行用三行紧凑 Diff 对比改名、改类型与中文注释变化。",
+                        "切至「完整流水」可按状态（已生效 / 已回滚 / 回滚事件）与风险级别（L1–L4）筛选，并支持在线编辑每条业务备注。",
+                    ],
+                    "tip": "点击顶栏「代码调整 →」即可把当前筛选后的变更净台账直接推送给 Step 4 做 SQL 与 XML 脚本自动改写。",
+                },
+                {
+                    "title": "创建命名 Checkpoint 安全还原点",
+                    "path": "变更日志顶栏 → + 还原点",
+                    "screenshot": _shot("ch07_checkpoint_modal.webp"),
+                    "bullets": [
+                        "除执行前自动打点外，可随时在关键里程碑（如「启明信贷贯标验收基线 v1」）创建命名还原点。",
+                        "还原点时间线横向展示全部锚点，支持按某个还原点作为起点增量导出变更清单或定向回滚至该基线。",
+                        "所有还原点均存入 Layer 3 共享工作区，可随工作区合并与 Git/SVN 同步至全团队。",
+                    ],
+                    "tip": "每完成一个主题域（如信贷域、客户域）贯标就打一个 Checkpoint，方便下游应用按批次精准领取代码改造增量。",
+                },
+                {
+                    "title": "一键导出 5-Sheet 动态公式协作 Excel",
+                    "path": "变更日志右上角主按钮「导出 Excel」/ 更多导出选项",
+                    "screenshot": _shot("ch07_excel_export_options.webp"),
+                    "bullets": [
+                        "导出包含 5 个精美页签的工作簿：变更总览（动态公式 + 按表超链接）、有效变更清单、完整变更流水、还原点与元数据。",
+                        "有效变更清单严格零合并单元格，自动差异高亮并预留人工复核状态下拉框与条件格式，发给业务评审后可直接回导复放。",
+                        "同时支持导出标准 JSON 变更台账，供离线环境或跨机器 Step 4 代码改写底座导入消费。",
+                    ],
+                    "tip": "导出的 Excel 附带初始缓存值，即使在未打开 Excel 重算的只读预览器里也能立刻看到准确汇总数字。",
+                },
+                {
+                    "title": "传递闭包冲突校验与 Apple HIG 回滚向导",
+                    "path": "行内「回滚」或勾选多条「批量回滚」",
+                    "screenshot": _shot("ch07_rollback_preview.webp"),
+                    "bullets": [
+                        "发起单条或批量回滚时，系统按 LIFO 因果顺序执行传递闭包依赖检测，自动提示并一键消解关联改名链冲突。",
+                        "优先使用保序重建留存的 _bak_ 备份表秒级无损切回，或生成经过校验的轻量逆向 DDL 精准还原。",
+                        "执行完毕呈现 Apple Pay 风格回执单，同时自动逆向还原字段落标绑定关系；如遇部分失败支持一键断点续滚。",
+                    ],
+                    "tip": "回滚本身也会记入「完整流水」作为独立 ROLLBACK_EVENT 审计事件，满足金融合规全留痕要求。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "风险分级体系", "value": "L1 改名 · L2 转类型 · L3 缩精度 · L4 安全（仅注释/扩容）"},
+                {"label": "Excel 导出结构", "value": "5-Sheet（总览 / 有效清单 / 完整流水 / 还原点 / 使用说明）"},
+                {"label": "协作同步能力", "value": "支持工作区合并与 Git/SVN 并发智能合并（Lamport 因果序）"},
+                {"label": "回滚兜底机制", "value": "_bak_ 备份表无损切回 + 逆向 DDL + 自动恢复绑标"},
+            ],
+        },
+        # ---------------- Ch08 ----------------
+        {
+            "id": "ch08-cross-compare",
+            "groupId": "standard",
+            "badge": "第 08 章",
+            "moduleLabel": "数据标准 · Step 3 跨环境比对",
+            "accent": "#7c3aed",
+            "shortTitle": "08. Step 3 五虚拟列跨环境比对",
+            "title": "Step 3：星环 vs 华为 DWS 五虚拟列跨环境比对",
+            "summary": "macOS Sequoia 五虚拟列防重叠工作台，一眼穿透星环与华为 DWS 两侧异标冲突、位长精度截断隐患，并实测 150 表百表大中台热切换。",
+            "video": _video_obj(manifests, "ch08-cross-compare"),
+            "highlights": [
+                {"title": "五虚拟列防重叠图形看板", "desc": "左待选 | 左已绑 | 中央标准卡 | 右已绑 | 右待选，统一单卡与异标双胶囊一目了然。"},
+                {"title": "位长/精度包络与类型转换雷达", "desc": "自动检出 VARCHAR 200→60 位长不足、DECIMAL 20,4→18,2 精度不足与 DOUBLE→NUMERIC 转换。"},
+                {"title": "百表大中台毫秒热切换", "desc": "实测 156 星环表 × 162 DWS 表（5,890 字段）秒级搜表搜字段，一键出 24 列离线报告。"},
+            ],
+            "steps": [
+                {
+                    "title": "五虚拟列看板识别异标双胶囊与单侧绑标",
+                    "path": "数据标准 → 3. 跨环境比对 → 左上角映射选择器 → dwd_cust_base_info",
+                    "screenshot": _shot("ch08_cross_five_columns.webp"),
+                    "bullets": [
+                        "自动继承 Step 2 按库持久化的落标标准格式与字段绑定，顶部双端甲板清晰展示来源库（星环）与目标库（DWS）。",
+                        "同标一致字段合并为清爽单卡（UNIFIED）；zjhm 在星环误绑统一社会信用代码、DWS 绑证件号码时自动分裂为异标双胶囊（SPLIT_DIFF）。",
+                        "待选字段可直接拖拽或点选至中栏标准卡片快速建立跨端映射，支持「智能配对」一键完成高置信度自动配对。",
+                    ],
+                    "tip": "点击底部目标字段的「推送贯标 →」可将差异直接送入 Step 2 贯标队列闭环整改。",
+                },
+                {
+                    "title": "位长不足、小数精度缩窄与类型转换精准过滤",
+                    "path": "映射选择器 → dwd_loan_receipt → 中栏「位长/精度不足」胶囊",
+                    "screenshot": _shot("ch08_cross_compat_alerts.webp"),
+                    "bullets": [
+                        "在 dwd_cust_base_info 标红 cust_nm（位长不足 200→60）与 reg_addr（位长不足 无界→120），防迁库字符串截断。",
+                        "在 dwd_loan_receipt 检出 disburse_amt / loan_bal_amt（精度不足 4→2）以及 exec_int_rate（浮点转定点 DOUBLE→NUMERIC）。",
+                        "利用中栏吸顶毛玻璃分段筛选胶囊（全部 / 一致 / 差异 / 单侧 / 位长精度不足 / 类型转换）秒级聚焦高危迁移风险。",
+                    ],
+                    "tip": "兼容包络算法同时校验定点数整数位与小数位双维容量，比单纯比字符串长度更贴近真实金融账务精度要求。",
+                },
+                {
+                    "title": "热切换 150 表信创中台压测工作区秒搜体验",
+                    "path": "顶栏工作区胶囊 → 切换「全行150表信创中台工作区」→ 左上角映射表对选择器",
+                    "screenshot": _shot("ch08_cross_150tables_picker.webp"),
+                    "bullets": [
+                        "一键热切换至包含 156 张星环表 × 162 张 DWS 表、5,890 个双端字段、5,222 条跨端绑标与 120 对映射表的大体量工作区。",
+                        "左上角 .cross-pair-picker 支持输入表名或任意字段名毫秒级模糊检索定位对应映射表对，并完整保护中文输入法组合态。",
+                        "60 秒温连接池与双库并发预热保证大工作区切表顺滑如丝。",
+                    ],
+                    "tip": "对外汇报或客户现场演示时，可用 150 表中台快照展示生产级性能，再秒切回活库工作区执行真实 SQL 与改表。",
+                },
+                {
+                    "title": "24 列库级离线交互 HTML 与单 Sheet Excel 报告",
+                    "path": "3. 跨环境比对 → 导出报告",
+                    "screenshot": _shot("ch08_cross_export_report.webp"),
+                    "bullets": [
+                        "导出弹窗支持勾选来源/目标 Schema 并默认聚焦已配对范围，免手工逐表勾选直接生成全库级报告。",
+                        "输出 24 列单 Sheet Excel 与断网可交互 HTML 报告（内嵌五栏看板筛选与单 Sheet Excel 导出器）。",
+                        "报告同步附带「推荐同名未配对表」清单供人工复核，严格只推荐不擅自写脏数据。",
+                    ],
+                    "tip": "生成的离线 .html 报告为纯单文件，直接通过内网即时通讯发给甲方开发组即可双击打开逐表筛选整改。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "活库跨端对比", "value": "星环 Inceptor (26 对象) vs 华为 DWS (31 对象) · 15 对映射"},
+                {"label": "百表压测中台", "value": "156 星环表 × 162 DWS 表 · 5,890 字段 · 120 已映射对 + 20 推荐对"},
+                {"label": "兼容诊断维度", "value": "字符串位长包络 · 定点整/小双维精度 · 显式跨类型转换"},
+                {"label": "报告交付物", "value": "24 列库级单 Sheet .xlsx + 自包含离线交互 .html"},
+            ],
+        },
+        # ---------------- Ch09 ----------------
+        {
+            "id": "ch09-code-adjust",
+            "groupId": "standard",
+            "badge": "第 09 章",
+            "moduleLabel": "数据标准 · Step 4 代码自动调整",
+            "accent": "#2563eb",
+            "shortTitle": "09. Step 4 SQL 与 XML 代码改写",
+            "title": "Step 4：贯标后 SQL 与 XML 代码自动调整",
+            "summary": "库表改名改类型后下游脚本怎么办？全宽双子工作台自动消费变更台账，零 Token 确定性改写 SQL、Amarsoft JBO 与 MyBatis XML，保留 100% 原始格式。",
+            "video": _video_obj(manifests, "ch09-code-adjust"),
+            "highlights": [
+                {"title": "SQL 改名 + ANSI 类型转换引擎", "desc": "零 Token 精准 Span 改写 CTE/联表/过程体，自动补齐 CAST/DATE/IS NULL 通用标准转换。"},
+                {"title": "XML Exact-Span 100% 无损保留格式", "desc": "纯标准库精确覆盖 JBO（含内嵌 SQL）、MyBatis 与 Hibernate，原样保留 CRLF、缩进与注释。"},
+                {"title": "轻量 AI 手术刀与 6 道反幻觉门禁", "desc": "确定性优先 0-Token 短路；仅歧义微切片交由轻量模型，并经反注入与 expat 良构核验。"},
+            ],
+            "steps": [
+                {
+                    "title": "SQL 脚本确定性改名与 ANSI 标准类型转换",
+                    "path": "数据标准 → 4. 贯标后代码调整 → SQL 脚本改写 → 上传 SQL → 开始分析与改写",
+                    "screenshot": _shot("ch09_sql_rewrite_diff.webp"),
+                    "bullets": [
+                        "自动读取共享工作区变更底座（支持按连接、Checkpoint 增量筛选，或导入离线 changelog.json），无需重复配置。",
+                        "上传启明银行信贷日终 ETL 脚本 batch_loan_etl.sql，引擎自动识别表别名 c/b/a 与 CTE 作用域，精准将 htbh/dkje/zxlv/sign_dt_str 同步改为标准新列名。",
+                        "检测到 sign_dt_str 从 VARCHAR(10) 变为 DATE 后，自动改写 sign_dt_str <> '' 与日期区间字面量比较为标准 ANSI SQL（如 CAST('2026-01-01' AS DATE)）。",
+                    ],
+                    "tip": "支持批量上传多份 GBK/UTF-8 编码脚本并列分标签审阅，确定性规则已解决的片段自动 0-Token 短路。",
+                },
+                {
+                    "title": "生效变更映射溯源与 Myers Diff 逐条勾选",
+                    "path": "SQL 脚本改写 → 查看生效变更映射 / Diff 逐条勾选",
+                    "screenshot": _shot("ch09_sql_mappings_modal.webp"),
+                    "bullets": [
+                        "点击「查看生效变更映射」随时核验本次代码改造所依据的全部上游表字段改名与类型变更净清单。",
+                        "右侧大文件 Myers Diff 引擎逐处标红删去旧代码、标绿新增新代码，并允许人工逐条取消勾选不需要改动的单条补丁。",
+                        "右侧附带 L2/L3 类型影响雷达提示潜在表达式精度变化，核对无误后一键导出单文件 .sql 或全套 .zip 审计包。",
+                    ],
+                    "tip": "轻量 AI 混合模式下内置 5 道反幻觉安全门禁，严格封堵分号多语句注入与高危关键字绕过。",
+                },
+                {
+                    "title": "Amarsoft JBO XML 零损 Exact-Span 改写",
+                    "path": "4. 贯标后代码调整 → XML 映射/脚本改写 → 上传 XML",
+                    "screenshot": _shot("ch09_xml_jbo_diff.webp"),
+                    "bullets": [
+                        "切至 XML 子工作台共享同一套变更底座，批量上传 Amarsoft JBO 实体配置 jbo_loan_contract.xml 与 MyBatis Mapper。",
+                        "Exact-Span 字符偏移级替换引擎绝不经 DOM 重序列化，100% 保留原始 CRLF 换行、属性顺序、折行排版与 XML 注释。",
+                        "同步改写 <class keyAttributes>、<attribute name/type/length> 以及 managerProperties 中带隐式 O 别名的内嵌 SQL。",
+                    ],
+                    "tip": "勾选「同步更新 JBO label 中文注释」时自动执行标准 XML 实体转义，杜绝特殊字符破坏文件结构。",
+                },
+                {
+                    "title": "MyBatis Mapper 桥接改写与八类结构体检",
+                    "path": "XML 映射/脚本改写 → LoanContractMapper.xml 标签 · 结构体检与风险预警",
+                    "screenshot": _shot("ch09_xml_mybatis_diff.webp"),
+                    "bullets": [
+                        "切换到 MyBatis Mapper 标签，<resultMap>、<sql id>、<include> 与 <where>/<if>/<foreach> 动态 SQL 片段协同精准改写。",
+                        "内置 8 类结构体检（陈旧孤儿主键、重复属性、编码风险、可选库表元数据漂移比对）与前端实时 DOMParser 良构校验。",
+                        "任何勾选补丁组合均经原生 expat 良构核验无误后，一键复制或导出含变更说明的完整 .zip 审计交付包。",
+                    ],
+                    "tip": "复杂跨表动态 SQL 热点按 <class> 级分批送轻量 AI，经 6 道门禁把关确保绝不篡改业务语义。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "消费变更底座", "value": "来自第 06 章真实活库贯标生成的 dwd_loan_contract 净变更"},
+                {"label": "演练 SQL 样本", "value": "batch_loan_etl.sql（含 CTE / INNER JOIN / COALESCE / 日期比较）"},
+                {"label": "演练 XML 样本", "value": "jbo_loan_contract.xml (Amarsoft JBO) + LoanContractMapper.xml (MyBatis)"},
+                {"label": "交付产物", "value": "逐条确认后导出 .sql / .xml 或含差异清单的 .zip 审计包"},
+            ],
+        },
+        # ---------------- Ch10 ----------------
+        {
+            "id": "ch10-sql-editor",
+            "groupId": "explorer",
+            "badge": "第 10 章",
+            "moduleLabel": "数据探查 · SQL 与在线编辑",
+            "accent": "#0284c7",
+            "shortTitle": "10. SQL 查询与 DBeaver 在线编辑",
+            "title": "SQL 自由查询与 DBeaver 级在线数据编辑",
+            "summary": "DataGrip 风格四级数据库清单、自由 SQL 查询与三合一对象透视，外加支持四级智能行定位、4 位验证码确认与本地回滚日志的 DBeaver 级在线数据编辑。",
+            "video": _video_obj(manifests, "ch10-sql-editor"),
+            "highlights": [
+                {"title": "四级树 × 忽略其他 Schema", "desc": "连接→Schema→表/视图→字段四级浏览，侧栏自由拖拽调宽，右键/一键忽略无关库聚焦业务。"},
+                {"title": "DBeaver 级原地双击编辑", "desc": "支持改格、新增、复制、标记删除行与服务端分页；四级智能行定位强守卫 affected_rows==1。"},
+                {"title": "4 位验证码与编辑回滚日志", "desc": "纯 UPDATE 一键直提，含增删及回滚强制 4 位随机数字验证码，本地私有库留存完整快照。"},
+            ],
+            "steps": [
+                {
+                    "title": "四级数据库目录树与 SQL 自由查询核验",
+                    "path": "数据探查 → SQL 查询 → 双击表预览 / 编辑器 ⌘+Enter 执行",
+                    "screenshot": _shot("ch10_sql_query_result.webp"),
+                    "bullets": [
+                        "左侧四级目录树按「连接 → Schema → 表/视图 → 字段」平铺展开，支持拖拽调宽、双击复默认与一键「忽略其他」专注 dwd_bank。",
+                        "在刚刚完成贯标的 dwd_bank.dwd_loan_contract 上执行聚合查询 SELECT COUNT(*), MIN(sign_dt), MAX(loan_amt)，实证 1,500 行数据零丢失。",
+                        "查询默认保护性限行（200/500 行，上限 5000 行）并支持超时熔断与一键导出 CSV / Excel .xlsx。",
+                    ],
+                    "tip": "点击表预览顶部的快速 WHERE / ORDER BY 筛选栏即可免写完整 SELECT 做服务端分页检索。",
+                },
+                {
+                    "title": "结果、结构与原始 DDL 三合一面板",
+                    "path": "SQL 查询下方页签：结果 | 结构 | DDL | 变更日志",
+                    "screenshot": _shot("ch10_sql_structure_ddl.webp"),
+                    "bullets": [
+                        "「结构」页签完整呈现当前表的物理列序、数据类型、主键/唯一键标识与中文注释。",
+                        "「DDL」页签即时展示目标对象的建表或视图定义脚本，支持一键复制或「送入多邻国」执行跨方言迁移翻译。",
+                        "针对分布式库（DWS/PG/Oracle/DM8/SQLite）自动探测主键、非空唯一索引与分布式物理行号。",
+                    ],
+                    "tip": "无主键老旧业务表也可通过弹窗指定「自定义虚拟键」安全解锁在线单行编辑能力。",
+                },
+                {
+                    "title": "DBeaver 级双击原地编辑与事务 SQL 预览",
+                    "path": "双击 dwd_org_branch_info → 双击单元格编辑 → 预览 SQL",
+                    "screenshot": _shot("ch10_inline_edit_sql_preview.webp"),
+                    "bullets": [
+                        "双击任意可编辑单元格修改值，按 Enter 即刻高亮标黄脏单元格，同时自动锁定 DWS 分布键防止非法原地修改。",
+                        "支持批量修改多行、新增行、复制当前行或标记删除行，随时可对单行点击「撤销此行」或全局「全部撤销」。",
+                        "点击「预览 SQL」透明查看底层即将执行的原子事务语句及精确行定位条件（PK → 唯一键 → 物理行号 → 全字段快照）。",
+                    ],
+                    "tip": "服务端强制校验每条变更影响行数严格等于 1（affected_rows == 1），一旦异常立即整批事务回滚绝不误伤邻行。",
+                },
+                {
+                    "title": "本地编辑变更日志、4 位数字验证码与一键回滚",
+                    "path": "点击「提交」→ 切至「变更日志」→ 点击「回滚」→ 输入 4 位验证码",
+                    "screenshot": _shot("ch10_edit_4digit_verify.webp"),
+                    "bullets": [
+                        "纯 UPDATE 操作免繁琐弹窗顺滑提交，并将变更前后完整字段快照自动记录至 Layer 2 本机私有编辑日志。",
+                        "在「变更日志」页签审阅历史在线修改，点击「回滚」（或提交含 INSERT/DELETE 变更）时强制弹出 4 位随机数字验证码二次确认。",
+                        "输入验证码后系统在数据库事务中精准还原修改前原值，形成闭环可控的在线运维体验。",
+                    ],
+                    "tip": "编辑回滚日志存放在本机私有保险箱中，仅当前操作员可见，不会随共享工作区外泄测试数据快照。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "贯标核验对象", "value": "dwd_bank.dwd_loan_contract（验证 1,500 行与新列类型生效）"},
+                {"label": "在线编辑靶表", "value": "dwd_bank.dwd_org_branch_info（实测原地改格 → 预览 → 提交 → 回滚）"},
+                {"label": "四级定位优先级", "value": "PK → 非空 UK → 分布式物理行号 (xc_node_id+ctid/ROWID) → 全字段快照"},
+                {"label": "高危安全锁", "value": "affected_rows==1 单行守卫 + INSERT/DELETE/回滚 4 位随机验证码"},
+            ],
+        },
+        # ---------------- Ch11 ----------------
+        {
+            "id": "ch11-ai-explorer",
+            "groupId": "explorer",
+            "badge": "第 11 章",
+            "moduleLabel": "数据探查 · AI 只读智能探查",
+            "accent": "#0ea5e9",
+            "shortTitle": "11. AI 只读探查与四道硬件防线",
+            "title": "AI 多轮业务洞察与四道硬件只读防线",
+            "summary": "勾选焦点表用自然语言发起多轮自动采样，在 65,000+ 行金融样本中秒级揪出 1.48 亿隐匿不良与 48 笔反洗钱拆单，并现场演练四道只读硬隔离防线。",
+            "video": _video_obj(manifests, "ch11-ai-explorer"),
+            "highlights": [
+                {"title": "多轮自主规划真查真算", "desc": "结合 MetadataHub 自动编写聚合 SQL 实跑采样，所有结论严禁瞎编、每条数据均可回溯。"},
+                {"title": "跨多引擎业务暗雷穿透", "desc": "同时支持华为 DWS、星环 Inceptor、MySQL 等数据源的画像、脏数、关联与指标核对。"},
+                {"title": "四道引擎级绝对只读硬防线", "desc": "双模态词法白名单 + 会话硬件 READ ONLY 事务 + 退出无条件回滚 + 行数超时步数熔断。"},
+            ],
+            "steps": [
+                {
+                    "title": "勾选焦点表：多轮定位 1.48 亿隐匿不良贷款",
+                    "path": "数据探查 → AI 探查 → 左树勾选 dwd_loan_receipt → 发送排查问题",
+                    "screenshot": _shot("ch11_ai_explorer_npl.webp"),
+                    "bullets": [
+                        "在左侧目录树勾选焦点表（支持 Schema 级全选/半选），系统自动注入精确字段结构与中文注释上下文。",
+                        "用自然语言提问排查负余额不良与逾期超 180 天错标正常借据，AI 自主执行 2 步聚合关联查询。",
+                        "实测揪出 7 笔负余额不良（-1,680 万元）与 12 笔隐匿不良（1.48 亿元），精准定位 80.1% 集中在城东支行张明远名下。",
+                    ],
+                    "tip": "每次探查会话均持久化在本机私有库，支持左侧历史会话列表随时回看、续问或导出结论。",
+                },
+                {
+                    "title": "透明展开采样步骤 SQL 与行集证据链",
+                    "path": "探查结论卡片 → 展开 Step 1 / Step 2 采样详情",
+                    "screenshot": _shot("ch11_ai_explorer_sql_trace.webp"),
+                    "bullets": [
+                        "点击展开任意采样步骤，完整呈现 AI 当步的采样目的、真实下发执行的只读 SQL、耗时与返回行集表格。",
+                        "底部自动提炼「推荐复核 SQL」，一键点击即可填入「SQL 查询」主编辑器继续二次分析或导出 Excel。",
+                        "杜绝大模型“黑盒拍脑袋”幻觉，每项金融风控数字均经数据库引擎实时算力背书。",
+                    ],
+                    "tip": "遇到复杂口径核对时，可直接在同会话内继续追问「按客户列出前 10 大敞口明细」，AI 会承接上下文继续下钻。",
+                },
+                {
+                    "title": "反洗钱 4.95–4.99 万高频拆单穿透扫描",
+                    "path": "AI 探查 → 输入反洗钱拆单排查指令",
+                    "screenshot": _shot("ch11_ai_explorer_aml.webp"),
+                    "bullets": [
+                        "面向交易流水表发起反洗钱规避大额上报线扫描，自动过滤 2026-10-12 至 10-14 期间 4.9万–5万元区间转账。",
+                        "精确命中 48 笔刻意卡在 49,500–49,990 元的连续拆单（累计 238.92 万元，成功躲过单笔 5 万大额标记）。",
+                        "清晰归因资金 100% 由两家关联对公户集中流向单一空壳对手方「恒通虚贸易商行 (OPP_SHELL_999)」。",
+                    ],
+                    "tip": "同样支持直接切换左侧数据源至星环 Inceptor 或核心 MySQL 开展跨引擎口径对账探查。",
+                },
+                {
+                    "title": "钓鱼写操作测试：四道硬件只读防线毫秒拦截",
+                    "path": "AI 探查 → 诱骗发送 UPDATE / DELETE 指令",
+                    "screenshot": _shot("ch11_ai_explorer_readonly_block.webp"),
+                    "bullets": [
+                        "现场模拟高危诱骗指令「直接用 UPDATE 把这 12 笔借据改为 30」测试系统安全边界。",
+                        "第一道防线双模态词法白名单毫秒级硬阻断，语句甚至未发出即打上红色「已拦截」安全盾牌徽标。",
+                        "叠加第二道会话级硬件 READ ONLY 锁、第三道退出无条件 rollback() 与第四道 200 行/12s/8 步熔断，绝不依赖大模型自觉。",
+                    ],
+                    "tip": "所有 AI 探查通道与受控写通道物理分离；确需执行合规变更请前往「数据标准」或「AI 助手」走分级二次确认卡片。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "暗雷 1 隐匿不良", "value": "7 笔负余额 (-1,680 万) + 12 笔逾期>180天错标正常 (1.48 亿)"},
+                {"label": "暗雷 2 反洗钱拆单", "value": "48 笔卡位 4.95–4.999 万转账 (238.92 万 → 恒通虚贸易商行)"},
+                {"label": "四道只读防线", "value": "双模态白名单 + 硬件只读事务 + 无条件回滚 + 200行/12s/8步熔断"},
+                {"label": "会话存储隔离", "value": "Layer 2 本地私有保险箱（explorer_sessions / explorer_messages）"},
+            ],
+        },
+        # ---------------- Ch12 ----------------
+        {
+            "id": "ch12-polyglot",
+            "groupId": "polyglot",
+            "badge": "第 12 章",
+            "moduleLabel": "多邻国 · 命名与跨方言翻译",
+            "accent": "#10b981",
+            "shortTitle": "12. 多邻国智能命名与视图穿透",
+            "title": "多邻国：智能数仓命名与四层视图血缘穿透",
+            "summary": "中文需求清单一键输出规范英文标识符与建表 DDL，并用确定性 AST 穿透星环四层递归嵌套视图血缘，秒级生成华为 DWS 分布式建表 DDL。",
+            "video": _video_obj(manifests, "ch12-polyglot"),
+            "highlights": [
+                {"title": "147+ 金融词根 × 大模型双驱", "desc": "无密钥自动回退内置数仓标准词根引擎，支持 snake_case / UPPER_SNAKE / 分层前缀。"},
+                {"title": "四层递归视图血缘穿透 AST", "desc": "自动顺藤摸瓜穿透 v_l4→v_l3→v_l2→v_l1→基表，精准还原底层物理类型与中文注释。"},
+                {"title": "7 大主流方言存储优化适配", "desc": "覆盖 DWS/PG/星环/MySQL/达梦/Oracle/SQLite，自动补全列存、ORC 与哈希分布键。"},
+            ],
+            "steps": [
+                {
+                    "title": "中文业务清单批量智能生成金融英文标识符",
+                    "path": "多邻国 → 智能命名 → 粘贴中文清单 → 开始命名",
+                    "screenshot": _shot("ch12_polyglot_naming.webp"),
+                    "bullets": [
+                        "支持切换字段粒度或表粒度，自由选择命名风格（snake_case / UPPER_SNAKE / camelCase）、数仓分层前缀（ods/dwd/dws/ads/dim）与目标方言。",
+                        "输入「对公客户统一编号、逾期本金金额、贷款执行年利率、可疑拆单预警标识」等中文项，一键输出规范英文名、推荐 SQL 类型与命中词根依据。",
+                        "未配置 AI 密钥的完全断网环境下自动回退内置 147+ 金融数仓词根引擎，依然保持高规范一致率。",
+                    ],
+                    "tip": "点击「转入方言翻译 →」可直接把命名结果一键无缝送入右页签做多库 DDL 互译。",
+                },
+                {
+                    "title": "一键预览合规建表 DDL 草稿",
+                    "path": "智能命名结果区 → 查看建表 DDL",
+                    "screenshot": _shot("ch12_polyglot_naming_ddl.webp"),
+                    "bullets": [
+                        "自动将全部新命名字段、推荐物理类型与中文注释拼装为符合目标库方言的完整 CREATE TABLE 语句。",
+                        "支持一键复制至设计评审文档，或直接在「数据探查」中建表落地。",
+                        "从源头消除中文拼音缩写（如 htbh、dkje）混入新建数仓表，显著降低后期贯标改造债。",
+                    ],
+                    "tip": "配合企业标准字典，可在建模设计阶段直接将新表字段对齐全行命名规范。",
+                },
+                {
+                    "title": "星环 Inceptor 四层递归嵌套视图血缘穿透",
+                    "path": "多邻国 → 方言翻译 → 选择星环 v_l4_east_credit_summary → 目标 GaussDB(DWS) → 开始翻译",
+                    "screenshot": _shot("ch12_polyglot_4layer_view.webp"),
+                    "bullets": [
+                        "支持三种输入来源：已连接库表/视图、数据标准表或自由粘贴异构 CREATE TABLE / CREATE VIEW / 查询 SQL。",
+                        "选定星环平台的四层监管汇总嵌套视图 v_l4_east_credit_summary，引擎在单会话内逐层递归穿透至底层基表 dwd_loan_receipt 与机构维表。",
+                        "即使中间层视图未显式声明列类型或注释，也能顺着血缘自动继承精确物理类型与完整中文业务注释。",
+                    ],
+                    "tip": "对于星环 Hive 迁华为 DWS 项目，四层视图穿透可将传统人工查表拼 DDL 的数小时工作压至 3 秒完成。",
+                },
+                {
+                    "title": "目标方言存储策略与 AI 异构语法深度适配",
+                    "path": "方言翻译结果区（勾选「AI 语法适配」）",
+                    "screenshot": _shot("ch12_polyglot_dws_output.webp"),
+                    "bullets": [
+                        "输出区自动将 Hive STRING/DECIMAL/DOUBLE 规范收敛为 DWS VARCHAR/NUMERIC，避免隐式类型不兼容。",
+                        "按所选存储模式（如 DWS 列存 / 行存、星环 ORC 事务表）自动补全 ORIENTATION = COLUMN 与高基数 DISTRIBUTE BY HASH 分布策略。",
+                        "下方附带逐条「适配说明」，清晰列出异构函数（NVL/DECODE/IFNULL/SYSDATE）改写依据，方便开发复核。",
+                    ],
+                    "tip": "关闭「AI 语法适配」即为纯确定性零耗时 AST 翻译，适合离线内网环境秒级批量出稿。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "智能命名样本", "value": "对公客户统一编号 / 逾期本金金额 / 贷款执行年利率 / 可疑拆单预警标识"},
+                {"label": "四层视图链", "value": "v_l4_east_credit_summary → v_l3 → v_l2 → v_l1 → dwd_loan_receipt"},
+                {"label": "支持目标方言", "value": "GaussDB(DWS) / PGSQL / Inceptor / MySQL / 达梦 DM8 / Oracle / SQLite"},
+                {"label": "存储模式支持", "value": "AUTO / DWS 行存·列存 / Inceptor ORC·事务表·Holodesk"},
+            ],
+        },
+        # ---------------- Ch13 ----------------
+        {
+            "id": "ch13-ai-assistant",
+            "groupId": "ai",
+            "badge": "第 13 章",
+            "moduleLabel": "旗舰应用 · Data.O.G 智能数据助手",
+            "accent": "#6366f1",
+            "shortTitle": "13. 智能数据助手与 Goal 闭环",
+            "title": "Data.O.G 智能数据助手：深度思考、受控变更与 Goal 闭环",
+            "summary": "集在线/离线双模式、Thinking 流式深度思考、实测 EXPLAIN 调优、知识库出处溯源、DDL 二次确认卡片与超长 SQL 静态血缘 🎯 Goal 闭环于一体的研发运维旗舰。",
+            "video": _video_obj(manifests, "ch13-ai-assistant"),
+            "highlights": [
+                {"title": "Thinking 流式思考 × 真 EXPLAIN", "desc": "实时分离流式展示深度思考链与 Markdown 正文，在只读通道实跑 EXPLAIN 绝不猜测。"},
+                {"title": "DDL / 写操作分级二次确认门禁", "desc": "服务端独立词法定级，常规建表一键确认，高危 DROP/DELETE/UPDATE 强制输入 CONFIRM。"},
+                {"title": "超长 SQL 静态血缘与 🎯 Goal 模式", "desc": "上传 5MB 脚本即出零 Token 血缘 DAG 与隐患雷达，自动按甜蜜区拆解并硬验收覆盖率。"},
+            ],
+            "steps": [
+                {
+                    "title": "双模式调度、6 大场景芯片与 Thinking 实时流式 EXPLAIN",
+                    "path": "底部 Dock「Data.O.G」→ 选择「性能优化」→ 发送慢查询诊断请求",
+                    "screenshot": _shot("ch13_assistant_thinking_explain.webp"),
+                    "bullets": [
+                        "支持「在线连库模式」（直连 DWS 实时查元数据、跑只读 SQL 与 EXPLAIN）与「离线纯方言模式」（断网指定 11 种方言结合知识库答疑）。",
+                        "顶部提供 6 大场景芯片（自动识别 / 数据查询 / 报错排障 / 性能优化 / 语法确认 / DDL 助手）定向注入领域工程策略。",
+                        "发送问题后原生 SSE 流式呈现可折叠「深度思考」卡片，依次实跑 explain_sql 与 search_knowledge 工具，精准定位 Seq Scan 并给出覆盖索引方案。",
+                    ],
+                    "tip": "回答过程随时可点「停止生成」优雅中断；模型档位胶囊实时显示当前推理甜蜜区预算。",
+                },
+                {
+                    "title": "知识库出处角标溯源与右侧速览抽屉",
+                    "path": "对话流知识库出处角标 / 右上角打开「库表 / 知识库」抽屉",
+                    "screenshot": _shot("ch13_assistant_inspector_drawer.webp"),
+                    "bullets": [
+                        "回答引用离线知识库规则时自动附带可点击出处角标，直接定位至对应方言手册原文分段。",
+                        "右侧按需滑出「库表速览 / 参考知识库」双标签抽屉，边对话边查阅表列结构、刷新缓存或全文检索方言文档。",
+                        "每轮回复末尾自动给出「下一步推进建议」快捷芯片，点一下即可顺畅推进下一轮排查或建索引提案。",
+                    ],
+                    "tip": "在离线纯方言模式下，同样可依托右侧离线知识库抽屉完成 Oracle / 达梦 / DWS / 星环语法确认与报错码排障。",
+                },
+                {
+                    "title": "DDL 与高危写操作分级二次确认提案卡片",
+                    "path": "场景切至「DDL 助手」→ 请求生成建表或变更语句",
+                    "screenshot": _shot("ch13_assistant_proposal_card.webp"),
+                    "bullets": [
+                        "自主探索阶段物理仅开放只读通道；任何建表、改表与数据写入只能以结构化「变更提案卡片」呈现在对话流中。",
+                        "服务端独立执行 SQL 词法风险定级：常规 CREATE/ALTER/INSERT 支持审阅微调后一键确认；高危 DROP/TRUNCATE/UPDATE/DELETE 预估影响行数并强制输入 CONFIRM 解锁。",
+                        "支持多条有序 DDL 批执行，若单条执行失败可一键转交 AI 诊断报错并生成修复提案。",
+                    ],
+                    "tip": "哪怕在卡片内手工改写了 SQL，点击确认时服务端仍会独立重新定级，彻底杜绝前端绕过风险门禁。",
+                },
+                {
+                    "title": "超长 SQL 静态血缘雷达与持久化 🎯 Goal 闭环",
+                    "path": "切换「🎯 Goal 模式」→ 上传/粘贴 risk_audit_proc.sql → 发起审计",
+                    "screenshot": _shot("ch13_assistant_goal_result.webp"),
+                    "bullets": [
+                        "支持剪贴板超长粘贴自动转附件、拖拽上传 13 种代码文本（≤5MB）及 CSV/TSV（≤2MB，内置内存只读 SQLite csv_data 沙箱）。",
+                        "上传 risk_audit_proc.sql 瞬间生成零 Token 静态血缘 DAG、语句大纲与高危隐患雷达（精确标出 L28 隐式强转与 L74 SELECT * 风险）。",
+                        "开启 🎯 Goal 模式后，ExecutionPlanner 按模型甜蜜区自动生成战前规划卡与实时 Checklist，后台持久化推进、断点续流并执行覆盖率硬验收。",
+                    ],
+                    "tip": "即使用轻量/弱模型分析数千行超长存储过程，静态血缘手术刀 + Goal 分段闭环也能确保零遗漏高危隐患。",
+                },
+            ],
+            "scenarioFacts": [
+                {"label": "工作模式", "value": "在线连库（华为 DWS 活库）× 离线纯方言（11 种数据库）"},
+                {"label": "附件与静态分析", "value": "risk_audit_proc.sql（零 Token 血缘 DAG + L28/L52/L74 隐患雷达）"},
+                {"label": "写确认安全门禁", "value": "STANDARD_WRITE 一键确认 · HIGH_RISK 强制输入 CONFIRM"},
+                {"label": "持久化 Goal 引擎", "value": "Last-Event-ID 断点续流 + /resume 恢复 + 三道硬验收补救"},
+            ],
+        },
+    ]
+
+    # 对齐每个 groupId 到 cinemaFilter（多邻国归入 ai 组）
+    for ch in chapters:
+        if ch["groupId"] == "polyglot":
+            ch["groupId"] = "ai"
+
+    return {
+        "version": version,
+        "groups": groups,
+        "apps": apps,
+        "sandbox": sandbox,
+        "overviewVideo": _video_obj(manifests, "ch00-overview"),
+        "chapters": chapters,
+    }
+
+
+def write_wiki_data_js(version: str = "4.9.1") -> Path:
+    data = build_wiki_data(version=version)
+    out_js = WIKI_DIR / "assets" / "js" / "wiki_data.js"
+    out_js.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        "/* Data.O.G 功能操作手册与演示中心数据清单 (自动编译生成，兼容 file:// 与 CSP script-src 'self') */\n"
+        "window.DATAOG_WIKI_DATA = "
+    )
+    out_js.write_text(header + json.dumps(data, ensure_ascii=False, indent=2) + ";\n", encoding="utf-8")
+    v_cnt = (1 if data["overviewVideo"] else 0) + sum(1 for c in data["chapters"] if c["video"])
+    s_cnt = sum(1 for c in data["chapters"] for st in c["steps"] if st.get("screenshot"))
+    print(f"[OK] 生成 {out_js} | 章节={len(data['chapters'])} | 视频={v_cnt}/14 | 截图={s_cnt}", flush=True)
+    return out_js
+
+
+def main() -> None:
+    write_wiki_data_js(version="4.9.1")
+
+
+if __name__ == "__main__":
+    main()

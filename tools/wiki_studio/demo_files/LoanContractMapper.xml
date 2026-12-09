@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.qimingbank.credit.mapper.LoanContractMapper">
+
+  <resultMap id="LoanContractResultMap" type="com.qimingbank.credit.entity.LoanContract">
+    <id column="htbh" property="contractNo" jdbcType="VARCHAR" />
+    <result column="cust_id" property="custId" jdbcType="VARCHAR" />
+    <result column="dkje" property="loanAmt" jdbcType="DECIMAL" />
+    <result column="zxlv" property="execIntRate" jdbcType="DECIMAL" />
+    <result column="sign_dt_str" property="signDate" jdbcType="VARCHAR" />
+  </resultMap>
+
+  <sql id="Base_Column_List">
+    htbh, cust_id, dkje, zxlv, sign_dt_str
+  </sql>
+
+  <select id="selectLargeContracts" resultMap="LoanContractResultMap">
+    SELECT
+      <include refid="Base_Column_List" />
+    FROM dwd_bank.dwd_loan_contract
+    <where>
+      <if test="minAmt != null">
+        AND dkje &gt;= #{minAmt}
+      </if>
+      <if test="startDt != null and startDt != ''">
+        AND sign_dt_str &gt;= #{startDt}
+      </if>
+    </where>
+    ORDER BY dkje DESC
+  </select>
+
+</mapper>

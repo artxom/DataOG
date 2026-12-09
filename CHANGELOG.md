@@ -8,6 +8,27 @@
 
 ---
 
+## [4.9.1] - 2026-12-09
+
+> **轻量化发行包拆分、Windows 免管理员权限安装包与实景 Wiki 自动化同步产线**：精简仅程序版减重至 ~25 MB 并同时提供 **Windows 免 UAC 安装包 (`.exe`) + 绿色便携 ZIP**，离线功能演示手册拆分为独立可融合压缩包（按需下载解压至程序同级目录即可零重启激活左上角菜单），并固化 `tools/wiki_studio/` 代码变更感知与按章增量重录工具链及发版门禁。
+
+### Added
+- **Windows x64 免管理员权限安装包 (`installer/DataOG.iss`, `build_exe.py`, `.github/workflows/ci.yml`)**：
+  - 新增 UTF-8 BOM 编码的 Inno Setup 6 安装脚本 `installer/DataOG.iss`（强制 `PrivilegesRequired=lowest`，默认安装至 `%LOCALAPPDATA%\Programs\DataOG`，全程零 UAC 管理员弹窗、支持开始菜单与桌面快捷方式、覆盖升级自动保留用户已放入的 `wiki/` 目录且严禁触碰 Layer 2 本地私有保险箱）；
+  - `build_exe.py` 新增 `build_windows_setup_installer()`、`find_inno_setup_compiler()` 与 `build_wiki_offline_zip()`（对 `.mp4`/`.webp` 媒体采用 `ZIP_STORED` 零重压秒级打包，附带《如何打开与融合至DataOG.txt》），默认产出精简仅程序版（传 `--bundle-wiki` 可按需打入合体包）；
+  - `.github/workflows/ci.yml` 升级为单次 PyInstaller 编译产出四类发行物并发布至 GitHub Releases：`DataOG-Setup-Windows-x64-vX.Y.Z.exe`（免权限安装包）、`DataOG-Windows-x64-vX.Y.Z.zip`（精简便携包）、`DataOG-Wiki-Offline-vX.Y.Z.zip`（独立离线可融合手册包）与 `DataOG-Update-vX.Y.Z.zip`（~1 MB 加密增量升级包），并增加独立 Wiki 包解压融合冒烟自检。
+- **动态 `/wiki/` 零重启按需融合与 Apple HIG 缺省引导页 (`core/app_kernel.py`)**：
+  - `resolve_wiki_dir()` 升级为请求级动态探测（支持 `DATAOG_WIKI_DIR` 覆盖），在精简仅程序版未放入 `wiki/` 时访问 `/wiki/` 自动展示纯 HTML+CSS 零脚本 Apple HIG 融合引导页，放入独立手册 `wiki/` 目录后无需重启后台刷新即刻切换为完整 14 支视频演示系统（保留 HTTP Range `206`、目录穿越阻断与 `nosniff`/CSP 安全头）。
+- **实景 Wiki 代码变更感知与按章增量重录工具链 (`tools/wiki_studio/`, `AGENTS.md`, `.agents/skills/release-and-ship/SKILL.md`)**：
+  - 固化跨平台零个人路径硬编码的 `tools/wiki_studio/`（含 `chapter_map.json` 14 章源码归属映射、`studio_state.json` 录制基线、纯标准库治理命令 `cli.py status / verify-assets / build-data / mark-synced / record --stale`、SHA-256 配音缓存 `media_engine.py`、`mock_llm_server.py`、`film_part1..3.py` 与双模式 `verify_wiki_e2e.py`，严格排除于客户包与增量包之外）；
+  - 在 `AGENTS.md` 与 `release-and-ship` Skill 中确立强制 Wiki 同步门禁：`MINOR`/`MAJOR` 重大功能迭代发版前必跑 `cli.py status` 并按章定向重录受影响章节，`PATCH` 修订仅同步版本与资产核验。
+
+### Changed
+- **版本号与回归测试同步 (`v4.9.1`)**：
+  - 同步升级 `4.9.0 -> 4.9.1` 至全部版本声明与文档（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变）；`tests/test_wiki_manual_and_system_menu.py` 新增动态融合/引导页、独立 Wiki 包/Inno Setup 免权限脚本/CI 四产物与 `tools/wiki_studio/` 过时章节精准感知 3 项回归测试，全量 **197 项**自动化单元测试全绿。
+
+---
+
 ## [4.9.0] - 2026-12-09
 
 > **全功能实景操作手册与平行演示中心 (Wiki) 上线**：基于「启明商业银行信创数仓迁移」三引擎活库场景（华为 GaussDB(DWS) + 星环 Inceptor + 核心 MySQL + 150 表信创中台工作区 + 本地 Git 分片仓库），全实景录制 **14 支高清中文配音/内嵌字幕短视频**（总计约 17 分钟，低沉磁性男声播讲 + Apple TV+ 磨砂中文双行字幕 + 可点击同步解说跳播）与 **50 张 Retina 分步截图**；支持**纯离线静态直开 (`wiki/index.html`)** 与 **系统左上角 `Data.O.G ▾` 菜单「功能演示手册 (Wiki)」一键打开平行演示窗口**双形态无缝交付。
