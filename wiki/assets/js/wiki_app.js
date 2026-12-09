@@ -1,11 +1,11 @@
 /**
- * Data.O.G 功能操作手册与平行演示中心交互引擎 (wiki_app.js)
+ * Data.O.G 功能操作手册与演示中心交互引擎 (wiki_app.js)
  *
- * 工程与安全规范：
+ * 设计要点：
  * 1. 经典独立脚本（非 ES Module），100% 兼容离线 file:// 双击直开与 FastAPI /wiki/ 同源访问；
- * 2. 严格零 XSS：绝不使用不安全 HTML 字符串拼接，全部节点通过纯 DOM 工厂构建；
- * 3. 完整支持：全景导览 / 13 章实景手册 / 14 支高清配音视频影院 / 同步字幕跳播 /
- *    ⌘K Spotlight 全文与解说词检索 / 高清截图灯箱 / 键盘导航 / 深浅主题切换。
+ * 2. 严格零 XSS：全部节点通过安全 DOM 工厂构建，禁用不安全 HTML 注入与阻塞弹窗；
+ * 3. 结构：1 支长版全景导览串讲 + 6 支分应用专题串讲 + 13 个通俗化实操章节（静音循环步骤轨迹微视频）；
+ * 4. 完整支持：视口自动播放/暂停、点击暂停/重播、灯箱放大逐帧查看、分段与字幕点击跳播、⌘K 全局检索与深浅主题切换。
  */
 (function () {
   "use strict";
@@ -16,6 +16,7 @@
     apps: [],
     sandbox: [],
     overviewVideo: null,
+    videos: [],
     chapters: [],
   };
 
@@ -25,16 +26,15 @@
     sun: "M12 3v2m0 14v2m9-9h-2M5 12H3m15.36-6.36l-1.42 1.42M7.05 16.95l-1.41 1.41m12.72 0l-1.42-1.41M7.05 7.05L5.64 5.64M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z",
     moon: "M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z",
     play: "M8 5v14l11-7z",
-    volume: "M11 5L6 9H2v6h4l5 4V5zm4.54 3.46a5 5 0 0 1 0 7.07m2.83-9.9a9 9 0 0 1 0 12.73",
+    pause: "M7 5h3v14H7V5zm7 0h3v14h-3V5z",
+    replay: "M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5",
+    expand: "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
     settings: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm7.4-2.1a7.8 7.8 0 0 0 0-1.8l2-1.5-2-3.4-2.3.9a7.6 7.6 0 0 0-1.6-.9L15 3.7h-4l-.5 2.5a7.6 7.6 0 0 0-1.6.9l-2.3-.9-2 3.4 2 1.5a7.8 7.8 0 0 0 0 1.8l-2 1.5 2 3.4 2.3-.9a7.6 7.6 0 0 0 1.6.9l.5 2.5h4l.5-2.5a7.6 7.6 0 0 0 1.6-.9l2.3.9 2-3.4-2-1.5z",
     compass: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zm3.8-13.8l-2.1 5.7-5.7 2.1 2.1-5.7 5.7-2.1z",
     layers: "M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5",
     swap: "M3 5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5zm10 0a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2V5z",
     globe: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
     sparkles: "M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4L12 3zm6.5 11l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z",
-    shield: "M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-3z",
-    database: "M12 4c4.4 0 8 1.3 8 3s-3.6 3-8 3-8-1.3-8-3 3.6-3 8-3zm-8 5v5c0 1.7 3.6 3 8 3s8-1.3 8-3V9m-16 5v4c0 1.7 3.6 3 8 3s8-1.3 8-3v-4",
-    code: "M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16",
     check: "M20 6L9 17l-5-5",
   };
 
@@ -125,8 +125,36 @@
     visited: {},
     lightboxItems: [],
     lightboxIndex: 0,
-    pendingSeekSec: null,
   };
+
+  var clipObserver = null;
+
+  function resetClipObserver() {
+    if (clipObserver) {
+      try {
+        clipObserver.disconnect();
+      } catch (_e) {}
+      clipObserver = null;
+    }
+    if (typeof IntersectionObserver !== "function") return;
+    clipObserver = new IntersectionObserver(
+      function (entries) {
+        entries.forEach(function (entry) {
+          var v = entry.target;
+          if (!v || v.tagName !== "VIDEO") return;
+          if (v.dataset.userPaused === "1") return;
+          if (entry.isIntersecting) {
+            v.play().catch(function () {});
+          } else {
+            try {
+              v.pause();
+            } catch (_e) {}
+          }
+        });
+      },
+      { threshold: 0.25 }
+    );
+  }
 
   function loadPersisted() {
     try {
@@ -173,14 +201,31 @@
     return 0;
   }
 
+  function getWalkthroughVideo(videoId) {
+    var list = Array.isArray(DATA.videos) ? DATA.videos : [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === videoId) return list[i];
+    }
+    return null;
+  }
+
+  function findSceneTime(videoObj, sceneLabel) {
+    if (!videoObj || !Array.isArray(videoObj.chapters) || !sceneLabel) return 0;
+    for (var i = 0; i < videoObj.chapters.length; i++) {
+      if (videoObj.chapters[i].label === sceneLabel) {
+        return Number(videoObj.chapters[i].time) || 0;
+      }
+    }
+    return 0;
+  }
+
   /* ---------- 导航与哈希同步 ---------- */
-  function navigate(view, chapterId, seekSec) {
+  function navigate(view, chapterId) {
     state.view = view;
     if (chapterId) {
       state.chapterId = chapterId;
       saveVisited(chapterId);
     }
-    state.pendingSeekSec = typeof seekSec === "number" ? seekSec : null;
 
     var hash = view === "chapter" && state.chapterId ? "#" + state.chapterId : "#" + view;
     if (window.location.hash !== hash) {
@@ -217,13 +262,13 @@
     var footer = document.getElementById("sidebar-footer");
     if (!nav) return;
 
+    var videoCount = Array.isArray(DATA.videos) ? DATA.videos.length : 0;
     var nodes = [];
-    // 顶部全景导览与影院快捷项
     nodes.push(
       el(
         "div",
         { className: "nav-group" },
-        el("div", { className: "nav-group-title", text: "演示入口" }),
+        el("div", { className: "nav-group-title", text: "快速开始" }),
         el(
           "button",
           {
@@ -234,7 +279,7 @@
             },
           },
           el("span", { className: "nav-dot", style: { background: "#0071e3" } }),
-          el("span", { className: "nav-label", text: "全景导览与架构图谱" }),
+          el("span", { className: "nav-label", text: "全景导览与上手路径" }),
           el("span", {
             className: "nav-dur",
             text: DATA.overviewVideo ? formatTime(DATA.overviewVideo.duration) : "",
@@ -250,8 +295,8 @@
             },
           },
           el("span", { className: "nav-dot", style: { background: "#8b5cf6" } }),
-          el("span", { className: "nav-label", text: "全部演示视频影院" }),
-          el("span", { className: "nav-dur", text: String(DATA.chapters.length + 1) + " 支" })
+          el("span", { className: "nav-label", text: "全部场景串讲视频" }),
+          el("span", { className: "nav-dur", text: String(videoCount) + " 支" })
         )
       )
     );
@@ -265,6 +310,7 @@
       chItems.forEach(function (ch) {
         var isActive = state.view === "chapter" && state.chapterId === ch.id;
         var isVisited = Boolean(state.visited[ch.id]);
+        var stepCount = (ch.steps || []).length;
         grpEl.appendChild(
           el(
             "button",
@@ -278,7 +324,7 @@
             },
             el("span", { className: "nav-dot", style: { background: ch.accent || "#0071e3" } }),
             el("span", { className: "nav-label", text: ch.shortTitle }),
-            el("span", { className: "nav-dur", text: formatTime(ch.video && ch.video.duration) })
+            el("span", { className: "nav-dur", text: String(stepCount) + " 步" })
           )
         );
       });
@@ -298,7 +344,7 @@
         el(
           "div",
           { className: "progress-row" },
-          el("span", { text: "手册查阅进度" }),
+          el("span", { text: "阅读进度" }),
           el("span", { className: "mono", text: doneCount + " / " + total + " 章" })
         ),
         el(
@@ -310,7 +356,7 @@
     }
   }
 
-  /* ---------- 构建交互式视频剧院组件（章节页 & 影院弹窗复用） ---------- */
+  /* ---------- 构建交互式串讲视频剧院组件（全景页 & 影院弹窗复用） ---------- */
   function buildVideoTheatre(videoObj, autoSeekSec) {
     var vid = el("video", {
       className: "theatre-video",
@@ -435,7 +481,7 @@
 
     var card = el(
       "section",
-      { className: "theatre-card", "aria-label": "实景操作演示视频与同步字幕" },
+      { className: "theatre-card", "aria-label": "场景串讲视频与同步文稿" },
       el(
         "div",
         { className: "theatre-stage" },
@@ -446,12 +492,7 @@
           el(
             "div",
             { className: "theatre-controls-top" },
-            el(
-              "span",
-              { className: "theatre-voice-tag" },
-              svgIcon("volume", 14),
-              el("span", { text: "磁性低沉男声配音 · 实景高清录屏 · 内嵌中文字幕" })
-            ),
+            el("span", { className: "theatre-voice-tag", text: "分段速览 · 点击标签或右侧文稿直达对应步骤" }),
             speedGroup
           ),
           sceneRow
@@ -463,8 +504,8 @@
         el(
           "div",
           { className: "transcript-head" },
-          el("span", { className: "transcript-title", text: "同步字幕与解说脚本" }),
-          el("span", { className: "transcript-hint", text: "点击任意句即刻跳播" })
+          el("span", { className: "transcript-title", text: "讲解文稿" }),
+          el("span", { className: "transcript-hint", text: "点任意句跳播" })
         ),
         transcriptList
       )
@@ -473,58 +514,180 @@
     return { el: card, video: vid };
   }
 
+  /* ---------- 构建静音循环步骤操作微视频卡片 ---------- */
+  function buildStepClipPlayer(step, lightboxList, myIdx) {
+    var clip = step.clip;
+    if (!clip || !clip.src) return null;
+
+    var frame = el("div", { className: "clip-frame" });
+    var vid = el("video", {
+      className: "clip-video",
+      muted: true,
+      loop: true,
+      playsinline: true,
+      preload: "metadata",
+      poster: clip.poster || "",
+      src: clip.src,
+    });
+    vid.muted = true;
+    vid.loop = true;
+
+    var liveLabel = el("span", { text: "操作演示 · 循环中" });
+    var livePill = el(
+      "span",
+      { className: "clip-live-pill" },
+      el("span", { className: "clip-live-dot" }),
+      liveLabel
+    );
+
+    var progBar = el("div", { className: "clip-progress-bar" });
+    var progTrack = el("div", { className: "clip-progress-track" }, progBar);
+
+    var pauseBtnLabel = el("span", { text: "暂停" });
+    var pauseBtnIcon = el("span", {}, svgIcon("pause", 12, true));
+
+    function syncPauseUI() {
+      var paused = vid.paused;
+      frame.classList.toggle("is-paused", paused);
+      liveLabel.textContent = paused ? "已暂停 · 点击继续" : "操作演示 · 循环中";
+      pauseBtnLabel.textContent = paused ? "继续" : "暂停";
+      clearEl(pauseBtnIcon, svgIcon(paused ? "play" : "pause", 12, true));
+    }
+
+    function togglePlay() {
+      if (vid.paused) {
+        vid.dataset.userPaused = "0";
+        vid.play().catch(function () {});
+      } else {
+        vid.dataset.userPaused = "1";
+        vid.pause();
+      }
+      syncPauseUI();
+    }
+
+    vid.addEventListener("play", syncPauseUI);
+    vid.addEventListener("pause", syncPauseUI);
+    vid.addEventListener("timeupdate", function () {
+      var d = vid.duration || clip.duration || 0;
+      if (d > 0) {
+        var pct = Math.min(100, Math.max(0, (vid.currentTime / d) * 100));
+        progBar.style.width = pct.toFixed(1) + "%";
+      }
+    });
+
+    var stage = el(
+      "div",
+      {
+        className: "clip-stage",
+        title: "点击暂停或继续播放",
+        onClick: togglePlay,
+      },
+      vid,
+      livePill,
+      progTrack
+    );
+
+    var toolbar = el(
+      "div",
+      { className: "clip-toolbar" },
+      el(
+        "div",
+        { className: "clip-toolbar-left" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "clip-ctrl-btn",
+            onClick: togglePlay,
+          },
+          pauseBtnIcon,
+          pauseBtnLabel
+        ),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "clip-ctrl-btn",
+            onClick: function () {
+              vid.dataset.userPaused = "0";
+              vid.currentTime = 0;
+              vid.play().catch(function () {});
+              syncPauseUI();
+            },
+          },
+          svgIcon("replay", 12),
+          el("span", { text: "重播" })
+        ),
+        el("span", {
+          className: "clip-dur-text",
+          text: clip.duration ? clip.duration.toFixed(1) + "s" : "",
+        })
+      ),
+      el(
+        "div",
+        { className: "clip-toolbar-right" },
+        el(
+          "button",
+          {
+            type: "button",
+            className: "clip-ctrl-btn is-primary",
+            onClick: function () {
+              openLightbox(lightboxList, myIdx);
+            },
+          },
+          svgIcon("expand", 12),
+          el("span", { text: "放大细看" })
+        )
+      )
+    );
+
+    frame.appendChild(stage);
+    frame.appendChild(toolbar);
+
+    if (clipObserver) {
+      clipObserver.observe(vid);
+    } else {
+      vid.play().catch(function () {});
+    }
+
+    return frame;
+  }
+
   /* ---------- 视图 1：全景导览 ---------- */
   function renderOverview(host) {
     var ov = DATA.overviewVideo;
-    var totalShots = 0;
-    var totalSec = ov ? Number(ov.duration || 0) : 0;
+    var allVideos = Array.isArray(DATA.videos) ? DATA.videos : [];
+    var totalClips = 0;
+    var totalSec = 0;
+    allVideos.forEach(function (v) {
+      totalSec += Number(v.duration || 0);
+    });
     DATA.chapters.forEach(function (ch) {
-      totalShots += (ch.steps || []).filter(function (s) {
-        return Boolean(s.screenshot);
+      totalClips += (ch.steps || []).filter(function (s) {
+        return Boolean(s.clip && s.clip.src);
       }).length;
-      totalSec += Number((ch.video && ch.video.duration) || 0);
     });
     var totalMin = Math.max(1, Math.round(totalSec / 60));
 
-    var heroVideo = ov
-      ? el(
-          "div",
-          { className: "hero-video-wrap" },
-          el("video", {
-            controls: true,
-            playsinline: true,
-            preload: "metadata",
-            poster: ov.poster || "",
-            src: ov.src || "",
-          }),
-          el(
-            "div",
-            { className: "hero-video-bar" },
-            el("span", { text: "全景导览预告片 · 真实三引擎活库实录" }),
-            el("span", { className: "mono", text: formatTime(ov.duration) })
-          )
-        )
-      : null;
-
     var hero = el(
       "section",
-      { className: "hero-card" },
+      { className: "hero-card", style: { gridTemplateColumns: "1fr", gap: "18px" } },
       el(
         "div",
         { className: "hero-copy" },
-        el("span", { className: "badge-pill", text: "平行操作手册与实景演示系统" }),
-        el("h1", { text: "Data.O.G v" + DATA.version + " 全功能实战手册" }),
+        el("span", { className: "badge-pill", text: "国发银行实战操作手册" }),
+        el("h1", { text: "Data.O.G v" + DATA.version + " 快速上手指南" }),
         el("p", {
           className: "hero-lead",
-          text: "基于「启明商业银行信创数仓迁移」真实三引擎活库场景全实景录制。零概念空谈，涵盖从离线授权、标准贯标、五栏跨库比对、SQL/XML 代码自动改写到 AI 探查与智能助手的每一处实战细节。",
+          text: "跟着国发银行的日常数据治理任务，先花 3 分钟看一遍全景串讲摸清全局，再按需要点进 6 个应用的专题串讲或 13 章分步操作演示，每一步都有直观的动态操作轨迹，照着点就能学会。",
         }),
         el(
           "div",
-          { className: "hero-metrics" },
-          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: String(DATA.chapters.length + 1) + " 支" }), el("div", { className: "metric-lbl", text: "高清配音字幕演示视频" })),
-          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: String(totalShots) + " 张" }), el("div", { className: "metric-lbl", text: "Retina 实景分步截图" })),
-          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: "约 " + totalMin + " 分钟" }), el("div", { className: "metric-lbl", text: "深度场景全链路实操" })),
-          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: "100% 离线" }), el("div", { className: "metric-lbl", text: "静态直开 · 内嵌系统菜单" }))
+          { className: "hero-metrics", style: { gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))" } },
+          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: String(allVideos.length) + " 支" }), el("div", { className: "metric-lbl", text: "全景与分应用串讲视频" })),
+          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: String(totalClips) + " 段" }), el("div", { className: "metric-lbl", text: "分步操作轨迹微视频" })),
+          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: "约 " + totalMin + " 分钟" }), el("div", { className: "metric-lbl", text: "全套场景串讲总时长" })),
+          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: "离线直开" }), el("div", { className: "metric-lbl", text: "断网可查 · 支持 ⌘K 搜步骤" }))
         ),
         el(
           "div",
@@ -538,7 +701,7 @@
                 if (DATA.chapters[0]) navigate("chapter", DATA.chapters[0].id);
               },
             },
-            el("span", { text: "从第 01 章开始浏览 →" })
+            el("span", { text: "从第 01 章开始跟着做 →" })
           ),
           el(
             "button",
@@ -550,12 +713,25 @@
               },
             },
             svgIcon("play", 15, true),
-            el("span", { text: "进入 14 支视频影院" })
+            el("span", { text: "浏览全部 " + allVideos.length + " 支串讲视频" })
           )
         )
-      ),
-      heroVideo
+      )
     );
+
+    var overviewTheatre = ov
+      ? el(
+          "section",
+          { className: "overview-theatre-wrap" },
+          el(
+            "div",
+            { className: "section-heading", style: { marginTop: "28px" } },
+            el("h2", { text: "先看全景串讲：国发银行一天的数据治理主线" }),
+            el("span", { text: "约 " + formatTime(ov.duration) + " · 看完即可了解全部六大模块如何衔接" })
+          ),
+          buildVideoTheatre(ov, null).el
+        )
+      : null;
 
     var appMatrix = el(
       "section",
@@ -563,13 +739,14 @@
       el(
         "div",
         { className: "section-heading" },
-        el("h2", { text: "五大应用模块与章节直达" }),
-        el("span", { text: "对应底部 Dock 全部核心能力，点击直达实景演示" })
+        el("h2", { text: "六大应用入口：看串讲或直达具体操作" }),
+        el("span", { text: "每个应用均配有完整场景串讲视频和拆解好的分步动图指南" })
       ),
       el(
         "div",
         { className: "app-matrix" },
         DATA.apps.map(function (app) {
+          var appVid = getWalkthroughVideo(app.videoId);
           return el(
             "article",
             { className: "app-card" },
@@ -588,6 +765,25 @@
                 el("div", { className: "app-card-sub", text: app.subtitle })
               )
             ),
+            appVid
+              ? el(
+                  "button",
+                  {
+                    type: "button",
+                    className: "app-watch-btn",
+                    onClick: function () {
+                      openCinemaModal(appVid, 0);
+                    },
+                  },
+                  el(
+                    "span",
+                    { className: "app-watch-btn-left" },
+                    svgIcon("play", 13, true),
+                    el("span", { text: "观看本应用串讲" })
+                  ),
+                  el("span", { className: "mono", style: { fontSize: "11px" }, text: formatTime(appVid.duration) })
+                )
+              : null,
             el(
               "div",
               { className: "app-card-links" },
@@ -604,7 +800,7 @@
                     },
                   },
                   el("span", { text: ch.shortTitle }),
-                  el("span", { className: "nav-dur", text: formatTime(ch.video && ch.video.duration) })
+                  el("span", { className: "nav-dur", text: String((ch.steps || []).length) + " 步" })
                 );
               })
             )
@@ -619,19 +815,15 @@
       el(
         "div",
         { className: "section-heading" },
-        el("h2", { text: "全手册演示场景：启明商业银行信创数仓沙箱" }),
-        el("span", { text: "所有视频与截图均由真实合成金融数据实时运行生成，绝非概念模拟图" })
+        el("h2", { text: "手册演示背景：国发银行数据迁仓项目" }),
+        el("span", { text: "所有案例都围绕这套银行模拟环境展开，方便你把操作直接套用到自己项目里" })
       ),
       el(
         "div",
         { className: "sandbox-card" },
-        el("span", {
-          className: "badge-pill is-success",
-          text: "三引擎活库实连 + 156×162 百表中台压测快照 + 本地 Git 分片同步仓库",
-        }),
         el(
           "div",
-          { className: "sandbox-grid" },
+          { className: "sandbox-grid", style: { marginTop: "0" } },
           DATA.sandbox.map(function (item) {
             return el(
               "div",
@@ -644,11 +836,12 @@
       )
     );
 
-    clearEl(host, hero, appMatrix, sandboxSec);
+    clearEl(host, hero, overviewTheatre, appMatrix, sandboxSec);
   }
 
-  /* ---------- 视图 2：章节操作手册 ---------- */
+  /* ---------- 视图 2：具体功能操作页（通俗案例 + 静音循环微视频） ---------- */
   function renderChapter(host) {
+    resetClipObserver();
     var ch = getChapter(state.chapterId);
     if (!ch) {
       renderOverview(host);
@@ -658,12 +851,16 @@
     var idx = getChapterIndex(ch.id);
     var prevCh = idx > 0 ? DATA.chapters[idx - 1] : null;
     var nextCh = idx < DATA.chapters.length - 1 ? DATA.chapters[idx + 1] : null;
+    var appVid = getWalkthroughVideo(ch.appVideoId);
+    var jumpSec = appVid ? findSceneTime(appVid, ch.appVideoScene) : 0;
 
-    var chShots = [];
+    var chClips = [];
     (ch.steps || []).forEach(function (st, sIdx) {
-      if (st.screenshot) {
-        chShots.push({
-          src: st.screenshot,
+      if (st.clip && st.clip.src) {
+        chClips.push({
+          kind: "video",
+          src: st.clip.src,
+          poster: st.clip.poster || "",
           title: "步骤 " + String(sIdx + 1).padStart(2, "0") + " · " + st.title,
           desc: (st.bullets || []).join("；"),
         });
@@ -680,74 +877,75 @@
         el("span", { className: "badge-pill is-neutral", text: ch.moduleLabel }),
         el("span", {
           className: "badge-pill is-success tabular",
-          text: "实景视频 " + formatTime(ch.video && ch.video.duration),
-        }),
-        el("span", {
-          className: "badge-pill is-neutral tabular",
-          text: String(chShots.length) + " 张高清截图",
+          text: String(chClips.length) + " 段操作轨迹演示",
         })
       ),
-      el(
-        "div",
-        { className: "chapter-title-row" },
-        el("h1", { text: ch.title })
-      ),
+      el("div", { className: "chapter-title-row" }, el("h1", { text: ch.title })),
       el("p", { className: "chapter-summary", text: ch.summary })
     );
 
-    var theatre = ch.video ? buildVideoTheatre(ch.video, state.pendingSeekSec).el : null;
-    state.pendingSeekSec = null;
-
-    var highlights =
-      ch.highlights && ch.highlights.length
-        ? el(
-            "section",
-            { className: "highlights-grid" },
-            ch.highlights.map(function (h) {
-              return el(
-                "article",
-                { className: "highlight-card" },
-                el("h3", { text: h.title }),
-                el("p", { text: h.desc })
-              );
-            })
+    var appVideoBanner = appVid
+      ? el(
+          "section",
+          { className: "chapter-video-banner" },
+          el(
+            "div",
+            { className: "chapter-video-banner-left" },
+            el("span", { className: "chapter-video-icon" }, svgIcon("play", 16, true)),
+            el(
+              "div",
+              {},
+              el("div", { className: "chapter-video-title", text: "想先听完整串联讲解？观看「" + appVid.shortTitle + "」串讲视频" }),
+              el("div", {
+                className: "chapter-video-sub",
+                text: "全长 " + formatTime(appVid.duration) + (jumpSec > 0 ? " · 点击将自动定位到本节 (" + formatTime(jumpSec) + ")" : ""),
+              })
+            )
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "primary-btn-sm",
+              onClick: function () {
+                openCinemaModal(appVid, jumpSec);
+              },
+            },
+            svgIcon("play", 13, true),
+            el("span", { text: "播放本节串讲" })
           )
-        : null;
+        )
+      : null;
 
-    var shotCursor = 0;
+    var caseCard = ch.caseStory
+      ? el(
+          "section",
+          { className: "case-story-card" },
+          el("span", { className: "case-story-label", text: "国发银行案例" }),
+          el("p", { className: "case-story-text", text: ch.caseStory })
+        )
+      : null;
+
+    var clipCursor = 0;
     var stepsSection = el(
       "section",
       {},
       el(
         "div",
-        { className: "section-heading" },
-        el("h2", { text: "实景分步操作详解" }),
-        el("span", { text: "点击任意系统截图可放大至高清原图灯箱" })
+        { className: "section-heading", style: { marginTop: "24px" } },
+        el("h2", { text: "跟着一步步操作" }),
+        el("span", { text: "右侧画面会自动循环演示鼠标轨迹与点击过程，可随时暂停或放大细看" })
       ),
       el(
         "div",
         { className: "steps-stack" },
         (ch.steps || []).map(function (st, sIdx) {
-          var myShotIdx = -1;
-          if (st.screenshot) {
-            myShotIdx = shotCursor;
-            shotCursor += 1;
+          var myIdx = -1;
+          if (st.clip && st.clip.src) {
+            myIdx = clipCursor;
+            clipCursor += 1;
           }
-          var shotEl = st.screenshot
-            ? el(
-                "button",
-                {
-                  type: "button",
-                  className: "shot-frame",
-                  "aria-label": "放大查看截图：" + st.title,
-                  onClick: function () {
-                    openLightbox(chShots, myShotIdx);
-                  },
-                },
-                el("img", { src: st.screenshot, alt: st.title, loading: "lazy" }),
-                el("span", { className: "shot-zoom-badge", text: "点击放大原图" })
-              )
-            : null;
+          var mediaEl = myIdx >= 0 ? buildStepClipPlayer(st, chClips, myIdx) : null;
 
           return el(
             "article",
@@ -769,34 +967,13 @@
                   return el("li", { text: b });
                 })
               ),
-              st.tip ? el("div", { className: "step-tip", text: "实战要点：" + st.tip }) : null
+              st.tip ? el("div", { className: "step-tip", text: "小贴士：" + st.tip }) : null
             ),
-            shotEl
+            mediaEl
           );
         })
       )
     );
-
-    var scenarioSec =
-      ch.scenarioFacts && ch.scenarioFacts.length
-        ? el(
-            "section",
-            { className: "scenario-box" },
-            el("div", { style: { fontWeight: "700", fontSize: "14.5px" }, text: "本章演示数据与实战参数" }),
-            el(
-              "div",
-              { className: "scenario-list" },
-              ch.scenarioFacts.map(function (kv) {
-                return el(
-                  "div",
-                  { className: "scenario-kv" },
-                  el("div", { className: "scenario-k", text: kv.label }),
-                  el("div", { className: "scenario-v", text: kv.value })
-                );
-              })
-            )
-          )
-        : null;
 
     var pager = el(
       "nav",
@@ -837,62 +1014,38 @@
                 navigate("overview");
               },
             },
-            el("span", { className: "pager-dir", text: "全册查阅完毕" }),
+            el("span", { className: "pager-dir", text: "全册浏览完毕" }),
             el("span", { className: "pager-title", text: "返回全景导览 →" })
           )
     );
 
-    clearEl(host, header, theatre, highlights, stepsSection, scenarioSec, pager);
+    clearEl(host, header, appVideoBanner, caseCard, stepsSection, pager);
   }
 
-  /* ---------- 视图 3：全部演示视频影院 ---------- */
+  /* ---------- 视图 3：场景串讲视频影院（7 支精品串讲） ---------- */
   function renderCinema(host) {
-    var allVideos = [];
-    if (DATA.overviewVideo) {
-      allVideos.push({
-        id: "overview",
-        chapterId: null,
-        groupId: "desktop",
-        badge: "全景预告片",
-        title: "Data.O.G v" + DATA.version + " 全功能实景导览",
-        desc: "一分钟纵览 macOS 桌面工作台、数据标准闭环、跨库比对、AI 探查与 Git 团队同步。",
-        video: DATA.overviewVideo,
-      });
-    }
-    DATA.chapters.forEach(function (ch) {
-      if (!ch.video) return;
-      allVideos.push({
-        id: ch.id,
-        chapterId: ch.id,
-        groupId: ch.groupId,
-        badge: ch.badge,
-        title: ch.title,
-        desc: ch.summary,
-        video: ch.video,
-      });
-    });
-
-    var filterDefs = [{ id: "all", label: "全部视频 (" + allVideos.length + ")" }].concat(
-      DATA.groups.map(function (g) {
-        return { id: g.id, label: g.title };
-      })
-    );
+    var allVideos = Array.isArray(DATA.videos) ? DATA.videos : [];
+    var filterDefs = [
+      { id: "all", label: "全部串讲 (" + allVideos.length + ")" },
+      { id: "overview", label: "全景导览" },
+      { id: "app", label: "六大应用专题" },
+    ];
 
     var filtered =
       state.cinemaFilter === "all"
         ? allVideos
         : allVideos.filter(function (v) {
-            return v.groupId === state.cinemaFilter;
+            return state.cinemaFilter === "overview" ? v.id === "vid-overview" : v.id !== "vid-overview";
           });
 
     var head = el(
       "header",
       { className: "chapter-header" },
-      el("span", { className: "badge-pill", text: "实景高清配音演示库" }),
+      el("span", { className: "badge-pill", text: "场景化串讲合集" }),
       el("h1", { style: { margin: "10px 0 6px", fontSize: "28px" }, text: "功能演示视频影院" }),
       el("p", {
         className: "chapter-summary",
-        text: "全部 " + allVideos.length + " 支视频均基于启明商业银行真实活库实录，配备磁性低沉中文男声配音、PingFang 磨砂中文字幕与可点击跳播解说词。",
+        text: "共 " + allVideos.length + " 支串讲视频：先用全景导览建立全局印象，再按模块看应用串讲。播放时可随时调倍速，点击右侧任意一句文稿即可直接跳到对应操作画面。",
       })
     );
 
@@ -922,15 +1075,15 @@
             type: "button",
             className: "video-card",
             onClick: function () {
-              openCinemaModal(item);
+              openCinemaModal(item, 0);
             },
           },
           el(
             "div",
             { className: "video-thumb-wrap" },
-            el("img", { src: item.video.poster || "", alt: item.title, loading: "lazy" }),
+            el("img", { src: item.poster || "", alt: item.title, loading: "lazy" }),
             el("span", { className: "video-play-circle" }, svgIcon("play", 22, true)),
-            el("span", { className: "video-dur-chip", text: formatTime(item.video.duration) })
+            el("span", { className: "video-dur-chip", text: formatTime(item.duration) })
           ),
           el(
             "div",
@@ -949,12 +1102,13 @@
   function renderMain() {
     var host = document.getElementById("wiki-content");
     if (!host) return;
+    resetClipObserver();
     if (state.view === "chapter") renderChapter(host);
     else if (state.view === "cinema") renderCinema(host);
     else renderOverview(host);
   }
 
-  /* ---------- 高清截图灯箱 ---------- */
+  /* ---------- 灯箱弹窗（支持高清微视频与静态图） ---------- */
   function openLightbox(items, idx) {
     if (!items || !items.length) return;
     state.lightboxItems = items;
@@ -970,19 +1124,46 @@
     var counter = document.getElementById("lightbox-counter");
     var cap = document.getElementById("lightbox-caption");
     var img = document.getElementById("lightbox-img");
+    var vid = document.getElementById("lightbox-video");
     var desc = document.getElementById("lightbox-desc");
     if (counter) counter.textContent = state.lightboxIndex + 1 + " / " + state.lightboxItems.length;
     if (cap) cap.textContent = item.title;
-    if (img) {
+    if (desc) desc.textContent = item.desc || "";
+
+    if (item.kind === "video" && vid) {
+      if (img) img.hidden = true;
+      vid.hidden = false;
+      vid.poster = item.poster || "";
+      vid.src = item.src;
+      vid.currentTime = 0;
+      vid.play().catch(function () {});
+    } else if (img) {
+      if (vid) {
+        try {
+          vid.pause();
+        } catch (_e) {}
+        vid.hidden = true;
+      }
+      img.hidden = false;
       img.src = item.src;
       img.alt = item.title;
     }
-    if (desc) desc.textContent = item.desc || "";
   }
 
-  /* ---------- 影院快速播放弹窗 ---------- */
+  function closeLightbox() {
+    var vid = document.getElementById("lightbox-video");
+    if (vid) {
+      try {
+        vid.pause();
+      } catch (_e) {}
+    }
+    var dlg = document.getElementById("wiki-lightbox-dialog");
+    if (dlg && dlg.open) dlg.close();
+  }
+
+  /* ---------- 串讲影院快速播放弹窗 ---------- */
   var activeCinemaVideo = null;
-  function openCinemaModal(item) {
+  function openCinemaModal(item, seekSec) {
     var dlg = document.getElementById("wiki-cinema-dialog");
     var badgeEl = document.getElementById("cinema-modal-badge");
     var titleEl = document.getElementById("cinema-modal-title");
@@ -990,21 +1171,24 @@
     var gotoBtn = document.getElementById("btn-cinema-goto");
     if (!dlg || !bodyEl) return;
 
-    if (badgeEl) badgeEl.textContent = item.badge;
-    if (titleEl) titleEl.textContent = item.title;
+    if (badgeEl) badgeEl.textContent = item.badge || "场景串讲";
+    if (titleEl) titleEl.textContent = item.title || "";
+    var targetChapterId = item.firstChapterId || null;
     if (gotoBtn) {
-      gotoBtn.hidden = !item.chapterId;
+      gotoBtn.hidden = !targetChapterId;
       gotoBtn.onclick = function () {
         closeCinemaModal();
-        if (item.chapterId) navigate("chapter", item.chapterId);
+        if (targetChapterId) navigate("chapter", targetChapterId);
       };
     }
 
-    var built = buildVideoTheatre(item.video, null);
+    var built = buildVideoTheatre(item, typeof seekSec === "number" && seekSec > 0 ? seekSec : null);
     activeCinemaVideo = built.video;
     clearEl(bodyEl, built.el);
     if (!dlg.open) dlg.showModal();
-    built.video.play().catch(function () {});
+    if (!(typeof seekSec === "number" && seekSec > 0)) {
+      built.video.play().catch(function () {});
+    }
   }
 
   function closeCinemaModal() {
@@ -1018,15 +1202,16 @@
     if (dlg && dlg.open) dlg.close();
   }
 
-  /* ---------- Spotlight ⌘K 全局全文与字幕检索 ---------- */
+  /* ---------- Spotlight ⌘K 全局全文与文稿检索 ---------- */
   function buildSearchIndex() {
     var rows = [];
     DATA.chapters.forEach(function (ch) {
       rows.push({
         type: "章节",
         chapterId: ch.id,
+        videoObj: null,
         title: ch.title,
-        text: ch.summary + " " + (ch.highlights || []).map(function (h) { return h.title + " " + h.desc; }).join(" "),
+        text: (ch.summary || "") + " " + (ch.caseStory || ""),
         seekSec: null,
         badge: ch.badge,
       });
@@ -1034,24 +1219,27 @@
         rows.push({
           type: "步骤",
           chapterId: ch.id,
+          videoObj: null,
           title: ch.shortTitle + " · 步骤 " + (idx + 1) + " " + st.title,
           text: (st.path || "") + " " + (st.bullets || []).join(" ") + " " + (st.tip || ""),
           seekSec: null,
-          badge: "实操步骤",
+          badge: "操作步骤",
         });
       });
-      if (ch.video && Array.isArray(ch.video.cues)) {
-        ch.video.cues.forEach(function (cue) {
-          rows.push({
-            type: "字幕",
-            chapterId: ch.id,
-            title: ch.shortTitle + " · " + formatTime(cue.start),
-            text: cue.text,
-            seekSec: Number(cue.start) || 0,
-            badge: "视频解说 " + formatTime(cue.start),
-          });
+    });
+
+    (DATA.videos || []).forEach(function (vid) {
+      (vid.cues || []).forEach(function (cue) {
+        rows.push({
+          type: "文稿",
+          chapterId: null,
+          videoObj: vid,
+          title: vid.shortTitle + " · " + formatTime(cue.start),
+          text: cue.text,
+          seekSec: Number(cue.start) || 0,
+          badge: "串讲 " + formatTime(cue.start),
         });
-      }
+      });
     });
     return rows;
   }
@@ -1067,6 +1255,7 @@
       hits = DATA.chapters.slice(0, 8).map(function (ch) {
         return {
           chapterId: ch.id,
+          videoObj: null,
           title: ch.title,
           text: ch.summary,
           seekSec: null,
@@ -1089,7 +1278,7 @@
         box,
         el("div", {
           style: { padding: "28px", textAlign: "center", color: "var(--text-muted)", fontSize: "13.5px" },
-          text: "未找到与「" + query + "」匹配的章节、步骤或视频字幕。",
+          text: "未找到与「" + query + "」匹配的章节、操作步骤或串讲文稿。",
         })
       );
       return;
@@ -1106,7 +1295,11 @@
             onClick: function () {
               var dlg = document.getElementById("wiki-search-dialog");
               if (dlg && dlg.open) dlg.close();
-              navigate("chapter", h.chapterId, h.seekSec);
+              if (h.videoObj) {
+                openCinemaModal(h.videoObj, h.seekSec || 0);
+              } else if (h.chapterId) {
+                navigate("chapter", h.chapterId);
+              }
             },
           },
           el(
@@ -1115,7 +1308,7 @@
             el("span", { className: "search-hit-title", text: h.title }),
             el("span", { className: "badge-pill is-neutral", text: h.badge })
           ),
-          el("span", { className: "search-hit-sub", text: h.text.slice(0, 120) })
+          el("span", { className: "search-hit-sub", text: (h.text || "").slice(0, 120) })
         );
       })
     );
@@ -1145,7 +1338,6 @@
     var icoSidebar = document.getElementById("icon-sidebar-toggle");
     if (icoSidebar) clearEl(icoSidebar, svgIcon("menu", 16));
 
-    // 当以内嵌平行模式通过 http(s)://127.0.0.1 访问时，显示「返回工作台」按钮
     var backBtn = document.getElementById("btn-back-workbench");
     if (backBtn && /^https?:$/i.test(window.location.protocol)) {
       backBtn.hidden = false;
@@ -1204,10 +1396,16 @@
       state.lightboxIndex = (state.lightboxIndex + 1) % state.lightboxItems.length;
       syncLightbox();
     });
-    document.getElementById("btn-lightbox-close")?.addEventListener("click", function () {
-      var dlg = document.getElementById("wiki-lightbox-dialog");
-      if (dlg && dlg.open) dlg.close();
+    document.getElementById("btn-lightbox-close")?.addEventListener("click", closeLightbox);
+    document.getElementById("wiki-lightbox-dialog")?.addEventListener("close", function () {
+      var vid = document.getElementById("lightbox-video");
+      if (vid) {
+        try {
+          vid.pause();
+        } catch (_e) {}
+      }
     });
+
     document.getElementById("btn-cinema-close")?.addEventListener("click", closeCinemaModal);
     document.getElementById("wiki-cinema-dialog")?.addEventListener("close", function () {
       if (activeCinemaVideo) {
@@ -1218,7 +1416,6 @@
       }
     });
 
-    // 全局快捷键：⌘K / Ctrl+K 打开检索，灯箱左右切换
     document.addEventListener("keydown", function (e) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -1237,15 +1434,25 @@
       }
     });
 
-    // 解析初始 URL 哈希路由
-    var initHash = String(window.location.hash || "").replace(/^#/, "");
-    if (initHash === "cinema") {
-      navigate("cinema");
-    } else if (initHash && initHash !== "overview" && getChapter(initHash)?.id === initHash) {
-      navigate("chapter", initHash);
-    } else {
-      navigate("overview");
+    window.addEventListener("hashchange", function () {
+      parseHashRoute();
+    });
+
+    function parseHashRoute() {
+      var initHash = String(window.location.hash || "").replace(/^#/, "");
+      if (initHash.indexOf("chapter/") === 0) {
+        initHash = initHash.slice("chapter/".length);
+      }
+      if (initHash === "cinema") {
+        navigate("cinema");
+      } else if (initHash && initHash !== "overview" && getChapter(initHash)?.id === initHash) {
+        navigate("chapter", initHash);
+      } else {
+        navigate("overview");
+      }
     }
+
+    parseHashRoute();
   }
 
   if (document.readyState === "loading") {

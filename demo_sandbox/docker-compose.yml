@@ -1,29 +1,29 @@
 name: dataog-demo
 
 services:
-  qiming-dws:
+  guofa-dws:
     image: ${DOCKER_REGISTRY_PREFIX:-}${DEMO_PG_IMAGE:-postgres:16-alpine}
-    container_name: qiming-dws
+    container_name: guofa-dws
     environment:
-      POSTGRES_DB: qiming_dws
+      POSTGRES_DB: guofa_dws
       POSTGRES_USER: dws_admin
       POSTGRES_PASSWORD: ${DEMO_DWS_PASSWORD:-DemoDws@2026}
       TZ: Asia/Shanghai
     ports:
       - "127.0.0.1:15432:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U dws_admin -d qiming_dws"]
+      test: ["CMD-SHELL", "pg_isready -U dws_admin -d guofa_dws"]
       interval: 5s
       timeout: 3s
       retries: 20
       start_period: 5s
     mem_limit: 512m
     networks:
-      - qiming-net
+      - guofa-net
 
-  qiming-inceptor:
+  guofa-inceptor:
     image: ${DOCKER_REGISTRY_PREFIX:-}${DEMO_SPARK_IMAGE:-apache/spark:3.5.5}
-    container_name: qiming-inceptor
+    container_name: guofa-inceptor
     environment:
       TZ: Asia/Shanghai
       HOME: /tmp
@@ -64,11 +64,11 @@ services:
       start_period: 15s
     mem_limit: 1536m
     networks:
-      - qiming-net
+      - guofa-net
 
-  qiming-mysql:
+  guofa-mysql:
     image: ${DOCKER_REGISTRY_PREFIX:-}${DEMO_MYSQL_IMAGE:-mysql:8.0}
-    container_name: qiming-mysql
+    container_name: guofa-mysql
     environment:
       MYSQL_ROOT_PASSWORD: ${DEMO_MYSQL_PASSWORD:-DemoMysql@2026}
       MYSQL_DATABASE: core_bank_ods
@@ -93,8 +93,8 @@ services:
       start_period: 10s
     mem_limit: 640m
     networks:
-      - qiming-net
+      - guofa-net
 
 networks:
-  qiming-net:
+  guofa-net:
     driver: bridge

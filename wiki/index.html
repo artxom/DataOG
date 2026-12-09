@@ -83,7 +83,7 @@
     </div>
   </dialog>
 
-  <!-- 高清截图灯箱弹窗 (<dialog>) -->
+  <!-- 操作演示放大灯箱弹窗 (<dialog>) -->
   <dialog id="wiki-lightbox-dialog" class="mac-dialog lightbox-dialog" aria-labelledby="lightbox-caption">
     <div class="lightbox-sheet">
       <header class="lightbox-header">
@@ -92,13 +92,14 @@
           <h2 id="lightbox-caption" class="lightbox-title"></h2>
         </div>
         <div class="lightbox-actions">
-          <button id="btn-lightbox-prev" type="button" class="ghost-btn">← 上一张</button>
-          <button id="btn-lightbox-next" type="button" class="ghost-btn">下一张 →</button>
+          <button id="btn-lightbox-prev" type="button" class="ghost-btn">← 上一步</button>
+          <button id="btn-lightbox-next" type="button" class="ghost-btn">下一步 →</button>
           <button id="btn-lightbox-close" type="button" class="primary-btn-sm">关闭</button>
         </div>
       </header>
       <div class="lightbox-stage">
-        <img id="lightbox-img" class="lightbox-img" alt="" />
+        <img id="lightbox-img" class="lightbox-img" alt="" hidden />
+        <video id="lightbox-video" class="lightbox-video" controls loop muted playsinline hidden></video>
       </div>
       <p id="lightbox-desc" class="lightbox-desc"></p>
     </div>

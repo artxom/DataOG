@@ -191,7 +191,7 @@ class AdminConsoleService:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._job_order: Deque[str] = deque()
         self._workbenches: Dict[str, _ManagedWorkbench] = {
-            "demo": _ManagedWorkbench("demo", "启明银行演示工作台（隔离环境）", 18081),
+            "demo": _ManagedWorkbench("demo", "国发银行演示工作台（隔离环境）", 18081),
             "main": _ManagedWorkbench("main", "Data.O.G 正式工作台（默认环境）", 18080),
         }
 
@@ -498,8 +498,8 @@ class AdminConsoleService:
             try:
                 ctx = PlatformContext(private_root=self.demo_home_dir, legacy_data_dir="")
                 names = {w.get("name", "") for w in ctx.workspace_hub.list_workspaces()}
-                has_live_ws = "启明银行 · 活库现场演练工作区" in names
-                has_ent_ws = "启明银行 · 全行150表信创中台工作区" in names
+                has_live_ws = "国发银行 · 活库现场演练工作区" in names
+                has_ent_ws = "国发银行 · 全行150表信创中台工作区" in names
                 if has_live_ws and has_ent_ws:
                     for prof in build_demo_connection_profiles(include_secrets=True):
                         ctx.store.upsert_connection_profile(prof)
@@ -717,7 +717,7 @@ class AdminConsoleService:
                     "ps",
                     "-a",
                     "--filter",
-                    "name=qiming-",
+                    "name=guofa-",
                     "--format",
                     "{{.Names}}\t{{.Status}}\t{{.State}}",
                 ],
@@ -755,7 +755,7 @@ class AdminConsoleService:
         engines_meta = [
             {
                 "id": "dws",
-                "container": "qiming-dws",
+                "container": "guofa-dws",
                 "label": "华为 GaussDB(DWS) 仿真 [PG16]",
                 "host": DWS_HOST,
                 "port": DWS_PORT,
@@ -763,7 +763,7 @@ class AdminConsoleService:
             },
             {
                 "id": "inceptor",
-                "container": "qiming-inceptor",
+                "container": "guofa-inceptor",
                 "label": "星环 Inceptor 仿真 [Spark Thrift]",
                 "host": INCEPTOR_HOST,
                 "port": INCEPTOR_PORT,
@@ -771,7 +771,7 @@ class AdminConsoleService:
             },
             {
                 "id": "mysql",
-                "container": "qiming-mysql",
+                "container": "guofa-mysql",
                 "label": "核心交易源库 [MySQL 8.0]",
                 "host": MYSQL_HOST,
                 "port": MYSQL_PORT,
@@ -820,7 +820,7 @@ class AdminConsoleService:
                 f"已有沙箱或一键启动任务正在执行中（任务 ID: {running_id or '-'}）"
             )
 
-        job = self._create_job("one_click_demo", "一键启动全套启明银行演示环境")
+        job = self._create_job("one_click_demo", "一键启动全套国发银行演示环境")
 
         def _worker() -> None:
             try:
@@ -944,7 +944,7 @@ class AdminConsoleService:
         )
         return [
             {
-                "id": "qiming-dws",
+                "id": "guofa-dws",
                 "name": "华为 GaussDB(DWS) [PostgreSQL 16 仿真]",
                 "driver": "PostgreSQL",
                 "host": DWS_HOST,
@@ -958,7 +958,7 @@ class AdminConsoleService:
                 "tips": "在 DBeaver 新建「PostgreSQL」连接并切换为「按 URL 连接」直接粘贴上方 JDBC URL，或按主机/端口/库名填写；内含 dwd_bank、dws_bank、ads_reg 三个 Schema。",
             },
             {
-                "id": "qiming-inceptor",
+                "id": "guofa-inceptor",
                 "name": "星环 Transwarp Inceptor [Spark Thrift 仿真]",
                 "driver": "Apache Spark（或 Apache Hive）",
                 "host": INCEPTOR_HOST,
@@ -973,7 +973,7 @@ class AdminConsoleService:
                 "tips": "服务端为 hive.server2.authentication=NONE，DBeaver 密码留空即可。切勿在 URL 后附加 ';auth=noSasl'，否则 Spark/Hive JDBC 驱动会握手失败。",
             },
             {
-                "id": "qiming-mysql",
+                "id": "guofa-mysql",
                 "name": "核心交易源库 MySQL [MySQL 8.0]",
                 "driver": "MySQL (MySQL 8+)",
                 "host": MYSQL_HOST,

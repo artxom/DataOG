@@ -1,16 +1,16 @@
-"""启明商业银行 (Qiming Commercial Bank) 三引擎活库建模、确定性造数与五大业务暗雷注入器.
+"""国发银行 (Guofa Bank) 三引擎活库建模、确定性造数与五大业务暗雷注入器.
 
 覆盖三大活库容器：
-1. `qiming-dws` (PostgreSQL 16 @ 127.0.0.1:15432, 扮演华为 GaussDB(DWS)):
+1. `guofa-dws` (PostgreSQL 16 @ 127.0.0.1:15432, 扮演华为 GaussDB(DWS)):
    - 3 个业务 Schema (`dwd_bank` 14 表 + `dws_bank` 8 表 + `ads_reg` 5 表 + 4 层级联视图 = 31 对象)
    - 约 30,000+ 行确定性金融样本数据（`Random(20261119)`）
    - 含 1 张 100% 合标样板表 (`dwd_org_branch_info`)、1 张 `DIRECT_ALTER` 真改表靶表 (`dwd_loan_contract`)、
      1 张 `TABLE_REBUILD` 链式改名保序靶表 (`dwd_acct_swap_demo`)
-2. `qiming-inceptor` (Spark HiveThriftServer2 @ 127.0.0.1:11000, 扮演星环 Transwarp Inceptor):
+2. `guofa-inceptor` (Spark HiveThriftServer2 @ 127.0.0.1:11000, 扮演星环 Transwarp Inceptor):
    - 2 个库 (`bank_inceptor` 默认库 22 表 + 4 层级联视图、`bank_ods_hist` 5 归档表 = 31 对象)
    - 采用 Hive/Parquet DDL 风格 (`STRING` / `DOUBLE` / `DECIMAL(20,4)` / `VARCHAR(200)`) 制造真实跨环境差异
    - 同步灌入全量客户、借据、反洗钱流水与授信样本数据（支持直连星环做 SQL & AI 探查）
-3. `qiming-mysql` (MySQL 8.0 @ 127.0.0.1:13306, `core_bank_ods`, 扮演核心交易源库):
+3. `guofa-mysql` (MySQL 8.0 @ 127.0.0.1:13306, `core_bank_ods`, 扮演核心交易源库):
    - 10 张 OLTP 核心源表，含比数仓多出 3,650 万元的 3 户未入仓对公授信敞口（暗雷 3）
 """
 
@@ -31,7 +31,7 @@ DEMO_SEED = 20261119
 
 DWS_HOST = os.environ.get("DEMO_DWS_HOST", "127.0.0.1")
 DWS_PORT = int(os.environ.get("DEMO_DWS_PORT", "15432"))
-DWS_DB = os.environ.get("DEMO_DWS_DB", "qiming_dws")
+DWS_DB = os.environ.get("DEMO_DWS_DB", "guofa_dws")
 DWS_USER = os.environ.get("DEMO_DWS_USER", "dws_admin")
 DWS_PASSWORD = os.environ.get("DEMO_DWS_PASSWORD", "DemoDws@2026")
 
@@ -92,23 +92,23 @@ def _open_inceptor_client(dbname: str = "default") -> InceptorThriftClient:
 
 
 def generate_banking_dataset() -> Dict[str, Any]:
-    """基于固定种子生成启明银行全套对齐数据集与 5 大精准业务暗雷."""
+    """基于固定种子生成国发银行全套对齐数据集与 5 大精准业务暗雷."""
     rng = random.Random(DEMO_SEED)
 
     # 1. 12 家支行机构
     branches = [
-        ("BR001", "启明银行总行营业部", "BR000", "2", "110102", "B0001H111000001", "1"),
-        ("BR002", "启明银行滨海分行", "BR001", "2", "120116", "B0001H212000002", "1"),
-        ("BR003", "启明银行高新区支行", "BR002", "4", "120116", "B0001S312000003", "1"),
-        ("BR004", "启明银行城东支行", "BR002", "4", "120102", "B0001S312000004", "1"),
-        ("BR005", "启明银行城西支行", "BR002", "4", "120104", "B0001S312000005", "1"),
-        ("BR006", "启明银行自贸区支行", "BR002", "4", "120116", "B0001S312000006", "1"),
-        ("BR007", "启明银行江南分行", "BR001", "2", "310115", "B0001H231000007", "1"),
-        ("BR008", "启明银行陆家嘴支行", "BR007", "4", "310115", "B0001S331000008", "1"),
-        ("BR009", "启明银行科技园支行", "BR007", "4", "310104", "B0001S331000009", "1"),
-        ("BR010", "启明银行钱塘支行", "BR007", "4", "330106", "B0001S333000010", "1"),
-        ("BR011", "启明银行华南分行", "BR001", "2", "440304", "B0001H244000011", "1"),
-        ("BR012", "启明银行前海支行", "BR011", "4", "440305", "B0001S344000012", "1"),
+        ("BR001", "国发银行总行营业部", "BR000", "2", "110102", "B0001H111000001", "1"),
+        ("BR002", "国发银行滨海分行", "BR001", "2", "120116", "B0001H212000002", "1"),
+        ("BR003", "国发银行高新区支行", "BR002", "4", "120116", "B0001S312000003", "1"),
+        ("BR004", "国发银行城东支行", "BR002", "4", "120102", "B0001S312000004", "1"),
+        ("BR005", "国发银行城西支行", "BR002", "4", "120104", "B0001S312000005", "1"),
+        ("BR006", "国发银行自贸区支行", "BR002", "4", "120116", "B0001S312000006", "1"),
+        ("BR007", "国发银行江南分行", "BR001", "2", "310115", "B0001H231000007", "1"),
+        ("BR008", "国发银行陆家嘴支行", "BR007", "4", "310115", "B0001S331000008", "1"),
+        ("BR009", "国发银行科技园支行", "BR007", "4", "310104", "B0001S331000009", "1"),
+        ("BR010", "国发银行钱塘支行", "BR007", "4", "330106", "B0001S333000010", "1"),
+        ("BR011", "国发银行华南分行", "BR001", "2", "440304", "B0001H244000011", "1"),
+        ("BR012", "国发银行前海支行", "BR011", "4", "440305", "B0001S344000012", "1"),
     ]
     branch_ids = [b[0] for b in branches]
 
@@ -149,7 +149,7 @@ def generate_banking_dataset() -> Dict[str, Any]:
         elif i == 89:
             cname = "滨海宏远供应链管理有限公司"
         else:
-            cname = f"启明{corp_prefixes[i % len(corp_prefixes)]}{i:03d}{corp_suffixes[i % len(corp_suffixes)]}"
+            cname = f"国发{corp_prefixes[i % len(corp_prefixes)]}{i:03d}{corp_suffixes[i % len(corp_suffixes)]}"
         uscc = f"91120116MA0{i:07d}"[:18]
         ind = industries[i % len(industries)]
         open_dt = datetime.date(2019, 1, 1) + datetime.timedelta(days=(i * 11) % 2100)
@@ -1649,8 +1649,8 @@ def _batch_insert_spark(
 _INCEPTOR_DDL_STATEMENTS: Tuple[str, ...] = (
     "DROP DATABASE IF EXISTS bank_inceptor CASCADE",
     "DROP DATABASE IF EXISTS bank_ods_hist CASCADE",
-    "CREATE DATABASE bank_inceptor COMMENT '启明银行星环大数据主库'",
-    "CREATE DATABASE bank_ods_hist COMMENT '启明银行历史贴源归档库'",
+    "CREATE DATABASE bank_inceptor COMMENT '国发银行星环大数据主库'",
+    "CREATE DATABASE bank_ods_hist COMMENT '国发银行历史贴源归档库'",
     "USE bank_inceptor",
     # 1. 支行机构表（星环端 STRING/INT 老风格）
     """CREATE TABLE bank_inceptor.dwd_org_branch_info (

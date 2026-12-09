@@ -1,63 +1,59 @@
-# Data.O.G Wiki 实景录制与持续同步工作台 (`tools/wiki_studio/`)
+# Data.O.G Wiki 按需录制与 CHANGELOG 感知工作台 (`tools/wiki_studio/`)
 
-本目录固化了 Data.O.G 全功能操作手册 (`wiki/`) 的**代码变更感知、按章增量重录、磁性男声配音母带与双模式浏览器验收流水线**（严格排除于客户发行包与增量更新包之外）。
+本目录固化了 Data.O.G 全功能操作手册 (`wiki/`) 的**按需录制、CHANGELOG 变更分析、应用串讲视频 + 步骤轨迹微视频母带与双模式浏览器验收流水线**（严格排除于客户发行包与增量更新包之外）。
 
-## 1. 常用命令（零依赖治理命令）
+## 1. 架构概览（v5.0.0 基线）
+
+- **7 支场景串讲视频 (`wiki/media/videos/vid-*.mp4`)**：
+  1. `vid-overview`：全景导览——国发银行一天的数据治理全流程（3–4 分钟）
+  2. `vid-settings`：系统配置——激活、连库、工作区同步与平台工具
+  3. `vid-standard`：数据标准——管字典、做贯标、查回滚与改代码
+  4. `vid-comparator`：数据比对——结构对照、血缘梳理与全量对数
+  5. `vid-explorer`：数据探查——查表写 SQL、直接改数与 AI 只读查数
+  6. `vid-polyglot`：多邻国——中文起表名与跨库建表/视图转换
+  7. `vid-ai-assistant`：Data.O.G 智能助手——深度问数、方案把关与复杂任务
+- **13 个操作页 × 静音循环操作轨迹微视频 (`wiki/media/clips/chXX_*.mp4`)**：
+  每个操作步骤均配有一段 5–10 秒高清循环微视频，完整演示鼠标移动轨迹、点击波纹、填写内容与界面变化，支持自动循环播放、点击暂停/重播与灯箱全屏细看。
+
+## 2. 触发机制：仅在明确要求更新 Wiki 时按 CHANGELOG 增量重录
+
+日常发版（`PATCH` / `MINOR` / `MAJOR`）**不自动重录、也不改动 `wiki/`**。仅当你明确提出「需要录制/更新 Wiki」时执行：
 
 ```bash
-# 1. 自动扫描 git diff，精确识别哪些章节对应的功能代码有改动（无需安装 Playwright）
+# 1. 自动读取 CHANGELOG.md 自上次录制基线以来的新增条目 + git diff，列出建议重录的视频与章节
 python3 tools/wiki_studio/cli.py status
 
-# 2. 发版门禁模式（MINOR / MAJOR 迭代前必跑：有未同步章节返回退出码 2）
-python3 tools/wiki_studio/cli.py status --fail-on-stale
-
-# 3. 零依赖核验 wiki/ 全量 14 支视频、50 张截图零缺失、零孤立、零 XSS
+# 2. 零依赖核验 wiki/ 全量视频、步骤微视频、封面零缺失、零孤立、零 XSS、零敏感词
 python3 tools/wiki_studio/cli.py verify-assets
 
-# 4. 仅同步文案/版本号重新生成 wiki/assets/js/wiki_data.js（不重录视频）
-python3 tools/wiki_studio/cli.py build-data --version 4.9.1
-
-# 5. PATCH 纯修复版本确认无可见交互变化后刷新同步基线
-python3 tools/wiki_studio/cli.py mark-synced --all --note "PATCH 打包/缺陷修复，无界面交互变更"
+# 3. 仅刷新通俗文案并重新生成 wiki/assets/js/wiki_data.js（不重录媒体）
+python3 tools/wiki_studio/cli.py build-data --version 5.0.0
 ```
 
-## 2. 按章增量重录（仅重录受影响的 1–2 章，单章约 70 秒）
+## 3. 录制环境准备与定向重录
 
-当 `MINOR` / `MAJOR` 迭代新增了功能或调整了界面流程时：
-
-1. **准备独立录制虚拟环境**（与主运行环境完全隔离）：
-   ```bash
-   python3 -m venv /tmp/dataog_wiki_venv
-   /tmp/dataog_wiki_venv/bin/pip install playwright edge-tts pillow
-   /tmp/dataog_wiki_venv/bin/playwright install ffmpeg
-   # 需本机已安装 ffmpeg（如 macOS: brew install ffmpeg）及 Edge/Chrome
-   ```
-2. **启动三引擎演示沙箱 + 隔离录制服务 + Mock LLM**：
+1. **启动国发银行三引擎演示沙箱 + 隔离录制服务 + Mock LLM**：
    ```bash
    python3 demo_sandbox/sandbox_ctl.py up
    python3 tools/wiki_studio/bootstrap_sandbox.py
-   # 终端 1：启动隔离 Data.O.G（指向临时沙箱目录，绝不污染本机 ~/.dataog）
+   # 终端 1：启动隔离 Data.O.G（指向临时沙箱目录，不污染本机 ~/.dataog）
    DATAOG_HOME=/tmp/dataog_wiki_studio_work/wiki_dataog_home DATAOG_SKIP_SHORTCUT=1 \
      python3 app.py --port 18088 --no-browser --no-shortcut
-   # 终端 2：启动本地 Mock LLM（驱动 AI 探查与智能助手真实工具调用闭环）
+   # 终端 2：启动本地 Mock LLM
    python3 tools/wiki_studio/mock_llm_server.py
    ```
-3. **只重录过时章节（或指定章节）并自动重建 `wiki_data.js`**：
+2. **按需定向重录（或全量重录）**：
    ```bash
-   # 自动重录 status 识别出的受影响章节（自动按文本 SHA-256 复用未改动句的配音缓存）
+   # 只重录 status 检出的受影响串讲视频与章节微视频
    /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --stale
 
-   # 或手工指定章节前缀
-   /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --chapters ch06,ch09
+   # 或手工指定
+   /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --videos vid-comparator --chapters ch08
+
+   # 全量重建（7 支串讲 + 13 章微视频）
+   /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --all --version 5.0.0
    ```
-4. **双模式（离线 `file://` + 内嵌 `/wiki/`）真实浏览器验收**：
+3. **双模式（离线 `file://` + 内嵌 `/wiki/`）真实浏览器验收**：
    ```bash
    /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/verify_wiki_e2e.py both
    ```
-
-## 3. 新增全新功能章节指南
-
-1. 在 `tools/wiki_studio/film_part3.py`（或新建 `film_part4.py`）新增 `film_ch14_<slug>()`；
-2. 在 `tools/wiki_studio/chapter_map.json` 注册新章节及其监控源码路径模式；
-3. 在 `tools/wiki_studio/build_wiki_data.py` 添加章节步骤说明；
-4. 执行 `cli.py record --chapters ch14` 即可生成新视频、封面、截图并自动并入 Wiki 目录与 `⌘K` 检索。

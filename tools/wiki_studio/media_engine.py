@@ -1,24 +1,22 @@
-"""Data.O.G Wiki 影视级录屏、磁性男声配音、苹果风字幕与截图母带引擎 (media_engine.py).
+"""Data.O.G Wiki 实景录屏、配音合成、内嵌字幕与步骤轨迹微视频母带引擎 (media_engine.py).
 
 能力：
-1. Henry Cavill 磁性低沉中文男声配音：edge-tts (`zh-CN-YunjianNeural`, `-10Hz`, `-5%`)
-   + FFmpeg 影院级低音炮母带调音 (`highpass + warm bass + presence + compressor + EBU R128 loudnorm`)
-   + 毫秒级词边界时间戳提取；
-2. 苹果 PingFang SC 磨砂胶囊中文字幕 PNG 渲染器（零 libass 依赖，视网膜级抗锯齿排版）；
-3. Playwright 丝滑鼠标光标 + 苹果蓝点击波纹注入器；
-4. 单通道精确音画同步合成（`adelay` 逐镜精确落位 + 开篇磨砂标题卡 + H.264 High Profile + faststart）；
-5. Retina 级高保真 WebP 截图保存与海报抽帧。
+1. 沉稳男声配音合成：edge-tts (`zh-CN-YunjianNeural`, `-10Hz`, `-5%`)
+   + FFmpeg 音频母带调音与响度归一化，按文本哈希复用缓存；
+2. 清晰的圆角中文字幕 PNG 渲染器（零 libass 依赖，视网膜级抗锯齿排版）；
+3. Playwright 丝滑鼠标光标 + 柔和光晕 + 苹果蓝点击波纹注入器（支持拟真逐字输入）；
+4. 单通道精确音画同步合成（`adelay` 逐镜精确落位 + 开篇极简标题卡 + H.264 + faststart）；
+5. 静音循环步骤操作轨迹微视频切分器（1280×800 @ 20fps H.264 无音轨 + 关键结果帧 WebP 封面）。
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
-import shutil
 import math
 import os
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -48,6 +46,10 @@ VIDEO_W = 1440
 VIDEO_H = 900
 OUT_W = 1280
 OUT_H = 800
+
+
+def _current_wiki_version() -> str:
+    return os.environ.get("DATAOG_WIKI_VERSION", "5.0.0").strip().lstrip("v") or "5.0.0"
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
@@ -88,32 +90,46 @@ def ffprobe_duration(path: str) -> float:
 
 
 def _clean_tts_text(text: str) -> str:
-    """优化中英混排朗读流畅度，同时保持字幕原样专业展示."""
+    """优化中英混排朗读流畅度，同时保持字幕清晰易读."""
     s = text
-    s = s.replace("Data.O.G", "Data O G")
-    s = s.replace(".dataog.db", " dataog 点 db")
-    s = s.replace(".dogapp", " dogapp")
-    s = s.replace("v4.8.1", "四点八点一")
-    s = s.replace("v4.9.0", "四点九点零")
-    s = s.replace("DWS", "D W S")
-    s = s.replace("SQL", "S Q L")
-    s = s.replace("XML", "X M L")
-    s = s.replace("DDL", "D D L")
-    s = s.replace("JDBC", "J D B C")
-    s = s.replace("SVN", "S V N")
-    s = s.replace("Git/SVN", "Git 和 S V N")
-    s = s.replace("NVARCHAR2", "N VARCHAR 2")
-    s = s.replace("EXPLAIN", "Explain")
-    s = s.replace("CONFIRM", "Confirm")
-    s = s.replace("⌘K", "Command K")
-    s = s.replace("/goal", "goal 模式")
-    s = s.replace("FTS5", "F T S 5")
-    s = s.replace("AI", "A I")
+    replacements = [
+        ("Data.O.G", "Data O G"),
+        (".dataog.db", " dataog 点 db"),
+        (".dogapp", " dogapp"),
+        ("v5.0.0", "五点零"),
+        ("5.0.0", "五点零"),
+        ("5.0", "五点零"),
+        ("GaussDB(DWS)", "华为 D W S"),
+        ("GaussDB", "高斯数据库"),
+        ("Inceptor", "星环"),
+        ("MySQL", "My S Q L"),
+        ("DWS", "D W S"),
+        ("SQL", "S Q L"),
+        ("XML", "X M L"),
+        ("DDL", "D D L"),
+        ("CSV", "C S V"),
+        ("HTML", "H T M L"),
+        ("JDBC", "J D B C"),
+        ("Git/SVN", "Git 和 S V N"),
+        ("SVN", "S V N"),
+        ("NVARCHAR2", "N VARCHAR 2"),
+        ("EXPLAIN", "Explain"),
+        ("CONFIRM", "Confirm"),
+        ("⌘K", "Command K"),
+        ("/goal", "goal 任务模式"),
+        ("Goal", "Goal"),
+        ("N:1", "多对一"),
+        ("JBO", "J B O"),
+        ("ETL", "E T L"),
+        ("AI", "A I"),
+    ]
+    for old, new in replacements:
+        s = s.replace(old, new)
     return s
 
 
 def _split_subtitle_phrases(subtitle_text: str, total_dur: float) -> List[Tuple[float, float, str]]:
-    """将一句解说按自然标点与中文语块切分为每条 12–26 字的电影级短字幕条，杜绝词中硬断."""
+    """将一句解说按自然标点与中文语块切分为每条 12–26 字的短字幕条，杜绝词中硬断."""
     raw = subtitle_text.strip()
     if not raw:
         return []
@@ -136,7 +152,6 @@ def _split_subtitle_phrases(subtitle_text: str, total_dur: float) -> List[Tuple[
     if not merged:
         merged = [raw]
 
-    # 对超过 26 字的单个长分句，在自然连接字（的/与/和/并/将/在/对/可/以/由/空格）处优先切分，绝不拦腰劈开双字词或英文词
     break_after = set("的与和并将以由在到从为或及， ")
     final_parts: List[str] = []
     for seg in merged:
@@ -148,7 +163,6 @@ def _split_subtitle_phrases(subtitle_text: str, total_dur: float) -> List[Tuple[
                     if 10 <= pos <= len(seg) - 6:
                         ch = seg[pos - 1]
                         nxt = seg[pos]
-                        # 避开英文/数字词中间
                         if ch.isascii() and ch.isalnum() and nxt.isascii() and nxt.isalnum():
                             continue
                         if ch in break_after:
@@ -193,6 +207,15 @@ class SynthesizedScene:
     audio_path: str
     duration: float
     local_cues: List[Tuple[float, float, str]] = field(default_factory=list)
+
+
+@dataclass
+class StepClipSpec:
+    clip_id: str
+    title: str
+    action: Callable[[Any, "CursorHelper"], None]
+    pre_hold: float = 0.35
+    post_hold: float = 1.55
 
 
 async def _synth_one_edge_tts(spoken_text: str, mp3_path: str) -> None:
@@ -256,12 +279,11 @@ def synthesize_scenes(scenes: Sequence[SceneSpec], work_dir: str) -> List[Synthe
 
 
 def render_subtitle_pill_png(text: str, out_png: str, width: int = OUT_W, height: int = OUT_H) -> None:
-    """渲染苹果 TV+ 质感磨砂深色圆角字幕胶囊（Retina 清晰度，完美避让底部视觉区）."""
+    """渲染深色圆角中文字幕胶囊（视网膜清晰度，避让底部视觉区）."""
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
     font = _load_font(24, bold=True)
 
-    # 测量文字尺寸
     bbox = draw.textbbox((0, 0), text, font=font)
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
@@ -275,7 +297,6 @@ def render_subtitle_pill_png(text: str, out_png: str, width: int = OUT_W, height
     x1 = x0 + box_w
     y1 = y0 + box_h
 
-    # 轻微外投影
     shadow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     sdraw = ImageDraw.Draw(shadow)
     sdraw.rounded_rectangle([x0, y0 + 3, x1, y1 + 3], radius=14, fill=(0, 0, 0, 110))
@@ -283,7 +304,6 @@ def render_subtitle_pill_png(text: str, out_png: str, width: int = OUT_W, height
     img = Image.alpha_composite(img, shadow)
 
     draw = ImageDraw.Draw(img)
-    # 磨砂暗色底 + 1px 苹果质感高光描边
     draw.rounded_rectangle(
         [x0, y0, x1, y1],
         radius=14,
@@ -294,7 +314,6 @@ def render_subtitle_pill_png(text: str, out_png: str, width: int = OUT_W, height
 
     tx = x0 + (box_w - tw) // 2 - bbox[0]
     ty = y0 + (box_h - th) // 2 - bbox[1]
-    # 轻微文字阴影 + 锐利纯白文字
     draw.text((tx, ty + 1), text, font=font, fill=(0, 0, 0, 140))
     draw.text((tx, ty), text, font=font, fill=(248, 250, 252, 255))
     img.save(out_png, "PNG")
@@ -307,12 +326,12 @@ def render_intro_card_png(
     out_png: str,
     width: int = OUT_W,
     height: int = OUT_H,
+    version: Optional[str] = None,
 ) -> None:
     """渲染 1.5s Apple Keynote 风格极简开篇标题卡."""
     img = Image.new("RGBA", (width, height), (10, 15, 26, 255))
     draw = ImageDraw.Draw(img)
 
-    # 柔和极光深蓝渐变光晕
     glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     gdraw = ImageDraw.Draw(glow)
     gdraw.ellipse([width * 0.15, -height * 0.2, width * 0.85, height * 0.65], fill=(0, 113, 227, 62))
@@ -322,11 +341,10 @@ def render_intro_card_png(
     draw = ImageDraw.Draw(img)
 
     f_badge = _load_font(18, bold=True)
-    f_title = _load_font(46, bold=True)
+    f_title = _load_font(44, bold=True)
     f_sub = _load_font(22, bold=False)
     f_brand = _load_font(16, bold=True)
 
-    # 居中胶囊徽标
     bb = draw.textbbox((0, 0), chapter_badge, font=f_badge)
     bw = (bb[2] - bb[0]) + 34
     bh = (bb[3] - bb[1]) + 16
@@ -346,20 +364,18 @@ def render_intro_card_png(
         fill=(147, 197, 253, 255),
     )
 
-    # 主标题
     tb = draw.textbbox((0, 0), title, font=f_title)
     tw = tb[2] - tb[0]
     ty = by0 + bh + 28
     draw.text(((width - tw) // 2 - tb[0], ty - tb[1]), title, font=f_title, fill=(255, 255, 255, 255))
 
-    # 副标题
     sb = draw.textbbox((0, 0), subtitle, font=f_sub)
     sw = sb[2] - sb[0]
     sy = ty + (tb[3] - tb[1]) + 22
     draw.text(((width - sw) // 2 - sb[0], sy - sb[1]), subtitle, font=f_sub, fill=(203, 213, 225, 235))
 
-    # 底部极简品牌署名
-    brand_txt = "Data.O.G v4.8.1  ·  实景操作演示手册"
+    ver = (version or _current_wiki_version()).lstrip("v")
+    brand_txt = f"Data.O.G v{ver}  ·  国发银行实战指南"
     brb = draw.textbbox((0, 0), brand_txt, font=f_brand)
     brw = brb[2] - brb[0]
     draw.text(
@@ -380,45 +396,57 @@ CURSOR_INIT_JS = r"""
     if (document.getElementById('__wiki_cursor')) return;
     const style = document.createElement('style');
     style.textContent = `
+      #__wiki_cursor_halo {
+        position: fixed; left: 720px; top: 450px; width: 32px; height: 32px;
+        border-radius: 50%;
+        background: radial-gradient(circle, rgba(0,113,227,0.22) 0%, rgba(0,113,227,0.06) 55%, rgba(0,113,227,0) 72%);
+        pointer-events: none; z-index: 2147483645;
+        transform: translate(-11px, -11px);
+      }
       #__wiki_cursor {
-        position: fixed; left: 720px; top: 450px; width: 24px; height: 24px;
+        position: fixed; left: 720px; top: 450px; width: 26px; height: 26px;
         pointer-events: none; z-index: 2147483647;
         transform: translate(-2px, -2px);
         transition: transform 0.08s ease;
-        filter: drop-shadow(0 2px 4px rgba(0,0,0,0.45));
+        filter: drop-shadow(0 2px 5px rgba(0,0,0,0.45));
       }
       .__wiki_ripple {
-        position: fixed; width: 34px; height: 34px; border-radius: 50%;
-        border: 2.5px solid rgba(0, 113, 227, 0.92);
-        background: rgba(0, 113, 227, 0.22);
+        position: fixed; width: 38px; height: 38px; border-radius: 50%;
+        border: 3px solid rgba(0, 113, 227, 0.95);
+        background: rgba(0, 113, 227, 0.24);
         pointer-events: none; z-index: 2147483646;
-        transform: translate(-50%, -50%) scale(0.35);
+        transform: translate(-50%, -50%) scale(0.32);
         opacity: 1;
-        transition: transform 0.36s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.36s ease;
+        transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.42s ease;
       }
       .__wiki_ripple.is-out {
-        transform: translate(-50%, -50%) scale(1.75);
+        transform: translate(-50%, -50%) scale(1.9);
         opacity: 0;
       }
     `;
     (document.head || document.documentElement).appendChild(style);
+    const halo = document.createElement('div');
+    halo.id = '__wiki_cursor_halo';
+    (document.body || document.documentElement).appendChild(halo);
     const cur = document.createElement('div');
     cur.id = '__wiki_cursor';
-    cur.innerHTML = `<svg viewBox="0 0 24 24" width="24" height="24" xmlns="http://www.w3.org/2000/svg"><path d="M4 2.5L4 19.5L8.6 15.1L12.1 21.6L14.5 20.3L11.1 13.9L17.4 13.9L4 2.5Z" fill="#0f172a" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/></svg>`;
+    cur.innerHTML = `<svg viewBox="0 0 24 24" width="26" height="26" xmlns="http://www.w3.org/2000/svg"><path d="M4 2.5L4 19.5L8.6 15.1L12.1 21.6L14.5 20.3L11.1 13.9L17.4 13.9L4 2.5Z" fill="#0f172a" stroke="#ffffff" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
     (document.body || document.documentElement).appendChild(cur);
     document.addEventListener('mousemove', (e) => {
       cur.style.left = e.clientX + 'px';
       cur.style.top = e.clientY + 'px';
+      halo.style.left = e.clientX + 'px';
+      halo.style.top = e.clientY + 'px';
     }, { passive: true, capture: true });
     document.addEventListener('mousedown', (e) => {
-      cur.style.transform = 'translate(-2px, -2px) scale(0.86)';
+      cur.style.transform = 'translate(-2px, -2px) scale(0.84)';
       const r = document.createElement('div');
       r.className = '__wiki_ripple';
       r.style.left = e.clientX + 'px';
       r.style.top = e.clientY + 'px';
       (document.body || document.documentElement).appendChild(r);
       requestAnimationFrame(() => r.classList.add('is-out'));
-      setTimeout(() => r.remove(), 420);
+      setTimeout(() => r.remove(), 460);
     }, { passive: true, capture: true });
     document.addEventListener('mouseup', () => {
       cur.style.transform = 'translate(-2px, -2px) scale(1)';
@@ -434,18 +462,17 @@ CURSOR_INIT_JS = r"""
 
 
 class CursorHelper:
-    """丝滑自然的人类鼠标移动与点击辅助类."""
+    """丝滑自然的人类鼠标移动、点击波纹与拟真输入辅助类."""
 
     def __init__(self, page: Any) -> None:
         self.page = page
         self.x = 720.0
         self.y = 450.0
 
-    def move_xy(self, tx: float, ty: float, steps: int = 18, step_ms: int = 14) -> None:
+    def move_xy(self, tx: float, ty: float, steps: int = 18, step_ms: int = 15) -> None:
         sx, sy = self.x, self.y
         for i in range(1, steps + 1):
             t = i / float(steps)
-            # easeInOutCubic
             e = 4 * t * t * t if t < 0.5 else 1 - math.pow(-2 * t + 2, 3) / 2
             nx = sx + (tx - sx) * e
             ny = sy + (ty - sy) * e
@@ -462,7 +489,7 @@ class CursorHelper:
         self.move_xy(tx, ty, steps=steps)
         return tx, ty
 
-    def click(self, locator: Any, pause_ms: int = 260, offset_x: Optional[float] = None) -> None:
+    def click(self, locator: Any, pause_ms: int = 300, offset_x: Optional[float] = None) -> None:
         try:
             locator.scroll_into_view_if_needed(timeout=3000)
         except Exception:
@@ -471,20 +498,58 @@ class CursorHelper:
         if box:
             tx = (box["x"] + min(offset_x, box["width"] * 0.45)) if offset_x is not None else (box["x"] + box["width"] / 2.0)
             ty = box["y"] + box["height"] / 2.0
-            self.move_xy(tx, ty, steps=16)
+            self.move_xy(tx, ty, steps=18)
             self.page.mouse.down()
-            self.page.wait_for_timeout(70)
+            self.page.wait_for_timeout(80)
             self.page.mouse.up()
         else:
             locator.click(timeout=5000)
         if pause_ms > 0:
             self.page.wait_for_timeout(pause_ms)
 
+    def dblclick(self, locator: Any, pause_ms: int = 450) -> None:
+        try:
+            locator.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        box = locator.bounding_box()
+        if box:
+            tx = box["x"] + box["width"] / 2.0
+            ty = box["y"] + box["height"] / 2.0
+            self.move_xy(tx, ty, steps=16)
+            self.page.mouse.click(tx, ty, click_count=2)
+        else:
+            locator.dblclick(timeout=5000)
+        if pause_ms > 0:
+            self.page.wait_for_timeout(pause_ms)
+
+    def type_text(self, locator: Any, text: str, delay_ms: int = 38, clear_first: bool = True, pause_ms: int = 240) -> None:
+        self.click(locator, pause_ms=140)
+        if clear_first:
+            locator.fill("")
+        locator.press_sequentially(text, delay=delay_ms)
+        if pause_ms > 0:
+            self.page.wait_for_timeout(pause_ms)
+
     def hide_cursor(self) -> None:
-        self.page.evaluate("() => { const el = document.getElementById('__wiki_cursor'); if (el) el.style.display = 'none'; }")
+        self.page.evaluate(
+            """() => {
+                const el = document.getElementById('__wiki_cursor');
+                const h = document.getElementById('__wiki_cursor_halo');
+                if (el) el.style.display = 'none';
+                if (h) h.style.display = 'none';
+            }"""
+        )
 
     def show_cursor(self) -> None:
-        self.page.evaluate("() => { const el = document.getElementById('__wiki_cursor'); if (el) el.style.display = 'block'; }")
+        self.page.evaluate(
+            """() => {
+                const el = document.getElementById('__wiki_cursor');
+                const h = document.getElementById('__wiki_cursor_halo');
+                if (el) el.style.display = 'block';
+                if (h) h.style.display = 'block';
+            }"""
+        )
 
     def close_modal_if_open(self, pause_ms: int = 300) -> None:
         dlg = self.page.locator("#global-modal[open]")
@@ -498,7 +563,7 @@ class CursorHelper:
             self.page.wait_for_timeout(pause_ms)
 
     def screenshot_webp(self, out_webp: str) -> None:
-        """隐藏模拟光标，截取视网膜级清晰 WebP 截图后恢复光标."""
+        """隐藏模拟光标，截取高清 WebP 图像后恢复光标."""
         os.makedirs(os.path.dirname(out_webp), exist_ok=True)
         tmp_png = out_webp + ".tmp.png"
         self.hide_cursor()
@@ -506,13 +571,193 @@ class CursorHelper:
         self.page.screenshot(path=tmp_png)
         self.show_cursor()
         with Image.open(tmp_png) as im:
-            # 2x Retina 截屏降采样至 1600×1000 或 1440×900 保证极高锐度且体积小巧
-            im_resized = im.resize((1440, 900), Image.Resampling.LANCZOS)
-            im_resized.save(out_webp, "WEBP", quality=88, method=6)
+            im_resized = im.resize((OUT_W, OUT_H), Image.Resampling.LANCZOS)
+            im_resized.save(out_webp, "WEBP", quality=86, method=6)
         try:
             os.remove(tmp_png)
         except OSError:
             pass
+
+
+def extract_step_clip(
+    *,
+    raw_webm: str,
+    start_sec: float,
+    end_sec: float,
+    out_mp4: str,
+    out_poster_webp: str,
+    work_dir: str,
+) -> Dict[str, Any]:
+    """从原始录屏精确切出单步静音循环 MP4 微视频，并抽取清晰结果帧 WebP 封面."""
+    os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
+    os.makedirs(os.path.dirname(out_poster_webp), exist_ok=True)
+    os.makedirs(work_dir, exist_ok=True)
+
+    raw_dur = ffprobe_duration(raw_webm)
+    s_t = max(0.0, min(start_sec, max(0.0, raw_dur - 0.5)))
+    e_t = max(s_t + 1.2, min(end_sec, raw_dur))
+    clip_dur = max(1.2, e_t - s_t)
+
+    vf = f"scale={OUT_W}:{OUT_H}:flags=lanczos,fps=20"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            f"{s_t:.3f}",
+            "-i",
+            raw_webm,
+            "-t",
+            f"{clip_dur:.3f}",
+            "-vf",
+            vf,
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "slow",
+            "-crf",
+            "24",
+            "-tune",
+            "stillimage",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            out_mp4,
+        ],
+        check=True,
+    )
+
+    final_dur = ffprobe_duration(out_mp4)
+    poster_t = max(0.15, final_dur - 0.55)
+    tmp_png = os.path.join(work_dir, f"{Path(out_mp4).stem}_poster.png")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            f"{poster_t:.2f}",
+            "-i",
+            out_mp4,
+            "-frames:v",
+            "1",
+            tmp_png,
+        ],
+        check=True,
+    )
+    with Image.open(tmp_png) as im:
+        im.save(out_poster_webp, "WEBP", quality=84, method=6)
+    try:
+        os.remove(tmp_png)
+    except OSError:
+        pass
+
+    return {
+        "duration": round(final_dur, 2),
+        "size_bytes": os.path.getsize(out_mp4),
+    }
+
+
+def record_chapter_step_clips(
+    *,
+    chapter_id: str,
+    steps: Sequence[StepClipSpec],
+    setup_fn: Optional[Callable[[Any, CursorHelper], None]] = None,
+    base_url: str,
+    edge_path: str,
+    work_root: Path,
+    clips_dir: Path,
+) -> Dict[str, Any]:
+    """在单次 Playwright 会话中连续录制章节内全部步骤微视频并分别导出 MP4 与封面."""
+    from playwright.sync_api import sync_playwright
+
+    work_dir = work_root / chapter_id
+    raw_dir = work_dir / "raw_video"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    clips_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n[微视频] === {chapter_id} ({len(steps)} 个操作步骤) ===", flush=True)
+    recorded_spans: List[Tuple[StepClipSpec, float, float]] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path=edge_path,
+            headless=True,
+            args=["--no-sandbox", "--disable-gpu-sandbox"],
+        )
+        ctx = browser.new_context(
+            viewport={"width": VIDEO_W, "height": VIDEO_H},
+            device_scale_factor=2,
+            record_video_dir=str(raw_dir),
+            record_video_size={"width": VIDEO_W, "height": VIDEO_H},
+        )
+        ctx.add_init_script(CURSOR_INIT_JS)
+        page = ctx.new_page()
+        page.set_default_timeout(12000)
+        video_t0 = time.monotonic()
+
+        page.goto(base_url, wait_until="networkidle")
+        page.wait_for_timeout(650)
+        cur = CursorHelper(page)
+        cur.move_xy(720, 450, steps=2, step_ms=5)
+
+        if setup_fn:
+            setup_fn(page, cur)
+            page.wait_for_timeout(350)
+
+        for st in steps:
+            t_start = max(0.0, time.monotonic() - video_t0)
+            if st.pre_hold > 0:
+                page.wait_for_timeout(int(st.pre_hold * 1000))
+            print(f"  -> 录制步骤轨迹 [{st.clip_id}] {st.title}", flush=True)
+            st.action(page, cur)
+            if st.post_hold > 0:
+                page.wait_for_timeout(int(st.post_hold * 1000))
+            t_end = time.monotonic() - video_t0
+            recorded_spans.append((st, t_start, t_end))
+            page.wait_for_timeout(180)
+
+        page.wait_for_timeout(350)
+        raw_webm = page.video.path()
+        ctx.close()
+        browser.close()
+
+    clip_items: List[Dict[str, Any]] = []
+    for st, t_s, t_e in recorded_spans:
+        out_mp4 = str(clips_dir / f"{st.clip_id}.mp4")
+        out_poster = str(clips_dir / f"{st.clip_id}.webp")
+        meta = extract_step_clip(
+            raw_webm=raw_webm,
+            start_sec=t_s,
+            end_sec=t_e,
+            out_mp4=out_mp4,
+            out_poster_webp=out_poster,
+            work_dir=str(work_dir / "slices"),
+        )
+        print(
+            f"     [OK] {st.clip_id}.mp4 ({meta['duration']:.1f}s, {meta['size_bytes']/1024:.0f} KB)",
+            flush=True,
+        )
+        clip_items.append(
+            {
+                "clip_id": st.clip_id,
+                "title": st.title,
+                "src": f"media/clips/{st.clip_id}.mp4",
+                "poster": f"media/clips/{st.clip_id}.webp",
+                "duration": meta["duration"],
+                "size_bytes": meta["size_bytes"],
+            }
+        )
+
+    return {
+        "chapter_id": chapter_id,
+        "clips": clip_items,
+    }
 
 
 def compose_final_video(
@@ -526,21 +771,20 @@ def compose_final_video(
     out_mp4: str,
     poster_webp: str,
     work_dir: str,
+    version: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """将录屏 WebM、开篇标题卡、精准时间戳配音与 PingFang 磨砂中文字幕合成为最终高清 MP4."""
+    """将录屏 WebM、开篇标题卡、精准时间戳配音与清晰中文字幕合成为最终高清 MP4."""
     os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
     os.makedirs(os.path.dirname(poster_webp), exist_ok=True)
     os.makedirs(work_dir, exist_ok=True)
 
     intro_dur = 1.5
     intro_png = os.path.join(work_dir, "intro_card.png")
-    render_intro_card_png(chapter_badge, chapter_title, chapter_subtitle, intro_png)
+    render_intro_card_png(chapter_badge, chapter_title, chapter_subtitle, intro_png, version=version)
 
-    # 先截取干净主视频片段（去掉首屏加载空白，缩放至 1280×800 24fps）
     raw_dur = ffprobe_duration(raw_webm)
     body_mp4 = os.path.join(work_dir, "body_scaled.mp4")
 
-    # 计算总尾声时长，确保最后一句语音完整说完并多留 0.8s 呼吸感
     last_sc, last_t = scene_starts[-1]
     body_needed_dur = max(raw_dur - trim_start_sec, last_t + last_sc.duration + 0.85)
     pad_extra = max(0.0, body_needed_dur - max(0.1, raw_dur - trim_start_sec)) + 0.4
@@ -577,7 +821,6 @@ def compose_final_video(
         check=True,
     )
 
-    # 拼接开篇 1.5s 标题卡（带淡出转场）+ 实景视频
     concat_mp4 = os.path.join(work_dir, "concat_nosub.mp4")
     total_video_dur = intro_dur + body_needed_dur
     fade_out_start = max(0.5, total_video_dur - 0.55)
@@ -616,7 +859,6 @@ def compose_final_video(
         check=True,
     )
 
-    # 合成主音轨：每个场景配音按 intro_dur + t_scene 毫秒精确延迟混音
     audio_inputs: List[str] = []
     audio_filters: List[str] = []
     mix_labels: List[str] = []
@@ -659,11 +901,9 @@ def compose_final_video(
         check=True,
     )
 
-    # 生成全部时间同步中文字幕 PNG 并叠加至最终 MP4（保证任何离线/file:// 播放器都原生带清晰中文字幕）
+    # 分批叠加字幕 PNG（防止长串讲视频 40+ 条字幕超过单个 FFmpeg 命令句柄上限）
     all_cues: List[Dict[str, Any]] = []
-    png_inputs: List[str] = ["-i", concat_mp4, "-i", master_audio]
-    overlay_steps: List[str] = []
-    cur_v = "[0:v]"
+    cue_png_list: List[Tuple[str, float, float]] = []
     cue_idx = 0
     for syn, t_rel in scene_starts:
         for l_start, l_end, txt in syn.local_cues:
@@ -673,13 +913,7 @@ def compose_final_video(
                 continue
             cue_png = os.path.join(work_dir, f"sub_{cue_idx:03d}.png")
             render_subtitle_pill_png(txt, cue_png, width=OUT_W, height=OUT_H)
-            in_idx = 2 + cue_idx
-            png_inputs.extend(["-i", cue_png])
-            next_v = f"[vo{cue_idx}]"
-            overlay_steps.append(
-                f"{cur_v}[{in_idx}:v]overlay=0:0:enable='between(t,{g_start:.3f},{g_end:.3f})'{next_v}"
-            )
-            cur_v = next_v
+            cue_png_list.append((cue_png, g_start, g_end))
             all_cues.append(
                 {
                     "start": g_start,
@@ -690,42 +924,110 @@ def compose_final_video(
             )
             cue_idx += 1
 
-    # 最终高画质、小体积 H.264 编码
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-v",
-        "error",
-        *png_inputs,
-    ]
-    if overlay_steps:
-        cmd.extend(["-filter_complex", ";".join(overlay_steps), "-map", cur_v, "-map", "1:a"])
+    # 按每批最多 24 条字幕逐轮叠加，既保证画质也彻底避免长视频命令行/内存超载
+    batch_size = 24
+    current_video = concat_mp4
+    if cue_png_list:
+        batches = [cue_png_list[i : i + batch_size] for i in range(0, len(cue_png_list), batch_size)]
+        for b_idx, batch in enumerate(batches):
+            is_last = b_idx == len(batches) - 1
+            out_step = out_mp4 if is_last else os.path.join(work_dir, f"sub_pass_{b_idx:02d}.mp4")
+            inputs: List[str] = ["-i", current_video]
+            if is_last:
+                inputs.extend(["-i", master_audio])
+                png_start_idx = 2
+            else:
+                png_start_idx = 1
+
+            overlay_steps: List[str] = []
+            cur_v = "[0:v]"
+            for j, (png_path, g_start, g_end) in enumerate(batch):
+                inputs.extend(["-i", png_path])
+                in_idx = png_start_idx + j
+                next_v = f"[vo{j}]"
+                overlay_steps.append(
+                    f"{cur_v}[{in_idx}:v]overlay=0:0:enable='between(t,{g_start:.3f},{g_end:.3f})'{next_v}"
+                )
+                cur_v = next_v
+
+            cmd = ["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(overlay_steps), "-map", cur_v]
+            if is_last:
+                cmd.extend(
+                    [
+                        "-map",
+                        "1:a",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "slow",
+                        "-crf",
+                        "25",
+                        "-tune",
+                        "stillimage",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-movflags",
+                        "+faststart",
+                        "-c:a",
+                        "copy",
+                        "-shortest",
+                        out_step,
+                    ]
+                )
+            else:
+                cmd.extend(
+                    [
+                        "-an",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "fast",
+                        "-crf",
+                        "16",
+                        "-pix_fmt",
+                        "yuv420p",
+                        out_step,
+                    ]
+                )
+            subprocess.run(cmd, check=True)
+            current_video = out_step
     else:
-        cmd.extend(["-map", "0:v", "-map", "1:a"])
-    cmd.extend(
-        [
-            "-c:v",
-            "libx264",
-            "-preset",
-            "slow",
-            "-crf",
-            "25",
-            "-tune",
-            "stillimage",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            "-c:a",
-            "copy",
-            "-shortest",
-            out_mp4,
-        ]
-    )
-    subprocess.run(cmd, check=True)
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                concat_mp4,
+                "-i",
+                master_audio,
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "slow",
+                "-crf",
+                "25",
+                "-tune",
+                "stillimage",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-c:a",
+                "copy",
+                "-shortest",
+                out_mp4,
+            ],
+            check=True,
+        )
 
     # 抽取一张代表性高清 WebP 封面海报（取实景开场后第 3 秒）
-    poster_t = min(max(intro_dur + 2.5, 2.0), max(1.0, total_video_dur - 1.5))
+    poster_t = min(max(intro_dur + 3.0, 2.0), max(1.0, total_video_dur - 1.5))
     tmp_poster_png = os.path.join(work_dir, "poster.png")
     subprocess.run(
         [

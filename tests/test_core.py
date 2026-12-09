@@ -1267,7 +1267,7 @@ ENABLE ROW MOVEMENT;"""
                 "configured": True,
                 "host": "127.0.0.1",
                 "port": 15432,
-                "dbname": "qiming_dws",
+                "dbname": "guofa_dws",
                 "user": "dws_admin",
                 "password": "secret",
                 "sslmode": "disable",

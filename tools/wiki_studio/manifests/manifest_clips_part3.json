@@ -1,0 +1,150 @@
+[
+  {
+    "chapter_id": "ch10-sql-editor",
+    "clips": [
+      {
+        "clip_id": "ch10_step01_sql_query",
+        "title": "左侧展开库表并写 SQL 核对合同表数据",
+        "src": "media/clips/ch10_step01_sql_query.mp4",
+        "poster": "media/clips/ch10_step01_sql_query.webp",
+        "duration": 7.8,
+        "size_bytes": 211324
+      },
+      {
+        "clip_id": "ch10_step02_structure_ddl",
+        "title": "一键切看表结构与原始建表语句",
+        "src": "media/clips/ch10_step02_structure_ddl.mp4",
+        "poster": "media/clips/ch10_step02_structure_ddl.webp",
+        "duration": 5.95,
+        "size_bytes": 197254
+      },
+      {
+        "clip_id": "ch10_step03_inline_edit",
+        "title": "双击单元格直接改值并先预览更新 SQL",
+        "src": "media/clips/ch10_step03_inline_edit.mp4",
+        "poster": "media/clips/ch10_step03_inline_edit.webp",
+        "duration": 6.4,
+        "size_bytes": 342706
+      },
+      {
+        "clip_id": "ch10_step04_commit_rollback",
+        "title": "提交修改后通过 4 位验证码一键还原",
+        "src": "media/clips/ch10_step04_commit_rollback.mp4",
+        "poster": "media/clips/ch10_step04_commit_rollback.webp",
+        "duration": 9.6,
+        "size_bytes": 519506
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch11-ai-explorer",
+    "clips": [
+      {
+        "clip_id": "ch11_step01_npl_audit",
+        "title": "勾选焦点表并用大白话排查隐匿不良贷款",
+        "src": "media/clips/ch11_step01_npl_audit.mp4",
+        "poster": "media/clips/ch11_step01_npl_audit.webp",
+        "duration": 7.3,
+        "size_bytes": 192787
+      },
+      {
+        "clip_id": "ch11_step02_sql_trace",
+        "title": "展开每一步实际执行的 SQL 与结果明细",
+        "src": "media/clips/ch11_step02_sql_trace.mp4",
+        "poster": "media/clips/ch11_step02_sql_trace.webp",
+        "duration": 3.55,
+        "size_bytes": 181318
+      },
+      {
+        "clip_id": "ch11_step03_aml_scan",
+        "title": "一句话扫描卡在 5 万元线下的高频拆单转账",
+        "src": "media/clips/ch11_step03_aml_scan.mp4",
+        "poster": "media/clips/ch11_step03_aml_scan.webp",
+        "duration": 5.15,
+        "size_bytes": 228739
+      },
+      {
+        "clip_id": "ch11_step04_readonly_block",
+        "title": "要求 AI 执行改数会被只读防线直接拦截",
+        "src": "media/clips/ch11_step04_readonly_block.mp4",
+        "poster": "media/clips/ch11_step04_readonly_block.webp",
+        "duration": 5.15,
+        "size_bytes": 237530
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch12-polyglot",
+    "clips": [
+      {
+        "clip_id": "ch12_step01_naming",
+        "title": "粘贴中文业务字段批量生成规范英文名",
+        "src": "media/clips/ch12_step01_naming.mp4",
+        "poster": "media/clips/ch12_step01_naming.webp",
+        "duration": 4.75,
+        "size_bytes": 102269
+      },
+      {
+        "clip_id": "ch12_step02_naming_ddl",
+        "title": "一键拼出带注释的目标库建表语句",
+        "src": "media/clips/ch12_step02_naming_ddl.mp4",
+        "poster": "media/clips/ch12_step02_naming_ddl.webp",
+        "duration": 3.7,
+        "size_bytes": 139396
+      },
+      {
+        "clip_id": "ch12_step03_view_translate",
+        "title": "选定星环四层嵌套视图自动翻译成华为 DWS",
+        "src": "media/clips/ch12_step03_view_translate.mp4",
+        "poster": "media/clips/ch12_step03_view_translate.webp",
+        "duration": 8.9,
+        "size_bytes": 350032
+      },
+      {
+        "clip_id": "ch12_step04_field_mapping",
+        "title": "展开字段映射核对穿透后的每一列类型",
+        "src": "media/clips/ch12_step04_field_mapping.mp4",
+        "poster": "media/clips/ch12_step04_field_mapping.webp",
+        "duration": 3.6,
+        "size_bytes": 170817
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch13-ai-assistant",
+    "clips": [
+      {
+        "clip_id": "ch13_step01_thinking_explain",
+        "title": "选性能优化场景实测慢查询并拿索引建议",
+        "src": "media/clips/ch13_step01_thinking_explain.mp4",
+        "poster": "media/clips/ch13_step01_thinking_explain.webp",
+        "duration": 7.8,
+        "size_bytes": 349700
+      },
+      {
+        "clip_id": "ch13_step02_inspector_drawer",
+        "title": "展开右侧库表与知识库抽屉随时对照查证",
+        "src": "media/clips/ch13_step02_inspector_drawer.mp4",
+        "poster": "media/clips/ch13_step02_inspector_drawer.webp",
+        "duration": 3.6,
+        "size_bytes": 177119
+      },
+      {
+        "clip_id": "ch13_step03_ddl_proposal",
+        "title": "让 AI 起草建表方案并经人工卡片确认把关",
+        "src": "media/clips/ch13_step03_ddl_proposal.mp4",
+        "poster": "media/clips/ch13_step03_ddl_proposal.webp",
+        "duration": 8.35,
+        "size_bytes": 415478
+      },
+      {
+        "clip_id": "ch13_step04_goal_proc",
+        "title": "上传存储过程开启 Goal 模式深度审计隐患",
+        "src": "media/clips/ch13_step04_goal_proc.mp4",
+        "poster": "media/clips/ch13_step04_goal_proc.webp",
+        "duration": 7.7,
+        "size_bytes": 537937
+      }
+    ]
+  }
+]

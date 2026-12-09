@@ -1,7 +1,7 @@
 """构建 100% 隔离的 Data.O.G Wiki 实景录制沙箱环境 (bootstrap_wiki_sandbox.py).
 
 - 仅写入 scratch 目录，绝不修改 demo_sandbox/.demo_home 或用户本机 ~/.dataog
-- 预装：双启明商业银行工作区（活库 + 150 表中台）、3 活库凭据、离线初始化知识包、
+- 预装：双国发银行工作区（活库 + 150 表中台）、3 活库凭据、离线初始化知识包、
   本地录制专用大模型配置、真实本地 Git 团队同步仓库（含多条分片历史提交）、
   以及面向 Step 4 / AI 助手的真实金融 SQL / XML 示范脚本。
 """
@@ -16,7 +16,7 @@ from pathlib import Path
 
 from tools.wiki_studio.paths import DEMO_FILES_DIR as DEMO_FILES, REPO_ROOT, get_work_root
 WIKI_HOME = get_work_root("wiki_dataog_home")
-VCS_BARE_REPO = Path("/tmp/qiming-bank-git/dataog-workspace.git")
+VCS_BARE_REPO = Path("/tmp/guofa-bank-git/dataog-workspace.git")
 
 sys.path.insert(0, str(REPO_ROOT))
 
@@ -26,7 +26,7 @@ def _write_demo_files() -> None:
 
     (DEMO_FILES / "batch_loan_etl.sql").write_text(
         """-- =========================================================================
--- 启明商业银行 · 信贷合同日终聚合与 EAST 监管报送 ETL 脚本
+-- 国发银行 · 信贷合同日终聚合与 EAST 监管报送 ETL 脚本
 -- 表范围: dwd_bank.dwd_loan_contract / dwd_bank.dwd_cust_base_info
 -- 说明: 贯标前遗留中文拼音字段名与字符型日期字段，贯标后由 Data.O.G 自动调整
 -- =========================================================================
@@ -85,9 +85,9 @@ GROUP BY htbh, sign_dt_str;
 
     (DEMO_FILES / "jbo_loan_contract.xml").write_text(
         """<?xml version="1.0" encoding="UTF-8"?>
-<!-- 启明商业银行信贷核心 Amarsoft JBO 实体映射配置 -->
+<!-- 国发银行信贷核心 Amarsoft JBO 实体映射配置 -->
 <jbo>
-  <package name="jbo.qiming.loan">
+  <package name="jbo.guofa.loan">
     <class name="LOAN_CONTRACT" label="信贷合同主表" table="dwd_loan_contract" keyAttributes="htbh">
       <attributes>
         <attribute name="htbh" label="贷款合同编号" type="STRING" length="40" />
@@ -111,9 +111,9 @@ GROUP BY htbh, sign_dt_str;
     (DEMO_FILES / "LoanContractMapper.xml").write_text(
         """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="com.qimingbank.credit.mapper.LoanContractMapper">
+<mapper namespace="com.guofabank.credit.mapper.LoanContractMapper">
 
-  <resultMap id="LoanContractResultMap" type="com.qimingbank.credit.entity.LoanContract">
+  <resultMap id="LoanContractResultMap" type="com.guofabank.credit.entity.LoanContract">
     <id column="htbh" property="contractNo" jdbcType="VARCHAR" />
     <result column="cust_id" property="custId" jdbcType="VARCHAR" />
     <result column="dkje" property="loanAmt" jdbcType="DECIMAL" />
@@ -147,7 +147,7 @@ GROUP BY htbh, sign_dt_str;
 
     (DEMO_FILES / "risk_audit_proc.sql").write_text(
         """-- =========================================================================
--- 启明商业银行 · 信贷资产风险分类日终核算存储过程 (GaussDB DWS 9.1)
+-- 国发银行 · 信贷资产风险分类日终核算存储过程 (GaussDB DWS 9.1)
 -- 用于 AI 助手静态血缘 DAG、隐患雷达与 /goal 深度审计演示
 -- =========================================================================
 CREATE OR REPLACE PROCEDURE dwd_bank.sp_calc_credit_risk_daily(IN p_stat_dt VARCHAR(10))
@@ -244,7 +244,17 @@ def main() -> None:
 
     ctx = PlatformContext(private_root=str(WIKI_HOME))
     try:
-        # 切换至「启明银行 · 活库现场演练工作区」确保默认就位
+        # 若尚未激活，自动调用本机开发态 keygen 完成离线演示激活
+        if not ctx.license_hub.get_auth_status().get("authorized"):
+            keygen_bin = REPO_ROOT / "keygen" / "DataOG_Keygen"
+            if keygen_bin.is_file():
+                code = subprocess.check_output(
+                    [str(keygen_bin), "--global", "--days", "365", "--quiet"],
+                    text=True,
+                ).strip()
+                ctx.license_hub.activate(code)
+
+        # 切换至「国发银行 · 活库现场演练工作区」确保默认就位
         wss = ctx.workspace_hub.list_workspaces()
         live_ws = next((w for w in wss if "活库" in w["name"]), None)
         if live_ws and not live_ws["is_active"]:
@@ -253,9 +263,9 @@ def main() -> None:
         # 保存本地录制专用 DeepSeek 网关（指向 127.0.0.1:18099）
         ctx.llm_hub.save_provider(
             {
-                "name": "DeepSeek · 启明金融内网网关",
+                "name": "DeepSeek · 国发金融内网网关",
                 "base_url": "http://127.0.0.1:18099/v1",
-                "api_key": "sk-qiming-demo-2026-wiki-local",
+                "api_key": "sk-guofa-demo-2026-wiki-local",
                 "default_model": "deepseek-reasoner",
                 "models": ["deepseek-reasoner", "deepseek-chat"],
                 "enabled": True,
@@ -272,7 +282,7 @@ def main() -> None:
         # 保存一条团队共享动态适配模板（不覆盖 DWS 默认原样直通，便于视频中现场试算与切换）
         ctx.standard_catalog.save_adaptation_policy(
             {
-                "name": "启明银行 · UTF-8 1:3 字符扩容 + 编码免扩",
+                "name": "国发银行 · UTF-8 1:3 字符扩容 + 编码免扩",
                 "description": "面向 UTF-8 字节语义库，中文字符型自动按 3 倍扩容，CHAR(1) 与编码/指示器类保持原长",
                 "char_scale_enabled": True,
                 "char_multiplier": 3.0,
@@ -314,18 +324,18 @@ def main() -> None:
                 "auto_sync_interval_min": 15,
                 "conflict_strategy": "merge_newer",
                 "include_metadata_cache": True,
-                "author_name": "启明数仓架构师",
-                "author_email": "architect@qimingbank.demo",
+                "author_name": "国发数仓架构师",
+                "author_email": "architect@guofabank.demo",
             },
             sync_immediately=False,
         )
-        c1 = ctx.vcs_sync_hub.force_commit(message="init: 启明银行信创数仓 164 条标准字典与活库拓扑基线", force=True)
+        c1 = ctx.vcs_sync_hub.force_commit(message="init: 国发银行信创数仓 164 条标准字典与活库拓扑基线", force=True)
         print(f"  [OK] Git 分片提交 #1: {c1.get('revision', c1.get('ok'))}", flush=True)
         c2 = ctx.vcs_sync_hub.force_commit(message="feat: 完成 dwd_bank 核心表绑标与 15 对跨环境映射校准", force=True)
         print(f"  [OK] Git 分片提交 #2: {c2.get('revision', c2.get('ok'))}", flush=True)
 
         print(
-            f"[5/5] 录制沙箱准备完毕! 授权={ctx.license_hub.get_auth_status().get('authorized')} "
+            f"[5/5] 录制沙箱准备完毕! HOME={WIKI_HOME} 授权={ctx.license_hub.get_auth_status().get('authorized')} "
             f"工作区={len(ctx.workspace_hub.list_workspaces())} "
             f"标准={ctx.standard_catalog.get_summary().get('total_count', '?')}",
             flush=True,
