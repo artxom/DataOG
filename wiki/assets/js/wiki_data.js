@@ -1,6 +1,6 @@
 /* Data.O.G 功能操作手册与演示中心数据清单 (自动编译生成，兼容 file:// 与 CSP script-src 'self') */
 window.DATAOG_WIKI_DATA = {
-  "version": "4.9.0",
+  "version": "4.9.1",
   "groups": [
     {
       "id": "desktop",

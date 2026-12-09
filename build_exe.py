@@ -262,6 +262,174 @@ def stage_bundled_wiki(project_dir: str, dist_bundle_dir: str) -> Optional[Dict[
     return {"file_count": file_count, "total_bytes": total_bytes, "wiki_dir": wiki_dst}
 
 
+_ALREADY_COMPRESSED_EXTS = frozenset({".mp4", ".webp", ".jpg", ".jpeg", ".png", ".gif", ".gz", ".zip"})
+
+
+def build_wiki_offline_zip(
+    project_dir: str,
+    output_zip_path: str,
+    *,
+    version: str = "",
+) -> Dict[str, Any]:
+    """将 wiki/ 打包为独立离线 + 按需融合压缩包 (DataOG-Wiki-Offline-vX.Y.Z.zip).
+
+    设计：
+    - 压缩包内包含 `wiki/` 完整目录与根目录《如何打开与融合至DataOG.txt》；
+    - 对已压缩的 `.mp4`/`.webp` 媒体文件采用 `ZIP_STORED` 零重压秒级打包，文本与脚本采用 `ZIP_DEFLATED`；
+    - 用户既可解压后直接双击 `wiki/index.html` 纯离线浏览，也可将 `wiki/` 解压至 DataOG 安装目录零重启激活左上角「功能演示手册」菜单。
+    """
+    wiki_src = os.path.join(project_dir, "wiki")
+    if not (os.path.isdir(wiki_src) and os.path.isfile(os.path.join(wiki_src, "index.html"))):
+        raise FileNotFoundError(f"找不到离线功能演示手册目录: {wiki_src}")
+
+    abs_out = os.path.abspath(output_zip_path)
+    out_parent = os.path.dirname(abs_out)
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
+
+    ver_label = f" v{version.strip().lstrip('v')}" if str(version or "").strip() else ""
+    readme_text = (
+        f"Data.O.G{ver_label} 离线功能演示手册 (Wiki) 使用与融合说明\n"
+        + "=" * 60
+        + "\n\n"
+        "【方式一：纯离线直接观看（无需启动 Data.O.G）】\n"
+        "  1. 解压本压缩包至任意文件夹；\n"
+        "  2. 直接双击打开 wiki\\index.html，即可在浏览器中观看全部 14 支高清中文配音演示视频与 50 张实景截图。\n\n"
+        "【方式二：融合进 Data.O.G 左上角菜单（免重启即刻生效）】\n"
+        "  1. 将本压缩包中的 wiki 文件夹复制到 DataOG.exe 所在同级目录：\n"
+        "     - 若使用 Windows 免权限安装包安装，默认目录为：%LOCALAPPDATA%\\Programs\\DataOG\\\n"
+        "     - 若使用绿色便携 ZIP 版，则为解压后的 DataOG\\ 文件夹\n"
+        "  2. 确认目录结构为 DataOG\\DataOG.exe 与 DataOG\\wiki\\index.html 同级；\n"
+        "  3. 点击 Data.O.G 左上角「Data.O.G ▾ → 功能演示手册 (Wiki)」即刻打开平行演示窗口（无需重启软件）。\n"
+        "  4. 后续通过安装包或增量升级包升级 Data.O.G 时，已放入的 wiki 文件夹会自动保留。\n"
+    )
+
+    skip_names = {".DS_Store", "Thumbs.db", "Desktop.ini"}
+    file_count = 0
+    raw_bytes = 0
+    tmp_zip = f"{abs_out}.tmp_{os.getpid()}"
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", allowZip64=True) as zf:
+            zf.writestr(
+                "如何打开与融合至DataOG.txt",
+                readme_text.encode("utf-8"),
+                compress_type=zipfile.ZIP_DEFLATED,
+                compresslevel=6,
+            )
+            for root, dirs, files in os.walk(wiki_src):
+                dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+                for fname in sorted(files):
+                    if fname in skip_names or fname.startswith("."):
+                        continue
+                    full_path = os.path.join(root, fname)
+                    rel_path = os.path.relpath(full_path, wiki_src).replace("\\", "/")
+                    arcname = f"wiki/{rel_path}"
+                    ext = os.path.splitext(fname)[1].lower()
+                    ctype = zipfile.ZIP_STORED if ext in _ALREADY_COMPRESSED_EXTS else zipfile.ZIP_DEFLATED
+                    zf.write(
+                        full_path,
+                        arcname=arcname,
+                        compress_type=ctype,
+                        compresslevel=None if ctype == zipfile.ZIP_STORED else 6,
+                    )
+                    file_count += 1
+                    raw_bytes += os.path.getsize(full_path)
+        os.replace(tmp_zip, abs_out)
+    finally:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+
+    zip_bytes = os.path.getsize(abs_out)
+    print(
+        f"[Wiki] 已生成独立离线融合包: {abs_out} "
+        f"({file_count} 个文件, {zip_bytes / (1024 * 1024):.2f} MB)"
+    )
+    return {
+        "zip_path": abs_out,
+        "file_count": file_count,
+        "raw_bytes": raw_bytes,
+        "zip_bytes": zip_bytes,
+    }
+
+
+def find_inno_setup_compiler() -> Optional[str]:
+    """查找本机 Inno Setup 6 编译器 (ISCC.exe)."""
+    env_iscc = (os.environ.get("INNO_SETUP_ISCC") or "").strip()
+    if env_iscc and os.path.isfile(env_iscc):
+        return env_iscc
+    for name in ("ISCC.exe", "iscc.exe", "iscc"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for cand in (
+        r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        r"C:\Program Files\Inno Setup 6\ISCC.exe",
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def build_windows_setup_installer(
+    project_dir: str,
+    dist_bundle_dir: str,
+    output_dir: str,
+    *,
+    version: str,
+    base_filename: str = "",
+) -> Dict[str, Any]:
+    """调用 Inno Setup 6 编译 Windows x64 无管理员权限安装包 (PrivilegesRequired=lowest)."""
+    iss_path = os.path.join(project_dir, "installer", "DataOG.iss")
+    icon_path = os.path.join(project_dir, "static", "dataog.ico")
+    if not os.path.isfile(iss_path):
+        raise FileNotFoundError(f"找不到 Inno Setup 脚本: {iss_path}")
+    if not os.path.isdir(dist_bundle_dir):
+        raise FileNotFoundError(f"找不到已编译程序目录: {dist_bundle_dir}")
+
+    iscc = find_inno_setup_compiler()
+    if not iscc:
+        raise RuntimeError(
+            "未检测到 Inno Setup 6 编译器 (ISCC.exe)。请安装 Inno Setup 6 或设置环境变量 INNO_SETUP_ISCC。"
+        )
+
+    clean_ver = str(version or "").strip().lstrip("v") or "4.9.1"
+    abs_out_dir = os.path.abspath(output_dir)
+    os.makedirs(abs_out_dir, exist_ok=True)
+    out_base = (base_filename or f"DataOG-Setup-Windows-x64-v{clean_ver}").strip()
+    if out_base.lower().endswith(".exe"):
+        out_base = out_base[:-4]
+
+    cmd = [
+        iscc,
+        f"/DAppVersion={clean_ver}",
+        f"/DSourceDir={os.path.abspath(dist_bundle_dir)}",
+        f"/DOutputDir={abs_out_dir}",
+        f"/DOutputBaseFilename={out_base}",
+        f"/DIconFile={os.path.abspath(icon_path)}",
+    ]
+    zh_isl = os.path.join(os.path.dirname(iscc), "Languages", "ChineseSimplified.isl")
+    if os.path.isfile(zh_isl):
+        cmd.append("/DHasZhCn=1")
+    cmd.append(os.path.abspath(iss_path))
+
+    print(f"[安装包] 正在调用 Inno Setup 生成免权限安装包: {out_base}.exe ...")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Inno Setup 编译失败 (exit={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+        )
+
+    exe_path = os.path.join(abs_out_dir, f"{out_base}.exe")
+    if not os.path.isfile(exe_path):
+        raise FileNotFoundError(f"Inno Setup 已退出但未产出安装包: {exe_path}")
+    size_bytes = os.path.getsize(exe_path)
+    print(f"[安装包] 免权限安装包已就绪: {exe_path} ({size_bytes / (1024 * 1024):.2f} MB)")
+    return {"exe_path": exe_path, "size_bytes": size_bytes, "iscc": iscc}
+
+
 def _acquire_bundled_svn_zip_bytes(
     *,
     svn_zip_path: str = "",
@@ -457,6 +625,7 @@ def build_executable(
     skip_tests: Optional[bool] = None,
     *,
     bundle_svn: Optional[bool] = None,
+    bundle_wiki: Optional[bool] = None,
     svn_zip_path: str = "",
     svn_cache_dir: str = "",
 ) -> None:
@@ -472,6 +641,12 @@ def build_executable(
         eff_bundle_svn = (os.name == "nt") and env_skip_svn not in ("1", "true", "yes", "on")
     else:
         eff_bundle_svn = bool(bundle_svn)
+
+    if bundle_wiki is None:
+        env_bundle_wiki = os.environ.get("DATAOG_BUNDLE_WIKI", "").strip().lower()
+        eff_bundle_wiki = env_bundle_wiki in ("1", "true", "yes", "on")
+    else:
+        eff_bundle_wiki = bool(bundle_wiki)
 
     # 先于单元测试编译 C 原生激活校验防反编译护盾（避免 Windows 下 unittest 预先通过 ctypes 映射旧 DLL 造成文件锁）
     shield_bin_path = None
@@ -679,8 +854,13 @@ def build_executable(
                 cache_dir=svn_cache_dir,
             )
 
-        # 独立落位离线功能演示手册 (wiki/) 至发行包顶层，兼容左上角菜单内嵌访问与双击 wiki/index.html 离线浏览
-        stage_bundled_wiki(project_dir, dist_bundle_dir)
+        # 精简仅程序版默认不混入大体积 wiki/ 媒体资产（通过独立 DataOG-Wiki-Offline-*.zip 按需融合），
+        # 如需打入带 Wiki 的合体包可传 --bundle-wiki 或设置 DATAOG_BUNDLE_WIKI=1
+        dist_wiki_dir = os.path.join(dist_bundle_dir, "wiki")
+        if eff_bundle_wiki:
+            stage_bundled_wiki(project_dir, dist_bundle_dir)
+        elif os.path.exists(dist_wiki_dir):
+            _safe_rmtree(dist_wiki_dir)
 
         # Layer 1 无状态程序包铁律：绝不在打包产物目录中创建或携带 data/ 目录，确保全量覆盖升级绝不丢失用户数据
         legacy_dist_data = os.path.join(dist_bundle_dir, "data")
@@ -746,14 +926,77 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="",
         help="指定官方 Apache-Subversion 归档的本地缓存目录",
     )
+    parser.add_argument(
+        "--bundle-wiki",
+        action="store_true",
+        help="将大体积离线功能演示手册 (wiki/) 直接打入程序目录（默认仅打精简程序包，Wiki 另出独立离线包）",
+    )
+    parser.add_argument(
+        "--build-wiki-zip",
+        default="",
+        help="同时将 wiki/ 打包为独立离线可融合压缩包到指定路径（例如 DataOG-Wiki-Offline-v4.9.1.zip）",
+    )
+    parser.add_argument(
+        "--wiki-zip-only",
+        action="store_true",
+        help="仅打包独立离线 Wiki 压缩包后立即退出（不运行 PyInstaller）",
+    )
+    parser.add_argument(
+        "--build-setup-exe",
+        default="",
+        help="在编译完成后调用 Inno Setup 6 生成 Windows 免权限安装包并输出至指定目录",
+    )
+    parser.add_argument(
+        "--setup-version",
+        default="",
+        help="指定安装包与离线 Wiki 说明中的版本号（默认自动检测）",
+    )
+    parser.add_argument(
+        "--setup-base-name",
+        default="",
+        help="自定义 Windows 免权限安装包文件名（不含 .exe 后缀）",
+    )
     return parser.parse_args(argv)
+
+
+def _detect_app_version(project_dir: str) -> str:
+    kernel_path = os.path.join(project_dir, "core", "app_kernel.py")
+    if os.path.isfile(kernel_path):
+        import re
+
+        with open(kernel_path, "r", encoding="utf-8") as fh:
+            m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', fh.read(), re.M)
+        if m:
+            return m.group(1).strip()
+    return "4.9.1"
 
 
 if __name__ == "__main__":
     cli_args = parse_args()
+    proj_root = os.path.dirname(os.path.abspath(__file__))
+    eff_ver = (cli_args.setup_version or _detect_app_version(proj_root)).strip().lstrip("v")
+
+    if cli_args.wiki_zip_only:
+        out_zip = cli_args.build_wiki_zip or os.path.join(
+            proj_root, "dist", f"DataOG-Wiki-Offline-v{eff_ver}.zip"
+        )
+        build_wiki_offline_zip(proj_root, out_zip, version=eff_ver)
+        sys.exit(0)
+
     build_executable(
         skip_tests=True if cli_args.skip_tests else None,
         bundle_svn=False if cli_args.skip_bundle_svn else None,
+        bundle_wiki=True if cli_args.bundle_wiki else None,
         svn_zip_path=cli_args.svn_zip,
         svn_cache_dir=cli_args.svn_cache_dir,
     )
+    if cli_args.build_wiki_zip:
+        build_wiki_offline_zip(proj_root, cli_args.build_wiki_zip, version=eff_ver)
+    if cli_args.build_setup_exe:
+        build_windows_setup_installer(
+            proj_root,
+            os.path.join(proj_root, "dist", "DataOG"),
+            cli_args.build_setup_exe,
+            version=eff_ver,
+            base_filename=cli_args.setup_base_name,
+        )

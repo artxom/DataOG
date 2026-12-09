@@ -22,13 +22,24 @@ description: >-
    - **新增独立功能特性或模块能力**：递增次版本号 `MINOR + 1, PATCH = 0`（例如 `v2.7.1` → `v2.8.0`）。
    - **架构或持久化结构重大升级**：递增主版本号 `MAJOR + 1, MINOR = 0, PATCH = 0`。
 
-## 2. 同步版本声明（必查清单）
+## 2. 实景 Wiki 手册同步门禁 (`tools/wiki_studio/`)
 
-将新版本号 `X.Y.Z` 精确同步到以下 6 个位置（CI 会在每次 `v*` 标签同时打包发布完整客户端 `DataOG-Windows-x64-vX.Y.Z.zip` 与签名同系列累积增量更新包 `DataOG-Update-vX.Y.Z.zip`）：
+每次发版前必须核验实景操作手册 (`wiki/`) 与当前代码的一致性，杜绝手册与功能漂移：
+
+- **`MINOR` / `MAJOR` 重要功能迭代或界面重构（强制更新 Wiki）**：
+  1. 执行 `python3 tools/wiki_studio/cli.py status`（基于 `tools/wiki_studio/chapter_map.json` 精准识别受影响的 1–2 个章节）；
+  2. 同步更新受影响章节的分镜动作/解说文案（新增大型模块时注册新章节），运行 `cli.py record --stale` 定向重录受影响章节（按文本哈希复用未改句配音缓存，单章约 70 秒）并执行 `verify_wiki_e2e.py` 双模式巡检；
+  3. 提交更新后的 `wiki/`、`tools/wiki_studio/manifests/` 与 `tools/wiki_studio/studio_state.json`。
+- **`PATCH` 修订版本（纯缺陷修复、性能优化、打包配置或无界面流程变更）**：
+  - 无需盲目重录大体积视频；执行 `python3 tools/wiki_studio/cli.py build-data --version X.Y.Z` 与 `python3 tools/wiki_studio/cli.py verify-assets` 同步版本元信息并校验资产完整性即可。
+
+## 3. 同步版本声明（必查清单）
+
+将新版本号 `X.Y.Z` 精确同步到以下位置（CI 会在每次 `v*` 标签自动发布四类产物：精简免权限安装包 `DataOG-Setup-Windows-x64-vX.Y.Z.exe`、精简便携包 `DataOG-Windows-x64-vX.Y.Z.zip`、独立离线可融合手册包 `DataOG-Wiki-Offline-vX.Y.Z.zip` 与签名同系列增量升级包 `DataOG-Update-vX.Y.Z.zip`）：
 
 1. `app.py` 与 `core/app_kernel.py`：`app.py` 中的 `BASE_APP_VERSION = "X.Y.Z"`，以及 `core/app_kernel.py` 中的 `APP_VERSION = "X.Y.Z"`（`FastAPI(version=APP_VERSION)` 与启动横幅共用该常量）。
-2. `core/platform/context.py`：`self.app_version = "X.Y.Z"` 及 `build_platform_bootstrap()` 返回字典中的 `"version": "X.Y.Z"`。
-3. `static/index.html`：`<meta name="dataog-ui-version" content="X.Y.Z" />`。
+2. `core/platform/context.py` 与 `core/platform/plugin_sdk_exporter.py`：`self.app_version = "X.Y.Z"`、`build_platform_bootstrap()` 返回字典中的 `"version": "X.Y.Z"` 及兜底版本。
+3. `static/index.html`、`static/js/ui/system_menu.js`、`static/js/views/updates_view.js` 与 `wiki/index.html` / `wiki/assets/js/wiki_app.js` / `wiki/assets/js/wiki_data.js`：同步界面与手册版本元信息。
 4. `CHANGELOG.md`：将 `## [Unreleased]` 下已完成的变更归并至新建章节 `## [X.Y.Z] - YYYY-MM-DD`（同类型 `### Added` / `### Changed` / `### Fixed` / `### Security` 合并去重），并保留空的 `## [Unreleased]` 标题供下一次迭代使用。
 5. `README.md`：更新顶部一级标题 `Data.O.G vX.Y.Z`、目录速览中的 `app.py` 版本注释、「里程碑版本演进记录」表格（将新版本行标为 `当前正式版` 并移除上一版本的该标记），以及自动化测试总项数。
 6. `AGENTS.md`：更新第 5 节当前主干版本为 `vX.Y.Z` 与测试总数（单文件上限为 `10 MB`，不再设置 `24,000` 字节限制）。
@@ -36,7 +47,7 @@ description: >-
 > [!CAUTION]
 > **严禁误改工作区文件格式协议版本号**：`core/platform/workspace_hub.py` 中的 `WORKSPACE_FORMAT_VERSION` 代表 `.dataog.db` 团队共享工作区底层结构兼容协议，**不得**随常规代码发版改动；仅当工作区表结构或导入合并协议发生不兼容演进时才按协议变更规则调整。
 
-## 3. 本地双门禁全量校验（合并前必过）
+## 4. 本地双门禁全量校验（合并前必过）
 
 版本声明与文档同步完成后，在本地运行全量自动化测试与极速启动冒烟自检，确认无回归：
 
@@ -47,7 +58,7 @@ python3 app.py --smoke-test
 
 同步执行 `git status -sb` 与 `git diff --stat`，确认工作区干净、无未跟踪临时文件、无 `.db` 状态库或私钥文件。
 
-## 4. 提交、合入 `main`、打标推送与收尾
+## 5. 提交、合入 `main`、打标推送与收尾
 
 1. 在工作分支提交并合并回 `main`：
    ```bash

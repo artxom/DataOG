@@ -238,6 +238,146 @@ console.log("SYSTEM_MENU_WIKI_OK");
             "轻量增量更新包 static 集合不得混入大体积 wiki/ 视频资产",
         )
 
+    def test_wiki_dynamic_dropin_fusion_and_fallback_guide_page(self) -> None:
+        """验证精简仅程序版缺省访问 /wiki/ 展示零脚本融合引导页，放入 wiki/ 后同一运行实例零重启即刻激活且阻断目录穿越."""
+        old_env = os.environ.get("DATAOG_WIKI_DIR")
+        try:
+            with tempfile.TemporaryDirectory(prefix="dataog_wiki_dropin_") as tmp:
+                priv_dir = os.path.join(tmp, "vault")
+                os.environ["DATAOG_WIKI_DIR"] = "__DISABLED__"
+                app = create_app(private_root=priv_dir)
+                client = TestClient(app)
+
+                # 1. /wiki 重定向至 /wiki/index.html
+                r_redir = client.get("/wiki")
+                self.assertEqual(r_redir.status_code, 307)
+                self.assertEqual(r_redir.headers.get("location"), "/wiki/index.html")
+
+                # 2. 精简版未放入 wiki/ 时，/wiki/index.html 呈现 Apple HIG 零脚本引导页
+                r_guide = client.get("/wiki/index.html")
+                self.assertEqual(r_guide.status_code, 200)
+                self.assertIn("DataOG-Wiki-Offline-v", r_guide.text)
+                self.assertIn("重新检测手册", r_guide.text)
+                self.assertNotIn("<script", r_guide.text.lower())
+                self.assertEqual(r_guide.headers.get("x-content-type-options"), "nosniff")
+                self.assertIn("script-src 'self'", r_guide.headers.get("content-security-policy") or "")
+
+                # 3. 缺省态请求子资源返回 404 JSON
+                r_missing = client.get("/wiki/media/videos/ch00-overview.mp4")
+                self.assertEqual(r_missing.status_code, 404)
+
+                # 4. 模拟运行期直接解压放入 wiki/（不重建 app 实例，零重启秒融合！）
+                dropped_wiki = os.path.join(tmp, "wiki")
+                os.makedirs(dropped_wiki, exist_ok=True)
+                with open(os.path.join(dropped_wiki, "index.html"), "w", encoding="utf-8") as fh:
+                    fh.write("<!doctype html><html><body>HOT_FUSED_WIKI_OK</body></html>")
+                os.environ["DATAOG_WIKI_DIR"] = dropped_wiki
+
+                r_live = client.get("/wiki/index.html")
+                self.assertEqual(r_live.status_code, 200)
+                self.assertIn("HOT_FUSED_WIKI_OK", r_live.text)
+
+                # 5. 目录穿越防护
+                r_trav = client.get("/wiki/..%2F..%2Fapp.py")
+                self.assertEqual(r_trav.status_code, 404)
+        finally:
+            if old_env is None:
+                os.environ.pop("DATAOG_WIKI_DIR", None)
+            else:
+                os.environ["DATAOG_WIKI_DIR"] = old_env
+
+    def test_wiki_offline_zip_inno_setup_zero_admin_and_ci_artifacts(self) -> None:
+        """验证独立离线可融合 Wiki 压缩包、Inno Setup 免权限安装包脚本 (UTF-8 BOM + PrivilegesRequired=lowest) 及四产物 CI 编排."""
+        import zipfile
+
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory(prefix="dataog_wiki_zip_") as td:
+            out_zip = os.path.join(td, "DataOG-Wiki-Offline-v4.9.1.zip")
+            meta = build_exe.build_wiki_offline_zip(project_root, out_zip, version="4.9.1")
+            self.assertTrue(os.path.isfile(out_zip))
+            self.assertGreaterEqual(meta["file_count"], 80)
+
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("如何打开与融合至DataOG.txt", names)
+                self.assertIn("wiki/index.html", names)
+                self.assertIn("wiki/assets/js/wiki_data.js", names)
+                self.assertIn("wiki/media/videos/ch00-overview.mp4", names)
+                # MP4 / WebP 采用 ZIP_STORED 秒级免二次重压，HTML 采用 ZIP_DEFLATED
+                self.assertEqual(
+                    zf.getinfo("wiki/media/videos/ch00-overview.mp4").compress_type,
+                    zipfile.ZIP_STORED,
+                )
+                self.assertEqual(
+                    zf.getinfo("wiki/index.html").compress_type,
+                    zipfile.ZIP_DEFLATED,
+                )
+                # 解压至模拟安装目录后 wiki/index.html 自动与 DataOG.exe 同级融合
+                sim_app = os.path.join(td, "DataOG")
+                os.makedirs(sim_app, exist_ok=True)
+                zf.extract("wiki/index.html", sim_app)
+                self.assertTrue(os.path.isfile(os.path.join(sim_app, "wiki", "index.html")))
+
+        # 校验 Windows 免权限 Inno Setup 脚本
+        iss_path = os.path.join(project_root, "installer", "DataOG.iss")
+        self.assertTrue(os.path.isfile(iss_path))
+        with open(iss_path, "rb") as fh:
+            iss_raw = fh.read()
+        self.assertTrue(iss_raw.startswith(b"\xef\xbb\xbf"), "installer/DataOG.iss 必须带 UTF-8 BOM 以防英文 CI 乱码")
+        iss_txt = iss_raw.decode("utf-8-sig")
+        self.assertIn("PrivilegesRequired=lowest", iss_txt)
+        self.assertIn(r"DefaultDirName={localappdata}\Programs\DataOG", iss_txt)
+        self.assertNotIn("PrivilegesRequired=admin", iss_txt)
+        self.assertNotIn("{autopf}", iss_txt)
+
+        # 校验 CI 编排产出全部四类发行物
+        ci_path = os.path.join(project_root, ".github", "workflows", "ci.yml")
+        with open(ci_path, encoding="utf-8") as fh:
+            ci_txt = fh.read()
+        for token in ("SETUP_EXE_PATH", "ZIP_PATH", "WIKI_ZIP_PATH", "UPDATE_ZIP_PATH", "build_windows_setup_installer"):
+            self.assertIn(token, ci_txt)
+
+    def test_wiki_studio_stale_chapter_detection_and_asset_audit(self) -> None:
+        """验证 tools/wiki_studio/ 代码变更→受影响章节精准感知、零依赖全资产核验及零个人路径污染."""
+        from tools.wiki_studio import cli as ws_cli
+
+        # 1. 仅改动文档/单测/构建脚本时，不误报章节过时
+        clean_rep = ws_cli.compute_stale_report(
+            changed_files=["README.md", "CHANGELOG.md", "tests/test_core.py", "build_exe.py", "installer/DataOG.iss"]
+        )
+        self.assertFalse(clean_rep["needs_rerecord"])
+        self.assertEqual(clean_rep["stale_chapters"], [])
+
+        # 2. 改动 XML 改写与数据探查编辑弹窗时，精准命中 ch09 与 ch10（其余 12 章保持最新）
+        stale_rep = ws_cli.compute_stale_report(
+            changed_files=[
+                "modules/standard_migrator/xml_rewriter.py",
+                "static/js/views/explorer/data_editor_modals.js",
+            ]
+        )
+        self.assertTrue(stale_rep["needs_rerecord"])
+        stale_ids = [x["id"] for x in stale_rep["stale_chapters"]]
+        self.assertEqual(stale_ids, ["ch09-code-adjust", "ch10-sql-editor"])
+        self.assertEqual(len(stale_rep["fresh_chapters"]), 12)
+
+        # 3. 零依赖校验 wiki/ 全量媒体资产零缺失、零孤立、零 XSS
+        audit = ws_cli.verify_wiki_assets()
+        self.assertTrue(audit["ok"], f"wiki 资产自检失败: {audit}")
+        self.assertEqual(audit["missing"], [])
+        self.assertEqual(audit["orphans"], [])
+        self.assertEqual(audit["referenced_media"], 78)
+
+        # 4. 校验 tools/wiki_studio/ 严禁硬编码个人目录路径
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        studio_root = os.path.join(project_root, "tools", "wiki_studio")
+        for r, _, fs in os.walk(studio_root):
+            for fname in fs:
+                if fname.endswith((".py", ".json", ".md")):
+                    with open(os.path.join(r, fname), encoding="utf-8") as fh:
+                        content = fh.read()
+                    self.assertNotIn("/Users/artxom", content, f"{fname} 泄露个人路径")
+                    self.assertNotIn(".gemini/antigravity", content, f"{fname} 泄露临时工作路径")
+
 
 if __name__ == "__main__":
     unittest.main()

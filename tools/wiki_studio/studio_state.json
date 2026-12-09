@@ -1,0 +1,92 @@
+{
+  "chapters": {
+    "ch00-overview": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "049f2af05d41b60c",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch01-desktop": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "049f2af05d41b60c",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch02-connections": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "049f2af05d41b60c",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch03-workspaces": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "049f2af05d41b60c",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch04-ai-kb-plugins": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "049f2af05d41b60c",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch05-std-dict": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "7ecca5a69b3808ee",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch06-std-migrate": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "7ecca5a69b3808ee",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch07-changelog-rollback": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "7ecca5a69b3808ee",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch08-cross-compare": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "7ecca5a69b3808ee",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch09-code-adjust": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "7ecca5a69b3808ee",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch10-sql-editor": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "fca4ca966a18b73e",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch11-ai-explorer": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "fca4ca966a18b73e",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch12-polyglot": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "fca4ca966a18b73e",
+      "updated_at": "2026-12-08T23:36:59Z"
+    },
+    "ch13-ai-assistant": {
+      "filmed_version": "4.9.1",
+      "filmed_commit": "v4.9.1",
+      "script_sha256": "fca4ca966a18b73e",
+      "updated_at": "2026-12-08T23:36:59Z"
+    }
+  },
+  "last_filmed_commit": "v4.9.1",
+  "last_filmed_version": "4.9.1",
+  "updated_at": "2026-12-08T23:36:59Z",
+  "last_note": "v4.9.1 基线（基于 v4.9.0 全套 14 支实景配音视频与 50 张截图，PATCH 仅拆分包体与新增免权限安装包）"
+}

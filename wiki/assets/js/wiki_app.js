@@ -11,7 +11,7 @@
   "use strict";
 
   var DATA = window.DATAOG_WIKI_DATA || {
-    version: "4.9.0",
+    version: "4.9.1",
     groups: [],
     apps: [],
     sandbox: [],
