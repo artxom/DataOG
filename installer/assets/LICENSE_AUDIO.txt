@@ -1,0 +1,20 @@
+Data.O.G Windows Installer Background Music Attribution & License
+================================================================
+
+File: morning_mood_cc0.mp3
+Work: Edvard Grieg — Peer Gynt Suite No. 1, Op. 46: I. Morning Mood
+Performers: Musopen Symphony Orchestra
+Source: Wikimedia Commons — https://commons.wikimedia.org/wiki/File:Musopen_-_Morning.ogg
+License: Public Domain (CC0 / Public Domain Mark 1.0 via Musopen)
+
+Encoding Notes:
+- Transcoded to 96 kbps CBR stereo 44.1 kHz MP3 (no Xing VBR header, ID3v2.3)
+  for maximum compatibility with Windows MCI (winmm.dll mciSendStringW).
+- Loudness normalized to -20 LUFS with a gentle 1.2s fade-in, played at low
+  ambient volume inside the Inno Setup installer with a mute toggle button.
+
+Local Custom Override:
+- To bundle a privately licensed local MP3 track during local builds without
+  committing it to version control, place the file at:
+    installer/assets/setup_bgm_custom.mp3
+  (automatically ignored by .gitignore) or set DATAOG_INSTALLER_BGM=<path>.

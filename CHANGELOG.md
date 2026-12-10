@@ -8,6 +8,34 @@
 
 ---
 
+## [5.0.1] - 2026-12-10
+
+> **独立应用窗口与火狐品牌化修复、全场景浏览器版本提示、原版无损高清壁纸还原与沉浸式 Windows 安装包升级**：彻底修复打开工作台时调用 Firefox 显示为普通浏览器窗口与火狐图标的问题，优先调用达标现代 Chromium (`--app=`) 原生独立应用窗口（自动避开过旧内核），并同步重构 Firefox 独立任务栏分组、全版本无框外壳与子进程 Data.O.G 图标/标题注入；在安装包欢迎页、控制台启动横幅、登录门禁与工作台打开态统一展示浏览器升级建议与建议最低版本号 (`Chrome 111+ / FireFox 121+`)；无损还原 3000×1965 原版默认桌面壁纸；将 Windows 免权限安装包升级为启动后全屏等比平铺默认桌面壁纸并低音量循环播放公版 CC0《晨景 (Morning Mood)》背景音乐（附随时静音按钮及本地自定义音频覆盖支持）。
+
+### Fixed
+- **独立应用窗口与 Firefox Data.O.G 图标/品牌化修复 (`core/platform/desktop_runtime.py`, `static/manifest.webmanifest`, `static/index.html`, `core/app_kernel.py`)**：
+  - 新增零进程拉起主版本探测器 `detect_browser_major_version()`（Windows 读取 PE `VS_FIXEDFILEINFO`，macOS 读取 `Info.plist`），启动优先级调整为 **「达标现代 Chromium (`--app=`，Chrome 优先于 Edge，原生独立应用窗口与 Data.O.G 任务栏/标题栏图标) → 达标 Mozilla Firefox 独立工作台窗口 → 兜底旧版/系统默认浏览器」**（支持 `DATAOG_BROWSER` 覆盖），既保证有现代 Chrome/Edge 时以真正独立应用形态打开，亦在企业机仅有旧版 Edge 而装有新版 Firefox 时自动避开旧内核；
+  - 深度加固 Firefox 独立模式：`user.js` 写入 `taskbar.grouping.useprofile = true`（强制与日常火狐拆分任务栏分组）、`browser.startup.blankWindow = false`、`sidebar.revamp = false` 与 `sidebar.verticalTabs = false`，`userChrome.css` 全覆盖折叠 `#navigator-toolbox`/`#titlebar`/`#TabsToolbar`/`#nav-bar`/`#PersonalToolbar`/`#sidebar-main`；升级 Windows 图标注入器，通过启动前窗口快照与 `QueryFullProcessImageNameW` 进程基名追踪彻底修复 Firefox 启动器子进程 PID 漂移，持续补发 `WM_SETICON`（7 尺寸 `dataog.ico`）并通过 `SetWindowTextW` 剥离「— Mozilla Firefox」标题后缀；
+  - 新增 `static/manifest.webmanifest`（声明 `display: "standalone"` 与 Data.O.G 图标）并在 `app_kernel.py` 注册 `application/manifest+json` 与 `--smoke-test` 校验。
+- **原版默认桌面壁纸无损还原 (`static/assets/default_wallpaper.jpg`)**：
+  - 将此前误以 1024×679（136 KB）缩放压缩入库的默认桌面壁纸替换为原版无损高清图像（**3000×1965 px，5.93 MB**），彻底消除高分屏下的壁纸发糊；增量升级包 (`DataOG-Update-v5.0.1.zip`) 同步携带原版壁纸（体积 ~7.5 MB < 10 MB），老版本增量升级用户亦可直接生效。
+
+### Added
+- **安装与打开全场景浏览器推荐及建议最低版本号提示 (`static/js/ui/browser_compat.js`, `static/js/ui/auth_gate.js`, `static/js/main.js`, `static/css/workbench.css`, `core/app_kernel.py`, `installer/DataOG.iss`)**：
+  - 依据前端关键现代特性基线（`color-mix()` 与 `:has()`）精准界定建议最低运行版本为 **`Chrome 111+ / FireFox 121+（兼容 Edge 111+）`**；
+  - 在 Windows 安装包欢迎页、后台控制台启动横幅、登录授权卡片底部与工作台启动轻提示（非阻塞胶囊，检测到低于最低版本或缺失关键 CSS 特性时自动升级为告警提示）统一呈现提示词：「建议下载最新的 Chrome 或 FireFox 浏览器，使用旧版浏览器可能导致部分功能异常或 UI 界面错乱」及建议最低版本号。
+- **沉浸式 Windows 免权限安装包全屏壁纸与低音量背景音乐 (`installer/DataOG.iss`, `installer/assets/morning_mood_cc0.mp3`, `installer/assets/LICENSE_AUDIO.txt`, `build_exe.py`, `.gitignore`)**：
+  - 升级 Inno Setup 6 安装脚本（保持 UTF-8 BOM 与 `PrivilegesRequired=lowest` 零 UAC 弹窗）：打开安装包后自动探测当前显示器边界，创建无边框工具幕布窗体（不占用任务栏/Alt-Tab）并将原版默认桌面壁纸按 `background-size: cover` 等比居中铺满当前屏幕，向导主体居中悬浮并随点击/最小化恢复自动保持置顶；
+  - 通过 `winmm.dll` `mciSendStringW` 以低音量（`volume = 220/1000` + `-20 LUFS` 轻柔母带）循环播放公版 CC0 交响版格里格《培尔·金特第一组曲 Op.46：I. 晨景 (Morning Mood)》（`installer/assets/morning_mood_cc0.mp3`），在向导左下角提供一键「静音背景音乐 / 播放背景音乐」按钮，静默安装 (`/SILENT`) 自动跳过视觉幕布与音频；支持本地放置 `.gitignore` 隔离的 `installer/assets/setup_bgm_custom.mp3` 或设置 `DATAOG_INSTALLER_BGM` 环境变量自定义覆盖背景音乐；
+  - `build_exe.py` 新增零额外依赖跨平台 BMP 转换器（Windows `.NET System.Drawing` / Pillow / macOS `sips`），打包时自动生成 1920×1258 全屏壁纸、328×628 品牌侧栏与 110×110 Logo BMP 并传递至 `ISCC.exe`（构建结束自动清理临时文件）。
+
+### Changed
+- **版本号与回归测试同步 (`v5.0.1`)**：
+  - 同步升级 `5.0.0 -> 5.0.1` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`static/js/views/updates_view.js`、`build_exe.py`、`installer/DataOG.iss`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `wiki/` 基线不变）；
+  - `tests/test_desktop_runtime_and_restart.py` 扩展版本感知启动、Firefox 独立品牌化、Node.js `browser_compat.js`、3000×1965 原版壁纸、Web Manifest 与安装包媒体脚本校验，全量 **205 项**自动化单元测试与 `--smoke-test` 100% 通过。
+
+---
+
 ## [5.0.0] - 2026-12-09
 
 > **里程碑大版本：全新独立「数据比对」桌面应用、异构全量数据一致性核对引擎与两阶段血缘解析**：将原「数据标准 → 3. 跨环境比对」彻底拆离并按 Apple HIG 极简行动线重构为独立 Dock 应用 **「数据比对」(`comparator`)**；解除“必须先绑数据标准”的前置限制，引入**跨库/同库比对链路 (`cmp_links`)** 与 **N:1 多源字段映射**；自研 **100% 硬件只读自适应双引擎全量数据一致性核对系统**（支持统一/分库 `WHERE` 与 `${param}` 参数防注入替换、空串↔NULL 等异构差异白名单、零排序错位临时 SQLite 流式比对与超大表主键分桶下钻、SVG 环形总进度与 Apple Pay 清晰回执单及 5-Sheet Excel/离线 HTML 导出）；推出 **两阶段血缘解析工作台**（阶段一升级版 Excel 映射预览导入 + 阶段二存储过程 AI 血缘穿透与可控多轮追问缺失上游脚本，并预留阶段三多 Schema AI Goal 扩展契约）；「数据标准」收敛为聚焦的 **3 步治理闭环**，同步重录实景 Wiki 手册对应章节。

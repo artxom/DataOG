@@ -1,0 +1,22 @@
+{
+  "name": "Data.O.G",
+  "short_name": "Data.O.G",
+  "description": "macOS 桌面级多功能数据工程与数据治理一体化工作台",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#141b26",
+  "theme_color": "#0071e3",
+  "icons": [
+    {
+      "src": "/favicon.ico",
+      "sizes": "16x16 24x24 32x32 48x48 64x64 128x128 256x256",
+      "type": "image/x-icon"
+    },
+    {
+      "src": "/assets/default_logo.jpg",
+      "sizes": "400x400",
+      "type": "image/jpeg"
+    }
+  ]
+}

@@ -53,6 +53,8 @@ updates/
 *.dogapp
 *.spec
 *.old_*
+installer/assets/setup_bgm_custom.mp3
+installer/assets/*.bmp
 
 # =============================================================================
 # 4. 操作系统、编辑器与云盘同步临时/冲突文件

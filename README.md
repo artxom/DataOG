@@ -1,4 +1,4 @@
-# Data.O.G v5.0.0 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.0.1 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -68,9 +68,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.0.0，引导增量加载并重导出内核公开入口）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.0.1，引导增量加载并重导出内核公开入口）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.0.0 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
+│   ├── app_kernel.py             # FastAPI 5.0.1 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、版本校验、Gate 1 快速通道、Server-Timing、--dev-plugin 与 --smoke-test）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -201,7 +201,8 @@ DataOG/
 | **`v4.8.1`** | `feat/restart-shortcut-fullscreen-4.8.1` → `main` | **后台一键重启、首次桌面快捷方式、火狐优先工作区全屏清晰渲染与安装后重启引导**：左上角系统菜单新增「重启后台服务」按钮并接入 `POST /api/platform/system/restart` + `boot_id` 自动重连无缓存刷新；首次打开自动创建桌面快捷方式（Windows `.lnk` / macOS `.command` / Linux `.desktop`，私有 `app_meta` 幂等仅执行一次）；默认按「本机 Firefox 独立窗口 → Chromium `--app=` → 系统默认浏览器」优先级铺满系统工作区（仅保留底部 Windows 任务栏或 macOS Dock 栏），同步修复默认 7 尺寸透明圆角 `/favicon.ico`、Windows `PerMonitorV2` DPI / `WM_SETICON` 高清任务栏图标与 Dock 半像素模糊；安装插件包或增量更新包成功后立即弹出 Apple HIG 对话框引导一键重启后端（191 项测试全绿） |
 | **`v4.9.0`** | `feat/interactive-wiki-manual-v4.9` → `main` | **全功能实景 Wiki 操作手册与平行演示中心（离线静态直开 × 左上角系统菜单内嵌双态交付）**：基于「启明商业银行信创数仓迁移」三引擎真实活库场景录制 **14 支高清中文磁性低沉男声配音与内嵌磨砂字幕演示短视频**（约 17 分钟，支持倍速/章节胶囊/点击同步解说词跳播）与 **50 张 Retina 实景截图**，完整涵盖 13 大核心章节与 `⌘K` 全文/字幕时间戳检索；在 `core/app_kernel.py` 挂载 `/wiki/`（支持 HTTP Range 206 播放与免鉴权直达）并在左上角 `Data.O.G ▾` 系统菜单新增「功能演示手册 (`Wiki`)」一键开启平行演示窗口；`build_exe.py` 自动随完整发行包落盘 `dist/DataOG/wiki/` 且严格与 `build_update_pack.py` 轻量增量更新包体积隔离（194 项测试全绿） |
 | **`v4.9.1`** | `feat/split-release-installer-and-wiki-studio` → `main` | **精简发行包拆分、Windows 免管理员权限安装包与实景 Wiki 自动化持续同步产线**：CI 拆分为四类发行物——精简免权限安装包 (`DataOG-Setup-Windows-x64-vX.Y.Z.exe`, Inno Setup `PrivilegesRequired=lowest` 零 UAC 弹窗)、精简便携包 (`DataOG-Windows-x64-vX.Y.Z.zip`, ~25 MB)、独立离线可融合手册包 (`DataOG-Wiki-Offline-vX.Y.Z.zip`, ~45 MB) 与加密增量升级包 (`DataOG-Update-vX.Y.Z.zip`, ~1 MB)；`core/app_kernel.py` 支持动态 `/wiki/` 零重启热融合与缺省 Apple HIG 融合引导页；固化跨平台 `tools/wiki_studio/` 代码变更→受影响章节精准感知与按章增量重录 CLI（含 SHA-256 配音缓存）并写入 `AGENTS.md` / `release-and-ship` 发版门禁（197 项测试全绿） |
-| **`v5.0.0`**（当前正式版） | `feat/v5-data-comparator` → `main` | **全新独立「数据比对」桌面应用、异构全量数据一致性核对引擎与两阶段血缘解析**：将原「跨环境比对」独立拆分为 Dock 旗舰应用 **「数据比对」(`comparator`)**（`数据标准` 聚焦 3 步闭环）；解除数据标准前置限制，支持跨库/同库比对链路 (`cmp_links`) 与 `N:1` 多源字段映射及 Apple HIG 结构容量诊断；推出 100% 硬件只读自适应双引擎全量数据一致性核对（空串↔NULL 等 5 套异构白名单、统一/分库 `WHERE` 参数替换、临时 SQLite 零排序错位流式比对 + 超大表主键分桶下钻、SVG 环形总进度、Apple Pay 回执单、5-Sheet Excel/离线 HTML 导出与 Apple Wallet 历史账单）；推出阶段一升级版 Excel 预览导入与阶段二存储过程 AI 血缘穿透及可控追问缺失上游脚本，并同步重录实景 Wiki 手册四大章节（204 项测试全绿） |
+| **`v5.0.0`** | `feat/v5-data-comparator` → `main` | **全新独立「数据比对」桌面应用、异构全量数据一致性核对引擎与两阶段血缘解析**：将原「跨环境比对」独立拆分为 Dock 旗舰应用 **「数据比对」(`comparator`)**（`数据标准` 聚焦 3 步闭环）；解除数据标准前置限制，支持跨库/同库比对链路 (`cmp_links`) 与 `N:1` 多源字段映射及 Apple HIG 结构容量诊断；推出 100% 硬件只读自适应双引擎全量数据一致性核对（空串↔NULL 等 5 套异构白名单、统一/分库 `WHERE` 参数替换、临时 SQLite 零排序错位流式比对 + 超大表主键分桶下钻、SVG 环形总进度、Apple Pay 回执单、5-Sheet Excel/离线 HTML 导出与 Apple Wallet 历史账单）；推出阶段一升级版 Excel 预览导入与阶段二存储过程 AI 血缘穿透及可控追问缺失上游脚本，并同步重录实景 Wiki 手册四大章节（204 项测试全绿） |
+| **`v5.0.1`**（当前正式版） | `fix/firefox-app-installer-wallpaper` → `main` | **独立应用窗口与火狐品牌化修复、浏览器最低版本提示、原版 3000×1965 壁纸还原与沉浸式 Windows 安装包**：启动器改为版本感知优先调用现代 Chromium (`--app=` 原生独立应用与 Data.O.G 图标，自动避开旧版内核) 并深度加固 Firefox 独立模式（`taskbar.grouping.useprofile` 拆分任务栏分组、全版本无框外壳、子进程追踪 `WM_SETICON` 与标题剥离及 `manifest.webmanifest`）；在安装包欢迎页、控制台横幅、登录页与工作台启动态统一展示浏览器推荐及最低版本 (`Chrome 111+ / FireFox 121+`)；无损还原 3000×1965 原版默认桌面壁纸；Windows 免权限安装包升级为全屏等比铺满默认壁纸 + 低音量公版 CC0《晨景》背景音乐与静音切换（205 项测试全绿） |
 
 ---
 
@@ -212,7 +213,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（204 项，发布前本地执行）
+# 运行全量自动化单元测试（205 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

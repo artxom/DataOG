@@ -1950,8 +1950,8 @@ dialog::backdrop {
 
 .toast-item {
   pointer-events: auto;
-  padding: 6px 12px 6px 14px;
-  border-radius: 999px;
+  padding: 7px 14px;
+  border-radius: 18px;
   background: var(--os-drawer-bg);
   backdrop-filter: blur(12px) saturate(140%);
   -webkit-backdrop-filter: blur(12px) saturate(140%);
@@ -1960,10 +1960,11 @@ dialog::backdrop {
   color: var(--os-text);
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.45;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  max-width: min(560px, 90vw);
+  max-width: min(680px, 92vw);
 }
 
 /* =========================================================================
@@ -5942,6 +5943,48 @@ dialog::backdrop {
 .auth-contact-chip:hover {
   background: var(--os-hover);
   color: var(--os-text);
+}
+
+.auth-browser-advice {
+  margin-top: 2px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 0.5px solid color-mix(in srgb, var(--status-info) 26%, var(--os-border));
+  background: color-mix(in srgb, var(--status-info) 6%, var(--os-subtle-bg));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: left;
+}
+
+.auth-browser-advice.is-outdated {
+  border-color: color-mix(in srgb, var(--status-warn) 48%, var(--os-border));
+  background: color-mix(in srgb, var(--status-warn) 11%, var(--os-subtle-bg));
+}
+
+.auth-browser-advice-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.auth-browser-advice-ver {
+  font-size: 11px;
+  color: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.auth-browser-advice-text {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--os-text);
+}
+
+.auth-browser-advice-min {
+  font-size: 11px;
+  color: var(--os-text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .auth-success-dialog-body {

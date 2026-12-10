@@ -373,6 +373,163 @@ def find_inno_setup_compiler() -> Optional[str]:
     return None
 
 
+def resolve_installer_bgm_path(project_dir: str) -> str:
+    """按优先级解析 Windows 安装包背景音乐路径：环境变量 > 本地自定义覆盖 > 内置公版 CC0《晨景》MP3."""
+    env_bgm = (os.environ.get("DATAOG_INSTALLER_BGM") or "").strip()
+    if env_bgm and os.path.isfile(env_bgm):
+        return os.path.abspath(env_bgm)
+    assets_dir = os.path.join(project_dir, "installer", "assets")
+    for fname in ("setup_bgm_custom.mp3", "morning_mood_cc0.mp3"):
+        cand = os.path.join(assets_dir, fname)
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+    return ""
+
+
+def convert_image_to_bmp(
+    src_path: str,
+    dst_bmp_path: str,
+    *,
+    max_width: int = 0,
+    target_size: Optional[Tuple[int, int]] = None,
+    crop_cover: bool = False,
+) -> bool:
+    """将 JPEG/PNG 转换为 Inno Setup 6 原生 24-bit BMP（支持等比缩放与居中裁剪铺满，零强依赖）."""
+    if not src_path or not os.path.isfile(src_path):
+        return False
+    abs_src = os.path.abspath(src_path)
+    abs_dst = os.path.abspath(dst_bmp_path)
+    dst_parent = os.path.dirname(abs_dst)
+    if dst_parent:
+        os.makedirs(dst_parent, exist_ok=True)
+
+    # 1. 优先尝试 Pillow（若当前环境已安装）
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with Image.open(abs_src) as img:
+            rgb = img.convert("RGB")
+            src_w, src_h = rgb.size
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            if target_size:
+                tw, th = int(target_size[0]), int(target_size[1])
+                if crop_cover and src_w > 0 and src_h > 0:
+                    scale = max(tw / src_w, th / src_h)
+                    nw = max(tw, int(round(src_w * scale)))
+                    nh = max(th, int(round(src_h * scale)))
+                    resized = rgb.resize((nw, nh), resample)
+                    left = max(0, (nw - tw) // 2)
+                    top = max(0, (nh - th) // 2)
+                    rgb = resized.crop((left, top, left + tw, top + th))
+                else:
+                    rgb = rgb.resize((tw, th), resample)
+            elif max_width > 0 and src_w > max_width:
+                nh = max(1, int(round(src_h * (max_width / src_w))))
+                rgb = rgb.resize((int(max_width), nh), resample)
+            rgb.save(abs_dst, format="BMP")
+        return os.path.isfile(abs_dst) and os.path.getsize(abs_dst) > 54
+    except Exception:
+        pass
+
+    # 2. Windows 零依赖原生通道：PowerShell + .NET System.Drawing (HighQualityBicubic 24-bit BMP)
+    if os.name == "nt":
+        ps_exe = shutil.which("powershell") or shutil.which("powershell.exe") or r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        if ps_exe and os.path.isfile(ps_exe):
+            ps_script = (
+                "Add-Type -AssemblyName System.Drawing; "
+                "$src = [System.Drawing.Image]::FromFile($env:DATAOG_IMG_SRC); "
+                "try { "
+                "  $sw = [double]$src.Width; $sh = [double]$src.Height; "
+                "  $tw = [int]$env:DATAOG_IMG_TW; $th = [int]$env:DATAOG_IMG_TH; "
+                "  $mw = [int]$env:DATAOG_IMG_MW; $crop = ($env:DATAOG_IMG_CROP -eq '1'); "
+                "  $sx = 0.0; $sy = 0.0; $cw = $sw; $ch = $sh; "
+                "  if ($tw -gt 0 -and $th -gt 0) { "
+                "    $dw = $tw; $dh = $th; "
+                "    if ($crop) { "
+                "      $srcRatio = $sw / $sh; $dstRatio = [double]$tw / [double]$th; "
+                "      if ($srcRatio -gt $dstRatio) { $cw = $sh * $dstRatio; $sx = ($sw - $cw) / 2.0 } "
+                "      else { $ch = $sw / $dstRatio; $sy = ($sh - $ch) / 2.0 } "
+                "    } "
+                "  } elseif ($mw -gt 0 -and $sw -gt $mw) { "
+                "    $dw = $mw; $dh = [Math]::Max(1, [int][Math]::Round($sh * ($mw / $sw))) "
+                "  } else { "
+                "    $dw = [int]$sw; $dh = [int]$sh "
+                "  } "
+                "  $bmp = New-Object System.Drawing.Bitmap($dw, $dh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb); "
+                "  try { "
+                "    $g = [System.Drawing.Graphics]::FromImage($bmp); "
+                "    try { "
+                "      $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic; "
+                "      $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality; "
+                "      $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality; "
+                "      $dstRect = New-Object System.Drawing.Rectangle(0, 0, $dw, $dh); "
+                "      $srcRect = New-Object System.Drawing.RectangleF([float]$sx, [float]$sy, [float]$cw, [float]$ch); "
+                "      $g.DrawImage($src, $dstRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel); "
+                "    } finally { $g.Dispose() } "
+                "    $bmp.Save($env:DATAOG_IMG_DST, [System.Drawing.Imaging.ImageFormat]::Bmp); "
+                "  } finally { $bmp.Dispose() } "
+                "} finally { $src.Dispose() }"
+            )
+            env = os.environ.copy()
+            env["DATAOG_IMG_SRC"] = abs_src
+            env["DATAOG_IMG_DST"] = abs_dst
+            env["DATAOG_IMG_TW"] = str(int(target_size[0])) if target_size else "0"
+            env["DATAOG_IMG_TH"] = str(int(target_size[1])) if target_size else "0"
+            env["DATAOG_IMG_MW"] = str(int(max_width))
+            env["DATAOG_IMG_CROP"] = "1" if crop_cover else "0"
+            proc = subprocess.run(
+                [ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and os.path.isfile(abs_dst) and os.path.getsize(abs_dst) > 54:
+                return True
+
+    # 3. macOS 零依赖原生通道：sips
+    if sys.platform == "darwin" and shutil.which("sips"):
+        sips_cmd = ["sips", "-s", "format", "bmp"]
+        if target_size:
+            sips_cmd.extend(["-z", str(int(target_size[1])), str(int(target_size[0]))])
+        elif max_width > 0:
+            sips_cmd.extend(["-Z", str(int(max_width))])
+        sips_cmd.extend([abs_src, "--out", abs_dst])
+        proc = subprocess.run(sips_cmd, capture_output=True, check=False, timeout=20)
+        if proc.returncode == 0 and os.path.isfile(abs_dst) and os.path.getsize(abs_dst) > 54:
+            return True
+
+    return False
+
+
+def prepare_installer_media_assets(project_dir: str, staging_dir: str) -> Dict[str, str]:
+    """为 Inno Setup 6 安装包生成高保真全屏壁纸/品牌侧图/Logo BMP 并解析背景音乐路径."""
+    os.makedirs(staging_dir, exist_ok=True)
+    wp_src = os.path.join(project_dir, "static", "assets", "default_wallpaper.jpg")
+    logo_src = os.path.join(project_dir, "static", "assets", "default_logo.jpg")
+
+    wp_bmp = os.path.join(staging_dir, "setup_wallpaper.bmp")
+    side_bmp = os.path.join(staging_dir, "setup_side_banner.bmp")
+    logo_bmp = os.path.join(staging_dir, "setup_small_logo.bmp")
+
+    out: Dict[str, str] = {
+        "wallpaper_bmp": "",
+        "side_banner_bmp": "",
+        "small_logo_bmp": "",
+        "bgm_file": resolve_installer_bgm_path(project_dir),
+    }
+    if convert_image_to_bmp(wp_src, wp_bmp, max_width=1920):
+        out["wallpaper_bmp"] = wp_bmp
+    if convert_image_to_bmp(wp_src, side_bmp, target_size=(328, 628), crop_cover=True):
+        out["side_banner_bmp"] = side_bmp
+    if convert_image_to_bmp(logo_src, logo_bmp, target_size=(110, 110), crop_cover=True):
+        out["small_logo_bmp"] = logo_bmp
+    return out
+
+
 def build_windows_setup_installer(
     project_dir: str,
     dist_bundle_dir: str,
@@ -381,7 +538,7 @@ def build_windows_setup_installer(
     version: str,
     base_filename: str = "",
 ) -> Dict[str, Any]:
-    """调用 Inno Setup 6 编译 Windows x64 无管理员权限安装包 (PrivilegesRequired=lowest)."""
+    """调用 Inno Setup 6 编译 Windows x64 无管理员权限安装包 (PrivilegesRequired=lowest，含全屏默认壁纸与低音量背景音乐)."""
     iss_path = os.path.join(project_dir, "installer", "DataOG.iss")
     icon_path = os.path.join(project_dir, "static", "dataog.ico")
     if not os.path.isfile(iss_path):
@@ -395,32 +552,46 @@ def build_windows_setup_installer(
             "未检测到 Inno Setup 6 编译器 (ISCC.exe)。请安装 Inno Setup 6 或设置环境变量 INNO_SETUP_ISCC。"
         )
 
-    clean_ver = str(version or "").strip().lstrip("v") or "5.0.0"
+    clean_ver = str(version or "").strip().lstrip("v") or "5.0.1"
     abs_out_dir = os.path.abspath(output_dir)
     os.makedirs(abs_out_dir, exist_ok=True)
     out_base = (base_filename or f"DataOG-Setup-Windows-x64-v{clean_ver}").strip()
     if out_base.lower().endswith(".exe"):
         out_base = out_base[:-4]
 
-    cmd = [
-        iscc,
-        f"/DAppVersion={clean_ver}",
-        f"/DSourceDir={os.path.abspath(dist_bundle_dir)}",
-        f"/DOutputDir={abs_out_dir}",
-        f"/DOutputBaseFilename={out_base}",
-        f"/DIconFile={os.path.abspath(icon_path)}",
-    ]
-    zh_isl = os.path.join(os.path.dirname(iscc), "Languages", "ChineseSimplified.isl")
-    if os.path.isfile(zh_isl):
-        cmd.append("/DHasZhCn=1")
-    cmd.append(os.path.abspath(iss_path))
+    media_tmp = tempfile.mkdtemp(prefix="dataog_setup_media_")
+    try:
+        media = prepare_installer_media_assets(project_dir, media_tmp)
+        cmd = [
+            iscc,
+            f"/DAppVersion={clean_ver}",
+            f"/DSourceDir={os.path.abspath(dist_bundle_dir)}",
+            f"/DOutputDir={abs_out_dir}",
+            f"/DOutputBaseFilename={out_base}",
+            f"/DIconFile={os.path.abspath(icon_path)}",
+        ]
+        if media.get("wallpaper_bmp"):
+            cmd.append(f"/DWallpaperBmpFile={media['wallpaper_bmp']}")
+        if media.get("side_banner_bmp"):
+            cmd.append(f"/DWizardSideBmpFile={media['side_banner_bmp']}")
+        if media.get("small_logo_bmp"):
+            cmd.append(f"/DSmallLogoBmpFile={media['small_logo_bmp']}")
+        if media.get("bgm_file"):
+            cmd.append(f"/DBgmFile={media['bgm_file']}")
+            print(f"[安装包] 已挂载背景音乐: {os.path.basename(media['bgm_file'])}")
+        zh_isl = os.path.join(os.path.dirname(iscc), "Languages", "ChineseSimplified.isl")
+        if os.path.isfile(zh_isl):
+            cmd.append("/DHasZhCn=1")
+        cmd.append(os.path.abspath(iss_path))
 
-    print(f"[安装包] 正在调用 Inno Setup 生成免权限安装包: {out_base}.exe ...")
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"Inno Setup 编译失败 (exit={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
-        )
+        print(f"[安装包] 正在调用 Inno Setup 生成免权限安装包: {out_base}.exe ...")
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Inno Setup 编译失败 (exit={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+            )
+    finally:
+        _safe_rmtree(media_tmp)
 
     exe_path = os.path.join(abs_out_dir, f"{out_base}.exe")
     if not os.path.isfile(exe_path):
@@ -934,7 +1105,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--build-wiki-zip",
         default="",
-        help="同时将 wiki/ 打包为独立离线可融合压缩包到指定路径（例如 DataOG-Wiki-Offline-v5.0.0.zip）",
+        help="同时将 wiki/ 打包为独立离线可融合压缩包到指定路径（例如 DataOG-Wiki-Offline-v5.0.1.zip）",
     )
     parser.add_argument(
         "--wiki-zip-only",
@@ -968,7 +1139,7 @@ def _detect_app_version(project_dir: str) -> str:
             m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', fh.read(), re.M)
         if m:
             return m.group(1).strip()
-    return "5.0.0"
+    return "5.0.1"
 
 
 if __name__ == "__main__":

@@ -240,7 +240,8 @@ class TestIncrementalUpdates(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(res["format_version"], 2)
             self.assertTrue(res["encrypted"])
-            self.assertLess(res["zip_size"], 2_500_000, "增量包体积应控制在轻量范围 (<2.5MB)")
+            # 含 5.93 MB 无损原版 3000x1965 默认壁纸（确保增量包用户同步获益），同时严格排除 wiki/ 与 installer/ 音频保持 <10MB
+            self.assertLess(res["zip_size"], 10_000_000, "增量包体积应控制在轻量范围 (<10MB，严禁混入 wiki/ 与安装包媒体)")
             with open(res["zip_path"], "rb") as fh:
                 outer_bytes = fh.read()
 
