@@ -1,12 +1,13 @@
-﻿; Data.O.G Windows x64 免管理员权限安装包脚本 (Inno Setup 6)
+﻿; Data.O.G Windows x64 纯中文免管理员权限安装包脚本 (Inno Setup 6)
 ; 特点：
 ; 1. PrivilegesRequired=lowest：全程零 UAC 管理员弹窗，默认安装至 %LOCALAPPDATA%\Programs\DataOG；
-; 2. 严格遵守 Layer 1 无状态程序包铁律：覆盖安装/卸载绝不触碰用户私有保险箱 (~/.dataog) 与工作区数据；
-; 3. 启动后将默认桌面壁纸全屏等比平铺于当前显示器并低音量播放《晨景 (Morning Mood)》背景音乐（支持随时静音）；
-; 4. 安装欢迎页展示浏览器推荐与最低运行版本提示；覆盖升级自动完整保留用户已放入的 wiki/ 目录。
+; 2. 100% 简体中文界面（内置 UTF-8 BOM ChineseSimplified.isl，零英文混杂）；
+; 3. DisableWelcomePage=no：开启欢迎页，呈现欢迎词、浏览器建议与最低版本、作者联系方式（与「关于 Data.O.G」一致）；
+; 4. 启动后将原版默认桌面壁纸等比铺满当前屏幕并低音量播放《晨景 (Morning Mood)》背景音乐（附随时静音按钮）；
+; 5. 严格遵守 Layer 1 无状态程序包铁律：覆盖安装/卸载绝不触碰用户私有保险箱 (~/.dataog) 与工作区数据，自动保留已放入的 wiki/ 目录。
 
 #ifndef AppVersion
-  #define AppVersion "5.0.1"
+  #define AppVersion "5.0.2"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\DataOG"
@@ -19,6 +20,9 @@
 #endif
 #ifndef IconFile
   #define IconFile "..\static\dataog.ico"
+#endif
+#ifndef ZhCnIslFile
+  #define ZhCnIslFile "ChineseSimplified.isl"
 #endif
 #ifndef BgmFile
   #if FileExists("assets\setup_bgm_custom.mp3")
@@ -33,18 +37,21 @@ AppId={{8F6E2B7A-4C93-4D6D-9B25-D47A06490001}
 AppName=Data.O.G
 AppVersion={#AppVersion}
 AppVerName=Data.O.G v{#AppVersion}
-AppPublisher=Data.O.G
+AppPublisher=Data.O.G (artxom)
 AppPublisherURL=https://github.com/artxom/DataOG
 AppSupportURL=https://github.com/artxom/DataOG/issues
 AppUpdatesURL=https://github.com/artxom/DataOG/releases
 DefaultDirName={localappdata}\Programs\DataOG
 DefaultGroupName=Data.O.G
+DisableWelcomePage=no
 DisableProgramGroupPage=yes
 DirExistsWarning=no
+ShowLanguageDialog=no
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 WizardStyle=modern
+WizardSizePercent=120,130
 WizardImageStretch=yes
 #ifdef WizardSideBmpFile
 WizardImageFile={#WizardSideBmpFile}
@@ -59,27 +66,29 @@ OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
 Compression=lzma2/fast
 SolidCompression=no
-CloseApplications=yes
+CloseApplications=force
 RestartApplications=no
 ChangesEnvironment=no
 
 [Languages]
-#ifdef HasZhCn
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-#endif
-Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "{#ZhCnIslFile}"
+
+[Messages]
+SetupAppTitle=Data.O.G 安装程序
+SetupWindowTitle=安装 Data.O.G v{#AppVersion}
+WelcomeLabel1=欢迎安装 Data.O.G v{#AppVersion}
+WelcomeLabel2=欢迎使用 Data.O.G —— macOS 桌面级多功能数据工程与治理一体化工作台。%n%n内置数据探查、数据标准落标、跨库数据比对、多邻国智能翻译与 AI 数据助手；采用「无状态程序包 × 本地私有保险箱 × 团队工作区」三层安全分离架构，升级覆盖零数据丢失。
+FinishedHeadingLabel=Data.O.G v{#AppVersion} 已安装完成
+FinishedLabelNoIcons=Data.O.G 已安装到您的计算机。感谢使用，祝您数据工程与治理工作顺心高效！
+FinishedLabel=Data.O.G 已安装到您的计算机。感谢使用，您可以勾选下方选项立即启动 Data.O.G，或通过桌面快捷方式随时打开。
 
 [CustomMessages]
-#ifdef HasZhCn
-chinesesimplified.BrowserNoticeTitle=浏览器环境提示
-chinesesimplified.BrowserNoticeBody=建议下载最新的 Chrome 或 FireFox 浏览器，使用旧版浏览器可能导致部分功能异常或 UI 界面错乱。%n建议最低运行版本：Chrome 111+ / FireFox 121+（兼容 Edge 111+）
-chinesesimplified.BgmMuteBtn=静音背景音乐
-chinesesimplified.BgmPlayBtn=播放背景音乐
-#endif
-english.BrowserNoticeTitle=浏览器环境提示 / Browser Tip
-english.BrowserNoticeBody=建议下载最新的 Chrome 或 FireFox 浏览器，使用旧版浏览器可能导致部分功能异常或 UI 界面错乱。%n建议最低运行版本：Chrome 111+ / FireFox 121+（兼容 Edge 111+）
-english.BgmMuteBtn=静音背景音乐
-english.BgmPlayBtn=播放背景音乐
+BrowserNoticeTitle=浏览器环境提示
+BrowserNoticeBody=建议下载最新的 Chrome 或 FireFox 浏览器，使用旧版浏览器可能导致部分功能异常或 UI 界面错乱。%n建议最低运行版本：Chrome 111+ / FireFox 121+（兼容 Edge 111+）
+AuthorNoticeTitle=关于 Data.O.G 与作者联系
+AuthorNoticeBody=作者：artxom（莫政辉）    联系电话：131-6111-4561%n电子邮箱：artxom@outlook.com    项目主页：github.com/artxom/DataOG%n安装、激活或使用过程中如有任何问题与建议，欢迎随时联系作者。
+BgmMuteBtn=静音背景音乐
+BgmPlayBtn=播放背景音乐
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -95,7 +104,7 @@ Source: "{#BgmFile}"; DestName: "setup_bgm.mp3"; Flags: dontcopy
 
 [Icons]
 Name: "{autoprograms}\Data.O.G"; Filename: "{app}\DataOG.exe"; WorkingDir: "{app}"; Comment: "Data.O.G 多功能数据工程与治理工作台"
-Name: "{autoprograms}\Uninstall Data.O.G"; Filename: "{uninstallexe}"
+Name: "{autoprograms}\卸载 Data.O.G"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Data.O.G"; Filename: "{app}\DataOG.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Comment: "Data.O.G 多功能数据工程与治理工作台"
 
 [Run]
@@ -119,6 +128,7 @@ const
   WS_EX_TOOLWINDOW = $00000080;
   WS_EX_APPWINDOW = $00040000;
   SWP_NOACTIVATE = $0010;
+  SWP_SHOWWINDOW = $0040;
   SW_RESTORE = 9;
   BGM_LOW_VOLUME = 220;
 
@@ -146,6 +156,7 @@ function ShowWindow(hWnd: HWND; nCmdShow: Integer): BOOL;
 var
   BackdropForm: TSetupForm;
   BackdropVisible: Boolean;
+  WizardCentered: Boolean;
   MonLeft: Integer;
   MonTop: Integer;
   MonWidth: Integer;
@@ -195,7 +206,7 @@ begin
       MonTop,
       MonWidth,
       MonHeight,
-      SWP_NOACTIVATE
+      SWP_NOACTIVATE or SWP_SHOWWINDOW
     );
   end;
 end;
@@ -219,6 +230,7 @@ var
 begin
   BackdropForm := nil;
   BackdropVisible := False;
+  WizardCentered := False;
   if WizardSilent() then Exit;
 
 #ifdef WallpaperBmpFile
@@ -229,10 +241,11 @@ begin
     if not FileExists(WpPath) then Exit;
 
 #if VER >= 0x06060000
-    BackdropForm := CreateCustomForm(100, 100, False, False);
+    BackdropForm := CreateCustomForm(100, 100, True, True);
 #else
     BackdropForm := CreateCustomForm();
 #endif
+    BackdropForm.Position := poDesigned;
     BackdropForm.BorderStyle := bsNone;
     BackdropForm.Color := $00261B14;
     BackdropForm.Left := MonLeft;
@@ -247,6 +260,7 @@ begin
 
     BgImage := TBitmapImage.Create(BackdropForm);
     BgImage.Parent := BackdropForm;
+    BgImage.AutoSize := False;
     BgImage.Stretch := True;
     BgImage.Bitmap.LoadFromFile(WpPath);
     ImgW := BgImage.Bitmap.Width;
@@ -283,8 +297,18 @@ begin
 
     BackdropForm.Show();
     BackdropVisible := True;
+    SetWindowPos(
+      BackdropForm.Handle,
+      0,
+      MonLeft,
+      MonTop,
+      MonWidth,
+      MonHeight,
+      SWP_NOACTIVATE or SWP_SHOWWINDOW
+    );
 
-    { 将安装向导居中悬浮在当前屏幕中央，并锁定壁纸幕布紧贴向导后层 }
+    { 将安装向导居中悬浮在当前屏幕中央 }
+    WizardForm.Position := poDesigned;
     WizardForm.Left := MonLeft + ((MonWidth - WizardForm.Width) div 2);
     WizardForm.Top := MonTop + ((MonHeight - WizardForm.Height) div 2);
     SyncBackdropBehindWizard();
@@ -371,61 +395,102 @@ begin
   end;
 end;
 
-procedure InitWelcomeBrowserNotice();
+procedure InitWelcomeCards();
 var
-  Divider: TBevel;
-  NoticeTitle: TLabel;
-  NoticeBody: TLabel;
-  NoticeHeight: Integer;
-  NoticeTop: Integer;
+  CurTop: Integer;
+  CardLeft: Integer;
+  CardWidth: Integer;
+  Div1, Div2: TBevel;
+  BrowserTitle, BrowserBody: TLabel;
+  AuthorTitle, AuthorBody: TLabel;
 begin
-  NoticeHeight := ScaleY(92);
-  NoticeTop := WizardForm.WelcomePage.ClientHeight - NoticeHeight - ScaleY(12);
-  if NoticeTop < (WizardForm.WelcomeLabel2.Top + ScaleY(48)) then
-    NoticeTop := WizardForm.WelcomeLabel2.Top + ScaleY(48);
+  CardLeft := WizardForm.WelcomeLabel2.Left;
+  CardWidth := WizardForm.WelcomeLabel2.Width;
+  WizardForm.WelcomeLabel2.WordWrap := True;
+  WizardForm.WelcomeLabel2.AutoSize := True;
+  CurTop := WizardForm.WelcomeLabel2.Top + WizardForm.WelcomeLabel2.Height + ScaleY(14);
 
-  if (WizardForm.WelcomeLabel2.Top + WizardForm.WelcomeLabel2.Height) > (NoticeTop - ScaleY(8)) then
-    WizardForm.WelcomeLabel2.Height := NoticeTop - WizardForm.WelcomeLabel2.Top - ScaleY(8);
+  { 区块 1：浏览器环境建议与最低版本号 }
+  Div1 := TBevel.Create(WizardForm);
+  Div1.Parent := WizardForm.WelcomePage;
+  Div1.Shape := bsTopLine;
+  Div1.Left := CardLeft;
+  Div1.Top := CurTop;
+  Div1.Width := CardWidth;
+  Div1.Height := ScaleY(2);
+  CurTop := CurTop + ScaleY(8);
 
-  Divider := TBevel.Create(WizardForm);
-  Divider.Parent := WizardForm.WelcomePage;
-  Divider.Shape := bsTopLine;
-  Divider.Left := WizardForm.WelcomeLabel2.Left;
-  Divider.Top := NoticeTop;
-  Divider.Width := WizardForm.WelcomeLabel2.Width;
-  Divider.Height := ScaleY(2);
+  BrowserTitle := TLabel.Create(WizardForm);
+  BrowserTitle.Parent := WizardForm.WelcomePage;
+  BrowserTitle.Transparent := True;
+  BrowserTitle.AutoSize := True;
+  BrowserTitle.Left := CardLeft;
+  BrowserTitle.Top := CurTop;
+  BrowserTitle.Caption := ExpandConstant('{cm:BrowserNoticeTitle}');
+  BrowserTitle.Font.Style := [fsBold];
+  BrowserTitle.Font.Color := $00E37100;
+  CurTop := CurTop + BrowserTitle.Height + ScaleY(4);
 
-  NoticeTitle := TLabel.Create(WizardForm);
-  NoticeTitle.Parent := WizardForm.WelcomePage;
-  NoticeTitle.Transparent := True;
-  NoticeTitle.Left := WizardForm.WelcomeLabel2.Left;
-  NoticeTitle.Top := NoticeTop + ScaleY(8);
-  NoticeTitle.Width := WizardForm.WelcomeLabel2.Width;
-  NoticeTitle.Caption := ExpandConstant('{cm:BrowserNoticeTitle}');
-  NoticeTitle.Font.Style := [fsBold];
-  NoticeTitle.Font.Color := $00E37100;
+  BrowserBody := TLabel.Create(WizardForm);
+  BrowserBody.Parent := WizardForm.WelcomePage;
+  BrowserBody.Transparent := True;
+  BrowserBody.AutoSize := False;
+  BrowserBody.WordWrap := True;
+  BrowserBody.Left := CardLeft;
+  BrowserBody.Top := CurTop;
+  BrowserBody.Width := CardWidth;
+  BrowserBody.Caption := ExpandConstant('{cm:BrowserNoticeBody}');
+  BrowserBody.AutoSize := True;
+  CurTop := CurTop + BrowserBody.Height + ScaleY(12);
 
-  NoticeBody := TLabel.Create(WizardForm);
-  NoticeBody.Parent := WizardForm.WelcomePage;
-  NoticeBody.Transparent := True;
-  NoticeBody.WordWrap := True;
-  NoticeBody.AutoSize := False;
-  NoticeBody.Left := WizardForm.WelcomeLabel2.Left;
-  NoticeBody.Top := NoticeTop + ScaleY(26);
-  NoticeBody.Width := WizardForm.WelcomeLabel2.Width;
-  NoticeBody.Height := NoticeHeight - ScaleY(26);
-  NoticeBody.Caption := ExpandConstant('{cm:BrowserNoticeBody}');
+  { 区块 2：关于 Data.O.G 与作者联系方式 }
+  Div2 := TBevel.Create(WizardForm);
+  Div2.Parent := WizardForm.WelcomePage;
+  Div2.Shape := bsTopLine;
+  Div2.Left := CardLeft;
+  Div2.Top := CurTop;
+  Div2.Width := CardWidth;
+  Div2.Height := ScaleY(2);
+  CurTop := CurTop + ScaleY(8);
+
+  AuthorTitle := TLabel.Create(WizardForm);
+  AuthorTitle.Parent := WizardForm.WelcomePage;
+  AuthorTitle.Transparent := True;
+  AuthorTitle.AutoSize := True;
+  AuthorTitle.Left := CardLeft;
+  AuthorTitle.Top := CurTop;
+  AuthorTitle.Caption := ExpandConstant('{cm:AuthorNoticeTitle}');
+  AuthorTitle.Font.Style := [fsBold];
+  AuthorTitle.Font.Color := $00665544;
+  CurTop := CurTop + AuthorTitle.Height + ScaleY(4);
+
+  AuthorBody := TLabel.Create(WizardForm);
+  AuthorBody.Parent := WizardForm.WelcomePage;
+  AuthorBody.Transparent := True;
+  AuthorBody.AutoSize := False;
+  AuthorBody.WordWrap := True;
+  AuthorBody.Left := CardLeft;
+  AuthorBody.Top := CurTop;
+  AuthorBody.Width := CardWidth;
+  AuthorBody.Caption := ExpandConstant('{cm:AuthorNoticeBody}');
+  AuthorBody.AutoSize := True;
 end;
 
 procedure InitializeWizard();
 begin
-  InitWelcomeBrowserNotice();
+  InitWelcomeCards();
   InitFullscreenWallpaperBackdrop();
   InitBackgroundMusic();
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if (not WizardCentered) and BackdropVisible then
+  begin
+    WizardCentered := True;
+    WizardForm.Left := MonLeft + ((MonWidth - WizardForm.Width) div 2);
+    WizardForm.Top := MonTop + ((MonHeight - WizardForm.Height) div 2);
+  end;
   SyncBackdropBehindWizard();
 end;
 

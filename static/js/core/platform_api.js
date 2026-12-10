@@ -36,6 +36,13 @@ export const platformApi = {
       cache: "no-store",
       trackInRing: false,
     }),
+  shutdownBackend: (reason = "") =>
+    requestJson("/api/platform/system/shutdown", {
+      method: "POST",
+      body: { reason: String(reason || "") },
+      cache: "no-store",
+      trackInRing: false,
+    }),
 
   // 版本与增量升级 (UpdateHub)
   getUpdateStatus: () => requestJson("/api/platform/updates/status", { cache: "no-store" }),

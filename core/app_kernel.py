@@ -50,6 +50,8 @@ from core.platform.desktop_runtime import (
     build_restart_command,
     ensure_first_launch_desktop_shortcut,
     execute_process_restart,
+    open_workbench_maximized,
+    probe_existing_workbench_instance,
     wait_for_port_available,
     wait_port_ready_and_open_browser,
 )
@@ -61,7 +63,7 @@ from core.platform.storage_paths import (
     resolve_private_storage_layout,
 )
 
-APP_VERSION = "5.0.1"
+APP_VERSION = "5.0.2"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
@@ -385,6 +387,9 @@ def create_app(
     @app.middleware("http")
     async def security_headers_and_csrf_middleware(request: Request, call_next):
         req_path = request.url.path
+        ready_ev = getattr(request.app.state, "frontend_ready_event", None)
+        if ready_ev is not None and not ready_ev.is_set() and req_path in ("/", "/api/platform/auth/status"):
+            ready_ev.set()
         diag_hub = ctx.diagnostics_hub
         trace_obj, trace_tok = diag_hub.begin_request(
             request.method,
@@ -1029,6 +1034,16 @@ def main() -> None:
         help="运行极速启动冒烟自检（验证冻结态依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）并退出",
     )
     parser.add_argument(
+        "--smoke-test-out",
+        default="",
+        help="将 --smoke-test 校验结果同时写入指定 UTF-8 文本文件（兼容 Windows --noconsole 无控制台构建的 CI 断言）",
+    )
+    parser.add_argument(
+        "--show-console",
+        action="store_true",
+        help="在存在控制台窗口的运行模式下保持控制台常驻不自动隐藏",
+    )
+    parser.add_argument(
         "--test", action="store_true", help="运行内置自动化单元测试并退出"
     )
     parser.add_argument(
@@ -1050,14 +1065,29 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.smoke_test:
+        def _write_smoke_out(text: str) -> None:
+            out_path = str(args.smoke_test_out or "").strip()
+            if not out_path:
+                return
+            try:
+                parent = os.path.dirname(os.path.abspath(out_path))
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(out_path, "w", encoding="utf-8") as fh:
+                    fh.write(text + "\n")
+            except OSError:
+                pass
+
         try:
             summary = run_smoke_test()
         except Exception as exc:
-            print(f"[SMOKE] FAILED: {exc}")
+            fail_line = f"[SMOKE] FAILED: {exc}"
+            print(fail_line)
+            _write_smoke_out(fail_line + "\n" + traceback.format_exc())
             traceback.print_exc()
             sys.exit(1)
         mods_csv = ",".join(summary["modules"])
-        print(
+        ok_line = (
             f"[SMOKE] OK | version=v{summary['version']} "
             f"| base=v{summary['base_version']} "
             f"| patch_active={summary['patch_active']} "
@@ -1068,6 +1098,8 @@ def main() -> None:
             f"| builtin_kb={summary['builtin_kb_docs']} "
             f"| elapsed={summary['elapsed_ms']}ms"
         )
+        print(ok_line)
+        _write_smoke_out(ok_line)
         sys.exit(0)
 
     if args.test:
@@ -1092,6 +1124,17 @@ def main() -> None:
     host = "127.0.0.1"
     if args.restart_wait_port:
         wait_for_port_available(host, args.port, timeout_sec=10.0)
+    elif not args.no_browser:
+        # 无控制台模式下若本机同端口已有同版本 Data.O.G 在后台运行，直接复用并重新打开独立应用窗口，杜绝重复僵尸进程
+        existing = probe_existing_workbench_instance(host, args.port, expected_version=APP_VERSION)
+        if existing is not None:
+            profile_dir = resolve_private_storage_layout().browser_profile_dir
+            ico_path = os.path.join(resolve_static_dir(), "dataog.ico")
+            launch_res = open_workbench_maximized(existing["url"], profile_dir=profile_dir, icon_path=ico_path)
+            if os.name == "nt" and launch_res.get("mode") == "firefox_app":
+                # 留出短暂时间窗口，确保 Windows Firefox 图标/标题注入后台线程完成再退出引导进程
+                time.sleep(3.5)
+            sys.exit(0)
     port = find_available_port(host, args.port)
     url = f"http://{host}:{port}"
 
@@ -1160,6 +1203,8 @@ def main() -> None:
         server=server,
     )
     app_instance.state.server_runtime = runtime_ctrl
+    frontend_ready_event = threading.Event()
+    app_instance.state.frontend_ready_event = frontend_ready_event
 
     if not args.no_browser:
         profile_dir = resolve_private_storage_layout().browser_profile_dir
@@ -1167,7 +1212,12 @@ def main() -> None:
         browser_thread = threading.Thread(
             target=wait_port_ready_and_open_browser,
             args=(host, port, url),
-            kwargs={"profile_dir": profile_dir, "icon_path": ico_path},
+            kwargs={
+                "profile_dir": profile_dir,
+                "icon_path": ico_path,
+                "frontend_ready_event": frontend_ready_event,
+                "auto_hide_console": not bool(args.show_console),
+            },
             daemon=True,
         )
         browser_thread.start()

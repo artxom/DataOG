@@ -462,7 +462,7 @@ def convert_image_to_bmp(
                 "      $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic; "
                 "      $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality; "
                 "      $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality; "
-                "      $dstRect = New-Object System.Drawing.Rectangle(0, 0, $dw, $dh); "
+                "      $dstRect = New-Object System.Drawing.RectangleF(0.0, 0.0, [float]$dw, [float]$dh); "
                 "      $srcRect = New-Object System.Drawing.RectangleF([float]$sx, [float]$sy, [float]$cw, [float]$ch); "
                 "      $g.DrawImage($src, $dstRect, $srcRect, [System.Drawing.GraphicsUnit]::Pixel); "
                 "    } finally { $g.Dispose() } "
@@ -489,6 +489,9 @@ def convert_image_to_bmp(
             )
             if proc.returncode == 0 and os.path.isfile(abs_dst) and os.path.getsize(abs_dst) > 54:
                 return True
+            err_msg = (proc.stderr or proc.stdout or "").strip()
+            if err_msg:
+                print(f"[安装包][警告] PowerShell 转换 BMP 失败 ({os.path.basename(abs_src)}): {err_msg}")
 
     # 3. macOS 零依赖原生通道：sips
     if sys.platform == "darwin" and shutil.which("sips"):
@@ -530,6 +533,70 @@ def prepare_installer_media_assets(project_dir: str, staging_dir: str) -> Dict[s
     return out
 
 
+def prepare_installer_language_file(
+    iscc_path: str,
+    project_dir: str,
+    staging_dir: str,
+) -> str:
+    """准备与当前 Inno Setup 6 编译器版本 100% 兼容的 UTF-8 BOM 简体中文语言文件 (.isl).
+
+    自动比对本机 ISCC.exe 同级 `Default.isl` 中的 `[Messages]` 键集合，剔除高版本新增而旧版编译器不识别的键，
+    确保 GitHub Actions 任意 Inno Setup 6.x 版本均零告警编译为纯简体中文安装包。
+    """
+    src_isl = os.path.join(project_dir, "installer", "ChineseSimplified.isl")
+    if not os.path.isfile(src_isl):
+        raise FileNotFoundError(f"找不到内置简体中文语言文件: {src_isl}")
+
+    os.makedirs(staging_dir, exist_ok=True)
+    dst_isl = os.path.join(staging_dir, "ChineseSimplified.isl")
+
+    valid_msg_keys: Optional[set[str]] = None
+    default_isl = os.path.join(os.path.dirname(os.path.abspath(iscc_path)), "Default.isl")
+    if os.path.isfile(default_isl):
+        try:
+            keys: set[str] = set()
+            in_messages = False
+            with open(default_isl, "r", encoding="utf-8-sig", errors="replace") as fh:
+                for raw_line in fh:
+                    stripped = raw_line.strip()
+                    if not stripped or stripped.startswith(";"):
+                        continue
+                    if stripped.startswith("[") and stripped.endswith("]"):
+                        in_messages = stripped.lower() == "[messages]"
+                        continue
+                    if in_messages and "=" in stripped:
+                        keys.add(stripped.split("=", 1)[0].strip().lower())
+            if keys:
+                valid_msg_keys = keys
+        except OSError:
+            valid_msg_keys = None
+
+    with open(src_isl, "r", encoding="utf-8-sig") as fh:
+        src_lines = fh.read().splitlines()
+
+    filtered: List[str] = []
+    in_messages = False
+    skipped = 0
+    for line in src_lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_messages = stripped.lower() == "[messages]"
+            filtered.append(line)
+            continue
+        if in_messages and valid_msg_keys is not None and stripped and not stripped.startswith(";") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip().lower()
+            if key not in valid_msg_keys:
+                skipped += 1
+                continue
+        filtered.append(line)
+
+    with open(dst_isl, "w", encoding="utf-8-sig", newline="\r\n") as fh:
+        fh.write("\n".join(filtered) + "\n")
+    if skipped:
+        print(f"[安装包] 已按当前 Inno Setup 版本自动适配简体中文语言表（过滤 {skipped} 条高版本扩展键）")
+    return os.path.abspath(dst_isl)
+
+
 def build_windows_setup_installer(
     project_dir: str,
     dist_bundle_dir: str,
@@ -538,7 +605,7 @@ def build_windows_setup_installer(
     version: str,
     base_filename: str = "",
 ) -> Dict[str, Any]:
-    """调用 Inno Setup 6 编译 Windows x64 无管理员权限安装包 (PrivilegesRequired=lowest，含全屏默认壁纸与低音量背景音乐)."""
+    """调用 Inno Setup 6 编译 Windows x64 纯中文无管理员权限安装包 (PrivilegesRequired=lowest，含欢迎页、全屏默认壁纸与低音量背景音乐)."""
     iss_path = os.path.join(project_dir, "installer", "DataOG.iss")
     icon_path = os.path.join(project_dir, "static", "dataog.ico")
     if not os.path.isfile(iss_path):
@@ -552,7 +619,7 @@ def build_windows_setup_installer(
             "未检测到 Inno Setup 6 编译器 (ISCC.exe)。请安装 Inno Setup 6 或设置环境变量 INNO_SETUP_ISCC。"
         )
 
-    clean_ver = str(version or "").strip().lstrip("v") or "5.0.1"
+    clean_ver = str(version or "").strip().lstrip("v") or "5.0.2"
     abs_out_dir = os.path.abspath(output_dir)
     os.makedirs(abs_out_dir, exist_ok=True)
     out_base = (base_filename or f"DataOG-Setup-Windows-x64-v{clean_ver}").strip()
@@ -562,6 +629,12 @@ def build_windows_setup_installer(
     media_tmp = tempfile.mkdtemp(prefix="dataog_setup_media_")
     try:
         media = prepare_installer_media_assets(project_dir, media_tmp)
+        if not media.get("wallpaper_bmp") or not os.path.isfile(media["wallpaper_bmp"]):
+            raise RuntimeError("安装包全屏壁纸 BMP 转换失败，已中止打包以防产出缺失壁纸的简陋安装包。")
+        zh_isl_file = prepare_installer_language_file(iscc, project_dir, media_tmp)
+
+        wp_mb = os.path.getsize(media["wallpaper_bmp"]) / (1024 * 1024)
+        print(f"[安装包] 已生成全屏壁纸 BMP: {os.path.basename(media['wallpaper_bmp'])} ({wp_mb:.2f} MB)")
         cmd = [
             iscc,
             f"/DAppVersion={clean_ver}",
@@ -569,9 +642,9 @@ def build_windows_setup_installer(
             f"/DOutputDir={abs_out_dir}",
             f"/DOutputBaseFilename={out_base}",
             f"/DIconFile={os.path.abspath(icon_path)}",
+            f"/DZhCnIslFile={zh_isl_file}",
+            f"/DWallpaperBmpFile={media['wallpaper_bmp']}",
         ]
-        if media.get("wallpaper_bmp"):
-            cmd.append(f"/DWallpaperBmpFile={media['wallpaper_bmp']}")
         if media.get("side_banner_bmp"):
             cmd.append(f"/DWizardSideBmpFile={media['side_banner_bmp']}")
         if media.get("small_logo_bmp"):
@@ -579,12 +652,9 @@ def build_windows_setup_installer(
         if media.get("bgm_file"):
             cmd.append(f"/DBgmFile={media['bgm_file']}")
             print(f"[安装包] 已挂载背景音乐: {os.path.basename(media['bgm_file'])}")
-        zh_isl = os.path.join(os.path.dirname(iscc), "Languages", "ChineseSimplified.isl")
-        if os.path.isfile(zh_isl):
-            cmd.append("/DHasZhCn=1")
         cmd.append(os.path.abspath(iss_path))
 
-        print(f"[安装包] 正在调用 Inno Setup 生成免权限安装包: {out_base}.exe ...")
+        print(f"[安装包] 正在调用 Inno Setup 生成纯中文免权限安装包: {out_base}.exe ...")
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             raise RuntimeError(
@@ -955,7 +1025,7 @@ def build_executable(
     pyinstaller_args = [
         "app.py",
         "--noconfirm",
-        "--console",
+        "--noconsole",
         "--onedir",
         f"--name={exe_name}",
         f"--workpath={work_path}",
@@ -1105,7 +1175,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--build-wiki-zip",
         default="",
-        help="同时将 wiki/ 打包为独立离线可融合压缩包到指定路径（例如 DataOG-Wiki-Offline-v5.0.1.zip）",
+        help="同时将 wiki/ 打包为独立离线可融合压缩包到指定路径（例如 DataOG-Wiki-Offline-v5.0.2.zip）",
     )
     parser.add_argument(
         "--wiki-zip-only",
@@ -1139,7 +1209,7 @@ def _detect_app_version(project_dir: str) -> str:
             m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', fh.read(), re.M)
         if m:
             return m.group(1).strip()
-    return "5.0.1"
+    return "5.0.2"
 
 
 if __name__ == "__main__":

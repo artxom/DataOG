@@ -876,12 +876,15 @@ btn.click();
 if (!ctrl.isOpen || menu.hidden) throw new Error("Menu did not open on click");
 
 const items = findAll(menu, (n) => n.attributes?.role === "menuitem");
-if (items.length !== 6) throw new Error("Expected 6 menu items, got " + items.length);
+if (items.length !== 7) throw new Error("Expected 7 menu items, got " + items.length);
 if (!collectText(items[1]).join(" ").includes("功能演示手册")) {
   throw new Error("Expected 2nd menu item to be 功能演示手册");
 }
 if (!collectText(items[5]).join(" ").includes("重启后台服务")) {
   throw new Error("Expected 6th menu item to be 重启后台服务");
+}
+if (!collectText(items[6]).join(" ").includes("退出 Data.O.G")) {
+  throw new Error("Expected 7th menu item to be 退出 Data.O.G");
 }
 
 // 触发「关于 Data.O.G」

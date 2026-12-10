@@ -1177,7 +1177,9 @@ process.exit(0);
             self.assertIn("tags:", ci_src)
             self.assertIn('"v*"', ci_src)
             self.assertIn("build_exe.py --skip-tests", ci_src)
-            self.assertIn("DataOG.exe --smoke-test", ci_src)
+            self.assertIn("DataOG.exe", ci_src)
+            self.assertIn("--smoke-test", ci_src)
+            self.assertIn("--smoke-test-out", ci_src)
             self.assertIn("DATAOG_SVN_CACHE_DIR", ci_src)
             self.assertIn("bundled_svn=True", ci_src)
 

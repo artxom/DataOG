@@ -22,7 +22,7 @@ import {
 import { platformApi } from "../core/platform_api.js";
 import { store } from "../core/state.js";
 import { Modal } from "./modal.js";
-import { confirmAndRestartBackend } from "./restart_manager.js";
+import { confirmAndRestartBackend, confirmAndShutdownBackend } from "./restart_manager.js";
 import { Toast } from "./toast.js";
 
 const FALLBACK_ICON_PRESETS = [
@@ -122,7 +122,7 @@ export function openAboutDialog() {
     typeof document !== "undefined"
       ? document.querySelector?.('meta[name="dataog-ui-version"]')?.getAttribute?.("content")
       : "";
-  const ver = String(store.state.version || metaVer || "5.0.1");
+  const ver = String(store.state.version || metaVer || "5.0.2");
   const abi = String(store.state.platformAbi || "4.0");
   const about = store.state.about || {};
   const author = String(about.author || "artxom");
@@ -937,6 +937,13 @@ export class SystemMenuController {
         icon: "refresh",
         requiresAuth: true,
         onSelect: () => confirmAndRestartBackend({ reason: "system_menu" }),
+      }),
+      this._makeItem({
+        label: "退出 Data.O.G",
+        hint: "Quit",
+        icon: "lock",
+        requiresAuth: true,
+        onSelect: () => confirmAndShutdownBackend({ reason: "system_menu_quit" }),
       })
     );
   }

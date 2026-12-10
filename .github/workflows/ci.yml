@@ -47,12 +47,17 @@ jobs:
         shell: pwsh
         run: |
           $env:DATAOG_HOME = Join-Path $env:RUNNER_TEMP "dataog_ci_home"
-          $baseSmokeLines = & dist\DataOG\DataOG.exe --smoke-test
-          $baseSmokeExit = $LASTEXITCODE
-          $baseJoined = ($baseSmokeLines | Out-String)
+          $baseSmokeOut = Join-Path $env:RUNNER_TEMP "dataog_smoke_base.txt"
+          if (Test-Path $baseSmokeOut) { Remove-Item $baseSmokeOut -Force -ErrorAction SilentlyContinue }
+          $baseProc = Start-Process -FilePath "dist\DataOG\DataOG.exe" -ArgumentList "--smoke-test", "--smoke-test-out", $baseSmokeOut -Wait -PassThru -NoNewWindow
+          $baseSmokeExit = $baseProc.ExitCode
+          $baseJoined = if (Test-Path $baseSmokeOut) { Get-Content -Path $baseSmokeOut -Raw -Encoding UTF8 } else { "" }
           Write-Host $baseJoined
           if ($baseSmokeExit -ne 0) {
             throw "基础包冻结态冒烟测试失败 (exit=$baseSmokeExit)"
+          }
+          if ($baseJoined -notmatch "\[SMOKE\] OK") {
+            throw "基础包冻结态冒烟测试未产出 OK 摘要: $baseJoined"
           }
           if ($baseJoined -notmatch "bundled_svn=True") {
             throw "基础包冻结态冒烟测试未检测到内置 SVN 就绪: $baseJoined"
@@ -131,12 +136,17 @@ jobs:
           if (Test-Path $env:DATAOG_HOME) {
             Remove-Item -Path $env:DATAOG_HOME -Recurse -Force -ErrorAction SilentlyContinue
           }
-          $smokeLines = & (Join-Path $patchTestDir "DataOG.exe") --smoke-test
-          $smokeExit = $LASTEXITCODE
-          $joined = ($smokeLines | Out-String)
+          $patchSmokeOut = Join-Path $env:RUNNER_TEMP "dataog_smoke_patch.txt"
+          if (Test-Path $patchSmokeOut) { Remove-Item $patchSmokeOut -Force -ErrorAction SilentlyContinue }
+          $patchProc = Start-Process -FilePath (Join-Path $patchTestDir "DataOG.exe") -ArgumentList "--smoke-test", "--smoke-test-out", $patchSmokeOut -Wait -PassThru -NoNewWindow
+          $smokeExit = $patchProc.ExitCode
+          $joined = if (Test-Path $patchSmokeOut) { Get-Content -Path $patchSmokeOut -Raw -Encoding UTF8 } else { "" }
           Write-Host $joined
           if ($smokeExit -ne 0) {
             throw "增量包冻结态冒烟测试失败 (exit=$smokeExit)"
+          }
+          if ($joined -notmatch "\[SMOKE\] OK") {
+            throw "增量包冻结态冒烟测试未产出 OK 摘要: $joined"
           }
           if ($joined -notmatch "patch_active=True") {
             throw "增量包冻结态冒烟测试未能激活增量补丁: $joined"

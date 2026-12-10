@@ -302,3 +302,100 @@ export async function promptRestartAfterInstall({
   });
   return true;
 }
+
+/**
+ * 左上角系统菜单点击「退出 Data.O.G」后优雅停止隐藏后台服务并提示关闭窗口。
+ */
+export async function confirmAndShutdownBackend({ reason = "system_menu_quit" } = {}) {
+  const confirmed = await new Promise((resolve) => {
+    const body = el(
+      "div",
+      { className: "restart-prompt-body" },
+      el(
+        "div",
+        { className: "restart-prompt-hero" },
+        el("div", { className: "restart-prompt-icon is-accent", "aria-hidden": "true" }, svgIcon("lock", 20)),
+        el(
+          "div",
+          { className: "restart-prompt-copy" },
+          el("div", { className: "restart-prompt-title", text: "安全退出 Data.O.G？" }),
+          el("div", {
+            className: "restart-prompt-desc",
+            text: "将优雅停止本地后台服务并完整保存工作区与配置，随时可再次从桌面图标打开。",
+          })
+        )
+      )
+    );
+
+    const cancelBtn = el("button", {
+      type: "button",
+      className: "mac-btn",
+      text: "取消",
+      onClick: () => Modal.close("cancel"),
+    });
+    const quitBtn = el("button", {
+      type: "button",
+      className: "mac-btn mac-btn-danger",
+      autofocus: true,
+      text: "安全退出",
+      onClick: () => Modal.close("quit"),
+    });
+
+    Modal.open({
+      title: "退出 Data.O.G",
+      body,
+      footer: [cancelBtn, quitBtn],
+      width: "min(430px, 90vw)",
+      onClose: (val) => resolve(val === "quit"),
+    });
+  });
+
+  if (!confirmed) return false;
+
+  try {
+    await platformApi.shutdownBackend(reason);
+  } catch (err) {
+    Toast.error(err?.message || "停止后台服务失败");
+    return false;
+  }
+
+  const doneBody = el(
+    "div",
+    { className: "restart-progress-wrap" },
+    el("div", { className: "restart-progress-icon is-done" }, svgIcon("check", 24)),
+    el("div", { className: "restart-status-title", text: "Data.O.G 已安全退出" }),
+    el("div", { className: "restart-status-sub", text: "后台服务已停止，您现在可以关闭此应用窗口。" })
+  );
+  Modal.open({
+    title: "已退出",
+    body: doneBody,
+    footer: [
+      el("button", {
+        type: "button",
+        className: "mac-btn mac-btn-primary",
+        text: "关闭窗口",
+        onClick: () => {
+          try {
+            window.close();
+          } catch (_e) {
+            // 忽略浏览器安全策略限制
+          }
+          Modal.close("closed");
+        },
+      }),
+    ],
+    width: "min(400px, 90vw)",
+  });
+  try {
+    setTimeout(() => {
+      try {
+        window.close();
+      } catch (_e) {
+        // ignore
+      }
+    }, 350);
+  } catch (_e) {
+    // ignore
+  }
+  return true;
+}

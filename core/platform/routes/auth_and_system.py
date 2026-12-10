@@ -112,6 +112,32 @@ def api_system_restart(
     )
 
 
+@router.post("/system/shutdown")
+def api_system_shutdown(
+    request: Request,
+    payload: Optional[SystemRestartPayload] = Body(default=None),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    runtime = getattr(request.app.state, "server_runtime", None)
+    if runtime is None or not hasattr(runtime, "request_shutdown"):
+        return _err("当前运行模式不支持内置停止服务，请手动关闭后台进程", 503)
+    reason = str((payload.reason if payload is not None else "") or "").strip()[:120]
+    suffix = f" ({reason})" if reason else ""
+    ctx.store.add_log("INFO", "system", f"收到前端安全退出指令{suffix}，正在停止 Data.O.G 后台服务...")
+    res = runtime.request_shutdown(reason=reason)
+    return JSONResponse(
+        content={
+            "ok": True,
+            "shutting_down": True,
+            "already_shutting_down": bool(res.get("already_shutting_down")),
+            "boot_id": ctx.boot_id,
+            "version": ctx.app_version,
+            "message": "Data.O.G 后台服务已安全停止",
+        },
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
 
 # =========================================================================
 # 全局任务与 SQL 日志抽屉接口

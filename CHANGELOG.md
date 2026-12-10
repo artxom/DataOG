@@ -8,6 +8,36 @@
 
 ---
 
+## [5.0.2] - 2026-12-10
+
+> **纯中文全屏壁纸欢迎页安装包、作者联系卡片与 Windows 零黑框静默后台运行**：彻底修复 `v5.0.1` 安装包在 Windows CI 下因 `.NET System.Drawing.Graphics.DrawImage` 参数重载不匹配导致全屏壁纸缺失、因默认 `DisableWelcomePage=yes` 未显示欢迎页以及因缺少 `ChineseSimplified.isl` 退回英文界面的三大问题；内置官方简体中文语言表并自动按 `Default.isl` 过滤兼容键，实现 **100% 纯中文界面 + 全屏原版桌面壁纸幕布 + 欢迎页（含温暖欢迎词、浏览器建议与最低版本、作者联系方式）+ 低音量《晨景》背景音乐**；将 Windows `DataOG.exe` 切换为原生 `--noconsole` (`SUBSYSTEM:WINDOWS`) 彻底消除后台黑框，配套单实例端口复用、老底座自动隐藏控制台兜底、无控制台致命异常 `MessageBoxW` 兜底及左上角菜单 **「退出 Data.O.G」** 安全优雅退服闭环。
+
+### Fixed
+- **Windows 安装包全屏默认壁纸渲染与位置修复 (`build_exe.py`, `installer/DataOG.iss`)**：
+  - 修复 `build_exe.py` 中 Windows PowerShell `.NET System.Drawing` 调用 `$g.DrawImage($src, $dstRect, $srcRect, ...)` 时因 `$dstRect` 使用 `Rectangle` 与 `$srcRect` (`RectangleF`) 重载不匹配导致 BMP 生成静默失败的缺陷，改为匹配的 `System.Drawing.RectangleF` 重载并输出 stderr 诊断；对 `setup_wallpaper.bmp` 生成失败实施强制中断（Fail-Fast），确保安装包必含高清全屏壁纸；
+  - `installer/DataOG.iss` 补齐 `BackdropForm.Position := poDesigned`、`BgImage.AutoSize := False`、`SWP_SHOWWINDOW` 与向导首次居中定位，确保打开安装包即以 `cover` 比例将默认桌面壁纸完整平铺当前屏幕。
+- **100% 纯中文安装包界面与欢迎页启用 (`installer/ChineseSimplified.isl`, `installer/DataOG.iss`, `build_exe.py`)**：
+  - 显式开启 `DisableWelcomePage=no`、`ShowLanguageDialog=no` 与 `WizardSizePercent=120,130`，彻底解决 Inno Setup 6 默认隐藏欢迎页导致看不见欢迎提示与背景内容的问题；
+  - 仓库内置 UTF-8 BOM + CRLF 官方简体中文语言表 `installer/ChineseSimplified.isl`，并在 `build_exe.py` 新增 `prepare_installer_language_file()` 读取安装机 `ISCC.exe` 同级 `Default.isl` 动态过滤 `[Messages]` 键（零版本漂移报错）；移除 `[Languages]` 英文回退并将快捷方式/标题/按钮全面中文化，实现安装包 100% 纯中文一致体验。
+
+### Added
+- **安装包欢迎页欢迎词与作者联系信息卡片 (`installer/DataOG.iss`)**：
+  - 重构欢迎页 `InitWelcomeCards()` 布局：顶部呈现 Data.O.G 温暖中文欢迎词与三层安全架构简介，下方以清晰分隔线依次展示 **「浏览器环境提示」**（含建议文案与最低运行版本 `Chrome 111+ / FireFox 121+（兼容 Edge 111+）`）及 **「关于 Data.O.G 与作者联系」**（与工作台「关于 Data.O.G」完全一致：作者 `artxom（莫政辉）`、电话 `131-6111-4561`、邮箱 `artxom@outlook.com`、主页 `github.com/artxom/DataOG`）。
+- **Windows 无控制台后台静默运行、单实例复用与「退出 Data.O.G」闭环 (`build_exe.py`, `app.py`, `core/app_kernel.py`, `core/platform/desktop_runtime.py`, `core/platform/routes/auth_and_system.py`, `static/js/ui/system_menu.js`, `static/js/ui/restart_manager.js`, `.github/workflows/ci.yml`)**：
+  - `build_exe.py` 将 PyInstaller 打包参数由 `--console` 切换为 `--noconsole` (`SUBSYSTEM:WINDOWS`)，彻底告别 Windows 10 CMD 与 Windows 11 Windows Terminal 后台黑框（前端应用打开后无任何残留黑框）；
+  - `app.py` 增强 `ensure_utf8_console_streams()` 自动将 `None` 标准流安全绑定至 `os.devnull`（UTF-8），遇致命启动异常自动弹出 Win32 原生错误对话框 (`MessageBoxW`)；重启子进程附带 `CREATE_NO_WINDOW`；
+  - 面向经由增量更新包升级的旧 `--console` 底座客户端，新增 `should_auto_hide_windows_console()` / `hide_own_windows_console()` 与 `frontend_ready_event` 联动：前端首次连通后自动隐藏独立控制台窗口（按 `GetConsoleProcessList <= 1` 守卫，绝不误藏开发者终端，亦提供 `--show-console` 调试开关）；
+  - 新增本地无代理直连单实例探测 `probe_existing_workbench_instance()`：用户关闭前端窗口后再次双击桌面图标，直接复用已在后台静默运行的同版本服务并立即拉起工作台窗口，杜绝重复僵尸进程；
+  - 新增 `POST /api/platform/system/shutdown` 与左上角 `Data.O.G ▾` 系统菜单 **「退出 Data.O.G」**，支持 Apple HIG `<dialog>` 确认后优雅停服并展示「Data.O.G 已安全退出」回执；
+  - `core/app_kernel.py` 新增 `--smoke-test-out <path>` 文件输出参数，`.github/workflows/ci.yml` 适配 `--noconsole` 冻结态冒烟检验（`Start-Process -Wait -PassThru`）。
+
+### Changed
+- **版本号与回归测试同步 (`v5.0.2`)**：
+  - 同步升级 `5.0.1 -> 5.0.2` 至 `app.py`、`core/app_kernel.py`、`core/platform/context.py`、`core/platform/plugin_sdk_exporter.py`、`static/index.html`、`static/js/ui/system_menu.js`、`static/js/views/updates_view.js`、`build_exe.py`、`installer/DataOG.iss`、`CHANGELOG.md`、`README.md` 与 `AGENTS.md`（维持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `wiki/` 基线不变）；
+  - `tests/test_desktop_runtime_and_restart.py` 与 `tests/test_plugin_platform.py` 扩展纯中文安装包、`ChineseSimplified.isl` 动态过滤、`--noconsole`、`RectangleF`、`/api/platform/system/shutdown` 与前端「退出 Data.O.G」完整闭环测试，全量 **205 项**自动化单元测试与 `--smoke-test` 100% 通过。
+
+---
+
 ## [5.0.1] - 2026-12-10
 
 > **独立应用窗口与火狐品牌化修复、全场景浏览器版本提示、原版无损高清壁纸还原与沉浸式 Windows 安装包升级**：彻底修复打开工作台时调用 Firefox 显示为普通浏览器窗口与火狐图标的问题，优先调用达标现代 Chromium (`--app=`) 原生独立应用窗口（自动避开过旧内核），并同步重构 Firefox 独立任务栏分组、全版本无框外壳与子进程 Data.O.G 图标/标题注入；在安装包欢迎页、控制台启动横幅、登录门禁与工作台打开态统一展示浏览器升级建议与建议最低版本号 (`Chrome 111+ / FireFox 121+`)；无损还原 3000×1965 原版默认桌面壁纸；将 Windows 免权限安装包升级为启动后全屏等比平铺默认桌面壁纸并低音量循环播放公版 CC0《晨景 (Morning Mood)》背景音乐（附随时静音按钮及本地自定义音频覆盖支持）。
