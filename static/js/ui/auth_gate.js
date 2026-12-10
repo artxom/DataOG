@@ -13,6 +13,7 @@ import {
   svgIcon,
 } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { createBrowserAdviceBanner } from "./browser_compat.js";
 import { Modal } from "./modal.js";
 import { Toast } from "./toast.js";
 
@@ -339,7 +340,8 @@ export class AuthGateController {
       el("div", { className: "mac-segmented auth-mode-seg", role: "tablist" }, segCodeBtn, segAccBtn),
       alertBanner,
       this.loginMode === "activation_code" ? activationBody : accountBody,
-      contactFooter
+      contactFooter,
+      createBrowserAdviceBanner()
     );
 
     this.mountEl.hidden = false;

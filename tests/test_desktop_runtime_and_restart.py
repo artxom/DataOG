@@ -19,8 +19,11 @@ from unittest import mock
 from app import APP_VERSION, create_app, resolve_static_dir
 from core.platform.context import PlatformContext
 from core.platform.desktop_runtime import (
+    BROWSER_MIN_VERSION_NOTICE,
+    BROWSER_RECOMMENDATION_NOTICE,
     DESKTOP_SHORTCUT_META_KEY,
     ServerRuntimeController,
+    _clean_browser_window_title,
     _prepare_chromium_profile_placement,
     _prepare_firefox_profile,
     build_browser_launch_command,
@@ -28,6 +31,7 @@ from core.platform.desktop_runtime import (
     build_restart_command,
     create_desktop_shortcut,
     ensure_first_launch_desktop_shortcut,
+    is_browser_version_recommended,
     open_workbench_maximized,
     should_skip_auto_shortcut,
     wait_for_port_available,
@@ -168,20 +172,57 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
                 ctx.close()
 
     def test_02_maximized_work_area_browser_launch_and_private_redaction(self) -> None:
-        """验证火狐优先启动、Chromium 次选高 DPI 参数、回退逻辑、Dock 清晰度样式与 rt_brw 路径脱敏."""
+        """验证现代 Chromium 原生独立应用优先、版本感知避开旧内核、Firefox 独立品牌化、回退逻辑与 rt_brw 路径脱敏."""
         with tempfile.TemporaryDirectory() as tmp:
             profile_dir = os.path.join(tmp, "rt_brw")
 
-            # 1. 第一优先：同时检测到 Firefox 与 Chromium 时优先以 Firefox 独立窗口模式启动
+            # 1. 第一优先：同时检测到现代 Chromium 与 Firefox 时，优先以 Chromium --app= 原生独立应用窗口（自带 Data.O.G 图标）启动
             fake_proc = mock.MagicMock(pid=43210)
             with (
+                mock.patch.dict(os.environ, {"DATAOG_BROWSER": ""}, clear=False),
+                mock.patch(
+                    "core.platform.desktop_runtime.find_chromium_app_browser",
+                    return_value=r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                ),
                 mock.patch(
                     "core.platform.desktop_runtime.find_firefox_browser",
                     return_value=r"C:\Program Files\Mozilla Firefox\firefox.exe",
                 ),
                 mock.patch(
+                    "core.platform.desktop_runtime.detect_browser_major_version",
+                    side_effect=lambda p, **kw: 132 if "chrome" in str(p).lower() else 136,
+                ),
+                mock.patch(
+                    "core.platform.desktop_runtime.get_screen_work_area",
+                    return_value=(0, 0, 1920, 1040),
+                ),
+                mock.patch(
+                    "core.platform.desktop_runtime.subprocess.Popen",
+                    return_value=fake_proc,
+                ) as m_ch_popen,
+            ):
+                ch_res = open_workbench_maximized("http://127.0.0.1:18080", profile_dir=profile_dir)
+            self.assertEqual(ch_res["mode"], "chromium_app")
+            self.assertTrue(ch_res["launched"])
+            self.assertEqual(ch_res["browser_engine"], "chrome")
+            self.assertEqual(ch_res["browser_version"], 132)
+            self.assertFalse(ch_res["browser_outdated"])
+            self.assertIn("--app=http://127.0.0.1:18080", m_ch_popen.call_args[0][0])
+
+            # 2. 版本感知：若本机 Chromium 低于最低建议版本 (< 111) 而 Firefox 达标 (>= 121)，自动改用 Firefox 独立工作台窗口
+            with (
+                mock.patch.dict(os.environ, {"DATAOG_BROWSER": ""}, clear=False),
+                mock.patch(
                     "core.platform.desktop_runtime.find_chromium_app_browser",
                     return_value=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                ),
+                mock.patch(
+                    "core.platform.desktop_runtime.find_firefox_browser",
+                    return_value=r"C:\Program Files\Mozilla Firefox\firefox.exe",
+                ),
+                mock.patch(
+                    "core.platform.desktop_runtime.detect_browser_major_version",
+                    side_effect=lambda p, **kw: 102 if "msedge" in str(p).lower() else 136,
                 ),
                 mock.patch(
                     "core.platform.desktop_runtime.get_screen_work_area",
@@ -195,6 +236,8 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
                 ff_res = open_workbench_maximized("http://127.0.0.1:18080", profile_dir=profile_dir)
             self.assertEqual(ff_res["mode"], "firefox_app")
             self.assertTrue(ff_res["launched"])
+            self.assertEqual(ff_res["browser_engine"], "firefox")
+            self.assertFalse(ff_res["browser_outdated"])
             ff_cmd = m_popen.call_args[0][0]
             self.assertEqual(ff_cmd[0], r"C:\Program Files\Mozilla Firefox\firefox.exe")
             self.assertIn("-no-remote", ff_cmd)
@@ -206,10 +249,26 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(ff_prof, "user.js")))
             self.assertTrue(os.path.isfile(os.path.join(ff_prof, "chrome", "userChrome.css")))
             self.assertTrue(os.path.isfile(os.path.join(ff_prof, "xulstore.json")))
+            with open(os.path.join(ff_prof, "user.js"), encoding="utf-8") as fh:
+                ujs = fh.read()
+            self.assertIn('user_pref("taskbar.grouping.useprofile", true);', ujs)
+            self.assertIn('user_pref("browser.startup.blankWindow", false);', ujs)
+            self.assertIn('user_pref("sidebar.revamp", false);', ujs)
             with open(os.path.join(ff_prof, "chrome", "userChrome.css"), encoding="utf-8") as fh:
                 uc_css = fh.read()
+            self.assertIn("#navigator-toolbox", uc_css)
+            self.assertIn("#sidebar-main", uc_css)
             self.assertIn("#nav-bar", uc_css)
             self.assertIn("#TabsToolbar", uc_css)
+
+            # 剥离 Firefox 窗口标题后缀验证
+            self.assertEqual(_clean_browser_window_title("Data.O.G — Mozilla Firefox"), "Data.O.G")
+            self.assertEqual(_clean_browser_window_title("Mozilla Firefox"), "Data.O.G")
+            self.assertIsNone(_clean_browser_window_title("Data.O.G"))
+            self.assertTrue(is_browser_version_recommended("chrome", 111))
+            self.assertFalse(is_browser_version_recommended("chrome", 110))
+            self.assertTrue(is_browser_version_recommended("firefox", 121))
+            self.assertFalse(is_browser_version_recommended("firefox", 115))
 
             # 验证 _prepare_firefox_profile 在 Windows (maximized) 与 macOS (visibleFrame normal) 的 xulstore 配置
             ff_win_prof = os.path.join(tmp, "ff_win")
@@ -244,20 +303,21 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
                 ],
             )
 
-            # 2. 第二优先：未安装 Firefox 时平滑回退至 Chromium 独立应用模式
+            # 2b. 未安装 Chromium 时平稳使用 Firefox 独立应用窗口
             with (
-                mock.patch("core.platform.desktop_runtime.find_firefox_browser", return_value=None),
+                mock.patch.dict(os.environ, {"DATAOG_BROWSER": ""}, clear=False),
+                mock.patch("core.platform.desktop_runtime.find_chromium_app_browser", return_value=None),
                 mock.patch(
-                    "core.platform.desktop_runtime.find_chromium_app_browser",
-                    return_value=r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                    "core.platform.desktop_runtime.find_firefox_browser",
+                    return_value=r"C:\Program Files\Mozilla Firefox\firefox.exe",
                 ),
+                mock.patch("core.platform.desktop_runtime.detect_browser_major_version", return_value=None),
                 mock.patch("core.platform.desktop_runtime.get_screen_work_area", return_value=(0, 0, 1920, 1040)),
-                mock.patch("core.platform.desktop_runtime.subprocess.Popen", return_value=fake_proc) as m_ch_popen,
+                mock.patch("core.platform.desktop_runtime.subprocess.Popen", return_value=fake_proc),
             ):
-                ch_res = open_workbench_maximized("http://127.0.0.1:18080", profile_dir=profile_dir)
-            self.assertEqual(ch_res["mode"], "chromium_app")
-            self.assertTrue(ch_res["launched"])
-            self.assertIn("--app=http://127.0.0.1:18080", m_ch_popen.call_args[0][0])
+                ff_only_res = open_workbench_maximized("http://127.0.0.1:18080", profile_dir=profile_dir)
+            self.assertEqual(ff_only_res["mode"], "firefox_app")
+            self.assertTrue(ff_only_res["launched"])
 
             # Windows Chromium 命令应含 --high-dpi-support=1 与 --start-maximized，且不传冲突的虚拟 --window-size
             win_cmd = build_browser_launch_command(
@@ -703,6 +763,166 @@ console.log("FRONTEND_RESTART_RUNTIME_OK");
             f"Node 前端重启交互验证失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
         self.assertIn("FRONTEND_RESTART_RUNTIME_OK", proc.stdout)
+
+    def test_05_browser_compat_prompts_original_wallpaper_and_installer_media(self) -> None:
+        """验证浏览器建议与最低版本提示、原版高清壁纸、Web Manifest 与安装包壁纸/BGM 配置."""
+        static_dir = resolve_static_dir()
+        project_root = os.path.dirname(static_dir)
+
+        # 1. 后端建议文案与最低版本常量
+        self.assertEqual(
+            BROWSER_RECOMMENDATION_NOTICE,
+            "建议下载最新的 Chrome 或 FireFox 浏览器，使用旧版浏览器可能导致部分功能异常或 UI 界面错乱",
+        )
+        self.assertIn("Chrome 111+", BROWSER_MIN_VERSION_NOTICE)
+        self.assertIn("FireFox 121+", BROWSER_MIN_VERSION_NOTICE)
+
+        # 2. 原版默认桌面壁纸分辨率与体积核验（确保非低分辨率压缩图）
+        wp_path = os.path.join(static_dir, "assets", "default_wallpaper.jpg")
+        self.assertTrue(os.path.isfile(wp_path))
+        wp_raw = open(wp_path, "rb").read()
+        self.assertGreater(len(wp_raw), 2 * 1024 * 1024, "默认壁纸应保留原版高清大图而非压缩缩略图")
+        self.assertTrue(wp_raw.startswith(b"\xff\xd8\xff"), "默认壁纸应为有效 JPEG 格式")
+        # 解析 JPEG SOF0/SOF2 帧头校验真实宽高 >= 2400x1600
+        i = 2
+        wp_w = wp_h = 0
+        while i + 9 < len(wp_raw):
+            if wp_raw[i] != 0xFF:
+                break
+            marker = wp_raw[i + 1]
+            if marker in (0xC0, 0xC1, 0xC2):
+                wp_h = int.from_bytes(wp_raw[i + 5 : i + 7], "big")
+                wp_w = int.from_bytes(wp_raw[i + 7 : i + 9], "big")
+                break
+            seg_len = int.from_bytes(wp_raw[i + 2 : i + 4], "big")
+            i += 2 + seg_len
+        self.assertGreaterEqual(wp_w, 2400, f"原版壁纸宽度异常偏小: {wp_w}x{wp_h}")
+        self.assertGreaterEqual(wp_h, 1600, f"原版壁纸高度异常偏小: {wp_w}x{wp_h}")
+
+        # 3. Web App Manifest 核验
+        manifest_path = os.path.join(static_dir, "manifest.webmanifest")
+        self.assertTrue(os.path.isfile(manifest_path))
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertEqual(manifest["name"], "Data.O.G")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertTrue(any(ic.get("src") == "/favicon.ico" for ic in manifest.get("icons") or []))
+
+        # 4. 安装包脚本 (UTF-8 BOM + 免权限 + 全屏壁纸 + 低音量 BGM + 欢迎页浏览器提示) 与音频资产
+        iss_path = os.path.join(project_root, "installer", "DataOG.iss")
+        iss_raw = open(iss_path, "rb").read()
+        self.assertTrue(iss_raw.startswith(b"\xef\xbb\xbf"))
+        iss_txt = iss_raw.decode("utf-8-sig")
+        for token in (
+            "PrivilegesRequired=lowest",
+            "InitFullscreenWallpaperBackdrop",
+            "setup_wallpaper.bmp",
+            "mciSendStringW",
+            "BGM_LOW_VOLUME",
+            "setup_bgm.mp3",
+            "MusicBtnClick",
+            BROWSER_RECOMMENDATION_NOTICE,
+            "Chrome 111+ / FireFox 121+",
+        ):
+            self.assertIn(token, iss_txt, f"installer/DataOG.iss 缺少关键项: {token}")
+
+        bgm_path = os.path.join(project_root, "installer", "assets", "morning_mood_cc0.mp3")
+        lic_path = os.path.join(project_root, "installer", "assets", "LICENSE_AUDIO.txt")
+        self.assertTrue(os.path.isfile(bgm_path))
+        self.assertTrue(os.path.isfile(lic_path))
+        self.assertGreater(os.path.getsize(bgm_path), 500_000)
+
+        import build_exe
+
+        self.assertEqual(
+            os.path.abspath(build_exe.resolve_installer_bgm_path(project_root)),
+            os.path.abspath(bgm_path),
+        )
+
+        # 5. 前端 browser_compat.js 零 XSS/零逆向依赖 + Node.js 逻辑回归
+        bc_path = os.path.join(static_dir, "js", "ui", "browser_compat.js")
+        with open(bc_path, encoding="utf-8") as fh:
+            bc_src = fh.read()
+        self.assertIsNone(
+            re.search(
+                r"\.\s*(?:innerHTML|outerHTML|insertAdjacentHTML)\b|\bwindow\.(?:alert|confirm|prompt)\s*\(",
+                bc_src,
+            )
+        )
+        self.assertIsNone(re.search(r"""from\s+["']\.\./(?:api|views|apps)/""", bc_src))
+
+        if getattr(sys, "frozen", False) or not shutil.which("node"):
+            return
+
+        node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class MockNode {
+  constructor(tag, ns = null) {
+    this.tagName = String(tag || "").toUpperCase();
+    this.ns = ns;
+    this.children = [];
+    this.attributes = {};
+    this.className = "";
+    this.textContent = "";
+    this.style = {};
+    this.dataset = {};
+  }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  appendChild(c) { if (c) this.children.push(c); return c; }
+}
+globalThis.Node = MockNode;
+globalThis.document = {
+  createElement: (tag) => new MockNode(tag),
+  createElementNS: (ns, tag) => new MockNode(tag, ns),
+  createTextNode: (txt) => ({ textContent: String(txt) }),
+};
+function collectText(node, out = []) {
+  if (!node) return out;
+  if (typeof node.textContent === "string" && node.textContent) out.push(node.textContent);
+  for (const c of node.children || []) collectText(c, out);
+  return out;
+}
+
+const root = process.argv[1];
+const mod = await import(pathToFileURL(path.join(root, "static/js/ui/browser_compat.js")).href);
+
+const okAll = () => true;
+const cNew = mod.detectBrowserCompatibility("Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", okAll);
+if (cNew.engine !== "chrome" || cNew.version !== 131 || cNew.outdated) throw new Error("Chrome 131 should be supported");
+
+const cOld = mod.detectBrowserCompatibility("Mozilla/5.0 Chrome/109.0.0.0 Safari/537.36", okAll);
+if (cOld.engine !== "chrome" || !cOld.outdated) throw new Error("Chrome 109 should be outdated");
+
+const fNew = mod.detectBrowserCompatibility("Mozilla/5.0 Gecko/20100101 Firefox/128.0", okAll);
+if (fNew.engine !== "firefox" || fNew.version !== 128 || fNew.outdated) throw new Error("Firefox 128 should be supported");
+
+const fOld = mod.detectBrowserCompatibility("Mozilla/5.0 Gecko/20100101 Firefox/115.0", okAll);
+if (fOld.engine !== "firefox" || !fOld.outdated) throw new Error("Firefox 115 should be outdated");
+
+const eOld = mod.detectBrowserCompatibility("Mozilla/5.0 Chrome/108.0.0.0 Safari/537.36 Edg/108.0.0.0", okAll);
+if (eOld.engine !== "edge" || !eOld.outdated) throw new Error("Edge 108 should be outdated");
+
+const banner = mod.createBrowserAdviceBanner(fOld);
+const txt = collectText(banner).join(" ");
+if (!txt.includes(mod.BROWSER_ADVICE_TEXT) || !txt.includes("Chrome 111+") || !txt.includes("FireFox 121+")) {
+  throw new Error("Banner missing advice or version text: " + txt);
+}
+if (!banner.className.includes("is-outdated")) throw new Error("Expected is-outdated class");
+
+console.log("BROWSER_COMPAT_OK");
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script, project_root],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node browser_compat 验证失败:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("BROWSER_COMPAT_OK", proc.stdout)
 
 
 if __name__ == "__main__":

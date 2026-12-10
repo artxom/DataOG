@@ -44,6 +44,8 @@ from starlette.concurrency import run_in_threadpool
 import update_bootstrap
 from core.platform.context import PlatformContext
 from core.platform.desktop_runtime import (
+    BROWSER_MIN_VERSION_NOTICE,
+    BROWSER_RECOMMENDATION_NOTICE,
     ServerRuntimeController,
     build_restart_command,
     ensure_first_launch_desktop_shortcut,
@@ -59,7 +61,7 @@ from core.platform.storage_paths import (
     resolve_private_storage_layout,
 )
 
-APP_VERSION = "5.0.0"
+APP_VERSION = "5.0.1"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
@@ -727,6 +729,7 @@ def create_app(
 
     mimetypes.add_type("video/mp4", ".mp4")
     mimetypes.add_type("image/webp", ".webp")
+    mimetypes.add_type("application/manifest+json", ".webmanifest")
     _WIKI_MIME_MAP = {
         **_PLUGIN_MIME_MAP,
         ".mp4": "video/mp4",
@@ -859,6 +862,7 @@ def run_smoke_test(
         raise RuntimeError(f"静态资源目录不存在: {static_dir}")
     for rel_asset in (
         "index.html",
+        "manifest.webmanifest",
         os.path.join("js", "main.js"),
         os.path.join("css", "workbench.css"),
         "dataog.ico",
@@ -1105,6 +1109,8 @@ def main() -> None:
         print(f"  [!] 提示: 默认端口 {args.port} 已被占用，已自动切换至端口 {port}")
     print(f"  [*] 本地工作台访问地址 : {url}")
     print("  [*] 数据存储架构       : 本地私有保险箱与团队共享工作区已分离就绪")
+    print(f"  [*] 浏览器环境提示     : {BROWSER_RECOMMENDATION_NOTICE}")
+    print(f"  [*] 建议最低运行版本   : {BROWSER_MIN_VERSION_NOTICE.replace('建议最低运行版本：', '')}")
     print("  [*] 按 Ctrl + C 可安全停止服务并退出。")
     print("=" * 74)
     ui_ok, ui_ver = check_static_ui_version_sync(resolve_static_dir(), APP_VERSION)

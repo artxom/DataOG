@@ -28,6 +28,10 @@ import {
 } from "./core/dom.js";
 import { store } from "./core/state.js";
 import { AuthGateController } from "./ui/auth_gate.js";
+import {
+  BROWSER_FULL_NOTICE,
+  detectBrowserCompatibility,
+} from "./ui/browser_compat.js";
 import { bindDialogLightDismissFallback } from "./ui/modal.js";
 import { SystemMenuController } from "./ui/system_menu.js";
 import { Toast } from "./ui/toast.js";
@@ -1194,6 +1198,19 @@ export async function bootstrapWorkbench() {
     }
     syncMenubarIndicators();
     syncVcsWatcher({ startup: true });
+    if (!window.__dataogBrowserNoticeShown) {
+      window.__dataogBrowserNoticeShown = true;
+      const browserCompat = detectBrowserCompatibility();
+      if (browserCompat.outdated) {
+        const verTag = browserCompat.version ? ` ${browserCompat.version}` : "";
+        Toast.warn(
+          `当前 ${browserCompat.label}${verTag} 版本偏低：${BROWSER_FULL_NOTICE}`,
+          12000
+        );
+      } else {
+        Toast.info(BROWSER_FULL_NOTICE, 7000);
+      }
+    }
   };
 
   authGateController = new AuthGateController({
@@ -1292,7 +1309,7 @@ export async function bootstrapWorkbench() {
     }
   });
 
-  // 初次渲染背景，随后探测离线授权状态：未激活则先拦截至登录门禁页，已激活自动进入桌面
+  // 初次渲染背景，随后探测离线授权状态：未激活则先拦截至登录门禁页（内含浏览器建议卡片），已激活直接进入桌面并弹出轻提示
   syncDesktopAppearance();
   syncMenubarIndicators();
 
