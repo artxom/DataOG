@@ -43,6 +43,7 @@ BROWSER_MIN_VERSION_NOTICE = (
     "建议最低运行版本：Chrome 111+ / FireFox 121+（兼容 Edge 111+）"
 )
 _CREATE_NO_WINDOW = 0x08000000
+_SW_HIDE = 0
 _SW_MAXIMIZE = 3
 _STARTF_USESHOWWINDOW = 0x00000001
 _SPI_GETWORKAREA = 0x0030
@@ -1383,6 +1384,92 @@ def open_workbench_maximized(
         return {"mode": "webbrowser_fallback", "launched": False}
 
 
+def should_auto_hide_windows_console(
+    *,
+    force: bool = False,
+    os_name: Optional[str] = None,
+    frozen: Optional[bool] = None,
+) -> bool:
+    """判断当前是否应在前端应用窗口拉起后自动隐藏控制台窗口（兼容老版 --console 底座经增量补丁升级）."""
+    eff_os = os.name if os_name is None else os_name
+    if eff_os != "nt":
+        return False
+    if force:
+        return True
+    if "unittest" in sys.modules or "pytest" in sys.modules:
+        return False
+    if any(flag in sys.argv for flag in ("--test", "--smoke-test", "--show-console", "--no-browser")):
+        return False
+    if (os.environ.get("DATAOG_SHOW_CONSOLE") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    eff_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    return eff_frozen
+
+
+def hide_own_windows_console(*, force: bool = False) -> bool:
+    """仅当当前进程独占自身控制台窗口时将其隐藏，绝不误隐藏开发者或 CI 宿主的终端窗口."""
+    if not should_auto_hide_windows_console(force=force):
+        return False
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        get_con_win = kernel32.GetConsoleWindow
+        get_con_win.restype = ctypes.c_void_p
+        hwnd = get_con_win()
+        if not hwnd:
+            return False
+
+        # 校验控制台关联进程数：若 > 1（如用户从 cmd/PowerShell 手动启动），绝不隐藏宿主终端
+        proc_list = (ctypes.c_uint32 * 4)()
+        get_proc_list = kernel32.GetConsoleProcessList
+        get_proc_list.argtypes = [ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32]
+        get_proc_list.restype = ctypes.c_uint32
+        attached_count = int(get_proc_list(proc_list, 4) or 0)
+        if attached_count > 1 and not force:
+            return False
+
+        show_win = user32.ShowWindow
+        show_win.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        show_win.restype = ctypes.c_bool
+        show_win(hwnd, _SW_HIDE)
+        return True
+    except Exception:
+        return False
+
+
+def probe_existing_workbench_instance(
+    host: str,
+    port: int,
+    *,
+    expected_version: str = "",
+    timeout_sec: float = 0.45,
+) -> Optional[Dict[str, Any]]:
+    """探测指定本地端口是否已有同版本 Data.O.G 后台服务运行（用于无控制台单实例快速复用，避免重复拉起僵尸进程）."""
+    import urllib.request
+
+    probe_url = f"http://{host}:{int(port)}/api/platform/auth/status"
+    try:
+        req = urllib.request.Request(probe_url, method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=max(0.15, float(timeout_sec))) as resp:
+            if int(getattr(resp, "status", 0) or 0) != 200:
+                return None
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(body, dict) or body.get("ok") is not True or not body.get("boot_id"):
+            return None
+        running_ver = str(body.get("version") or "").strip()
+        exp_ver = str(expected_version or "").strip()
+        if exp_ver and running_ver and running_ver != exp_ver:
+            return None
+        return {
+            "url": f"http://{host}:{int(port)}",
+            "version": running_ver,
+            "boot_id": str(body.get("boot_id") or ""),
+        }
+    except Exception:
+        return None
+
+
 def wait_port_ready_and_open_browser(
     host: str,
     port: int,
@@ -1391,8 +1478,10 @@ def wait_port_ready_and_open_browser(
     profile_dir: str = "",
     icon_path: str = "",
     timeout_sec: float = 12.0,
+    frontend_ready_event: Optional[threading.Event] = None,
+    auto_hide_console: bool = False,
 ) -> Dict[str, Any]:
-    """等待本地 HTTP 监听端口就绪后立即打开工作区全屏应用窗口."""
+    """等待本地 HTTP 监听端口就绪后立即打开工作区全屏应用窗口，并在前端启动后自动隐藏控制台."""
     deadline = time.monotonic() + max(1.0, float(timeout_sec))
     while time.monotonic() < deadline:
         try:
@@ -1408,6 +1497,12 @@ def wait_port_ready_and_open_browser(
             f"  [!] 警告: 检测到当前调用的 {eng} 版本 ({ver}) 低于建议最低要求！"
             f"{BROWSER_RECOMMENDATION_NOTICE}（{BROWSER_MIN_VERSION_NOTICE}）"
         )
+    if auto_hide_console and res.get("launched"):
+        if frontend_ready_event is not None:
+            frontend_ready_event.wait(timeout=4.0)
+        else:
+            time.sleep(1.2)
+        hide_own_windows_console()
     return res
 
 
@@ -1498,6 +1593,8 @@ class ServerRuntimeController:
         self._lock = threading.Lock()
         self.restart_requested: bool = False
         self.restart_reason: str = ""
+        self.shutdown_requested: bool = False
+        self.shutdown_reason: str = ""
 
     def request_restart(
         self,
@@ -1509,6 +1606,7 @@ class ServerRuntimeController:
         with self._lock:
             if self.restart_requested:
                 return {"accepted": True, "already_restarting": True}
+            self.shutdown_requested = False
             self.restart_requested = True
             self.restart_reason = str(reason or "").strip()[:120]
 
@@ -1516,6 +1614,25 @@ class ServerRuntimeController:
         timer.daemon = True
         timer.start()
         return {"accepted": True, "already_restarting": False}
+
+    def request_shutdown(
+        self,
+        *,
+        reason: str = "",
+        delay_sec: float = 0.25,
+    ) -> Dict[str, Any]:
+        """线程安全、幂等地触发后台优雅停止并退出（不重新拉起进程，供无控制台模式菜单「退出 Data.O.G」使用）."""
+        with self._lock:
+            if self.shutdown_requested:
+                return {"accepted": True, "already_shutting_down": True}
+            self.restart_requested = False
+            self.shutdown_requested = True
+            self.shutdown_reason = str(reason or "").strip()[:120]
+
+        timer = threading.Timer(max(0.0, float(delay_sec)), self._trigger_shutdown)
+        timer.daemon = True
+        timer.start()
+        return {"accepted": True, "already_shutting_down": False}
 
     def _trigger_shutdown(self) -> None:
         if self.on_restart_callback is not None:
@@ -1560,7 +1677,10 @@ def execute_process_restart(cmd: Sequence[str]) -> None:
             pass
 
     if os.name == "nt":
-        subprocess.Popen(argv, env=child_env, close_fds=True)
+        popen_kw: Dict[str, Any] = {"env": child_env, "close_fds": True}
+        if getattr(sys, "frozen", False):
+            popen_kw["creationflags"] = _CREATE_NO_WINDOW
+        subprocess.Popen(argv, **popen_kw)
         return
 
     os.execve(argv[0], argv, child_env)

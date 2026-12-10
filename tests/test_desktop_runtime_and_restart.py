@@ -33,6 +33,7 @@ from core.platform.desktop_runtime import (
     ensure_first_launch_desktop_shortcut,
     is_browser_version_recommended,
     open_workbench_maximized,
+    should_auto_hide_windows_console,
     should_skip_auto_shortcut,
     wait_for_port_available,
 )
@@ -452,6 +453,24 @@ class TestDesktopRuntimeAndRestartV481(unittest.TestCase):
             self.assertEqual(call_count["n"], 1)
             self.assertEqual(ctrl.restart_reason, "plugin_installed")
 
+            # 4b. /system/shutdown 停止后台服务不触发重启
+            shutdown_ev = threading.Event()
+            ctrl_stop = ServerRuntimeController(
+                host="127.0.0.1",
+                port=18080,
+                on_restart_callback=shutdown_ev.set,
+            )
+            app.state.server_runtime = ctrl_stop
+            rs = client.post("/api/platform/system/shutdown", json={"reason": "system_menu_quit"})
+            self.assertEqual(rs.status_code, 200)
+            bs = rs.json()
+            self.assertTrue(bs["ok"])
+            self.assertTrue(bs["shutting_down"])
+            self.assertFalse(bs["already_shutting_down"])
+            self.assertTrue(shutdown_ev.wait(timeout=2.0))
+            self.assertTrue(ctrl_stop.shutdown_requested)
+            self.assertFalse(ctrl_stop.restart_requested)
+
             # 5. build_restart_command 源码态与冻结态均附带 --no-browser --restart-wait-port
             src_cmd = build_restart_command(
                 port=18085,
@@ -617,6 +636,7 @@ globalThis.document = {
 
 let statusPollStep = 0;
 const restartCalls = [];
+const shutdownCalls = [];
 globalThis.fetch = async (url, opts = {}) => {
   const u = String(url);
   if (u.endsWith("/api/platform/system/restart")) {
@@ -627,6 +647,15 @@ globalThis.fetch = async (url, opts = {}) => {
       status: 200,
       headers: { get: () => "application/json" },
       async json() { return { ok: true, restarting: true, boot_id: "boot-old-1" }; },
+    };
+  }
+  if (u.endsWith("/api/platform/system/shutdown")) {
+    shutdownCalls.push(JSON.parse(opts.body || "{}"));
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      async json() { return { ok: true, shutting_down: true, boot_id: "boot-new-2" }; },
     };
   }
   if (u.endsWith("/api/platform/auth/status")) {
@@ -747,6 +776,24 @@ if (updPromptRes !== true || restartCalls.length !== 2 || restartCalls[1].reason
   throw new Error("Update immediate restart failed: " + JSON.stringify(restartCalls));
 }
 
+// 6. 验证「退出 Data.O.G」菜单项弹出确认框并触发 /api/platform/system/shutdown
+btn.click();
+const menuItems2 = findAll(menu, (n) => n.attributes?.role === "menuitem");
+const quitItem = menuItems2.find((m) => collectText(m).join(" ").includes("退出 Data.O.G"));
+if (!quitItem) throw new Error("Missing 退出 Data.O.G menu item");
+quitItem.click();
+const quitConfirmBtn = findAll(byId.get("global-modal-footer"), (n) => n.tagName === "BUTTON" && n.textContent === "安全退出")[0];
+if (!quitConfirmBtn) throw new Error("Missing 安全退出 button");
+quitConfirmBtn.click();
+await new Promise((r) => setTimeout(r, 80));
+if (shutdownCalls.length !== 1 || shutdownCalls[0].reason !== "system_menu_quit") {
+  throw new Error("Unexpected shutdown calls: " + JSON.stringify(shutdownCalls));
+}
+const quitReceiptBody = collectText(byId.get("global-modal-body")).join(" ");
+if (!quitReceiptBody.includes("已安全退出")) {
+  throw new Error("Expected shutdown receipt modal, got: " + quitReceiptBody);
+}
+
 console.log("FRONTEND_RESTART_RUNTIME_OK");
 """
         proc = subprocess.run(
@@ -780,7 +827,8 @@ console.log("FRONTEND_RESTART_RUNTIME_OK");
         # 2. 原版默认桌面壁纸分辨率与体积核验（确保非低分辨率压缩图）
         wp_path = os.path.join(static_dir, "assets", "default_wallpaper.jpg")
         self.assertTrue(os.path.isfile(wp_path))
-        wp_raw = open(wp_path, "rb").read()
+        with open(wp_path, "rb") as fh:
+            wp_raw = fh.read()
         self.assertGreater(len(wp_raw), 2 * 1024 * 1024, "默认壁纸应保留原版高清大图而非压缩缩略图")
         self.assertTrue(wp_raw.startswith(b"\xff\xd8\xff"), "默认壁纸应为有效 JPEG 格式")
         # 解析 JPEG SOF0/SOF2 帧头校验真实宽高 >= 2400x1600
@@ -808,14 +856,25 @@ console.log("FRONTEND_RESTART_RUNTIME_OK");
         self.assertEqual(manifest["display"], "standalone")
         self.assertTrue(any(ic.get("src") == "/favicon.ico" for ic in manifest.get("icons") or []))
 
-        # 4. 安装包脚本 (UTF-8 BOM + 免权限 + 全屏壁纸 + 低音量 BGM + 欢迎页浏览器提示) 与音频资产
+        # 4. 安装包脚本 (UTF-8 BOM + 纯中文 + 欢迎页与作者联系 + 免权限 + 全屏壁纸 + 低音量 BGM) 与音频/语言资产
         iss_path = os.path.join(project_root, "installer", "DataOG.iss")
-        iss_raw = open(iss_path, "rb").read()
+        with open(iss_path, "rb") as fh:
+            iss_raw = fh.read()
         self.assertTrue(iss_raw.startswith(b"\xef\xbb\xbf"))
         iss_txt = iss_raw.decode("utf-8-sig")
         for token in (
             "PrivilegesRequired=lowest",
+            "DisableWelcomePage=no",
+            "ShowLanguageDialog=no",
+            'Name: "chinesesimplified"',
+            "欢迎安装 Data.O.G",
+            "artxom",
+            "131-6111-4561",
+            "artxom@outlook.com",
+            "卸载 Data.O.G",
+            "InitWelcomeCards",
             "InitFullscreenWallpaperBackdrop",
+            "BackdropForm.Position := poDesigned",
             "setup_wallpaper.bmp",
             "mciSendStringW",
             "BGM_LOW_VOLUME",
@@ -825,6 +884,13 @@ console.log("FRONTEND_RESTART_RUNTIME_OK");
             "Chrome 111+ / FireFox 121+",
         ):
             self.assertIn(token, iss_txt, f"installer/DataOG.iss 缺少关键项: {token}")
+        self.assertNotIn('Name: "english"', iss_txt, "纯中文安装包不应混入英文回退语言定义")
+
+        isl_path = os.path.join(project_root, "installer", "ChineseSimplified.isl")
+        with open(isl_path, "rb") as fh:
+            isl_raw = fh.read()
+        self.assertTrue(isl_raw.startswith(b"\xef\xbb\xbf"), "ChineseSimplified.isl 必须带 UTF-8 BOM")
+        self.assertIn("LanguageName=简体中文", isl_raw.decode("utf-8-sig"))
 
         bgm_path = os.path.join(project_root, "installer", "assets", "morning_mood_cc0.mp3")
         lic_path = os.path.join(project_root, "installer", "assets", "LICENSE_AUDIO.txt")
@@ -838,6 +904,31 @@ console.log("FRONTEND_RESTART_RUNTIME_OK");
             os.path.abspath(build_exe.resolve_installer_bgm_path(project_root)),
             os.path.abspath(bgm_path),
         )
+        # 验证语言表过滤能按 Default.isl 自动剔除高版本扩展键并保持 UTF-8 BOM
+        with tempfile.TemporaryDirectory() as tmp_isl:
+            fake_iscc = os.path.join(tmp_isl, "ISCC.exe")
+            open(fake_iscc, "wb").close()
+            with open(os.path.join(tmp_isl, "Default.isl"), "w", encoding="utf-8") as fh:
+                fh.write("[Messages]\nSetupAppTitle=Setup\nButtonNext=&Next >\n")
+            staged_isl = build_exe.prepare_installer_language_file(fake_iscc, project_root, os.path.join(tmp_isl, "out"))
+            with open(staged_isl, "rb") as fh:
+                staged_raw = fh.read()
+            self.assertTrue(staged_raw.startswith(b"\xef\xbb\xbf"))
+            staged_txt = staged_raw.decode("utf-8-sig")
+            self.assertIn("SetupAppTitle=", staged_txt)
+            self.assertIn("ButtonNext=", staged_txt)
+            self.assertNotIn("SetupWindowTitle=", staged_txt)
+
+        # 验证 build_exe 使用 --noconsole 原生无黑框子系统，且 PowerShell DrawImage 使用匹配的 RectangleF 重载
+        with open(os.path.join(project_root, "build_exe.py"), encoding="utf-8") as fh:
+            build_src = fh.read()
+        self.assertIn('"--noconsole"', build_src)
+        self.assertIn("System.Drawing.RectangleF(0.0, 0.0", build_src)
+
+        # 验证老底座控制台隐藏守卫（测试态/非 Windows 不误隐藏）
+        self.assertFalse(should_auto_hide_windows_console(force=False, os_name="nt", frozen=True))
+        self.assertTrue(should_auto_hide_windows_console(force=True, os_name="nt", frozen=True))
+        self.assertFalse(should_auto_hide_windows_console(force=True, os_name="posix", frozen=True))
 
         # 5. 前端 browser_compat.js 零 XSS/零逆向依赖 + Node.js 逻辑回归
         bc_path = os.path.join(static_dir, "js", "ui", "browser_compat.js")

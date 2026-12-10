@@ -14,7 +14,7 @@ import sys
 import time
 import traceback
 
-BASE_APP_VERSION = "5.0.1"
+BASE_APP_VERSION = "5.0.2"
 
 
 def disable_windows_console_quick_edit() -> None:
@@ -37,14 +37,34 @@ def disable_windows_console_quick_edit() -> None:
 
 
 def ensure_utf8_console_streams() -> None:
-    """确保 Windows / CI 重定向控制台下标准输出流支持 UTF-8 中文输出而不抛 UnicodeEncodeError."""
+    """确保 Windows / CI 与 PyInstaller --noconsole 无控制台模式下标准流安全可用且支持 UTF-8 中文输出."""
     for stream_name in ("stdout", "stderr"):
         stream = getattr(sys, stream_name, None)
-        if stream is not None and hasattr(stream, "reconfigure"):
+        if stream is None:
+            try:
+                setattr(sys, stream_name, open(os.devnull, "w", encoding="utf-8", errors="replace"))
+            except Exception:
+                pass
+            continue
+        if hasattr(stream, "reconfigure"):
             try:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+def _show_windows_fatal_dialog(title: str, message: str) -> None:
+    """在 --noconsole 无控制台冻结态下若遇致命启动异常，弹出原生 Win32 错误对话框避免静默无感退出."""
+    if os.name != "nt" or not getattr(sys, "frozen", False):
+        return
+    if any(flag in sys.argv for flag in ("--test", "--smoke-test")) or "unittest" in sys.modules:
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, str(message)[:1600], str(title), 0x00000010)  # type: ignore[attr-defined]
+    except Exception:
+        pass
 
 
 def _write_startup_crash_log_fallback(err_text: str) -> None:
@@ -60,13 +80,24 @@ def _write_startup_crash_log_fallback(err_text: str) -> None:
         pass
 
 
-def pause_on_windows_console(prompt_msg: str = "\n请按回车键 (Enter) 关闭此控制台窗口...") -> None:
-    """在 Windows 控制台中暂停，防止双击启动 exe 时发生闪退无法看清报错."""
+def pause_on_windows_console(
+    prompt_msg: str = "\n请按回车键 (Enter) 关闭此控制台窗口...",
+    *,
+    error_detail: str = "",
+) -> None:
+    """在 Windows 控制台中暂停（有控制台时等待回车，无控制台 --noconsole 冻结态改弹原生错误框）."""
     if getattr(sys, "frozen", False) or os.name == "nt":
+        if sys.stdin is None or not hasattr(sys.stdin, "readline"):
+            if error_detail:
+                _show_windows_fatal_dialog("Data.O.G 启动异常", error_detail)
+            return
         try:
             input(prompt_msg)
         except Exception:
-            time.sleep(10)
+            if error_detail:
+                _show_windows_fatal_dialog("Data.O.G 启动异常", error_detail)
+            else:
+                time.sleep(2)
 
 
 ensure_utf8_console_streams()
@@ -96,7 +127,7 @@ except BaseException as _patch_exc:
             print("=" * 74)
             print(_err_text)
             _write_startup_crash_log_fallback(_err_text)
-            pause_on_windows_console()
+            pause_on_windows_console(error_detail=_err_text)
             sys.exit(1)
     else:
         _err_text = traceback.format_exc()
@@ -105,7 +136,7 @@ except BaseException as _patch_exc:
         print("=" * 74)
         print(_err_text)
         _write_startup_crash_log_fallback(_err_text)
-        pause_on_windows_console()
+        pause_on_windows_console(error_detail=_err_text)
         sys.exit(1)
 
 APP_VERSION = _kernel.APP_VERSION
@@ -157,5 +188,5 @@ if __name__ == "__main__":
             print("=" * 74)
             print(crash_text)
             _write_startup_crash_log_fallback(crash_text)
-            pause_on_windows_console()
+            pause_on_windows_console(error_detail=crash_text)
             sys.exit(1)
