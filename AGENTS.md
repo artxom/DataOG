@@ -68,10 +68,11 @@
 2. **分支与提交规范**：
    - `main` 始终保持测试全绿、文档与版本号同步、可直接打包发布；工作分支一律从最新 `main` 切出（`feat/<name>` / `fix/<name>` / `refactor/<name>` / `docs/<name>` / `chore/<name>`）。
    - 遵循 Conventional Commits（`<type>(<scope>): <中文简明摘要>`），提交前运行 `git status` 与 `git diff` 核查，严禁混入 `.db`/日志/密钥。
-3. **实景 Wiki 手册按需同步与 CHANGELOG 感知规范（显式触发）**：
+3. **实景 Wiki 手册按需同步、文案风格与 CHANGELOG 感知规范（显式触发）**：
    - 依托 `tools/wiki_studio/`（代码路径与关键词映射 `chapter_map.json` + 基线状态 `studio_state.json` + CHANGELOG 感知增量录制 CLI `cli.py`）：
      - **日常发版零干扰**：常规 `PATCH` / `MINOR` / `MAJOR` 迭代发版**严禁自动重录或修改 `wiki/` 目录**，手册页面保留上次真实录制的基线版本号；
-     - **按需显式触发**：仅当用户**明确提出需要录制或更新 Wiki** 时，先执行 `python3 tools/wiki_studio/cli.py status`，由工具结合 `CHANGELOG.md` 中自上次录制版本 (`last_filmed_version`) 以来的新增变更条目与 `git diff` 精准识别受影响的**应用串讲视频**与**操作页步骤微视频**，向用户呈现建议重录清单并确认后，再执行 `cli.py record` 定向重录、完成 `verify-assets` 与双模式视觉验收。
+     - **按需显式触发**：仅当用户**明确提出需要录制或更新 Wiki** 时，先执行 `python3 tools/wiki_studio/cli.py status`，由工具结合 `CHANGELOG.md` 中自上次录制版本 (`last_filmed_version`) 以来的新增变更条目与 `git diff` 精准识别受影响的**应用串讲视频**与**操作页步骤微视频**，向用户呈现建议重录清单并确认后，再执行 `cli.py record` 定向重录、完成 `verify-assets` 与双模式视觉验收；
+     - **干练务实文案与解说词铁律**：Wiki 读者为数仓、DBA、ETL 与数据治理从业者，任何视频解说词、字幕与手册正文均须采用**资深同行演示的平视、干练、务实口吻**——常规工程术语（`Schema`/`DDL`/`ALTER`/`EXPLAIN`/字段精度/血缘/只读会话/事务回滚）直接使用，**既严禁堆砌空泛 PPT 技术辞藻（如“赋能/底座中枢/数智一体化矩阵/桌面美学”），更严禁过度接地气的市井叫卖腔、土味俗语、降智生活比喻与职场讨好话术（如“大白话/秒通/一键活/抓漏网之鱼/拍脑袋/升坏了/不串味/当成一台桌面电脑/向领导证明”）**。动笔修改或录制前**必须先阅读 [wiki-editorial Skill](file:///Users/artxom/code/DataOG/.agents/skills/wiki-editorial/SKILL.md) 与 `tools/wiki_studio/README.md`**，完成双向红线自检（大范围修改解说词时先交用户审稿确认）后再执行录制。
 4. **本地双门禁校验、强制升版打 Tag 与自动编译发版（核心铁律）**：
    - **合并门禁**：全量单元测试严守**发布前本地完成**原则；合入 `main` 前必须在本地 100% 通过 `python3 -m unittest discover -s tests -p "test_*.py" -v` 与 `python3 app.py --smoke-test`。
    - **每次变更强制升版并触发 GitHub Actions 纯打包发版**：`.github/workflows/ci.yml` 仅在推送 `v*` 标签或手动调度时运行，执行 `python build_exe.py --skip-tests` 编译精简 Windows `DataOG.exe`、运行 `DataOG.exe --smoke-test` 后，一次性产出并发布四类产物至 GitHub Release：**免管理员权限安装包 (`DataOG-Setup-Windows-x64-vX.Y.Z.exe`, Inno Setup `PrivilegesRequired=lowest`)**、**精简便携包 (`DataOG-Windows-x64-vX.Y.Z.zip`)**、**独立离线可融合手册包 (`DataOG-Wiki-Offline-vX.Y.Z.zip`)** 与 **加密增量升级包 (`DataOG-Update-vX.Y.Z.zip`)**。因此，**任何涉及后端、前端、构建或运行时行为的变更合入 `main` 时，必须按 SemVer 递增版本号**（修复/优化/微调升 `PATCH`，新特性升 `MINOR`），按 [release-and-ship Skill](file:///Users/artxom/code/DataOG/.agents/skills/release-and-ship/SKILL.md) 同步全部版本声明与文档（**禁止改动 `WORKSPACE_FORMAT_VERSION`**），推送 `main` 后立即创建并推送附注标签 `git tag -a vX.Y.Z -m "..."` 与 `git push origin vX.Y.Z` 触发云端打包发布（仅纯规则/注释调整且用户明确要求不发版时例外）。
