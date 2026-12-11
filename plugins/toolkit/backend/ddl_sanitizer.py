@@ -59,7 +59,10 @@ PG_ONLY_WITH_OPTIONS: FrozenSet[str] = frozenset(
 )
 
 _DOLLAR_TAG_RE = re.compile(r"^\$([a-zA-Z_][a-zA-Z0-9_]*)?\$$")
-_SET_SEARCH_PATH_RE = re.compile(r"^SET\s+(?:LOCAL\s+)?search_path\b", re.IGNORECASE)
+_SET_SEARCH_PATH_RE = re.compile(
+    r"^SET\s+(?:LOCAL\s+|SESSION\s+)?(?:search_path|current_schema)\b",
+    re.IGNORECASE,
+)
 _COMMENT_ON_RE = re.compile(r"^COMMENT\s+ON\b", re.IGNORECASE)
 _DEFERRED_FK_RE = re.compile(
     r"^ALTER\s+TABLE\b[\s\S]*\bADD\s+CONSTRAINT\b[\s\S]*\bFOREIGN\s+KEY\b",
@@ -398,10 +401,140 @@ def _unquote_ident(ident: str) -> str:
     return s
 
 
+def extract_schema_from_set_search_path(stmt: str) -> str:
+    """从 `SET [LOCAL|SESSION] search_path|current_schema (=|TO) ...` 提取首个具体业务 Schema 名."""
+    head = strip_leading_comments(stmt)
+    m = re.match(
+        r"^SET\s+(?:LOCAL\s+|SESSION\s+)?(?:search_path|current_schema)\s*(?:=|TO)\s*(.+)$",
+        head,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        return ""
+    rhs = m.group(1).strip().rstrip(";").strip()
+    if not rhs or rhs.upper() == "DEFAULT":
+        return ""
+    # 按顶层逗号切分，兼容引号内逗号与 `"$user", rdam, public` 写法
+    parts: List[str] = []
+    buf: List[str] = []
+    in_dq = False
+    in_sq = False
+    for ch in rhs:
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+        elif ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+        elif ch == "," and not in_dq and not in_sq:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+
+    skip_tokens = {"$user", "pg_catalog", "pg_temp"}
+    fallback = ""
+    for raw_tok in parts:
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if len(tok) >= 2 and tok[0] == "'" and tok[-1] == "'":
+            tok = tok[1:-1].replace("''", "'").strip()
+        clean = _unquote_ident(tok).strip()
+        if not clean or clean.lower() in skip_tokens:
+            continue
+        if clean.lower() == "public":
+            if not fallback:
+                fallback = clean
+            continue
+        return clean
+    return fallback
+
+
 def _make_schema_prefix_re(old_schema: str) -> re.Pattern[str]:
     clean = _unquote_ident(old_schema)
     esc = re.escape(clean)
     return re.compile(rf'(?:"{esc}"|{esc})\s*\.', re.IGNORECASE)
+
+
+def _should_replace_schema_token(raw_schema_tok: str, old_clean: str, new_clean: str) -> bool:
+    """判断已有 Schema 前缀是否需要重写为目标 Schema（含跨 Schema 映射与大小写精确对齐）."""
+    if not new_clean:
+        return False
+    found_clean = _unquote_ident(raw_schema_tok)
+    if not found_clean:
+        return False
+    matches_source = (bool(old_clean) and found_clean.lower() == old_clean.lower()) or (
+        found_clean.lower() == new_clean.lower()
+    )
+    if not matches_source:
+        return False
+    if found_clean != new_clean:
+        return True
+    # 目标 Schema 含大写或特殊字符而源码未加双引号时，必须补引号防止 PG/DWS 自动折叠小写
+    is_quoted = len(raw_schema_tok) >= 2 and raw_schema_tok[0] == '"' and raw_schema_tok[-1] == '"'
+    if not is_quoted and (new_clean != new_clean.lower()):
+        return True
+    return False
+
+
+def _rewrite_or_qualify_two_part(
+    stmt: str,
+    prefix_pat: str,
+    old_clean: str,
+    new_clean: str,
+    *,
+    suffix_lookahead: str = "",
+) -> Tuple[str, bool]:
+    """重写已有 Schema 前缀，或为无 Schema 前缀对象补齐 `"new_clean".`；返回 (new_stmt, qualified_unprefixed)."""
+    q_new = f"{_quote_ident(new_clean)}."
+    pat = re.compile(
+        prefix_pat + rf"({_IDENT_PART})(?:\s*\.\s*({_IDENT_PART}))?" + suffix_lookahead,
+        re.IGNORECASE,
+    )
+    qualified = False
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal qualified
+        lead, tok1, tok2 = m.group(1), m.group(2), m.group(3)
+        if tok2 is not None:
+            if _should_replace_schema_token(tok1, old_clean, new_clean):
+                return f"{lead}{q_new}{tok2}"
+            return m.group(0)
+        qualified = True
+        return f"{lead}{q_new}{tok1}"
+
+    out = pat.sub(_repl, stmt, count=1)
+    return out, qualified
+
+
+def _rewrite_or_qualify_comment_column(
+    stmt: str,
+    old_clean: str,
+    new_clean: str,
+) -> Tuple[str, bool]:
+    """处理 `COMMENT ON COLUMN [schema.]table.column IS ...`，精确区分 2 段无 Schema 与 3 段带 Schema."""
+    q_new = f"{_quote_ident(new_clean)}."
+    pat = re.compile(
+        rf"^(COMMENT\s+ON\s+COLUMN\s+)({_IDENT_PART})\s*\.\s*({_IDENT_PART})(?:\s*\.\s*({_IDENT_PART}))?(?=\s+IS\b)",
+        re.IGNORECASE,
+    )
+    qualified = False
+
+    def _repl(m: re.Match[str]) -> str:
+        nonlocal qualified
+        lead, tok1, tok2, tok3 = m.group(1), m.group(2), m.group(3), m.group(4)
+        if tok3 is not None:
+            if _should_replace_schema_token(tok1, old_clean, new_clean):
+                return f"{lead}{q_new}{tok2}.{tok3}"
+            return m.group(0)
+        qualified = True
+        return f"{lead}{q_new}{tok1}.{tok2}"
+
+    out = pat.sub(_repl, stmt, count=1)
+    return out, qualified
 
 
 def rewrite_statement_schema(
@@ -412,99 +545,122 @@ def rewrite_statement_schema(
     *,
     target_dialect: str = "",
 ) -> str:
-    """安全重写语句头部的 Schema 限定符（仅修改对象声明位置，不触碰字符串常量或注释正文）."""
+    """安全重写或补齐语句头部的 Schema 限定符（仅修改对象声明位置，不触碰字符串常量或注释正文）."""
     old_clean = _unquote_ident(old_schema)
     new_clean = _unquote_ident(new_schema)
     norm_dialect = str(target_dialect or "").upper()
 
-    # SQLite 单库下剥离 main. 前缀
+    # SQLite 单库下剥离源/目标 Schema 前缀
     if norm_dialect == "SQLITE":
-        schema_to_strip = new_clean or old_clean
-        if schema_to_strip:
-            s_re = _make_schema_prefix_re(schema_to_strip)
+        schemas_to_strip = [s for s in dict.fromkeys([old_clean, new_clean]) if s]
+        out = stmt
+        for sch in schemas_to_strip:
+            s_re = _make_schema_prefix_re(sch)
             if kind == "CREATE_TABLE":
-                return re.sub(
+                out = re.sub(
                     r"(CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)"
                     + s_re.pattern,
                     r"\1",
-                    stmt,
+                    out,
                     count=1,
                     flags=re.IGNORECASE,
                 )
-            if kind == "CREATE_INDEX":
-                return re.sub(
-                    r"(\bON\s+)" + s_re.pattern,
+            elif kind == "CREATE_INDEX":
+                out = re.sub(
+                    rf"^(CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:(?!ON\b){_IDENT_PART}\s+)?ON\s+(?:ONLY\s+)?)"
+                    + s_re.pattern,
                     r"\1",
-                    stmt,
+                    out,
                     count=1,
                     flags=re.IGNORECASE,
                 )
-        return stmt
+        return out
 
-    if not old_clean or not new_clean or old_clean.lower() == new_clean.lower():
+    if not new_clean:
         return stmt
-
-    q_new = f"{_quote_ident(new_clean)}."
-    s_re = _make_schema_prefix_re(old_clean)
 
     if kind == "CREATE_TABLE":
-        return re.sub(
-            r"(CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)"
-            + s_re.pattern,
-            rf"\1{q_new}",
+        out, _ = _rewrite_or_qualify_two_part(
             stmt,
-            count=1,
-            flags=re.IGNORECASE,
+            r"^(CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)",
+            old_clean,
+            new_clean,
         )
+        return out
+
     if kind == "PARTITION_OF":
-        out = re.sub(
-            r"(CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)"
-            + s_re.pattern,
-            rf"\1{q_new}",
+        out, _ = _rewrite_or_qualify_two_part(
             stmt,
-            count=1,
-            flags=re.IGNORECASE,
+            r"^(CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)",
+            old_clean,
+            new_clean,
         )
-        out = re.sub(
-            r"(\bPARTITION\s+OF\s+)" + s_re.pattern,
-            rf"\1{q_new}",
+        out, _ = _rewrite_or_qualify_two_part(
             out,
-            count=1,
-            flags=re.IGNORECASE,
+            r"(\bPARTITION\s+OF\s+)",
+            old_clean,
+            new_clean,
         )
         return out
+
     if kind == "CREATE_INDEX":
-        return re.sub(
-            r"(\bON\s+(?:ONLY\s+)?)" + s_re.pattern,
-            rf"\1{q_new}",
+        out, _ = _rewrite_or_qualify_two_part(
             stmt,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-    if kind == "COMMENT":
-        return re.sub(
-            r"(COMMENT\s+ON\s+(?:TABLE|COLUMN)\s+)" + s_re.pattern,
-            rf"\1{q_new}",
-            stmt,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-    if kind == "FOREIGN_KEY":
-        out = re.sub(
-            r"(ALTER\s+TABLE\s+(?:ONLY\s+)?)" + s_re.pattern,
-            rf"\1{q_new}",
-            stmt,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-        out = re.sub(
-            r"(\bREFERENCES\s+)" + s_re.pattern,
-            rf"\1{q_new}",
-            out,
-            count=1,
-            flags=re.IGNORECASE,
+            rf"^(CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:(?!ON\b){_IDENT_PART}\s+)?ON\s+(?:ONLY\s+)?)",
+            old_clean,
+            new_clean,
         )
         return out
+
+    if kind == "COMMENT":
+        if re.match(r"^COMMENT\s+ON\s+COLUMN\b", stmt, re.IGNORECASE):
+            out, _ = _rewrite_or_qualify_comment_column(stmt, old_clean, new_clean)
+            return out
+        if re.match(r"^COMMENT\s+ON\s+TABLE\b", stmt, re.IGNORECASE):
+            out, _ = _rewrite_or_qualify_two_part(
+                stmt,
+                r"^(COMMENT\s+ON\s+TABLE\s+)",
+                old_clean,
+                new_clean,
+                suffix_lookahead=r"(?=\s+IS\b)",
+            )
+            return out
+        return stmt
+
+    if kind == "FOREIGN_KEY":
+        out, _ = _rewrite_or_qualify_two_part(
+            stmt,
+            r"^(ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?)",
+            old_clean,
+            new_clean,
+        )
+        out, _ = _rewrite_or_qualify_two_part(
+            out,
+            r"(\bFOREIGN\s+KEY\s*\([^\)]*\)\s*REFERENCES\s+)",
+            old_clean,
+            new_clean,
+        )
+        return out
+
+    if kind == "OTHER":
+        if re.match(r"^ALTER\s+TABLE\b", stmt, re.IGNORECASE):
+            out, _ = _rewrite_or_qualify_two_part(
+                stmt,
+                r"^(ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?)",
+                old_clean,
+                new_clean,
+            )
+            return out
+        if re.match(r"^CREATE\s+(?:TEMP\s+|TEMPORARY\s+|UNLOGGED\s+)?SEQUENCE\b", stmt, re.IGNORECASE):
+            out, _ = _rewrite_or_qualify_two_part(
+                stmt,
+                r"^(CREATE\s+(?:TEMP\s+|TEMPORARY\s+|UNLOGGED\s+)?SEQUENCE\s+(?:IF\s+NOT\s+EXISTS\s+)?)",
+                old_clean,
+                new_clean,
+            )
+            return out
+        return stmt
+
     return stmt
 
 
@@ -779,7 +935,9 @@ def sanitize_ddl_for_target(
 
     stmts = split_sql_statements(ddl_content)
     plan = SanitizedDdlPlan()
-    eff_target_schema = str(target_schema or "").strip() or str(source_schema or "").strip()
+    eff_source_schema = str(source_schema or "").strip()
+    eff_target_schema = str(target_schema or "").strip() or eff_source_schema
+    auto_qualified = False
 
     for raw_stmt in stmts:
         kind = classify_ddl_statement(raw_stmt)
@@ -787,6 +945,12 @@ def sanitize_ddl_for_target(
             continue
 
         if kind == "SET_SEARCH_PATH":
+            parsed_sp = extract_schema_from_set_search_path(raw_stmt)
+            if parsed_sp:
+                if not eff_source_schema:
+                    eff_source_schema = parsed_sp
+                if not eff_target_schema:
+                    eff_target_schema = parsed_sp
             plan.skipped_stmts.append(("跳过 SET search_path", raw_stmt))
             continue
 
@@ -797,9 +961,12 @@ def sanitize_ddl_for_target(
                 if norm_target == "SQLITE":
                     _add_note(plan.transformations, "跳过 COMMENT ON (SQLite)")
                 continue
+            cleaned = strip_leading_comments(raw_stmt)
             remapped = rewrite_statement_schema(
-                raw_stmt, kind, source_schema, eff_target_schema, target_dialect=norm_target
+                cleaned, kind, eff_source_schema, eff_target_schema, target_dialect=norm_target
             )
+            if remapped != cleaned and eff_source_schema.lower() == eff_target_schema.lower():
+                auto_qualified = True
             plan.executable_stmts.append((kind, remapped))
             continue
 
@@ -808,9 +975,12 @@ def sanitize_ddl_for_target(
                 reason = "SQLite 不支持 ALTER TABLE ADD FOREIGN KEY" if norm_target == "SQLITE" else "已关闭外键同步"
                 plan.skipped_stmts.append((reason, raw_stmt))
                 continue
+            cleaned = strip_leading_comments(raw_stmt)
             remapped = rewrite_statement_schema(
-                raw_stmt, kind, source_schema, eff_target_schema, target_dialect=norm_target
+                cleaned, kind, eff_source_schema, eff_target_schema, target_dialect=norm_target
             )
+            if remapped != cleaned and eff_source_schema.lower() == eff_target_schema.lower():
+                auto_qualified = True
             plan.deferred_fk_stmts.append(remapped)
             continue
 
@@ -826,10 +996,12 @@ def sanitize_ddl_for_target(
                 continue
             cleaned = strip_leading_comments(raw_stmt)
             cleaned = re.sub(r'\s+TABLESPACE\s+("[^"]+"|[a-zA-Z0-9_\'\.]+)', "", cleaned, flags=re.IGNORECASE)
-            cleaned = rewrite_statement_schema(
-                cleaned, kind, source_schema, eff_target_schema, target_dialect=norm_target
+            remapped = rewrite_statement_schema(
+                cleaned, kind, eff_source_schema, eff_target_schema, target_dialect=norm_target
             )
-            plan.executable_stmts.append((kind, cleaned))
+            if remapped != cleaned and eff_source_schema.lower() == eff_target_schema.lower():
+                auto_qualified = True
+            plan.executable_stmts.append((kind, remapped))
             continue
 
         if kind == "CREATE_TABLE":
@@ -840,10 +1012,12 @@ def sanitize_ddl_for_target(
                 cleaned = _sanitize_create_table_to_sqlite(cleaned, notes=plan.transformations)
             else:
                 cleaned = _sanitize_create_table_to_pg(cleaned, pg_ver_num=target_pg_ver_num, notes=plan.transformations)
-            cleaned = rewrite_statement_schema(
-                cleaned, kind, source_schema, eff_target_schema, target_dialect=norm_target
+            remapped = rewrite_statement_schema(
+                cleaned, kind, eff_source_schema, eff_target_schema, target_dialect=norm_target
             )
-            plan.executable_stmts.append((kind, cleaned))
+            if remapped != cleaned and eff_source_schema.lower() == eff_target_schema.lower():
+                auto_qualified = True
+            plan.executable_stmts.append((kind, remapped))
             continue
 
         if kind == "CREATE_INDEX":
@@ -852,21 +1026,30 @@ def sanitize_ddl_for_target(
                 continue
             cleaned = strip_leading_comments(raw_stmt)
             cleaned = _sanitize_create_index(cleaned, target_dialect=norm_target, notes=plan.transformations)
-            cleaned = rewrite_statement_schema(
-                cleaned, kind, source_schema, eff_target_schema, target_dialect=norm_target
+            remapped = rewrite_statement_schema(
+                cleaned, kind, eff_source_schema, eff_target_schema, target_dialect=norm_target
             )
-            plan.executable_stmts.append((kind, cleaned))
+            if remapped != cleaned and eff_source_schema.lower() == eff_target_schema.lower():
+                auto_qualified = True
+            plan.executable_stmts.append((kind, remapped))
             continue
 
         # OTHER
         cleaned = strip_leading_comments(raw_stmt)
         if cleaned:
-            plan.executable_stmts.append((kind, cleaned))
+            remapped = rewrite_statement_schema(
+                cleaned, kind, eff_source_schema, eff_target_schema, target_dialect=norm_target
+            )
+            if remapped != cleaned and eff_source_schema.lower() == eff_target_schema.lower():
+                auto_qualified = True
+            plan.executable_stmts.append((kind, remapped))
 
     if plan.deferred_fk_stmts:
         _add_note(plan.transformations, f"延迟 {len(plan.deferred_fk_stmts)} 条外键至 Pass 2")
-    if source_schema and eff_target_schema and source_schema.lower() != eff_target_schema.lower():
-        _add_note(plan.transformations, f"Schema 映射 {source_schema}→{eff_target_schema}")
+    if eff_source_schema and eff_target_schema and eff_source_schema.lower() != eff_target_schema.lower():
+        _add_note(plan.transformations, f"Schema 映射 {eff_source_schema}→{eff_target_schema}")
+    elif auto_qualified and eff_target_schema and norm_target != "SQLITE":
+        _add_note(plan.transformations, f"补齐 Schema 前缀 ({eff_target_schema})")
 
     preview_parts: List[str] = [f"{sql};" for _, sql in plan.executable_stmts]
     if plan.deferred_fk_stmts:

@@ -525,7 +525,8 @@ export class DdlSyncPanel {
       const res = await toolkitApi.importDdlSnapshot({
         filename: picked.name || "",
         content,
-        default_schema: this._targetConnection()?.default_schema || "public",
+        default_schema:
+          this.form.options.target_schema_override || this._targetConnection()?.default_schema || "public",
       });
       const snap = res.snapshot;
       if (snap?.snapshot_id) {
@@ -589,7 +590,8 @@ export class DdlSyncPanel {
               const res = await toolkitApi.importDdlSnapshot({
                 name: nameInput.value.trim(),
                 content,
-                default_schema: this._targetConnection()?.default_schema || "public",
+                default_schema:
+                  this.form.options.target_schema_override || this._targetConnection()?.default_schema || "public",
               });
               if (res.snapshot?.snapshot_id) {
                 this.form.snapshotId = res.snapshot.snapshot_id;

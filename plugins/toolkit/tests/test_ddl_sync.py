@@ -24,10 +24,12 @@ dev_host.install_dev_platform()
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+from backend.db_session import ManagedDbSession
 from backend.ddl_sanitizer import (
     build_restore_column_select_expr,
     classify_ddl_statement,
     extract_ddl_column_names,
+    extract_schema_from_set_search_path,
     is_excluded_backup_table,
     make_safe_backup_name,
     sanitize_ddl_for_target,
@@ -37,6 +39,7 @@ from backend.ddl_sanitizer import (
 from backend.ddl_snapshots import parse_imported_bundle
 from backend.dialects.dws import DwsDialectAdapter
 from backend.dialects.postgresql import PostgresDialectAdapter
+from backend.tools.ddl_sync import _apply_local_search_path
 
 
 class TestDdlSanitizerAndSplitter(unittest.TestCase):
@@ -222,6 +225,87 @@ class TestDdlSanitizerAndSplitter(unittest.TestCase):
         self.assertFalse(is_excluded_backup_table("fact_sales"))
         cols = extract_ddl_column_names('CREATE TABLE rdam.t ("id" int, name varchar(30), CONSTRAINT pk PRIMARY KEY (id))')
         self.assertEqual(cols, ["id", "name"])
+
+    def test_unqualified_dws_tabledef_is_explicitly_qualified_without_public(self) -> None:
+        dws_raw = """
+        SET search_path = rdam;
+        CREATE  TABLE fact_sales (
+            id integer NOT NULL,
+            biz_dt date
+        )
+        WITH (orientation=row, compression=no)
+        DISTRIBUTE BY HASH (id);
+
+        CREATE INDEX idx_fact_sales_dt ON fact_sales USING btree (biz_dt);
+        CREATE INDEX ON fact_sales (id) WHERE biz_dt IS NOT NULL;
+        COMMENT ON TABLE fact_sales IS '销售事实表';
+        COMMENT ON COLUMN fact_sales.id IS '主键编号';
+        ALTER TABLE fact_sales ADD CONSTRAINT pk_fact_sales PRIMARY KEY (id);
+        ALTER TABLE fact_sales ADD CONSTRAINT fk_sales_cust FOREIGN KEY (id) REFERENCES dim_cust(id);
+        """
+        plan = sanitize_ddl_for_target(
+            dws_raw,
+            target_dialect="POSTGRESQL",
+            source_schema="rdam",
+            target_schema="rdam",
+        )
+        self.assertNotIn("public", plan.preview_sql.lower())
+        self.assertIn('CREATE  TABLE "rdam".fact_sales', plan.executable_stmts[0][1])
+        self.assertIn('ON "rdam".fact_sales USING btree', plan.executable_stmts[1][1])
+        self.assertIn('CREATE INDEX ON "rdam".fact_sales (id)', plan.executable_stmts[2][1])
+        self.assertIn('COMMENT ON TABLE "rdam".fact_sales IS', plan.executable_stmts[3][1])
+        self.assertIn('COMMENT ON COLUMN "rdam".fact_sales.id IS', plan.executable_stmts[4][1])
+        self.assertIn('ALTER TABLE "rdam".fact_sales ADD CONSTRAINT pk_fact_sales', plan.executable_stmts[5][1])
+        self.assertIn('ALTER TABLE "rdam".fact_sales ADD CONSTRAINT fk_sales_cust', plan.deferred_fk_stmts[0])
+        self.assertIn('REFERENCES "rdam".dim_cust(id)', plan.deferred_fk_stmts[0])
+
+        # 目标 Schema 为大写 "RDAM" 时必须加双引号精确对齐，防止折叠为小写
+        upper_plan = sanitize_ddl_for_target(
+            "CREATE TABLE rdam.t_case (id int); COMMENT ON COLUMN rdam.t_case.id IS 'x';",
+            target_dialect="DWS",
+            source_schema="rdam",
+            target_schema="RDAM",
+        )
+        self.assertIn('CREATE TABLE "RDAM".t_case', upper_plan.executable_stmts[0][1])
+        self.assertIn('COMMENT ON COLUMN "RDAM".t_case.id', upper_plan.executable_stmts[1][1])
+
+        # SQL 导入必须跟踪 SET search_path / SET current_schema，不能丢弃并回退为 public
+        self.assertEqual(extract_schema_from_set_search_path("SET search_path = rdam;"), "rdam")
+        self.assertEqual(extract_schema_from_set_search_path('SET search_path TO "$user", rdam, public;'), "rdam")
+        self.assertEqual(extract_schema_from_set_search_path('SET LOCAL current_schema = "RDAM";'), "RDAM")
+
+        parsed = parse_imported_bundle(dws_raw, filename="dws_export.sql", default_schema="public")
+        self.assertEqual(len(parsed["items"]), 1)
+        self.assertEqual(parsed["items"][0]["schema_name"], "rdam")
+        self.assertEqual(parsed["items"][0]["table_name"], "fact_sales")
+
+    def test_apply_local_search_path_never_injects_public_and_jdbc_adapter_detected(self) -> None:
+        pg = PostgresDialectAdapter(db_type="POSTGRESQL", default_schema="rdam")
+        sess = _MockPgSession(is_dws=False)
+        exec_log: List[str] = []
+        _apply_local_search_path(sess, pg, "rdam", executed_sqls=exec_log)
+        self.assertEqual(exec_log, ['SET LOCAL search_path TO "rdam"'])
+        self.assertTrue(all("public" not in s.lower() for s in sess.executed))
+
+        # 验证 get_current_schema 优先尊重显式配置的非 public 默认 Schema
+        self.assertEqual(pg.get_current_schema(sess), "rdam")
+
+        # 验证 Data.O.G JdbcConnectionAdapter (raw_jdbc_conn) 被识别为 JDBC qmark 风格
+        fake_java_conn = types.SimpleNamespace(
+            getAutoCommit=lambda: True,
+            setAutoCommit=lambda flag: None,
+            commit=lambda: None,
+            rollback=lambda: None,
+        )
+        fake_adapter = types.SimpleNamespace(
+            raw_jdbc_conn=fake_java_conn,
+            set_autocommit=lambda flag: None,
+            commit=lambda: None,
+            rollback=lambda: None,
+        )
+        ms = ManagedDbSession(fake_adapter, db_type="KINGBASE", writable=True)
+        self.assertTrue(ms._is_jdbc)
+        self.assertEqual(ms._param_style, "qmark")
 
 
 class _MockPgSession:
