@@ -415,6 +415,89 @@ console.log("SYSTEM_MENU_WIKI_OK");
                     self.assertNotIn("/Users/artxom", content, f"{fname} 泄露个人路径")
                     self.assertNotIn(".gemini/antigravity", content, f"{fname} 泄露临时工作路径")
 
+    def test_wiki_studio_polyphone_pronunciation_engine_and_cli_audit(self) -> None:
+        """验证汉语多音字双轨纠偏引擎（字幕零泄露、Edge单音同音字、Azure原生SSML phoneme、安全词保护与CLI审计）."""
+        from tools.wiki_studio import cli as ws_cli
+        from tools.wiki_studio.pronunciation import (
+            audit_texts,
+            extract_film_video_narrations,
+            get_default_engine,
+            prepare_azure_ssml,
+            prepare_edge_tts_text,
+            strip_pronunciation_markup,
+        )
+
+        eng = get_default_engine()
+
+        # 1. 高频银行/数仓多音字精确纠偏，同时保护执行/运行/数据/查数据/调整/重要不被误改
+        sample = (
+            "在全行与农商行推广标准后，执行队列支持单行与多行修改、行内编辑与行存建表，"
+            "确保1500行记录一行不丢且零缺行；无需来回重填密码，支持去重与多重校验、"
+            "一键重载、接口回调及位长校验；日常查数与查数据并行运行，重点调整长度参数。"
+        )
+        res = eng.process(sample)
+        self.assertEqual(res.subtitle, sample)
+        self.assertEqual(res.uncovered_risks, [])
+        for expected in (
+            "全航",
+            "农商航",
+            "单航",
+            "多航",
+            "航内编辑",
+            "航存",
+            "1500航",
+            "一航不丢",
+            "缺航",
+            "崇填",
+            "去崇",
+            "多崇叫验",
+            "崇宰",
+            "回掉",
+            "位常叫验",
+            "日常查述",
+        ):
+            self.assertIn(expected, res.edge_text)
+        # 安全词绝不误伤
+        for protected in ("执行队列", "查数据", "并行运行", "重点调整长度参数"):
+            self.assertIn(protected, res.edge_text)
+
+        # 2. 内联显式注音 {原词|pinyin} 与 {原词=口播}：字幕干净剥离、Edge 转单音字、Azure 出原生 <phoneme>
+        inline_raw = "向资深{同行|tong2 hang2}演示{重跑=崇跑}与<{校|jiao4}验>流程。"
+        self.assertEqual(strip_pronunciation_markup(inline_raw), "向资深同行演示重跑与<校验>流程。")
+        edge_out = prepare_edge_tts_text(inline_raw)
+        self.assertIn("同航", edge_out)
+        self.assertIn("崇跑", edge_out)
+        self.assertIn("叫验", edge_out)
+        self.assertNotIn("{", edge_out)
+
+        ssml_out = prepare_azure_ssml(inline_raw, voice="zh-CN-YunjianNeural")
+        self.assertIn("xml:lang='zh-CN'", ssml_out)
+        self.assertIn('<phoneme alphabet="sapi" ph="tong 2 hang 2">同行</phoneme>', ssml_out)
+        self.assertIn('<sub alias="崇跑">重跑</sub>', ssml_out)
+        self.assertIn('&lt;<phoneme alphabet="sapi" ph="jiao 4">校</phoneme>验&gt;', ssml_out)
+
+        # 3. 未覆盖的高危多音字必须被风险扫描器精准拦截
+        risk_rep = audit_texts([("risk_case", "需要手动设置行宽并补校口径。")])
+        self.assertFalse(risk_rep["ok"])
+        risk_chars = [r["char"] for r in risk_rep["items"][0]["uncovered_risks"]]
+        self.assertIn("行", risk_chars)
+        self.assertIn("校", risk_chars)
+
+        # 4. 零依赖审计现行 film_videos.py 全量解说词且 --strict 退出码为 0
+        import contextlib
+        import io
+
+        narrs = extract_film_video_narrations()
+        self.assertGreaterEqual(len(narrs), 35)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ws_cli.main(["audit-pronunciation", "--strict", "--json"])
+        self.assertEqual(rc, 0)
+        cli_rep = json.loads(buf.getvalue())
+        self.assertTrue(cli_rep["ok"])
+        self.assertGreaterEqual(cli_rep["total_fixes"], 20)
+        self.assertEqual(cli_rep["total_uncovered_risks"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

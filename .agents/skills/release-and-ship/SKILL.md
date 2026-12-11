@@ -29,7 +29,7 @@ description: >-
 - **日常发版（默认）**：无需重录视频/微视频，也无需刷新 `wiki/` 内版本号；仅保留 `wiki/` 原样随包发布。
 - **用户明确要求「录制 / 更新 Wiki」时**：
   1. 执行 `python3 tools/wiki_studio/cli.py status`，自动读取 `CHANGELOG.md` 中自 `studio_state.json["last_filmed_version"]` 以来的全部新增版本记录，并结合 `git diff` 与 `chapter_map.json` 精准识别受影响的**应用串讲视频**与**功能操作页（步骤微视频）**；
-  2. 改写解说词与手册正文前，**必须先阅读 `.agents/skills/wiki-editorial/SKILL.md` 与 `tools/wiki_studio/README.md`**，严格遵循面向数据技术从业者的**「干练务实」**标准（常规工程术语直接使用，既不堆砌空泛 PPT 辞藻，也严禁叫卖腔、土味俗语、降智比喻与职场讨好腔）；
+  2. 改写解说词与手册正文前，**必须先阅读 `.agents/skills/wiki-editorial/SKILL.md` 与 `tools/wiki_studio/README.md`**，严格遵循面向数据技术从业者的**「干练务实」**标准（常规工程术语直接使用，既不堆砌空泛 PPT 辞藻，也严禁叫卖腔、土味俗语、降智比喻与职场讨好腔），并执行 `python3 tools/wiki_studio/cli.py audit-pronunciation --strict` 确认汉语多音字全覆盖（必要时用 `--sample-audio` 试听或切换 `DATAOG_TTS_PROVIDER=azure` 原生 SSML `<phoneme>` 通道）；
   3. 先向用户汇报建议重录清单及对应 CHANGELOG 依据（涉及大范围改写解说词时一并提交文案稿审阅），获确认后再执行 `cli.py record --stale`（或 `--videos ... --chapters ...`）定向重录；
   4. 重录完成后执行 `verify-assets` 与 `verify_wiki_e2e.py both` 双模式验收，并提交更新后的 `wiki/`、`tools/wiki_studio/manifests/` 与 `tools/wiki_studio/studio_state.json`。
 

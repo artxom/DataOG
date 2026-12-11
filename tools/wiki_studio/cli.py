@@ -680,6 +680,81 @@ def _cmd_record(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_audit_pronunciation(args: argparse.Namespace) -> int:
+    from tools.wiki_studio.pronunciation import (
+        audit_texts,
+        extract_film_video_narrations,
+        prepare_azure_ssml,
+    )
+
+    if args.text:
+        items: List[Tuple[str, str]] = [("inline_text", args.text)]
+    else:
+        items = extract_film_video_narrations()
+        if args.scene:
+            prefixes = [s.strip().lower() for s in args.scene.split(",") if s.strip()]
+            items = [(sid, txt) for sid, txt in items if any(sid.lower().startswith(p) for p in prefixes)]
+
+    report = audit_texts(items)
+    if args.sample_audio:
+        out_dir = Path(args.sample_audio)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            import asyncio
+            import edge_tts  # type: ignore
+        except ImportError:
+            print("[错误] --sample-audio 需要安装 edge-tts 依赖（请在录制虚拟环境中运行）。")
+            return 1
+        voice = os.environ.get("DATAOG_TTS_VOICE", "zh-CN-YunjianNeural").strip() or "zh-CN-YunjianNeural"
+        pitch = os.environ.get("DATAOG_TTS_PITCH", "-10Hz").strip() or "-10Hz"
+        rate = os.environ.get("DATAOG_TTS_RATE", "-5%").strip() or "-5%"
+        provider = os.environ.get("DATAOG_TTS_PROVIDER", "edge").strip().lower()
+        synth_files: List[str] = []
+        raw_by_id = dict(items)
+        for idx, it in enumerate(report["items"]):
+            if not it["applied_fixes"] and not it["uncovered_risks"] and not args.text:
+                continue
+            mp3_path = out_dir / f"{idx:02d}_{it['id']}.mp3"
+            if provider == "azure":
+                from tools.wiki_studio.media_engine import _synth_one_azure_tts
+
+                ssml = prepare_azure_ssml(raw_by_id.get(it["id"], it["subtitle"]), voice=voice, pitch=pitch, rate=rate)
+                _synth_one_azure_tts(ssml, str(mp3_path))
+            else:
+                asyncio.run(
+                    edge_tts.Communicate(it["edge_text"], voice=voice, pitch=pitch, rate=rate).save(str(mp3_path))
+                )
+            synth_files.append(str(mp3_path))
+        report["sample_audio_files"] = synth_files
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[Pronunciation Audit] 扫描 {report['item_count']} 段解说 | "
+            f"自动纠偏 {report['total_fixes']} 处 | "
+            f"未覆盖高危多音字 {report['total_uncovered_risks']} 处"
+        )
+        for it in report["items"]:
+            if not it["applied_fixes"] and not it["uncovered_risks"]:
+                continue
+            print(f"\n  [{it['id']}]")
+            if it["applied_fixes"]:
+                fxs = ", ".join(f"{f['original']} -> {f['edge_spoken']} ({f['source']})" for f in it["applied_fixes"])
+                print(f"    已纠偏: {fxs}")
+            if it["uncovered_risks"]:
+                rks = ", ".join(f"{r['char']}「{r['context']}」" for r in it["uncovered_risks"])
+                print(f"    [!] 待人工核验多音字: {rks}")
+        if report.get("sample_audio_files"):
+            print(f"\n  已生成 {len(report['sample_audio_files'])} 段试听音频至: {args.sample_audio}")
+        elif report["ok"]:
+            print("\n  [OK] 全部高危多音字均已由词典、白名单或内联注音覆盖。")
+
+    if args.strict and not report["ok"]:
+        return 2
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 tools/wiki_studio/cli.py",
@@ -697,6 +772,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_verify = sub.add_parser("verify-assets", help="零依赖校验 wiki/ 全量媒体完整性、零孤立、零 XSS 与零敏感提示词")
     p_verify.set_defaults(func=_cmd_verify_assets)
+
+    p_pron = sub.add_parser(
+        "audit-pronunciation",
+        help="零依赖扫描解说词中的汉语多音字纠偏命中与未覆盖高危词，可选输出短试听音频",
+    )
+    p_pron.add_argument("--scene", default="", help="仅审计指定前缀的 scene_id（逗号分隔，如 overview_,cmp_）")
+    p_pron.add_argument("--text", default="", help="直接审计指定的一段临时解说词文本")
+    p_pron.add_argument("--json", action="store_true", help="输出机器可读 JSON 审计报告")
+    p_pron.add_argument("--strict", action="store_true", help="存在未覆盖高危多音字时返回退出码 2")
+    p_pron.add_argument("--sample-audio", default="", help="可选目录：为命中的段落合成短 MP3 供快速听检")
+    p_pron.set_defaults(func=_cmd_audit_pronunciation)
 
     p_build = sub.add_parser("build-data", help="根据 manifests/ 与通俗化文案重新生成 wiki/assets/js/wiki_data.js")
     p_build.add_argument("--version", default="", help="指定写入 wiki_data.js 的版本号")
