@@ -130,7 +130,8 @@ class ManagedDbSession:
         self.writable = bool(writable)
         self.supports_savepoint = bool(supports_savepoint)
         self._is_sqlite = isinstance(raw_conn, sqlite3.Connection)
-        self._is_jdbc = hasattr(raw_conn, "jconn")
+        self._jdbc_conn = getattr(raw_conn, "jconn", None) or getattr(raw_conn, "raw_jdbc_conn", None)
+        self._is_jdbc = self._jdbc_conn is not None
         self._param_style = self._detect_param_style()
         self._in_transaction = False
         self._probe_seq = 0
@@ -153,8 +154,8 @@ class ManagedDbSession:
 
     def _capture_initial_state(self) -> None:
         try:
-            if self._is_jdbc:
-                self._orig_autocommit = bool(self.raw_conn.jconn.getAutoCommit())
+            if self._is_jdbc and self._jdbc_conn is not None:
+                self._orig_autocommit = bool(self._jdbc_conn.getAutoCommit())
             elif self._is_sqlite:
                 self._orig_isolation_level = self.raw_conn.isolation_level
             elif hasattr(self.raw_conn, "autocommit"):
@@ -169,9 +170,9 @@ class ManagedDbSession:
         try:
             self.raw_conn.rollback()
         except Exception:
-            if self._is_jdbc:
+            if self._is_jdbc and self._jdbc_conn is not None:
                 try:
-                    self.raw_conn.jconn.rollback()
+                    self._jdbc_conn.rollback()
                 except Exception:
                     pass
 
@@ -196,9 +197,12 @@ class ManagedDbSession:
         if not self._in_transaction:
             self._rollback_implicit_tx()
 
-        if self._is_jdbc:
+        if self._is_jdbc and self._jdbc_conn is not None:
             try:
-                self.raw_conn.jconn.setAutoCommit(flag)
+                if hasattr(self.raw_conn, "set_autocommit"):
+                    self.raw_conn.set_autocommit(flag)
+                else:
+                    self._jdbc_conn.setAutoCommit(flag)
                 return True
             except Exception:
                 if strict:
@@ -246,8 +250,8 @@ class ManagedDbSession:
         try:
             self.raw_conn.commit()
         except Exception:
-            if self._is_jdbc:
-                self.raw_conn.jconn.commit()
+            if self._is_jdbc and self._jdbc_conn is not None:
+                self._jdbc_conn.commit()
             else:
                 raise
         finally:
@@ -269,8 +273,8 @@ class ManagedDbSession:
                 try:
                     self.raw_conn.rollback()
                 except Exception:
-                    if self._is_jdbc:
-                        self.raw_conn.jconn.rollback()
+                    if self._is_jdbc and self._jdbc_conn is not None:
+                        self._jdbc_conn.rollback()
                     else:
                         raise
         finally:

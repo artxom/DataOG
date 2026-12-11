@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .ddl_sanitizer import (
     classify_ddl_statement,
     extract_ddl_column_names,
+    extract_schema_from_set_search_path,
     extract_table_target_from_statement,
     split_sql_statements,
 )
@@ -45,9 +46,16 @@ def normalize_ddl_item(raw: Dict[str, Any], *, default_schema: str = "public") -
     schema_name = str(raw.get("schema_name") or raw.get("schema") or "").strip()
     table_name = str(raw.get("table_name") or raw.get("table") or "").strip()
     if (not table_name) and ddl_content:
+        active_sch = schema_name or default_schema
         for st in split_sql_statements(ddl_content):
-            if classify_ddl_statement(st) == "CREATE_TABLE":
-                s_ext, t_ext = extract_table_target_from_statement(st, default_schema=default_schema)
+            st_kind = classify_ddl_statement(st)
+            if st_kind == "SET_SEARCH_PATH":
+                parsed_sp = extract_schema_from_set_search_path(st)
+                if parsed_sp:
+                    active_sch = parsed_sp
+                continue
+            if st_kind == "CREATE_TABLE":
+                s_ext, t_ext = extract_table_target_from_statement(st, default_schema=active_sch)
                 if t_ext:
                     schema_name = schema_name or s_ext
                     table_name = t_ext
@@ -174,10 +182,16 @@ def parse_imported_bundle(
     order: List[Tuple[str, str]] = []
     part_to_parent: Dict[Tuple[str, str], Tuple[str, str]] = {}
     last_key: Optional[Tuple[str, str]] = None
+    active_schema = str(default_schema or "").strip() or "public"
 
     for st in stmts:
         kind = classify_ddl_statement(st)
-        if kind in ("EMPTY", "SET_SEARCH_PATH"):
+        if kind == "EMPTY":
+            continue
+        if kind == "SET_SEARCH_PATH":
+            parsed_sp = extract_schema_from_set_search_path(st)
+            if parsed_sp:
+                active_schema = parsed_sp
             continue
         if kind == "PARTITION_OF":
             # 归并到其父分区表（如果父表已存在）
@@ -186,13 +200,13 @@ def parse_imported_bundle(
                 st,
                 re.IGNORECASE,
             )
-            child_s, child_t = extract_table_target_from_statement(st, default_schema=default_schema)
+            child_s, child_t = extract_table_target_from_statement(st, default_schema=active_schema)
             parent_key: Optional[Tuple[str, str]] = None
             if m_par:
                 if m_par.group(2):
                     ps, pt = m_par.group(1).strip('"'), m_par.group(2).strip('"')
                 else:
-                    ps, pt = default_schema, m_par.group(1).strip('"')
+                    ps, pt = active_schema, m_par.group(1).strip('"')
                 cand_pk = (ps.lower(), pt.lower())
                 parent_key = part_to_parent.get(cand_pk, cand_pk)
             if parent_key and parent_key in grouped:
@@ -201,7 +215,7 @@ def parse_imported_bundle(
                     part_to_parent[(child_s.lower(), child_t.lower())] = parent_key
                 continue
 
-        sch, tbl = extract_table_target_from_statement(st, default_schema=default_schema)
+        sch, tbl = extract_table_target_from_statement(st, default_schema=active_schema)
         if tbl:
             key = (sch.lower(), tbl.lower())
             if key in part_to_parent and part_to_parent[key] in grouped:

@@ -104,6 +104,8 @@ class DwsDialectAdapter(DialectAdapter):
         return {"sql_compatibility": self.sql_compatibility, "server_version": self.server_version}
 
     def get_current_schema(self, session: ManagedDbSession) -> str:
+        if self.default_schema and self.default_schema.lower() != "public":
+            return self.default_schema
         cur = session.probe_scalar("SELECT current_schema()", default="")
         if cur:
             return str(cur).strip()

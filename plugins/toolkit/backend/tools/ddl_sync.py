@@ -61,6 +61,37 @@ def _format_duration_sec(ms: int) -> str:
     return f"{round(max(0, ms) / 1000.0, 2):.2f}s"
 
 
+def _apply_local_search_path(
+    sess: Any,
+    tgt_dialect: Any,
+    schema_name: str,
+    *,
+    savepoint_name: str = "sp_search_path",
+    executed_sqls: Optional[List[str]] = None,
+) -> None:
+    """在事务内仅将 search_path 锁定为目标 Schema（严禁硬编码拼接不存在的 public）."""
+    clean = str(schema_name or "").strip()
+    if not clean:
+        return
+    q_sp = tgt_dialect.quote_ident(clean)
+    set_sql = f"SET LOCAL search_path TO {q_sp}"
+    try:
+        with sess.savepoint(savepoint_name):
+            sess.execute(set_sql)
+        if executed_sqls is not None:
+            executed_sqls.append(set_sql)
+        return
+    except Exception:
+        pass
+    try:
+        with sess.savepoint(f"{savepoint_name}_cfg"):
+            sess.execute("SELECT pg_catalog.set_config('search_path', %s, true)", (q_sp,))
+        if executed_sqls is not None:
+            executed_sqls.append(f"SELECT pg_catalog.set_config('search_path', '{q_sp}', true)")
+    except Exception:
+        pass
+
+
 def _merge_options(raw_opts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     merged = dict(DEFAULT_DDL_SYNC_OPTIONS)
     if isinstance(raw_opts, dict):
@@ -283,7 +314,7 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.0.0",
+            version="1.0.1",
             summary=(
                 "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS 双向方言清洗、双库直连同步与离线快照搬迁、"
                 "63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键与 SHA-256 审计账本。"
@@ -587,9 +618,15 @@ class DdlSyncTool(BaseTool):
 
                 src_sch = str(it.get("schema_name") or "").strip()
                 tbl = str(it.get("table_name") or "").strip()
-                eff_tgt_sch = options["target_schema_override"] or (
+                req_tgt_sch = options["target_schema_override"] or (
                     tgt_default_schema if tgt_dialect_id == "SQLITE" else (src_sch or tgt_default_schema)
                 )
+                tgt_info = tgt_dialect.inspect_target_table_for_sync(tgt_sess, req_tgt_sch, tbl, env=tgt_env)
+                eff_tgt_sch = (
+                    str(tgt_info.get("actual_schema") or req_tgt_sch).strip()
+                    if tgt_dialect_id != "SQLITE"
+                    else req_tgt_sch
+                ) or req_tgt_sch
                 src_fq = f"{src_sch}.{tbl}" if src_sch else tbl
                 tgt_fq = f"{eff_tgt_sch}.{tbl}" if eff_tgt_sch else tbl
 
@@ -611,7 +648,6 @@ class DdlSyncTool(BaseTool):
                 if not san.executable_stmts:
                     t_blockers.append("清洗后无可执行的建表 DDL 语句")
 
-                tgt_info = tgt_dialect.inspect_target_table_for_sync(tgt_sess, eff_tgt_sch, tbl, env=tgt_env)
                 tgt_exists = bool(tgt_info.get("exists"))
                 tgt_has_data = bool(tgt_info.get("has_data"))
 
@@ -1148,7 +1184,7 @@ class DdlSyncTool(BaseTool):
                 is_pg_family = tgt_dialect_id in ("POSTGRESQL", "DWS")
 
                 orig_app_name = ""
-                orig_search_path = '"$user", public'
+                orig_search_path = ""
                 if is_pg_family:
                     orig_app_name = str(
                         sess.probe_scalar(
@@ -1160,9 +1196,9 @@ class DdlSyncTool(BaseTool):
                     orig_search_path = str(
                         sess.probe_scalar(
                             "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'search_path' LIMIT 1",
-                            default='"$user", public',
+                            default="",
                         )
-                        or '"$user", public'
+                        or ""
                     )
 
                 try:
@@ -1272,13 +1308,28 @@ class DdlSyncTool(BaseTool):
                             if sch_sql:
                                 executed_sqls.append(sch_sql)
 
+                            if act_sch and act_sch != eff_sch:
+                                san = sanitize_ddl_for_target(
+                                    it["ddl_content"],
+                                    target_dialect=tgt_dialect_id,
+                                    target_pg_ver_num=int(tgt_env.get("pg_ver_num") or 160000),
+                                    target_has_jsonb=bool(tgt_env.get("has_jsonb", True)),
+                                    source_schema=src_sch,
+                                    target_schema=act_sch,
+                                    include_comments=options["include_comments"],
+                                    include_indexes=options["include_indexes"],
+                                    include_foreign_keys=options["include_foreign_keys"],
+                                    include_partitions=options["include_partitions"],
+                                )
+
                             if is_pg_family:
-                                sp_val = f"{tgt_dialect.quote_ident(act_sch)}, public"
-                                try:
-                                    with sess.savepoint("sp_search_path"):
-                                        sess.execute("SELECT pg_catalog.set_config('search_path', %s, true)", (sp_val,))
-                                except Exception:
-                                    pass
+                                _apply_local_search_path(
+                                    sess,
+                                    tgt_dialect,
+                                    act_sch,
+                                    savepoint_name="sp_search_path",
+                                    executed_sqls=executed_sqls,
+                                )
 
                             tgt_info = tgt_dialect.inspect_target_table_for_sync(sess, act_sch, tbl, env=tgt_env)
                             if tgt_info.get("exists") and options["existing_table_policy"] == "skip_existing":
@@ -1333,8 +1384,8 @@ class DdlSyncTool(BaseTool):
                                 task_id, active_stage="重建结构", active_phase_idx=1
                             )
                             for _, stmt_sql in san.executable_stmts:
-                                sess.execute(stmt_sql)
                                 executed_sqls.append(stmt_sql)
+                                sess.execute(stmt_sql)
 
                             # Stage 3: 从备份表回插数据并重同步序列
                             if bak_info is not None:
@@ -1507,15 +1558,12 @@ class DdlSyncTool(BaseTool):
                                 sess.begin()
                                 tgt_dialect.apply_lock_timeout(sess, options["lock_timeout_sec"])
                                 if is_pg_family:
-                                    sp_val = f"{tgt_dialect.quote_ident(fk_sch)}, public"
-                                    try:
-                                        with sess.savepoint("sp_fk_sp"):
-                                            sess.execute(
-                                                "SELECT pg_catalog.set_config('search_path', %s, true)",
-                                                (sp_val,),
-                                            )
-                                    except Exception:
-                                        pass
+                                    _apply_local_search_path(
+                                        sess,
+                                        tgt_dialect,
+                                        fk_sch,
+                                        savepoint_name="sp_fk_sp",
+                                    )
                                 sess.execute(fk_sql)
                                 sess.commit()
                                 fk_succ += 1
@@ -1559,8 +1607,16 @@ class DdlSyncTool(BaseTool):
                     if is_pg_family:
                         try:
                             sess.reset_idle_transaction()
-                            sess.probe_one("SELECT pg_catalog.set_config('application_name', %s, false)", (orig_app_name,))
-                            sess.probe_one("SELECT pg_catalog.set_config('search_path', %s, false)", (orig_search_path,))
+                            if orig_app_name:
+                                sess.probe_one(
+                                    "SELECT pg_catalog.set_config('application_name', %s, false)",
+                                    (orig_app_name,),
+                                )
+                            if orig_search_path:
+                                sess.probe_one(
+                                    "SELECT pg_catalog.set_config('search_path', %s, false)",
+                                    (orig_search_path,),
+                                )
                         except Exception:
                             pass
         finally:
