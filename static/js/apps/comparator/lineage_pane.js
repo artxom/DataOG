@@ -27,6 +27,7 @@ export class LineageStudioPane {
     // Stage 1: Excel 状态
     this.excelFile = null;
     this.excelPreview = null;
+    this.excelEnvMap = {};
     this.excelBusy = false;
 
     // Stage 2: 代码血缘 AI 会话状态
@@ -81,13 +82,18 @@ export class LineageStudioPane {
     }
   }
 
-  async _handleExcelSelected(file) {
+  async _handleExcelSelected(file, resetEnvMap = true) {
     if (!file) return;
     this.excelFile = file;
+    if (resetEnvMap) this.excelEnvMap = {};
     this.excelBusy = true;
     this.render();
     try {
-      const res = await comparatorApi.previewPairingsExcel(file, this.activeLink?.link_id || "");
+      const res = await comparatorApi.previewPairingsExcel(
+        file,
+        this.activeLink?.link_id || "",
+        this.excelEnvMap
+      );
       this.excelPreview = res;
     } catch (err) {
       this.excelPreview = null;
@@ -100,16 +106,26 @@ export class LineageStudioPane {
 
   async _commitExcelUpload() {
     if (!this.excelFile || this.excelBusy) return;
+    if ((this.excelPreview?.unresolved_envs || []).some((n) => !this.excelEnvMap[n])) {
+      Toast.error("请先为所有未识别的库环境名称选择本地数据源连接");
+      return;
+    }
     this.excelBusy = true;
     this.render();
     try {
       const res = await comparatorApi.uploadPairingsExcel(this.excelFile, {
         linkId: this.activeLink?.link_id || "",
+        envMap: this.excelEnvMap,
       });
-      Toast.success(res.message || "Excel 映射已导入当前链路");
+      Toast.success(res.message || "Excel 映射已导入");
       this.excelFile = null;
       this.excelPreview = null;
-      this.onCommitted?.({ tableKey: res.active_table_key || "", reload: true });
+      this.excelEnvMap = {};
+      this.onCommitted?.({
+        tableKey: res.active_table_key || "",
+        linkId: res.active_link?.link_id || "",
+        reload: true,
+      });
     } catch (err) {
       Toast.error(err.message);
     } finally {
@@ -291,30 +307,38 @@ export class LineageStudioPane {
       }),
       el("div", {
         style: { fontSize: "12px", color: "var(--os-text-secondary)" },
-        text: "支持跨库 1:1、同库 N:1 多源汇聚、主键标记与过滤条件（无需数据标准列）",
+        text: "支持新版四级库环境模板（单表可混写多组库对自动归组）、N:1 多源汇聚与老模板向下兼容",
       }),
       fileInput
     );
 
     const tplBar = el(
       "div",
-      { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px" } },
-      el("div", { className: "cmp-section-title", style: { margin: "0" }, text: `导入至链路 · ${this.activeLink?.name || "默认链路"}` }),
+      { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "14px", gap: "8px", flexWrap: "wrap" } },
+      el("div", { className: "cmp-section-title", style: { margin: "0" }, text: `Excel 四级映射模板与导入 · 当前库对：${this.activeLink?.name || "未选库对"}` }),
       el(
         "div",
-        { style: { display: "flex", gap: "8px" } },
+        { style: { display: "flex", gap: "8px", flexWrap: "wrap" } },
         el("button", {
           type: "button",
           className: "mac-btn mac-btn-sm",
-          text: "下载空白模板",
-          onClick: () => comparatorApi.downloadPairingTemplate({}),
+          text: "下载新版四级模板",
+          onClick: () => comparatorApi.downloadPairingTemplate({ linkId: this.activeLink?.link_id || "" }),
         }),
         this.activeTableKey
           ? el("button", {
               type: "button",
               className: "mac-btn mac-btn-sm",
               text: "导出当前表模板",
-              onClick: () => comparatorApi.downloadPairingTemplate({ tableKey: this.activeTableKey }),
+              onClick: () => comparatorApi.downloadPairingTemplate({ tableKey: this.activeTableKey, linkId: this.activeLink?.link_id || "" }),
+            })
+          : null,
+        this.activeLink?.link_id
+          ? el("button", {
+              type: "button",
+              className: "mac-btn mac-btn-sm",
+              text: "导出当前库对全量",
+              onClick: () => comparatorApi.downloadPairingTemplate({ linkId: this.activeLink.link_id, exportLinkAll: true }),
             })
           : null
       )
@@ -323,63 +347,130 @@ export class LineageStudioPane {
     let previewCard = null;
     if (this.excelPreview) {
       const pv = this.excelPreview;
-      previewCard = el(
-        "div",
-        { className: "cmp-card" },
-        el(
-          "div",
-          { className: "cmp-section-title" },
-          el("span", { text: `解析预览 · ${pv.table_count} 张目标表 / ${pv.row_count} 条字段映射` }),
-          el(
+      const envGroups = pv.env_groups || [];
+      const unresolved = pv.unresolved_envs || [];
+      const availConns = pv.available_connections || [];
+
+      const unresCard = unresolved.length
+        ? el(
             "div",
-            { style: { display: "flex", gap: "8px" } },
-            el("button", {
-              type: "button",
-              className: "mac-btn mac-btn-sm",
-              text: "重新选择",
-              onClick: () => {
-                this.excelFile = null;
-                this.excelPreview = null;
-                this.render();
-              },
-            }),
-            el("button", {
-              type: "button",
-              className: "mac-btn mac-btn-sm mac-btn-primary",
-              disabled: this.excelBusy,
-              text: this.excelBusy ? "正在写入..." : "确认导入到当前链路",
-              onClick: () => this._commitExcelUpload(),
-            })
-          )
-        ),
-        ...(pv.tables || []).map((t) =>
-          el(
-            "div",
-            { className: "cmp-group-row" },
-            el(
-              "div",
-              {},
-              el("div", {
-                className: "mono",
-                style: { fontWeight: "600", fontSize: "13px" },
-                text: `${t.source_schema}.${t.source_table}  →  ${t.target_schema}.${t.target_table}`,
-              }),
-              el("div", {
-                className: "cmp-group-sub",
-                text: `${t.column_count} 列映射${t.key_columns?.length ? ` · 主键: ${t.key_columns.join(", ")}` : ""}${t.filter_sql ? ` · 条件: ${t.filter_sql}` : ""}`,
-              })
-            ),
-            el(
-              "div",
-              { style: { display: "flex", gap: "6px" } },
-              t.is_multi_source ? badge(`N:1 (${t.source_tables.length} 源表)`, "info") : badge("1:1", "neutral"),
-              t.target_found_in_cache === true
-                ? badge("目标表已命中缓存", "success")
-                : t.target_found_in_cache === false
-                ? badge("缓存未见目标表", "warn")
-                : null
+            { className: "cmp-card", style: { borderColor: "var(--status-warn)" } },
+            el("div", { className: "cmp-section-title" }, el("span", { text: "发现未匹配的库环境名称，请指定本地连接" }), badge(`${unresolved.length} 项待映射`, "warn")),
+            ...unresolved.map((envName) =>
+              el(
+                "div",
+                { className: "cmp-group-row" },
+                el("span", { className: "mono", style: { fontWeight: "600" }, text: envName }),
+                el(
+                  "select",
+                  {
+                    className: "mac-input input-xs",
+                    style: { width: "260px" },
+                    onChange: (e) => {
+                      this.excelEnvMap[envName] = e.target.value;
+                      this._handleExcelSelected(this.excelFile, false);
+                    },
+                  },
+                  el("option", { value: "", text: "请选择本地数据源连接...", selected: !this.excelEnvMap[envName] }),
+                  ...availConns.map((c) =>
+                    el("option", {
+                      value: c.connection_id,
+                      text: `${c.name} (${c.db_type})`,
+                      selected: this.excelEnvMap[envName] === c.connection_id,
+                    })
+                  )
+                )
+              )
             )
           )
+        : null;
+
+      previewCard = el(
+        "div",
+        {},
+        unresCard,
+        el(
+          "div",
+          { className: "cmp-card" },
+          el(
+            "div",
+            { className: "cmp-section-title" },
+            el("span", { text: `解析预览 · ${envGroups.length || 1} 组库对 / ${pv.table_count} 张目标表 / ${pv.row_count} 条字段映射` }),
+            el(
+              "div",
+              { style: { display: "flex", gap: "8px" } },
+              el("button", {
+                type: "button",
+                className: "mac-btn mac-btn-sm",
+                text: "重新选择",
+                onClick: () => {
+                  this.excelFile = null;
+                  this.excelPreview = null;
+                  this.excelEnvMap = {};
+                  this.render();
+                },
+              }),
+              el("button", {
+                type: "button",
+                className: "mac-btn mac-btn-sm mac-btn-primary",
+                disabled: this.excelBusy || unresolved.some((u) => !this.excelEnvMap[u]),
+                text: this.excelBusy ? "正在写入..." : "确认按库对归组导入",
+                onClick: () => this._commitExcelUpload(),
+              })
+            )
+          ),
+          ...(envGroups.length
+            ? envGroups.map((eg) =>
+                el(
+                  "div",
+                  { style: { padding: "10px 0", borderBottom: "1px solid var(--os-border)" } },
+                  el(
+                    "div",
+                    { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px", marginBottom: "6px", flexWrap: "wrap" } },
+                    el("strong", { style: { fontSize: "13px" }, text: eg.group_key }),
+                    el(
+                      "div",
+                      { style: { display: "flex", gap: "6px" } },
+                      badge(`${eg.table_count} 表 / ${eg.row_count} 列`, "neutral"),
+                      eg.unresolved_envs?.length
+                        ? badge("待映射库环境", "warn")
+                        : eg.will_create_link
+                        ? badge("将自动新建库对", "info")
+                        : badge(`归入：${eg.matched_link_name || "当前库对"}`, "success")
+                    )
+                  ),
+                  ...(eg.tables || []).map((t) =>
+                    el(
+                      "div",
+                      { className: "cmp-group-row", style: { padding: "6px 0" } },
+                      el(
+                        "div",
+                        {},
+                        el("div", {
+                          className: "mono",
+                          style: { fontWeight: "600", fontSize: "12.5px" },
+                          text: `${t.source_schema}.${t.source_table}  →  ${t.target_schema}.${t.target_table}`,
+                        }),
+                        el("div", {
+                          className: "cmp-group-sub",
+                          text: `${t.column_count} 列映射${t.key_columns?.length ? ` · 主键: ${t.key_columns.join(", ")}` : ""}${t.filter_sql ? ` · 条件: ${t.filter_sql}` : ""}`,
+                        })
+                      ),
+                      el(
+                        "div",
+                        { style: { display: "flex", gap: "6px" } },
+                        t.is_multi_source ? badge(`N:1 (${t.source_tables.length} 源表)`, "info") : badge("1:1", "neutral"),
+                        t.target_found_in_cache === true
+                          ? badge("目标表已命中缓存", "success")
+                          : t.target_found_in_cache === false
+                          ? badge("缓存未见目标表", "warn")
+                          : null
+                      )
+                    )
+                  )
+                )
+              )
+            : [])
         )
       );
     }

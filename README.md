@@ -1,4 +1,4 @@
-# Data.O.G v5.0.2 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.1.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -68,9 +68,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.0.2，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.1.0，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.0.2 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.1.0 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -203,7 +203,8 @@ DataOG/
 | **`v4.9.1`** | `feat/split-release-installer-and-wiki-studio` → `main` | **精简发行包拆分、Windows 免管理员权限安装包与实景 Wiki 自动化持续同步产线**：CI 拆分为四类发行物——精简免权限安装包 (`DataOG-Setup-Windows-x64-vX.Y.Z.exe`, Inno Setup `PrivilegesRequired=lowest` 零 UAC 弹窗)、精简便携包 (`DataOG-Windows-x64-vX.Y.Z.zip`, ~25 MB)、独立离线可融合手册包 (`DataOG-Wiki-Offline-vX.Y.Z.zip`, ~45 MB) 与加密增量升级包 (`DataOG-Update-vX.Y.Z.zip`, ~1 MB)；`core/app_kernel.py` 支持动态 `/wiki/` 零重启热融合与缺省 Apple HIG 融合引导页；固化跨平台 `tools/wiki_studio/` 代码变更→受影响章节精准感知与按章增量重录 CLI（含 SHA-256 配音缓存）并写入 `AGENTS.md` / `release-and-ship` 发版门禁（197 项测试全绿） |
 | **`v5.0.0`** | `feat/v5-data-comparator` → `main` | **全新独立「数据比对」桌面应用、异构全量数据一致性核对引擎与两阶段血缘解析**：将原「跨环境比对」独立拆分为 Dock 旗舰应用 **「数据比对」(`comparator`)**（`数据标准` 聚焦 3 步闭环）；解除数据标准前置限制，支持跨库/同库比对链路 (`cmp_links`) 与 `N:1` 多源字段映射及 Apple HIG 结构容量诊断；推出 100% 硬件只读自适应双引擎全量数据一致性核对（空串↔NULL 等 5 套异构白名单、统一/分库 `WHERE` 参数替换、临时 SQLite 零排序错位流式比对 + 超大表主键分桶下钻、SVG 环形总进度、Apple Pay 回执单、5-Sheet Excel/离线 HTML 导出与 Apple Wallet 历史账单）；推出阶段一升级版 Excel 预览导入与阶段二存储过程 AI 血缘穿透及可控追问缺失上游脚本，并同步重录实景 Wiki 手册四大章节（204 项测试全绿） |
 | **`v5.0.1`** | `fix/firefox-app-installer-wallpaper` → `main` | **独立应用窗口与火狐品牌化修复、浏览器最低版本提示、原版 3000×1965 壁纸还原与沉浸式 Windows 安装包**：启动器改为版本感知优先调用现代 Chromium (`--app=` 原生独立应用与 Data.O.G 图标，自动避开旧版内核) 并深度加固 Firefox 独立模式（`taskbar.grouping.useprofile` 拆分任务栏分组、全版本无框外壳、子进程追踪 `WM_SETICON` 与标题剥离及 `manifest.webmanifest`）；在安装包欢迎页、控制台横幅、登录页与工作台启动态统一展示浏览器推荐及最低版本 (`Chrome 111+ / FireFox 121+`)；无损还原 3000×1965 原版默认桌面壁纸；Windows 免权限安装包升级为全屏等比铺满默认壁纸 + 低音量公版 CC0《晨景》背景音乐与静音切换（205 项测试全绿） |
-| **`v5.0.2`**（当前正式版） | `fix/installer-zh-welcome-and-hide-console` → `main` | **纯中文全屏壁纸欢迎页安装包、作者联系卡片与 Windows 零黑框静默后台运行**：修复 Windows `.NET System.Drawing` `RectangleF` 重载缺失导致的全屏壁纸失效、开启 `DisableWelcomePage=no` 并内置官方简体中文语言表 (`ChineseSimplified.isl`) 与 `Default.isl` 自动键过滤实现 100% 纯中文界面；欢迎页完整呈现欢迎词、浏览器建议与作者联系信息 (`artxom` / 莫政辉 / `131-6111-4561` / `artxom@outlook.com`)；切换 PyInstaller `--noconsole` (`SUBSYSTEM:WINDOWS`) 彻底消除 Windows 10/11 后台黑框，配套单实例端口复用、老底座自动隐窗兜底、`--smoke-test-out` CI 校验与左上角菜单「退出 Data.O.G」安全停服闭环（205 项测试全绿） |
+| **`v5.0.2`** | `fix/installer-zh-welcome-and-hide-console` → `main` | **纯中文全屏壁纸欢迎页安装包、作者联系卡片与 Windows 零黑框静默后台运行**：修复 Windows `.NET System.Drawing` `RectangleF` 重载缺失导致的全屏壁纸失效、开启 `DisableWelcomePage=no` 并内置官方简体中文语言表 (`ChineseSimplified.isl`) 与 `Default.isl` 自动键过滤实现 100% 纯中文界面；欢迎页完整呈现欢迎词、浏览器建议与作者联系信息 (`artxom` / 莫政辉 / `131-6111-4561` / `artxom@outlook.com`)；切换 PyInstaller `--noconsole` (`SUBSYSTEM:WINDOWS`) 彻底消除 Windows 10/11 后台黑框，配套单实例端口复用、老底座自动隐窗兜底、`--smoke-test-out` CI 校验与左上角菜单「退出 Data.O.G」安全停服闭环（206 项测试全绿） |
+| **`v5.1.0`**（当前正式版） | `feat/comparator-redesign` → `main` | **「数据比对」全链路重设计与 Apple HIG 高可读性升级**：顶部跨 Tab 常驻醒目 **库对横幅条** (`[来源库] ──▶ [目标库]`) 与专注按 Schema 分组/支持批量转移的表对侧栏；拆分独立 **「历史未归属映射对收件箱」**（自动回收旧版无归属表对，基于元数据缓存反查推断归属并一键归组）；升级 **四级库环境 Excel 映射模板**（`库环境 → Schema → 表 → 字段` + 可用数据源下拉校验，支持单表混写多组库对自动归组/新建链路与未识别库名下拉纠偏，100% 兼容老模板）；新增 **表级 + 字段级统一混合相似度匹配引擎**（100% 精确同名默认勾、70%–99% 高相似一键勾、50%–69% 支持 Top-3 候选换选、<50% 过滤）；彻底重写「映射与结构」为 **全左对齐一体化 Diff 结构对照表**（单元格精细着色、未映射半边行行内相似度配对、数据标准/加工逻辑可选扩展列）（209 项测试全绿） |
 
 ---
 
@@ -214,7 +215,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（205 项，发布前本地执行）
+# 运行全量自动化单元测试（209 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

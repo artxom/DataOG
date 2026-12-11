@@ -84,9 +84,23 @@ export const comparatorApi = {
       { method: "DELETE" }
     ),
 
-  // 表对管理与智能自动配对
+  // 表对管理、未归属收件箱与相似度智能配对
   listLinkPairs: (linkId) =>
     requestJson(`${BASE}/links/${encodeURIComponent(linkId)}/pairs`, { cache: "no-store" }),
+  listUnassignedPairs: () =>
+    requestJson(`${BASE}/pairs/unassigned`, { cache: "no-store" }),
+  batchMovePairs: (payload) =>
+    requestJson(`${BASE}/pairs/batch-move`, { method: "POST", body: payload }),
+  autoAssignUnassignedPairs: (tableKeys = null) =>
+    requestJson(`${BASE}/pairs/auto-assign`, {
+      method: "POST",
+      body: tableKeys ? { table_keys: tableKeys } : {},
+    }),
+  batchDeletePairs: (tableKeys) =>
+    requestJson(`${BASE}/pairs/batch-delete`, {
+      method: "POST",
+      body: { table_keys: tableKeys },
+    }),
   suggestPairs: (linkId, payload = {}) =>
     requestJson(`${BASE}/links/${encodeURIComponent(linkId)}/pairs/suggest`, {
       method: "POST",
@@ -124,29 +138,45 @@ export const comparatorApi = {
   pushToMigrator: (payload = {}, opts = {}) =>
     requestJson(`${BASE}/push-to-migrator`, withRequestOpts({ method: "POST", body: payload }, opts)),
 
-  // 阶段一：Excel 映射导入
-  downloadPairingTemplate: ({ tableKey = "", sourceSchema = "", sourceTable = "", targetSchema = "", targetTable = "" } = {}) => {
+  // 阶段一：四级库环境 Excel 映射模板与导入
+  downloadPairingTemplate: ({
+    tableKey = "",
+    sourceSchema = "",
+    sourceTable = "",
+    targetSchema = "",
+    targetTable = "",
+    linkId = "",
+    exportLinkAll = false,
+  } = {}) => {
     const qs = new URLSearchParams();
     if (tableKey) qs.set("table_key", tableKey);
     if (sourceSchema) qs.set("source_schema", sourceSchema);
     if (sourceTable) qs.set("source_table", sourceTable);
     if (targetSchema) qs.set("target_schema", targetSchema);
     if (targetTable) qs.set("target_table", targetTable);
+    if (linkId) qs.set("link_id", linkId);
+    if (exportLinkAll) qs.set("export_link_all", "true");
     return downloadApiFile(`${BASE}/pairings/template.xlsx?${qs.toString()}`, {
-      fallbackName: "DataOG_字段映射导入模板.xlsx",
+      fallbackName: "DataOG_跨环境字段映射模板.xlsx",
     });
   },
-  previewPairingsExcel: (file, linkId = "") => {
+  previewPairingsExcel: (file, linkId = "", envMap = null) => {
     const fd = new FormData();
     fd.append("file", file);
     if (linkId) fd.append("link_id", linkId);
+    if (envMap && Object.keys(envMap).length) {
+      fd.append("env_map_json", JSON.stringify(envMap));
+    }
     return uploadFormData(`${BASE}/pairings/preview`, fd);
   },
-  uploadPairingsExcel: (file, { linkId = "", progressId = "" } = {}) => {
+  uploadPairingsExcel: (file, { linkId = "", progressId = "", envMap = null } = {}) => {
     const fd = new FormData();
     fd.append("file", file);
     if (linkId) fd.append("link_id", linkId);
     if (progressId) fd.append("progress_id", progressId);
+    if (envMap && Object.keys(envMap).length) {
+      fd.append("env_map_json", JSON.stringify(envMap));
+    }
     return uploadFormData(`${BASE}/pairings/upload`, fd);
   },
 

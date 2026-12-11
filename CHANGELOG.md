@@ -8,6 +8,39 @@
 
 ---
 
+## [5.1.0] - 2026-12-11
+
+> **「数据比对」全链路交互重构与重大体验升级**：针对 `v5.0.0` 重构后映射对维护蹩脚、老版本历史映射对被误扫入默认链路、模板缺少库环境层级、智能匹配仅做硬前缀一致及「映射与结构」可读性差五大核心痛点进行彻底重设计——主区顶部跨 Tab 常驻醒目 **「库对横幅条」**，拆分独立的 **「历史未归属映射对收件箱」**（支持元数据缓存自动反查归属与批量转移），升级 **四级库环境 Excel 映射模板**（附可用数据源下拉校验与多库对导入自动归组/建链），新增 **表级 + 字段级混合相似度智能匹配引擎**（100% 默认勾选、70%–99% 高相似、50%–69% 支持 Top-3 候选换选、<50% 过滤），并将「映射与结构」全面重写为 **全左对齐一体化专业 Diff 结构对照表**。
+
+### Added
+- **跨 Tab 常驻「库对横幅条」与专注表对侧栏 (`static/js/apps/comparator/view.js`, `style.css`)**：
+  - 在工作区顶部跨全部 4 个 Tab 常驻醒目库对横幅条（`[来源库 · DB类型] ──▶ [目标库 · DB类型]`），点击直接展开库对切换浮层，配套 `+ 新建库对`、`编辑库对`、`历史未归属表对` 角标入口与 `模板与导入` 快捷按钮；
+  - 左侧栏回归专注的「当前库对表清单」，按 `来源Schema → 目标Schema` 分组展示、内置实时搜索与 **批量转移/批量删除** 模式（`POST /pairs/batch-move`、`POST /pairs/batch-delete`）。
+- **历史未归属映射对收件箱与元数据缓存反查归组 (`modules/cross_comparator/storage_mixin.py`, `router.py`, `static/js/apps/comparator/pair_modals.js`)**：
+  - 彻底停止将无 `link_id` 的旧版本历史表对强行塞入 `link_default`，并对 `v5.0.0–v5.0.2` 曾误扫入 `link_default` 且双端连接均为空的历史行执行一次性幂等回收至未归属收件箱；
+  - 新增 `GET /pairs/unassigned` 与 `POST /pairs/auto-assign`：零网络扫描本地连接元数据缓存反查推断每对历史表的真实「源库 → 目标库」归属，支持一键按推断自动归组（自动匹配或新建链路）及勾选手动归入；删除链路时亦安全将孤儿表对移入收件箱而非污染其他库对。
+- **新版四级库环境 Excel 映射模板与多库对导入自动归组 (`modules/cross_comparator/io_and_report_mixin.py`, `router.py`, `lineage_pane.js`, `pair_modals.js`)**：
+  - 模板严格按四级层级排布：`来源库环境 → 来源Schema → 来源表名 → 来源字段名 | 目标库环境 → 目标Schema → 目标表名 → 目标字段名`（后接对齐键、加工逻辑、过滤条件、数据项编号等选填列），下载自动附带「可用数据源」清单 Sheet 并为库环境列注入 Excel 下拉校验；新增 `export_link_all=true` 支持一键导出当前库对全量映射；
+  - 单份 Excel 支持混写多组库对，预览接口（`POST /pairings/preview`）自动按库对分组并检测未匹配库环境名，支持界面下拉映射到本地连接（`env_map_json`）后自动归入或新建对应链路（`reserved_keys` 防多链路同名目标表键碰撞），同时 100% 向下兼容无库环境列的旧模板。
+- **表级 + 字段级统一混合相似度智能匹配引擎 (`modules/cross_comparator/similarity.py`, `storage_mixin.py`, `pair_modals.js`)**：
+  - 综合原名、多层级常见前后缀剥离（`ods_/dwd_/t_/tb_`、`_df/_di/_his` 等）、数仓金融缩写词元加权 Dice、编辑距离及字段中文注释相似度计算精确 `0%–100%` 评分；
+  - **严格仅 100% 完全一致默认勾选**；**70%–99% 高相似**默认不勾选但提供「一键勾选全部高相似」；**50%–69% 待确认**附带 Top-3 相似候选下拉随时换选；**<50% 直接过滤忽略**并汇报忽略数量，支持界面滑块动态微调阈值。
+- **全新「映射与结构」全左对齐一体化 Diff 对照表 (`static/js/apps/comparator/mapping_pane.js`, `style.css`)**：
+  - 彻底废除原右对齐与居中徽标堆砌布局，改为专业数据库 Diff 风格的双层 Sticky 分组表（`键 · 源字段 / 源类型 / 源注释 | 结构诊断 | 目标字段 / 目标类型 / 目标注释 · 操作`），全部左对齐、等宽类型上下齐平、仅对真实差异单元格做截断红/精度橙/转换蓝精细着色；
+  - 未映射字段以半边行直接融入主表，空侧点击 `+ 选择对应字段 ▾` 即弹出按实时相似度排序的行内搜索配对浮层，一点即连线；「数据标准」与「加工逻辑」作为右上角可选扩展列开关按需以规整独立列展开。
+
+### Fixed
+- **修复 `link_default` 窃取新建链路连接与 `update_link` 同库模式锁死缺陷 (`modules/cross_comparator/storage_mixin.py`, `service.py`)**：
+  - 修复新建链路激活写入全局连接后，空白 `link_default` 误继承新连接导致多条链路重复绑定的问题；
+  - 修复 `update_link` 在修改 `source_connection_id`/`target_connection_id` 为不同连接时仍受旧 `same_db` 模式锁死覆盖目标连接的缺陷，并确保 `get_overview_state` 与 `compare_pair_lightweight` 严格对齐当前激活库对连接。
+
+### Changed
+- **版本号与全栈测试同步 (`v5.1.0`)**：
+  - 同步升级 `5.0.2 -> 5.1.0` 至全仓版本声明与文档（保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.0.0` Wiki 基线不变）；
+  - `tests/test_comparator_v5.py` 新增历史收件箱回收与反查归组、表/字段混合相似度阈值与 Top-K、四级 Excel 模板与多库对映射导入及 Node.js 新前端组件端到端测试（209 项测试全绿）。
+
+---
+
 ## [5.0.2] - 2026-12-10
 
 > **纯中文全屏壁纸欢迎页安装包、作者联系卡片与 Windows 零黑框静默后台运行**：彻底修复 `v5.0.1` 安装包在 Windows CI 下因 `.NET System.Drawing.Graphics.DrawImage` 参数重载不匹配导致全屏壁纸缺失、因默认 `DisableWelcomePage=yes` 未显示欢迎页以及因缺少 `ChineseSimplified.isl` 退回英文界面的三大问题；内置官方简体中文语言表并自动按 `Default.isl` 过滤兼容键，实现 **100% 纯中文界面 + 全屏原版桌面壁纸幕布 + 欢迎页（含温暖欢迎词、浏览器建议与最低版本、作者联系方式）+ 低音量《晨景》背景音乐**；将 Windows `DataOG.exe` 切换为原生 `--noconsole` (`SUBSYSTEM:WINDOWS`) 彻底消除后台黑框，配套单实例端口复用、老底座自动隐藏控制台兜底、无控制台致命异常 `MessageBoxW` 兜底及左上角菜单 **「退出 Data.O.G」** 安全优雅退服闭环。

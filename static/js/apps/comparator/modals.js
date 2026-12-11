@@ -258,8 +258,8 @@ export function openLinkEditorModal({
         text: "删除链路",
         onClick: async () => {
           const ok = await Modal.confirm({
-            title: "删除比对链路",
-            message: `确定删除链路「${link.name}」吗？其下表对将自动迁移至默认链路保留。`,
+            title: "删除比对库对",
+            message: `确定删除库对「${link.name}」吗？其下映射表对将安全移入「历史未归属收件箱」等待重新归组。`,
             confirmText: "确认删除",
             danger: true,
           });

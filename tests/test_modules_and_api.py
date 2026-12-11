@@ -2647,8 +2647,8 @@ class TestModulesAndFastApiWorkbench(unittest.TestCase):
             wb_tpl = openpyxl.load_workbook(io.BytesIO(tpl_res.content), data_only=True)
             ws_tpl = wb_tpl["跨环境字段映射"]
             tpl_rows = list(ws_tpl.iter_rows(min_row=2, values_only=True))
-            tpl_src_cols = {str(r[2] or "").strip() for r in tpl_rows if r[2]}
-            tpl_tgt_cols = {str(r[6] or "").strip() for r in tpl_rows if r[6]}
+            tpl_src_cols = {str(r[3] or "").strip() for r in tpl_rows if r[3]}
+            tpl_tgt_cols = {str(r[7] or "").strip() for r in tpl_rows if r[7]}
             self.assertNotIn("new_col_a", tpl_src_cols)
             self.assertEqual(tpl_src_cols, {"cust_id", "raw_extra"})
             self.assertEqual(tpl_tgt_cols, {"tgt_new_a"})
@@ -2676,7 +2676,7 @@ class TestModulesAndFastApiWorkbench(unittest.TestCase):
             wb_single = openpyxl.load_workbook(io.BytesIO(tpl_single_res.content), data_only=True)
             ws_single = wb_single["跨环境字段映射"]
             single_tpl_rows = list(ws_single.iter_rows(min_row=2, values_only=True))
-            single_tpl_src_cols = {str(r[2] or "").strip() for r in single_tpl_rows if r[2]}
+            single_tpl_src_cols = {str(r[3] or "").strip() for r in single_tpl_rows if r[3]}
             self.assertNotIn("new_col_a", single_tpl_src_cols)
             self.assertEqual(single_tpl_src_cols, {"cust_id", "raw_extra"})
 
@@ -2731,7 +2731,7 @@ class TestModulesAndFastApiWorkbench(unittest.TestCase):
             wb_solo = openpyxl.load_workbook(io.BytesIO(tpl_solo_res.content), data_only=True)
             ws_solo = wb_solo["跨环境字段映射"]
             solo_tpl_rows = list(ws_solo.iter_rows(min_row=2, values_only=True))
-            solo_tpl_src_cols = {str(r[2] or "").strip() for r in solo_tpl_rows if r[2]}
+            solo_tpl_src_cols = {str(r[3] or "").strip() for r in solo_tpl_rows if r[3]}
             self.assertEqual(solo_tpl_src_cols, {"solo_col"})
 
             # 13) 不传独立 schema 时，带点号表名 OTHER_SCH.ODS_CUST -> MAIN.DWD_CUST 仍隔离并正确加载 other_sch.ods_cust 字段

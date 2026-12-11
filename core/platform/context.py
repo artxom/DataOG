@@ -139,7 +139,7 @@ class PlatformContext:
         self.task_progress = self.import_progress
         self.module_registry = ModuleRegistry()
         self._registered_modules: List[Dict[str, str]] = []
-        self.app_version = "5.0.2"
+        self.app_version = "5.1.0"
         self.boot_id = secrets.token_hex(8)
         self.update_hub = UpdateHub(
             updates_dir=eff_updates_dir,
@@ -217,7 +217,7 @@ class PlatformContext:
         return {
             "app_name": "Data.O.G",
             "brand_name": "Data.O.G",
-            "version": "5.0.2",
+            "version": "5.1.0",
             "boot_id": self.boot_id,
             "platform_abi": "4.0",
             "about": {
