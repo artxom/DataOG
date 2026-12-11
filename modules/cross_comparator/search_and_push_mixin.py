@@ -390,6 +390,7 @@ class _CrossSearchAndPushMixin:
             raise ValueError("当前『单库贯标执行台』中尚无清单记录，请先上传落标清单或数标文件")
         fn = self.ctx.store.get_meta("current_excel_name", "执行台同步清单.xlsx")
         self.ctx.store.replace_cross_standards(wb_items, fn, preserve_bindings=True)
+        self._bind_freshly_imported_tables_to_active_link()
         return self.get_overview_state()
 
     def push_to_migrator(

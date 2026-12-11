@@ -7,7 +7,7 @@
 ; 5. 严格遵守 Layer 1 无状态程序包铁律：覆盖安装/卸载绝不触碰用户私有保险箱 (~/.dataog) 与工作区数据，自动保留已放入的 wiki/ 目录。
 
 #ifndef AppVersion
-  #define AppVersion "5.0.2"
+  #define AppVersion "5.1.0"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\dist\DataOG"

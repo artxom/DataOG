@@ -15,6 +15,10 @@ import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from core.platform.dialects import clean_identifier_input
+from modules.cross_comparator.similarity import (
+    match_columns_by_similarity,
+    match_tables_by_similarity,
+)
 from modules.cross_comparator.whitelist import WhitelistConfig, parse_json_safe
 
 
@@ -195,12 +199,19 @@ class _ComparatorV5StorageMixin:
         ensure_comparator_v5_schema(self.ctx.store)
 
     def ensure_default_link(self) -> Dict[str, Any]:
-        """保证工作区至少存在一条默认链路，并自动吸纳旧版无 link_id 的历史映射表对."""
+        """保证工作区至少存在一条链路，且绝不把旧版未归属的历史表对强行塞进默认链路.
+
+        - 旧版未标明 link_id 的表对保持 link_id = ''，进入「历史未归属映射对」收件箱；
+        - 若工作区曾在 v5.0.0~v5.0.2 被自动将无连接归属的历史表对扫入 link_default，
+          执行一次幂等回收（仅回收 source_connection_id 与 target_connection_id 均为空的历史行）。
+        """
         self._ensure_v5_tables()
         src_cid = str(self.ctx.store.get_meta("cross_source_connection_id", "") or "")
         tgt_cid = str(self.ctx.store.get_meta("cross_target_connection_id", "") or "")
         src_prof = self.ctx.connection_hub.get_profile(src_cid) if src_cid else None
         tgt_prof = self.ctx.connection_hub.get_profile(tgt_cid) if tgt_cid else None
+
+        migrated_flag = str(self.ctx.store.get_meta("cmp_legacy_inbox_v51", "") or "")
 
         with self.ctx.store.module_db(scope="workspace") as conn:
             rows = conn.execute(
@@ -248,9 +259,9 @@ class _ComparatorV5StorageMixin:
                 first_link_id = self.DEFAULT_LINK_ID
             else:
                 first_link_id = str(rows[0]["link_id"])
-                # 若默认链路连接尚未填但旧全局 meta 已设置，做一次平滑同步
+                # 仅当工作区只有默认链路且尚未绑连接时，才从旧全局 meta 平滑同步；绝不窃取其他新建链路的连接
                 first = dict(rows[0])
-                if first_link_id == self.DEFAULT_LINK_ID:
+                if len(rows) == 1 and first_link_id == self.DEFAULT_LINK_ID:
                     upd_src = first.get("source_connection_id") or (src_prof.connection_id if src_prof else "")
                     upd_tgt = first.get("target_connection_id") or (tgt_prof.connection_id if tgt_prof else "")
                     if upd_src != first.get("source_connection_id") or upd_tgt != first.get("target_connection_id"):
@@ -264,13 +275,24 @@ class _ComparatorV5StorageMixin:
                             (upd_src, upd_tgt, upd_mode, _now_str(), first_link_id),
                         )
 
-            # 无损将历史未归属链路的表对挂入首条链路
-            conn.execute(
-                "UPDATE cross_table_bindings SET link_id = ? WHERE TRIM(COALESCE(link_id, '')) = ''",
-                (first_link_id,),
-            )
+            # 一次性幂等回收：将 v5.0 误扫进 link_default 且本身没有任何连接归属的历史表对释放回未归属收件箱
+            if migrated_flag != "1":
+                conn.execute(
+                    """
+                    UPDATE cross_table_bindings
+                    SET link_id = ''
+                    WHERE link_id = ?
+                      AND TRIM(COALESCE(source_connection_id, '')) = ''
+                      AND TRIM(COALESCE(target_connection_id, '')) = ''
+                    """,
+                    (self.DEFAULT_LINK_ID,),
+                )
             row = conn.execute("SELECT * FROM cmp_links WHERE link_id = ?", (first_link_id,)).fetchone()
-            return self._hydrate_link_row(dict(row)) if row else {}
+            out = self._hydrate_link_row(dict(row)) if row else {}
+
+        if migrated_flag != "1":
+            self.ctx.store.save_meta("cmp_legacy_inbox_v51", "1")
+        return out
 
     def _hydrate_link_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
         src_cid = str(row.get("source_connection_id") or "")
@@ -437,7 +459,13 @@ class _ComparatorV5StorageMixin:
             if "target_connection_id" in payload
             else existing["target_connection_id"]
         ).strip()
-        link_mode = str(payload.get("link_mode") or existing["link_mode"]).strip().lower()
+        explicit_mode = str(payload.get("link_mode") or "").strip().lower()
+        if explicit_mode in ("cross_db", "same_db"):
+            link_mode = explicit_mode
+        elif "source_connection_id" in payload or "target_connection_id" in payload:
+            link_mode = "same_db" if (src_cid and tgt_cid and src_cid == tgt_cid) else "cross_db"
+        else:
+            link_mode = str(existing["link_mode"] or "cross_db").strip().lower()
         if link_mode not in ("cross_db", "same_db"):
             link_mode = "same_db" if (src_cid and src_cid == tgt_cid) else "cross_db"
         if link_mode == "same_db" and src_cid:
@@ -530,14 +558,367 @@ class _ComparatorV5StorageMixin:
                     conn.execute("DELETE FROM cross_column_bindings WHERE std_table_key = ?", (k,))
                 conn.execute("DELETE FROM cross_table_bindings WHERE link_id = ?", (link_id,))
             else:
+                # 不再强行塞入其他库对，统一移至「历史未归属收件箱」等待重新归组
                 conn.execute(
-                    "UPDATE cross_table_bindings SET link_id = ? WHERE link_id = ?",
-                    (fallback["link_id"], link_id),
+                    "UPDATE cross_table_bindings SET link_id = '' WHERE link_id = ?",
+                    (link_id,),
                 )
             conn.execute("DELETE FROM cmp_links WHERE link_id = ?", (link_id,))
         if str(self.ctx.store.get_meta("cmp_active_link_id", "") or "") == link_id:
             self.activate_link(fallback["link_id"])
         return {"ok": True, "deleted_link_id": link_id, "active_link_id": fallback["link_id"]}
+
+    def find_or_create_link_for_connections(
+        self,
+        source_connection_id: str,
+        target_connection_id: str,
+        *,
+        default_source_schema: str = "",
+        default_target_schema: str = "",
+        activate: bool = False,
+    ) -> Tuple[Dict[str, Any], bool]:
+        """按 (source_connection_id, target_connection_id) 查找已有链路，不存在则自动创建。返回 (link, created)."""
+        src_cid = str(source_connection_id or "").strip()
+        tgt_cid = str(target_connection_id or "").strip()
+        if not src_cid or not tgt_cid:
+            raise ValueError("必须同时指定来源库与目标库连接")
+
+        links = self.list_links()
+        for lk in links:
+            if lk.get("source_connection_id") == src_cid and lk.get("target_connection_id") == tgt_cid:
+                if activate:
+                    self.activate_link(lk["link_id"])
+                return lk, False
+
+        src_prof = self.ctx.connection_hub.get_profile(src_cid)
+        tgt_prof = self.ctx.connection_hub.get_profile(tgt_cid)
+        link_mode = "same_db" if src_cid == tgt_cid else "cross_db"
+        if src_prof and tgt_prof:
+            if link_mode == "same_db":
+                s_sch = default_source_schema or src_prof.effective_default_schema()
+                t_sch = default_target_schema or tgt_prof.effective_default_schema()
+                name = (
+                    f"{src_prof.name} · {s_sch} → {t_sch}"
+                    if (s_sch and t_sch and s_sch != t_sch)
+                    else f"{src_prof.name} (同库比对)"
+                )
+            else:
+                name = f"{src_prof.name} → {tgt_prof.name}"
+        else:
+            name = "自动归组链路"
+
+        prev_active = str(self.ctx.store.get_meta("cmp_active_link_id", "") or "")
+        created = self.create_link(
+            {
+                "name": name,
+                "link_mode": link_mode,
+                "source_connection_id": src_cid,
+                "target_connection_id": tgt_cid,
+                "default_source_schema": default_source_schema,
+                "default_target_schema": default_target_schema,
+            }
+        )
+        if not activate and prev_active and self.get_link(prev_active):
+            self.activate_link(prev_active)
+        return created, True
+
+    def count_unassigned_pairs(self) -> int:
+        """快速统计未归属（历史或孤儿）映射表对数量."""
+        self.ensure_default_link()
+        with self.ctx.store.module_db(scope="workspace") as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM cross_table_bindings t
+                WHERE TRIM(COALESCE(t.link_id, '')) = ''
+                   OR NOT EXISTS (SELECT 1 FROM cmp_links l WHERE l.link_id = t.link_id)
+                """
+            ).fetchone()
+            return int(row[0] if row else 0)
+
+    def list_unassigned_pairs(self) -> List[Dict[str, Any]]:
+        """列出所有未归属 / 历史映射表对，并基于已配置连接的元数据缓存自动推断可能的源库→目标库."""
+        self.ensure_default_link()
+        links = self.list_links()
+        valid_link_ids = {lk["link_id"] for lk in links}
+        links_by_conn_pair: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for lk in links:
+            sc = lk.get("source_connection_id") or ""
+            tc = lk.get("target_connection_id") or ""
+            if sc and tc and (sc, tc) not in links_by_conn_pair:
+                links_by_conn_pair[(sc, tc)] = lk
+
+        all_tables = self.ctx.store.list_cross_tables()
+        unassigned_raw = [
+            t
+            for t in all_tables
+            if not str(t.get("link_id") or "").strip() or str(t.get("link_id") or "") not in valid_link_ids
+        ]
+        if not unassigned_raw:
+            return []
+
+        # 读取每个表对的字段映射数量
+        paired_by_key: Dict[str, int] = {}
+        with self.ctx.store.module_db(scope="workspace") as conn:
+            for r in conn.execute(
+                """
+                SELECT
+                    std_table_key,
+                    SUM(CASE WHEN TRIM(COALESCE(bound_source_col, '')) != '' AND TRIM(COALESCE(bound_target_col, '')) != '' THEN 1 ELSE 0 END) AS paired_count
+                FROM cross_column_bindings
+                GROUP BY std_table_key
+                """
+            ).fetchall():
+                paired_by_key[str(r["std_table_key"] or "").lower()] = int(r["paired_count"] or 0)
+
+        # 读取全部已配置连接的元数据本地缓存（零网络探测）
+        profiles = self.ctx.connection_hub.list_profiles()
+        prof_by_id: Dict[str, Dict[str, Any]] = {str(p.get("connection_id") or ""): p for p in profiles}
+        exact_index: Dict[Tuple[str, str], List[str]] = {}
+        table_index: Dict[str, List[str]] = {}
+        for p in profiles:
+            cid = str(p.get("connection_id") or "")
+            if not cid:
+                continue
+            try:
+                cat = self.ctx.metadata_hub.get_catalog_tree(cid, auto_refresh=False)
+                seen_st: Set[Tuple[str, str]] = set()
+                seen_t: Set[str] = set()
+                for tbl in cat.get("tables") or []:
+                    sn = clean_identifier_input(str(tbl.get("schema_name") or "")).lower()
+                    tn = clean_identifier_input(str(tbl.get("table_name") or "")).lower()
+                    if not tn:
+                        continue
+                    if (sn, tn) not in seen_st:
+                        seen_st.add((sn, tn))
+                        exact_index.setdefault((sn, tn), []).append(cid)
+                    if tn not in seen_t:
+                        seen_t.add(tn)
+                        table_index.setdefault(tn, []).append(cid)
+            except Exception:
+                continue
+
+        def _match_side_cids(sch: str, tbl: str) -> Tuple[List[str], bool]:
+            s_l = clean_identifier_input(sch).lower()
+            t_l = clean_identifier_input(tbl).lower()
+            if not t_l:
+                return [], False
+            if s_l:
+                hits = exact_index.get((s_l, t_l), [])
+                if hits:
+                    return list(hits), True
+            hits_t = table_index.get(t_l, [])
+            return list(hits_t), False
+
+        enriched: List[Dict[str, Any]] = []
+        for t in unassigned_raw:
+            tk = str(t.get("std_table_key") or "").lower()
+            s_sch = str(t.get("source_schema") or "")
+            s_tbl = str(t.get("source_table") or "")
+            t_sch = str(t.get("target_schema") or "")
+            t_tbl = str(t.get("target_table") or "")
+
+            rec_src_cid = str(t.get("source_connection_id") or "").strip()
+            rec_tgt_cid = str(t.get("target_connection_id") or "").strip()
+
+            inf_src_cid = ""
+            inf_tgt_cid = ""
+            inf_conf = "none"
+            inf_reason = ""
+
+            if rec_src_cid in prof_by_id and rec_tgt_cid in prof_by_id:
+                inf_src_cid = rec_src_cid
+                inf_tgt_cid = rec_tgt_cid
+                inf_conf = "high"
+                inf_reason = f"历史记录已保存数据源：{prof_by_id[inf_src_cid]['name']} → {prof_by_id[inf_tgt_cid]['name']}"
+            else:
+                src_cids, src_exact = _match_side_cids(s_sch, s_tbl)
+                tgt_cids, tgt_exact = _match_side_cids(t_sch, t_tbl)
+                if len(src_cids) == 1 and len(tgt_cids) == 1:
+                    inf_src_cid = src_cids[0]
+                    inf_tgt_cid = tgt_cids[0]
+                    inf_conf = "high" if (src_exact or tgt_exact) else "medium"
+                    inf_reason = (
+                        f"元数据缓存双端命中：{prof_by_id[inf_src_cid]['name']} · {s_sch or '*'} "
+                        f"+ {prof_by_id[inf_tgt_cid]['name']} · {t_sch or '*'}"
+                    )
+                elif src_cids and tgt_cids:
+                    matched_links = [
+                        links_by_conn_pair[(sc, tc)]
+                        for sc in src_cids
+                        for tc in tgt_cids
+                        if (sc, tc) in links_by_conn_pair
+                    ]
+                    if len(matched_links) == 1:
+                        ml = matched_links[0]
+                        inf_src_cid = ml["source_connection_id"]
+                        inf_tgt_cid = ml["target_connection_id"]
+                        inf_conf = "high"
+                        inf_reason = f"匹配已有库对缓存：{ml['name']}"
+                    else:
+                        s_names = " / ".join(prof_by_id[c]["name"] for c in src_cids[:3] if c in prof_by_id)
+                        t_names = " / ".join(prof_by_id[c]["name"] for c in tgt_cids[:3] if c in prof_by_id)
+                        inf_reason = f"多库存在同名表（源候选：{s_names}；目候选：{t_names}），请手动指定归属"
+                elif src_cids or tgt_cids:
+                    side_hint = (
+                        f"仅命中源库「{prof_by_id[src_cids[0]]['name']}」"
+                        if len(src_cids) == 1
+                        else (
+                            f"仅命中目标库「{prof_by_id[tgt_cids[0]]['name']}」"
+                            if len(tgt_cids) == 1
+                            else "单侧命中多库缓存"
+                        )
+                    )
+                    inf_reason = f"{side_hint}，另一端未在本地缓存命中，请手动指定归属"
+                else:
+                    inf_reason = "本地元数据缓存尚未命中该表对（可先刷新数据源缓存或直接手动归组）"
+
+            matched_lk = links_by_conn_pair.get((inf_src_cid, inf_tgt_cid)) if (inf_src_cid and inf_tgt_cid) else None
+            src_name = prof_by_id[inf_src_cid]["name"] if inf_src_cid in prof_by_id else ""
+            tgt_name = prof_by_id[inf_tgt_cid]["name"] if inf_tgt_cid in prof_by_id else ""
+            if matched_lk:
+                inf_link_id = matched_lk["link_id"]
+                inf_link_name = matched_lk["name"]
+            elif inf_src_cid and inf_tgt_cid:
+                inf_link_id = ""
+                inf_link_name = (
+                    f"{src_name} (同库比对)" if inf_src_cid == inf_tgt_cid else f"{src_name} → {tgt_name}"
+                )
+            else:
+                inf_link_id = ""
+                inf_link_name = ""
+
+            enriched.append(
+                {
+                    **t,
+                    "paired_count": paired_by_key.get(tk, int(t.get("column_count") or 0)),
+                    "inferred_source_connection_id": inf_src_cid,
+                    "inferred_source_connection_name": src_name,
+                    "inferred_target_connection_id": inf_tgt_cid,
+                    "inferred_target_connection_name": tgt_name,
+                    "inferred_link_id": inf_link_id,
+                    "inferred_link_name": inf_link_name,
+                    "inferred_will_create_link": bool(inf_src_cid and inf_tgt_cid and not inf_link_id),
+                    "inferred_confidence": inf_conf,
+                    "inferred_reason": inf_reason,
+                }
+            )
+        return enriched
+
+    def batch_move_table_pairs(
+        self,
+        table_keys: List[str],
+        *,
+        target_link_id: str = "",
+        source_connection_id: str = "",
+        target_connection_id: str = "",
+    ) -> Dict[str, Any]:
+        """批量移动/归组映射表对至目标库对（支持自动建链或移回未归属收件箱）."""
+        cleaned_keys = [clean_identifier_input(str(k or "")).lower() for k in (table_keys or [])]
+        cleaned_keys = [k for k in dict.fromkeys(cleaned_keys) if k]
+        if not cleaned_keys:
+            raise ValueError("请至少选择一对映射表")
+
+        created_link = False
+        if target_link_id == "__unassigned__":
+            eff_link_id = ""
+            eff_src_cid = ""
+            eff_tgt_cid = ""
+            target_link = None
+        elif target_link_id:
+            target_link = self.get_link(target_link_id)
+            if not target_link:
+                raise KeyError(f"未找到指定的目标库对: {target_link_id}")
+            eff_link_id = target_link["link_id"]
+            eff_src_cid = target_link.get("source_connection_id") or ""
+            eff_tgt_cid = target_link.get("target_connection_id") or ""
+        elif source_connection_id and target_connection_id:
+            target_link, created_link = self.find_or_create_link_for_connections(
+                source_connection_id, target_connection_id, activate=False
+            )
+            eff_link_id = target_link["link_id"]
+            eff_src_cid = target_link.get("source_connection_id") or ""
+            eff_tgt_cid = target_link.get("target_connection_id") or ""
+        else:
+            raise ValueError("请指定目标比对库对或来源/目标数据库连接")
+
+        now = _now_str()
+        moved = 0
+        with self.ctx.store.module_db(scope="workspace") as conn:
+            for tk in cleaned_keys:
+                cur = conn.execute(
+                    """
+                    UPDATE cross_table_bindings
+                    SET link_id = ?, source_connection_id = ?, target_connection_id = ?, updated_at = ?
+                    WHERE std_table_key = ?
+                    """,
+                    (eff_link_id, eff_src_cid, eff_tgt_cid, now, tk),
+                )
+                moved += int(cur.rowcount or 0)
+
+        return {
+            "ok": True,
+            "moved_count": moved,
+            "target_link_id": eff_link_id,
+            "target_link": target_link,
+            "created_link": created_link,
+            "links": self.list_links(),
+            "unassigned_count": self.count_unassigned_pairs(),
+        }
+
+    def auto_assign_unassigned_pairs(self, table_keys: Optional[List[str]] = None) -> Dict[str, Any]:
+        """按元数据缓存反查推断，一键将高/中置信历史表对归入对应或新建库对."""
+        items = self.list_unassigned_pairs()
+        allow = {clean_identifier_input(k).lower() for k in table_keys} if table_keys else None
+        grouped: Dict[Tuple[str, str], List[str]] = {}
+        for it in items:
+            tk = str(it.get("std_table_key") or "").lower()
+            if allow is not None and tk not in allow:
+                continue
+            sc = str(it.get("inferred_source_connection_id") or "")
+            tc = str(it.get("inferred_target_connection_id") or "")
+            if sc and tc and it.get("inferred_confidence") in ("high", "medium"):
+                grouped.setdefault((sc, tc), []).append(tk)
+
+        assigned_count = 0
+        created_links: List[Dict[str, Any]] = []
+        affected_link_ids: List[str] = []
+        for (sc, tc), keys in grouped.items():
+            lk, created = self.find_or_create_link_for_connections(sc, tc, activate=False)
+            if created:
+                created_links.append(lk)
+            res = self.batch_move_table_pairs(keys, target_link_id=lk["link_id"])
+            assigned_count += int(res.get("moved_count") or 0)
+            if lk["link_id"] not in affected_link_ids:
+                affected_link_ids.append(lk["link_id"])
+
+        return {
+            "ok": True,
+            "assigned_count": assigned_count,
+            "created_links": created_links,
+            "affected_link_ids": affected_link_ids,
+            "remaining_unassigned": self.count_unassigned_pairs(),
+            "unassigned_pairs": self.list_unassigned_pairs(),
+            "links": self.list_links(),
+        }
+
+    def batch_delete_table_pairs(self, table_keys: List[str]) -> Dict[str, Any]:
+        """批量删除指定表对及其字段映射."""
+        cleaned_keys = [clean_identifier_input(str(k or "")).lower() for k in (table_keys or [])]
+        cleaned_keys = [k for k in dict.fromkeys(cleaned_keys) if k]
+        if not cleaned_keys:
+            raise ValueError("请至少选择一对要删除的映射表")
+        deleted = 0
+        with self.ctx.store.module_db(scope="workspace") as conn:
+            for tk in cleaned_keys:
+                conn.execute("DELETE FROM cross_column_bindings WHERE std_table_key = ?", (tk,))
+                cur = conn.execute("DELETE FROM cross_table_bindings WHERE std_table_key = ?", (tk,))
+                deleted += int(cur.rowcount or 0)
+        return {
+            "ok": True,
+            "deleted_count": deleted,
+            "links": self.list_links(),
+            "unassigned_count": self.count_unassigned_pairs(),
+        }
 
     def list_link_pairs(self, link_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """列出指定链路（或全部）映射表对，并附带主键数、多源表标记及最近核对状态."""
@@ -610,6 +991,24 @@ class _ComparatorV5StorageMixin:
             )
         return enriched
 
+    def _bind_freshly_imported_tables_to_active_link(self) -> None:
+        """将显式标准导入/同步新产生的表对归属到当前激活链路（不影响历史未归属数据）."""
+        active_lk = self.resolve_active_link()
+        lid = str(active_lk.get("link_id") or "")
+        if not lid:
+            return
+        sc = str(active_lk.get("source_connection_id") or "")
+        tc = str(active_lk.get("target_connection_id") or "")
+        with self.ctx.store.module_db(scope="workspace") as conn:
+            conn.execute(
+                """
+                UPDATE cross_table_bindings
+                SET link_id = ?, source_connection_id = ?, target_connection_id = ?
+                WHERE TRIM(COALESCE(link_id, '')) = ''
+                """,
+                (lid, sc, tc),
+            )
+
     def delete_table_pair(self, std_table_key: str) -> Dict[str, Any]:
         t_key = clean_identifier_input(std_table_key or "").lower()
         if not t_key:
@@ -651,9 +1050,11 @@ class _ComparatorV5StorageMixin:
         *,
         source_schema: str = "",
         target_schema: str = "",
+        min_similarity: int = 50,
         limit: int = 200,
+        top_k: int = 3,
     ) -> Dict[str, Any]:
-        """按表名完全一致或去层前缀同名，批量推荐链路内的源→目标表对."""
+        """按表名混合相似度批量推荐链路内的源→目标表对（100%默认勾选，50-99%人工判断，<50%忽略）."""
         lk = self.resolve_active_link(link_id)
         src_cid = lk.get("source_connection_id") or ""
         tgt_cid = lk.get("target_connection_id") or ""
@@ -665,14 +1066,19 @@ class _ComparatorV5StorageMixin:
         s_filter = clean_identifier_input(source_schema).lower()
         t_filter = clean_identifier_input(target_schema).lower()
 
+        src_all_tbls = src_cat.get("tables") or []
+        tgt_all_tbls = tgt_cat.get("tables") or []
+        src_schemas = sorted({str(t.get("schema_name") or "") for t in src_all_tbls if t.get("schema_name")})
+        tgt_schemas = sorted({str(t.get("schema_name") or "") for t in tgt_all_tbls if t.get("schema_name")})
+
         src_tbls = [
             t
-            for t in (src_cat.get("tables") or [])
+            for t in src_all_tbls
             if not s_filter or clean_identifier_input(str(t.get("schema_name") or "")).lower() == s_filter
         ]
         tgt_tbls = [
             t
-            for t in (tgt_cat.get("tables") or [])
+            for t in tgt_all_tbls
             if not t_filter or clean_identifier_input(str(t.get("schema_name") or "")).lower() == t_filter
         ]
 
@@ -687,75 +1093,26 @@ class _ComparatorV5StorageMixin:
                 )
             )
 
-        tgt_exact: Dict[str, List[Dict[str, Any]]] = {}
-        tgt_fuzzy: Dict[str, List[Dict[str, Any]]] = {}
-        for t in tgt_tbls:
-            tn = clean_identifier_input(str(t.get("table_name") or "")).lower()
-            if not tn:
-                continue
-            tgt_exact.setdefault(tn, []).append(t)
-            fk = _normalize_ident_for_fuzzy(tn)
-            if fk:
-                tgt_fuzzy.setdefault(fk, []).append(t)
-
-        suggestions: List[Dict[str, Any]] = []
-        used_tgt: Set[Tuple[str, str]] = set()
-        for s in src_tbls:
-            s_sch = str(s.get("schema_name") or "")
-            s_tbl = str(s.get("table_name") or "")
-            sn = clean_identifier_input(s_tbl).lower()
-            if not sn:
-                continue
-            matched_t = None
-            reason = ""
-            # 1) 精确同名
-            for cand in tgt_exact.get(sn, []):
-                cs = str(cand.get("schema_name") or "")
-                ct = str(cand.get("table_name") or "")
-                if src_cid == tgt_cid and cs.lower() == s_sch.lower() and ct.lower() == s_tbl.lower():
-                    continue
-                if (cs.lower(), ct.lower()) not in used_tgt:
-                    matched_t = cand
-                    reason = "同名精确匹配"
-                    break
-            # 2) 去层前缀同名（如 ods_cust -> dwd_cust）
-            if matched_t is None:
-                fk = _normalize_ident_for_fuzzy(sn)
-                for cand in tgt_fuzzy.get(fk, []):
-                    cs = str(cand.get("schema_name") or "")
-                    ct = str(cand.get("table_name") or "")
-                    if src_cid == tgt_cid and cs.lower() == s_sch.lower() and ct.lower() == s_tbl.lower():
-                        continue
-                    if (cs.lower(), ct.lower()) not in used_tgt:
-                        matched_t = cand
-                        reason = "去层前缀匹配"
-                        break
-            if matched_t is None:
-                continue
-            t_sch = str(matched_t.get("schema_name") or "")
-            t_tbl = str(matched_t.get("table_name") or "")
-            used_tgt.add((t_sch.lower(), t_tbl.lower()))
-            already = (
-                clean_identifier_input(s_sch).lower(),
-                sn,
-                clean_identifier_input(t_sch).lower(),
-                clean_identifier_input(t_tbl).lower(),
-            ) in existing_pairs
-            suggestions.append(
-                {
-                    "source_schema": s_sch,
-                    "source_table": s_tbl,
-                    "source_comment": str(s.get("table_comment") or ""),
-                    "target_schema": t_sch,
-                    "target_table": t_tbl,
-                    "target_comment": str(matched_t.get("table_comment") or ""),
-                    "match_reason": reason,
-                    "already_exists": already,
-                }
-            )
-            if len(suggestions) >= max(1, min(500, int(limit or 200))):
-                break
-        return {"ok": True, "link_id": lk["link_id"], "count": len(suggestions), "suggestions": suggestions}
+        res = match_tables_by_similarity(
+            src_tbls,
+            tgt_tbls,
+            same_connection=(src_cid == tgt_cid),
+            existing_pairs=existing_pairs,
+            min_similarity=min_similarity,
+            limit=limit,
+            top_k=top_k,
+        )
+        return {
+            "ok": True,
+            "link_id": lk["link_id"],
+            "count": len(res["suggestions"]),
+            "suggestions": res["suggestions"],
+            "filtered_out_count": res["filtered_out_count"],
+            "min_similarity": res["min_similarity"],
+            "summary": res["summary"],
+            "source_schemas": src_schemas,
+            "target_schemas": tgt_schemas,
+        }
 
     def make_unique_table_key(
         self,
@@ -764,12 +1121,14 @@ class _ComparatorV5StorageMixin:
         target_table: str,
         source_schema: str = "",
         source_table: str = "",
+        reserved_keys: Optional[Set[str]] = None,
     ) -> str:
         """为新表对生成不冲突的唯一 std_table_key（兼容老单键习惯并支持多链路同表名共存）."""
         base_tbl = clean_identifier_input(target_table or source_table).lower() or "pair"
         t_sch = clean_identifier_input(target_schema).lower()
         s_sch = clean_identifier_input(source_schema).lower()
         s_tbl = clean_identifier_input(source_table).lower()
+        resv = reserved_keys or set()
 
         candidates = [
             f"{t_sch}.{base_tbl}" if t_sch else base_tbl,
@@ -778,6 +1137,8 @@ class _ComparatorV5StorageMixin:
             f"{link_id}:{s_sch}.{s_tbl}->{t_sch}.{base_tbl}",
         ]
         for cand in candidates:
+            if cand in resv:
+                continue
             existing = self.ctx.store.get_cross_table_binding(cand)
             if not existing:
                 return cand
@@ -823,6 +1184,28 @@ class _ComparatorV5StorageMixin:
             "tables": self.list_link_pairs(lk["link_id"]),
         }
 
+    def suggest_column_pairs(
+        self,
+        source_columns: List[Dict[str, Any]],
+        target_columns: List[Dict[str, Any]],
+        *,
+        existing_pairs: Optional[List[Dict[str, Any]]] = None,
+        src_std_map: Optional[Dict[str, str]] = None,
+        tgt_std_map: Optional[Dict[str, str]] = None,
+        min_similarity: int = 50,
+        top_k: int = 3,
+    ) -> Dict[str, Any]:
+        """基于混合相似度返回字段级配对建议、相似度分级、Top-K 候选与被过滤数量."""
+        return match_columns_by_similarity(
+            source_columns,
+            target_columns,
+            existing_pairs=existing_pairs,
+            src_std_map=src_std_map,
+            tgt_std_map=tgt_std_map,
+            min_similarity=min_similarity,
+            top_k=top_k,
+        )
+
     def smart_auto_pair_columns(
         self,
         source_columns: List[Dict[str, Any]],
@@ -831,107 +1214,20 @@ class _ComparatorV5StorageMixin:
         existing_pairs: Optional[List[Dict[str, Any]]] = None,
         src_std_map: Optional[Dict[str, str]] = None,
         tgt_std_map: Optional[Dict[str, str]] = None,
+        min_similarity: int = 50,
+        top_k: int = 3,
     ) -> List[Dict[str, Any]]:
-        """智能无标准直连自动配对：按 1.同数据标准 -> 2.精确同名 -> 3.去下划线/前缀模糊同名 -> 4.中文注释一致 逐级匹配."""
-        used_src: Set[str] = set()
-        used_tgt: Set[str] = set()
-        out: List[Dict[str, Any]] = []
-        for ep in existing_pairs or []:
-            sc = clean_identifier_input(str(ep.get("source_col") or "")).lower()
-            tc = clean_identifier_input(str(ep.get("target_col") or "")).lower()
-            if sc and tc:
-                used_src.add(sc)
-                used_tgt.add(tc)
-                out.append(dict(ep))
-
-        rem_src = [
-            c for c in source_columns
-            if clean_identifier_input(str(c.get("column_name") or "")).lower() not in used_src
-        ]
-        rem_tgt = [
-            c for c in target_columns
-            if clean_identifier_input(str(c.get("column_name") or "")).lower() not in used_tgt
-        ]
-
-        src_std = src_std_map or {}
-        tgt_std = tgt_std_map or {}
-
-        def _try_match(src_list, tgt_list, key_fn, origin_label, conf):
-            nonlocal rem_src, rem_tgt
-            tgt_by_k: Dict[str, List[Dict[str, Any]]] = {}
-            for tc in tgt_list:
-                k = key_fn(tc, "target")
-                if k:
-                    tgt_by_k.setdefault(k, []).append(tc)
-            next_src = []
-            matched_t_names: Set[str] = set()
-            for sc in src_list:
-                k = key_fn(sc, "source")
-                cands = [
-                    tc for tc in tgt_by_k.get(k, [])
-                    if clean_identifier_input(str(tc.get("column_name") or "")).lower() not in matched_t_names
-                ] if k else []
-                if len(cands) == 1:
-                    tc = cands[0]
-                    s_name = clean_identifier_input(str(sc.get("column_name") or ""))
-                    t_name = clean_identifier_input(str(tc.get("column_name") or ""))
-                    matched_t_names.add(t_name.lower())
-                    out.append(
-                        {
-                            "source_col": s_name,
-                            "target_col": t_name,
-                            "source_std_code": src_std.get(s_name.lower(), ""),
-                            "target_std_code": tgt_std.get(t_name.lower(), ""),
-                            "lineage_source": origin_label,
-                            "confidence": conf,
-                            "is_key": bool(sc.get("is_key") or tc.get("is_key")),
-                        }
-                    )
-                else:
-                    next_src.append(sc)
-            rem_src = next_src
-            rem_tgt = [
-                tc for tc in tgt_list
-                if clean_identifier_input(str(tc.get("column_name") or "")).lower() not in matched_t_names
-            ]
-
-        # 1. 相同非空数据标准编号
-        _try_match(
-            rem_src,
-            rem_tgt,
-            lambda c, side: (src_std if side == "source" else tgt_std).get(
-                clean_identifier_input(str(c.get("column_name") or "")).lower(), ""
-            ),
-            "standard",
-            1.0,
+        """智能无标准直连自动配对（兼容旧列表返回值，附带 similarity/match_tier/default_checked/candidates）."""
+        res = self.suggest_column_pairs(
+            source_columns,
+            target_columns,
+            existing_pairs=existing_pairs,
+            src_std_map=src_std_map,
+            tgt_std_map=tgt_std_map,
+            min_similarity=min_similarity,
+            top_k=top_k,
         )
-        # 2. 精确同名（忽略大小写）
-        _try_match(
-            rem_src,
-            rem_tgt,
-            lambda c, _side: clean_identifier_input(str(c.get("column_name") or "")).lower(),
-            "auto_name",
-            1.0,
-        )
-        # 3. 去层前缀/下划线模糊同名
-        _try_match(
-            rem_src,
-            rem_tgt,
-            lambda c, _side: _normalize_ident_for_fuzzy(str(c.get("column_name") or "")),
-            "auto_name",
-            0.9,
-        )
-        # 4. 字段中文注释精确一致（长度 >= 2）
-        _try_match(
-            rem_src,
-            rem_tgt,
-            lambda c, _side: (
-                nc if len(nc := _normalize_comment(str(c.get("column_comment") or ""))) >= 2 else ""
-            ),
-            "auto_comment",
-            0.85,
-        )
-        return out
+        return res["pairings"]
 
     # -------------------------------------------------------------------------
     # Reconcile Runs & Items Repository (Private DB)

@@ -103,8 +103,10 @@ class CrossComparatorService(_ComparatorV5StorageMixin, _CrossSearchAndPushMixin
             "effective_default_schema": prof.effective_default_schema(),
         }
 
-    def get_role_connection_info(self, role: str) -> Dict[str, Any]:
-        brief = self.get_role_connection_brief(role)
+    def get_role_connection_info(
+        self, role: str, *, connection_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        brief = self.get_role_connection_brief(role, connection_id=connection_id)
         if not brief.get("configured"):
             return {
                 **brief,
@@ -357,7 +359,7 @@ class CrossComparatorService(_ComparatorV5StorageMixin, _CrossSearchAndPushMixin
             target_table=target_table,
         )
         link_pairs = self.list_link_pairs(active_link.get("link_id"))
-        if link_id and not selected_table_key and not (source_table or target_table):
+        if not selected_table_key and not (source_table or target_table):
             if link_pairs:
                 active_key = str(link_pairs[0]["std_table_key"])
                 lookup_key = active_key
@@ -367,8 +369,10 @@ class CrossComparatorService(_ComparatorV5StorageMixin, _CrossSearchAndPushMixin
                 lookup_key = ""
                 load_saved_binding = False
 
-        src_conn = self.get_role_connection_info("source")
-        tgt_conn = self.get_role_connection_info("target")
+        src_cid_eff = str(active_link.get("source_connection_id") or "").strip() or None
+        tgt_cid_eff = str(active_link.get("target_connection_id") or "").strip() or None
+        src_conn = self.get_role_connection_info("source", connection_id=src_cid_eff)
+        tgt_conn = self.get_role_connection_info("target", connection_id=tgt_cid_eff)
         eff_src_fmt = self._resolve_side_format_profile(
             src_conn, source_format_profile, format_profile
         )
@@ -402,6 +406,7 @@ class CrossComparatorService(_ComparatorV5StorageMixin, _CrossSearchAndPushMixin
             "links": all_links,
             "active_link": active_link,
             "link_pairs": link_pairs,
+            "unassigned_count": self.count_unassigned_pairs(),
             "whitelist_presets": list_whitelist_presets(),
             "connections": self.ctx.connection_hub.list_profiles(),
             "source_connection": src_conn,
@@ -448,11 +453,30 @@ class CrossComparatorService(_ComparatorV5StorageMixin, _CrossSearchAndPushMixin
             target_table=target_table,
         )
 
+        eff_src_cid = source_connection_id or None
+        eff_tgt_cid = target_connection_id or None
+        if active_key and (not eff_src_cid or not eff_tgt_cid):
+            tb_row = self.ctx.store.get_cross_table_binding(active_key)
+            if tb_row:
+                pair_lk = self.get_link(str(tb_row.get("link_id") or "")) if tb_row.get("link_id") else None
+                if not eff_src_cid:
+                    eff_src_cid = (
+                        (pair_lk.get("source_connection_id") if pair_lk else "")
+                        or str(tb_row.get("source_connection_id") or "")
+                        or None
+                    )
+                if not eff_tgt_cid:
+                    eff_tgt_cid = (
+                        (pair_lk.get("target_connection_id") if pair_lk else "")
+                        or str(tb_row.get("target_connection_id") or "")
+                        or None
+                    )
+
         src_conn = self.get_role_connection_brief(
-            "source", connection_id=source_connection_id or None
+            "source", connection_id=eff_src_cid
         )
         tgt_conn = self.get_role_connection_brief(
-            "target", connection_id=target_connection_id or None
+            "target", connection_id=eff_tgt_cid
         )
         eff_src_fmt = self._resolve_side_format_profile(
             src_conn, source_format_profile, format_profile

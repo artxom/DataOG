@@ -654,6 +654,308 @@ class TestComparatorV5(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_legacy_unassigned_inbox_rescue_metadata_inference_and_batch_move(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dataog_v51_inbox_") as td:
+            app = create_app(db_path=os.path.join(td, "state.db"))
+            client = TestClient(app)
+            ctx = app.state.platform_ctx
+
+            db_ora = _make_sqlite_db(
+                os.path.join(td, "ora.db"),
+                "CREATE TABLE t_cust_addr (id TEXT); CREATE TABLE t_other_ora (id TEXT);",
+            )
+            db_inc = _make_sqlite_db(
+                os.path.join(td, "inc.db"),
+                "CREATE TABLE ods_pay_flow (id TEXT);",
+            )
+            db_dws = _make_sqlite_db(
+                os.path.join(td, "dws.db"),
+                "CREATE TABLE dwd_cust_addr_df (id TEXT); CREATE TABLE dwd_pay_flow_di (id TEXT);",
+            )
+            c_ora = client.post("/api/platform/connections", json={"name": "核心Oracle", "db_type": "SQLITE", "sqlite_path": db_ora}).json()["connection"]["connection_id"]
+            c_inc = client.post("/api/platform/connections", json={"name": "星环Inceptor", "db_type": "SQLITE", "sqlite_path": db_inc}).json()["connection"]["connection_id"]
+            c_dws = client.post("/api/platform/connections", json={"name": "华为数仓DWS", "db_type": "SQLITE", "sqlite_path": db_dws}).json()["connection"]["connection_id"]
+
+            # 刷新元数据缓存以便反查推断
+            ctx.metadata_hub.refresh_catalog(c_ora)
+            ctx.metadata_hub.refresh_catalog(c_inc)
+            ctx.metadata_hub.refresh_catalog(c_dws)
+
+            # 构造三类表对：
+            # 1) 旧版无 link_id 的历史表对 (t_cust_addr -> dwd_cust_addr_df)
+            # 2) v5.0 曾误扫入 link_default 但无连接归属的历史表对 (ods_pay_flow -> dwd_pay_flow_di)
+            # 3) 无法唯一命中的未知表对 (ghost_src -> ghost_tgt)
+            ctx.store.upsert_cross_table_binding(
+                "dwd_cust_addr_df",
+                source_schema="main",
+                source_table="t_cust_addr",
+                target_schema="main",
+                target_table="dwd_cust_addr_df",
+                link_id="",
+                source_connection_id="",
+                target_connection_id="",
+            )
+            ctx.store.upsert_cross_table_binding(
+                "dwd_pay_flow_di",
+                source_schema="main",
+                source_table="ods_pay_flow",
+                target_schema="main",
+                target_table="dwd_pay_flow_di",
+                link_id="link_default",
+                source_connection_id="",
+                target_connection_id="",
+            )
+            ctx.store.upsert_cross_table_binding(
+                "ghost_tgt",
+                source_schema="legacy",
+                source_table="ghost_src",
+                target_schema="legacy",
+                target_table="ghost_tgt",
+                link_id="",
+                source_connection_id="",
+                target_connection_id="",
+            )
+
+            # 读取总览：确认 3 对历史表均留在未归属收件箱，不再强塞进默认链路
+            ov = client.get("/api/modules/cross_comparator/overview").json()
+            self.assertTrue(ov["ok"])
+            self.assertEqual(ov["unassigned_count"], 3)
+            self.assertEqual(len(ov["link_pairs"]), 0)
+
+            # 查询未归属收件箱，验证元数据缓存精准反查出 2 组源→目标库归属
+            inbox = client.get("/api/modules/cross_comparator/pairs/unassigned").json()
+            self.assertEqual(inbox["count"], 3)
+            by_key = {p["std_table_key"]: p for p in inbox["pairs"]}
+            self.assertEqual(by_key["dwd_cust_addr_df"]["inferred_source_connection_id"], c_ora)
+            self.assertEqual(by_key["dwd_cust_addr_df"]["inferred_target_connection_id"], c_dws)
+            self.assertEqual(by_key["dwd_cust_addr_df"]["inferred_confidence"], "high")
+            self.assertEqual(by_key["dwd_pay_flow_di"]["inferred_source_connection_id"], c_inc)
+            self.assertEqual(by_key["dwd_pay_flow_di"]["inferred_target_connection_id"], c_dws)
+            self.assertEqual(by_key["ghost_tgt"]["inferred_confidence"], "none")
+
+            # 一键按元数据推断自动归组 -> 自动新建 2 条独立库对并移入对应表对，剩余 ghost_tgt 1 对
+            auto_r = client.post("/api/modules/cross_comparator/pairs/auto-assign", json={}).json()
+            self.assertTrue(auto_r["ok"])
+            self.assertEqual(auto_r["assigned_count"], 2)
+            self.assertEqual(len(auto_r["created_links"]), 2)
+            self.assertEqual(auto_r["remaining_unassigned"], 1)
+
+            # 手动批量转移 ghost_tgt 到新建的 核心Oracle -> 华为数仓DWS 库对
+            ora_dws_lk = next(
+                lk for lk in auto_r["links"]
+                if lk["source_connection_id"] == c_ora and lk["target_connection_id"] == c_dws
+            )
+            inc_dws_lk = next(
+                lk for lk in auto_r["links"]
+                if lk["source_connection_id"] == c_inc and lk["target_connection_id"] == c_dws
+            )
+            mv_r = client.post(
+                "/api/modules/cross_comparator/pairs/batch-move",
+                json={"table_keys": ["ghost_tgt"], "target_link_id": ora_dws_lk["link_id"]},
+            ).json()
+            self.assertTrue(mv_r["ok"])
+            self.assertEqual(mv_r["moved_count"], 1)
+            self.assertEqual(mv_r["unassigned_count"], 0)
+
+            # 将 ghost_tgt 跨链路批量转移至 inc_dws_lk，再批量删除
+            mv2 = client.post(
+                "/api/modules/cross_comparator/pairs/batch-move",
+                json={"table_keys": ["ghost_tgt"], "target_link_id": inc_dws_lk["link_id"]},
+            ).json()
+            self.assertTrue(mv2["ok"])
+            inc_pairs = client.get(f"/api/modules/cross_comparator/links/{inc_dws_lk['link_id']}/pairs").json()["pairs"]
+            self.assertTrue(any(p["std_table_key"] == "ghost_tgt" for p in inc_pairs))
+
+            del_r = client.post(
+                "/api/modules/cross_comparator/pairs/batch-delete",
+                json={"table_keys": ["ghost_tgt"]},
+            ).json()
+            self.assertTrue(del_r["ok"])
+            self.assertEqual(del_r["deleted_count"], 1)
+
+    def test_hybrid_table_and_column_similarity_matching_thresholds_and_top_k(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dataog_v51_sim_") as td:
+            app = create_app(db_path=os.path.join(td, "state.db"))
+            client = TestClient(app)
+            ctx = app.state.platform_ctx
+
+            src_db = _make_sqlite_db(
+                os.path.join(td, "src_sim.db"),
+                """
+                CREATE TABLE dim_org_info (id TEXT);
+                CREATE TABLE t_cust_info (id TEXT);
+                CREATE TABLE cb_card_tx_log (id TEXT);
+                CREATE TABLE sys_batch_ctrl_99 (id TEXT);
+                """,
+            )
+            tgt_db = _make_sqlite_db(
+                os.path.join(td, "tgt_sim.db"),
+                """
+                CREATE TABLE dim_org_info (id TEXT);
+                CREATE TABLE dwd_cust_info_df (id TEXT);
+                CREATE TABLE dwd_card_txn_log_di (id TEXT);
+                CREATE TABLE dwd_card_acct_info_df (id TEXT);
+                CREATE TABLE dwd_etl_job_monitor (id TEXT);
+                """,
+            )
+            c1 = client.post("/api/platform/connections", json={"name": "源核心", "db_type": "SQLITE", "sqlite_path": src_db}).json()["connection"]["connection_id"]
+            c2 = client.post("/api/platform/connections", json={"name": "目标DWS", "db_type": "SQLITE", "sqlite_path": tgt_db}).json()["connection"]["connection_id"]
+            ctx.metadata_hub.refresh_catalog(c1)
+            ctx.metadata_hub.refresh_catalog(c2)
+
+            lk = client.post(
+                "/api/modules/cross_comparator/links",
+                json={"name": "源核心 → 目标DWS", "source_connection_id": c1, "target_connection_id": c2},
+            ).json()["link"]
+
+            sug = client.post(
+                f"/api/modules/cross_comparator/links/{lk['link_id']}/pairs/suggest",
+                json={"min_similarity": 50, "top_k": 3},
+            ).json()
+            self.assertTrue(sug["ok"])
+            by_src = {s["source_table"]: s for s in sug["suggestions"]}
+
+            # 1) 100% 完全一致 -> 默认勾选
+            self.assertIn("dim_org_info", by_src)
+            self.assertEqual(by_src["dim_org_info"]["similarity"], 100)
+            self.assertTrue(by_src["dim_org_info"]["default_checked"])
+            self.assertEqual(by_src["dim_org_info"]["match_tier"], "exact")
+
+            # 2) 前后缀不同 (t_cust_info <-> dwd_cust_info_df) -> 高相似 70-99%，不默认勾选
+            self.assertIn("t_cust_info", by_src)
+            self.assertEqual(by_src["t_cust_info"]["target_table"], "dwd_cust_info_df")
+            self.assertGreaterEqual(by_src["t_cust_info"]["similarity"], 70)
+            self.assertLess(by_src["t_cust_info"]["similarity"], 100)
+            self.assertFalse(by_src["t_cust_info"]["default_checked"])
+
+            # 3) 词元缩写差异 (cb_card_tx_log <-> dwd_card_txn_log_di) -> 命中且带 Top-K 候选
+            self.assertIn("cb_card_tx_log", by_src)
+            self.assertEqual(by_src["cb_card_tx_log"]["target_table"], "dwd_card_txn_log_di")
+            self.assertGreaterEqual(by_src["cb_card_tx_log"]["similarity"], 50)
+            self.assertFalse(by_src["cb_card_tx_log"]["default_checked"])
+            self.assertGreaterEqual(len(by_src["cb_card_tx_log"]["candidates"]), 1)
+
+            # 4) 低于 50% 的无关表 sys_batch_ctrl_99 必须过滤不匹配
+            self.assertNotIn("sys_batch_ctrl_99", by_src)
+            self.assertGreaterEqual(sug["filtered_out_count"], 1)
+
+            # 5) 字段级相似度匹配 API 验证（100%默认勾，50-99%人工判断，<50%忽略）
+            cm = client.post(
+                "/api/modules/cross_comparator/pairs/auto-match",
+                json={
+                    "source_columns": [
+                        {"column_name": "cust_id", "data_type": "VARCHAR(32)", "column_comment": "客户号"},
+                        {"column_name": "cert_expire_dt", "data_type": "DATE", "column_comment": "证件到期日期"},
+                        {"column_name": "legacy_xyz_99", "data_type": "CHAR(1)", "column_comment": "废弃标记"},
+                    ],
+                    "target_columns": [
+                        {"column_name": "cust_id", "data_type": "VARCHAR(32)", "column_comment": "客户号"},
+                        {"column_name": "id_expire_date", "data_type": "DATE", "column_comment": "证件到期日期"},
+                        {"column_name": "etl_batch_ts", "data_type": "TIMESTAMP", "column_comment": "批处理时间"},
+                    ],
+                    "min_similarity": 50,
+                    "top_k": 3,
+                },
+            ).json()
+            self.assertTrue(cm["ok"])
+            c_by_src = {s["source_col"]: s for s in cm["suggestions"]}
+            self.assertEqual(c_by_src["cust_id"]["similarity"], 100)
+            self.assertTrue(c_by_src["cust_id"]["default_checked"])
+            self.assertEqual(c_by_src["cert_expire_dt"]["target_col"], "id_expire_date")
+            self.assertGreaterEqual(c_by_src["cert_expire_dt"]["similarity"], 70)
+            self.assertFalse(c_by_src["cert_expire_dt"]["default_checked"])
+            self.assertNotIn("legacy_xyz_99", c_by_src)
+            self.assertGreaterEqual(cm["filtered_out_count"], 1)
+
+    def test_four_level_excel_template_and_multi_link_import_with_env_mapping(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dataog_v51_tpl_") as td:
+            app = create_app(db_path=os.path.join(td, "state.db"))
+            client = TestClient(app)
+
+            db1 = _make_sqlite_db(os.path.join(td, "d1.db"), "CREATE TABLE t_a (c1 TEXT);")
+            db2 = _make_sqlite_db(os.path.join(td, "d2.db"), "CREATE TABLE t_b (c1 TEXT);")
+            db3 = _make_sqlite_db(os.path.join(td, "d3.db"), "CREATE TABLE t_c (c1 TEXT);")
+            c1 = client.post("/api/platform/connections", json={"name": "核心Oracle", "db_type": "SQLITE", "sqlite_path": db1}).json()["connection"]["connection_id"]
+            c2 = client.post("/api/platform/connections", json={"name": "华为数仓DWS", "db_type": "SQLITE", "sqlite_path": db2}).json()["connection"]["connection_id"]
+            c3 = client.post("/api/platform/connections", json={"name": "渠道CRM库", "db_type": "SQLITE", "sqlite_path": db3}).json()["connection"]["connection_id"]
+
+            lk1 = client.post(
+                "/api/modules/cross_comparator/links",
+                json={"name": "核心Oracle → 华为数仓DWS", "source_connection_id": c1, "target_connection_id": c2},
+            ).json()["link"]
+
+            # 1) 验证新版四级模板列序、可用数据源 Sheet 与 Excel 下拉校验
+            tpl_resp = client.get(f"/api/modules/cross_comparator/pairings/template.xlsx?link_id={lk1['link_id']}")
+            self.assertEqual(tpl_resp.status_code, 200)
+            wb = openpyxl.load_workbook(io.BytesIO(tpl_resp.content))
+            self.assertIn("跨环境字段映射", wb.sheetnames)
+            self.assertIn("可用数据源", wb.sheetnames)
+            ws = wb["跨环境字段映射"]
+            hdr = [ws.cell(1, i).value for i in range(1, 9)]
+            self.assertEqual(
+                hdr,
+                ["来源库环境", "来源Schema", "来源表名", "来源字段名", "目标库环境", "目标Schema", "目标表名", "目标字段名"],
+            )
+            self.assertGreaterEqual(len(ws.data_validations.dataValidation), 1)
+            env_names_in_sheet = [r[0] for r in wb["可用数据源"].iter_rows(min_row=2, values_only=True) if r[0]]
+            self.assertIn("核心Oracle", env_names_in_sheet)
+            self.assertIn("华为数仓DWS", env_names_in_sheet)
+
+            # 2) 构造一份混写 2 组库对的四级 Excel（含 1 个未识别库名 "外部CRM别名"）
+            wb_in = openpyxl.Workbook()
+            ws_in = wb_in.active
+            ws_in.append(hdr + ["是否对齐键(选填)", "加工逻辑/映射说明(选填)"])
+            ws_in.append(["核心Oracle", "ods", "t_a", "c1", "华为数仓DWS", "dwd", "t_b", "c1", "是", "直取"])
+            ws_in.append(["外部CRM别名", "crm", "t_c", "c1", "华为数仓DWS", "dwd", "t_b", "c1", "是", "多库同目标表"])
+            buf = io.BytesIO()
+            wb_in.save(buf)
+            raw_xlsx = buf.getvalue()
+
+            # 预览：应识别出 2 组库对及 1 个待映射库名
+            pv1 = client.post(
+                "/api/modules/cross_comparator/pairings/preview",
+                files={"file": ("multi.xlsx", raw_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"link_id": lk1["link_id"]},
+            ).json()
+            self.assertTrue(pv1["ok"])
+            self.assertTrue(pv1["has_env_columns"])
+            self.assertEqual(len(pv1["env_groups"]), 2)
+            self.assertEqual(pv1["unresolved_envs"], ["外部CRM别名"])
+
+            # 传入 env_map_json 纠偏后预览 -> 零未识别，第二组标记将自动新建库对
+            env_map_str = json.dumps({"外部CRM别名": c3}, ensure_ascii=False)
+            pv2 = client.post(
+                "/api/modules/cross_comparator/pairings/preview",
+                files={"file": ("multi.xlsx", raw_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"link_id": lk1["link_id"], "env_map_json": env_map_str},
+            ).json()
+            self.assertEqual(pv2["unresolved_envs"], [])
+            self.assertTrue(any(g["will_create_link"] for g in pv2["env_groups"]))
+
+            # 提交导入 -> 自动归入 lk1 并自动新建 c3 -> c2 库对，两张同名目标表互不覆盖
+            up = client.post(
+                "/api/modules/cross_comparator/pairings/upload",
+                files={"file": ("multi.xlsx", raw_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+                data={"link_id": lk1["link_id"], "env_map_json": env_map_str},
+            ).json()
+            self.assertTrue(up["ok"])
+            self.assertEqual(up["imported_count"], 2)
+            self.assertEqual(len(up["created_links"]), 1)
+            new_lk_id = up["created_links"][0]["link_id"]
+            self.assertEqual(len(client.get(f"/api/modules/cross_comparator/links/{lk1['link_id']}/pairs").json()["pairs"]), 1)
+            self.assertEqual(len(client.get(f"/api/modules/cross_comparator/links/{new_lk_id}/pairs").json()["pairs"]), 1)
+
+            # 验证导出当前库对全量模板
+            exp_all = client.get(
+                f"/api/modules/cross_comparator/pairings/template.xlsx?link_id={lk1['link_id']}&export_link_all=true"
+            )
+            self.assertEqual(exp_all.status_code, 200)
+            wb_all = openpyxl.load_workbook(io.BytesIO(exp_all.content), data_only=True)
+            rows_all = list(wb_all["跨环境字段映射"].iter_rows(min_row=2, values_only=True))
+            self.assertEqual(len(rows_all), 1)
+            self.assertEqual(rows_all[0][0], "核心Oracle")
+            self.assertEqual(rows_all[0][4], "华为数仓DWS")
+
     def test_frontend_comparator_app_and_3step_standard_view_via_node(self) -> None:
         static_dir = resolve_static_dir()
         cmp_dir = os.path.join(static_dir, "js", "apps", "comparator")
@@ -747,9 +1049,10 @@ globalThis.fetch = async (url) => {
   if (u.includes("/overview")) {
     body = {
       ok: true,
-      links: [{ link_id: "link_default", name: "Oracle → DWS", link_mode: "cross_db", source_connection_id: "c1", target_connection_id: "c2", whitelist: {} }],
-      active_link: { link_id: "link_default", name: "Oracle → DWS", link_mode: "cross_db", source_connection_id: "c1", target_connection_id: "c2", whitelist: {} },
+      links: [{ link_id: "link_default", name: "Oracle → DWS", link_mode: "cross_db", source_connection_id: "c1", target_connection_id: "c2", source_connection_name: "核心Oracle", target_connection_name: "华为数仓DWS", source_db_type: "ORACLE", target_db_type: "DWS", whitelist: {} }],
+      active_link: { link_id: "link_default", name: "Oracle → DWS", link_mode: "cross_db", source_connection_id: "c1", target_connection_id: "c2", source_connection_name: "核心Oracle", target_connection_name: "华为数仓DWS", source_db_type: "ORACLE", target_db_type: "DWS", whitelist: {} },
       link_pairs: [{ std_table_key: "dwd_cust", source_schema: "ods", source_table: "cust_info", target_schema: "dwd", target_table: "dwd_cust", paired_count: 1, key_col_count: 1 }],
+      unassigned_count: 2,
       whitelist_presets: [{ id: "default_heterogeneous", label: "通用异构装卸", desc: "", config: { empty_string_as_null: true } }],
       connections: [],
       source_connection: { configured: true, tables: [] },
@@ -757,14 +1060,28 @@ globalThis.fetch = async (url) => {
       active_table_key: "dwd_cust",
       active_comparison: {
         table_binding: { std_table_key: "dwd_cust", source_schema: "ods", source_table: "cust_info", target_schema: "dwd", target_table: "dwd_cust" },
-        source_panel: { configured: true, db_type: "ORACLE", schema_name: "ods", table_name: "cust_info", columns: [{ column_name: "cust_no", data_type: "VARCHAR2(32)", is_key: true }] },
-        target_panel: { configured: true, db_type: "DWS", schema_name: "dwd", table_name: "dwd_cust", columns: [{ column_name: "cust_id", data_type: "varchar(32)" }] },
-        dual_rows: [{
-          row_id: "r1", paired: true, is_key: true, lineage_source: "manual",
-          source_col: { column_name: "cust_no", data_type: "VARCHAR2(32)", column_comment: "客户号" },
-          target_col: { column_name: "cust_id", data_type: "varchar(32)", column_comment: "客户号" },
-          cross_compat: { applicable: true, capacity_status: "OK", has_type_conversion: false },
-        }],
+        source_panel: { configured: true, connection_name: "核心Oracle", db_type: "ORACLE", schema_name: "ods", table_name: "cust_info", columns: [{ column_name: "cust_no", data_type: "VARCHAR2(32)", is_key: true }, { column_name: "extra_src", data_type: "DATE" }] },
+        target_panel: { configured: true, connection_name: "华为数仓DWS", db_type: "DWS", schema_name: "dwd", table_name: "dwd_cust", columns: [{ column_name: "cust_id", data_type: "varchar(32)" }, { column_name: "extra_tgt", data_type: "TIMESTAMP" }] },
+        dual_rows: [
+          {
+            row_id: "r1", paired: true, is_key: true, lineage_source: "manual",
+            source_col: { column_name: "cust_no", data_type: "VARCHAR2(32)", column_comment: "客户号" },
+            target_col: { column_name: "cust_id", data_type: "varchar(32)", column_comment: "客户号" },
+            cross_compat: { applicable: true, capacity_status: "OK", has_type_conversion: false },
+          },
+          {
+            row_id: "r2", paired: false,
+            source_col: { column_name: "extra_src", data_type: "DATE", column_comment: "来源独有" },
+            target_col: null,
+            cross_compat: { applicable: false },
+          },
+          {
+            row_id: "r3", paired: false,
+            source_col: null,
+            target_col: { column_name: "extra_tgt", data_type: "TIMESTAMP", column_comment: "目标独有" },
+            cross_compat: { applicable: false },
+          },
+        ],
       },
     };
   } else if (u.includes("/reconcile/runs")) {
@@ -809,6 +1126,26 @@ const cvHdr = cv.getHeaderParts();
 const cvLabels = cvHdr.center.children.map((b) => b.textContent);
 if (JSON.stringify(cvLabels) !== JSON.stringify(["映射与结构", "血缘解析", "数据核对", "历史回执"])) {
   throw new Error(`ComparatorView expected 4 tabs, got ${JSON.stringify(cvLabels)}`);
+}
+// 验证顶部常驻库对横幅、历史未归属徽章与一体化 Diff 表格挂载
+const collectText = (n) => {
+  if (!n) return "";
+  return [n.textContent || "", ...(n.children || []).map(collectText)].join(" ");
+};
+const bannerTxt = collectText(cv.bannerEl);
+if (!bannerTxt.includes("核心Oracle") || !bannerTxt.includes("华为数仓DWS") || !bannerTxt.includes("历史未归属表对")) {
+  throw new Error(`Banner missing DB pair or unassigned inbox info: ${bannerTxt}`);
+}
+const mappingTxt = collectText(cv.mappingPane.root);
+if (!mappingTxt.includes("cust_no") || !mappingTxt.includes("extra_src") || !mappingTxt.includes("选择对应目标字段")) {
+  throw new Error(`Unified diff table missing expected mapped/unmatched content: ${mappingTxt}`);
+}
+cv.mappingPane.showStandards = true;
+cv.mappingPane.showTransform = true;
+cv.mappingPane._renderTableBody();
+const expandedTxt = collectText(cv.mappingPane.tableMount);
+if (!expandedTxt.includes("数据标准") || !expandedTxt.includes("加工逻辑")) {
+  throw new Error(`Optional Standard/Transform columns failed to render: ${expandedTxt}`);
 }
 await cv.switchMode("lineage");
 await cv.switchMode("reconcile");

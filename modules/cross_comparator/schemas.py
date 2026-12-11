@@ -89,11 +89,28 @@ class UpdateLinkPayload(BaseModel):
 class SuggestPairsPayload(BaseModel):
     source_schema: str = ""
     target_schema: str = ""
+    min_similarity: int = Field(default=50, ge=0, le=100)
     limit: int = Field(default=200, ge=1, le=500)
+    top_k: int = Field(default=3, ge=1, le=5)
 
 
 class BatchCreatePairsPayload(BaseModel):
     pairs: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class BatchMovePairsPayload(BaseModel):
+    table_keys: List[str] = Field(default_factory=list)
+    target_link_id: str = ""
+    source_connection_id: str = ""
+    target_connection_id: str = ""
+
+
+class AutoAssignPairsPayload(BaseModel):
+    table_keys: Optional[List[str]] = None
+
+
+class BatchDeletePairsPayload(BaseModel):
+    table_keys: List[str] = Field(default_factory=list)
 
 
 class UpdateTablePairConfigPayload(BaseModel):
@@ -116,6 +133,8 @@ class AutoMatchColumnsPayload(BaseModel):
     existing_pairs: List[Dict[str, Any]] = Field(default_factory=list)
     source_std_map: Dict[str, str] = Field(default_factory=dict)
     target_std_map: Dict[str, str] = Field(default_factory=dict)
+    min_similarity: int = Field(default=50, ge=0, le=100)
+    top_k: int = Field(default=3, ge=1, le=5)
 
 
 class ExtractFilterParamsPayload(BaseModel):

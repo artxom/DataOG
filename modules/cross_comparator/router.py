@@ -26,8 +26,11 @@ from modules.cross_comparator.reconcile_export import (
     build_reconcile_receipt_xlsx_bytes,
 )
 from modules.cross_comparator.schemas import (
+    AutoAssignPairsPayload,
     AutoMatchColumnsPayload,
     BatchCreatePairsPayload,
+    BatchDeletePairsPayload,
+    BatchMovePairsPayload,
     BindRoleConnectionPayload,
     CommitLineageSessionPayload,
     CreateLineageSessionPayload,
@@ -445,14 +448,21 @@ async def api_cross_save_pairings(
 async def api_cross_pairings_preview(
     file: UploadFile = File(...),
     link_id: str = Form(default=""),
+    env_map_json: str = Form(default=""),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
     try:
         raw = await file.read()
+        env_map = None
+        if env_map_json and env_map_json.strip():
+            parsed_map = json.loads(env_map_json)
+            if isinstance(parsed_map, dict):
+                env_map = {str(k): str(v) for k, v in parsed_map.items()}
         return CrossComparatorService(ctx).preview_pairings_excel(
             filename=file.filename or "pairings.xlsx",
             content=raw,
             link_id=link_id or None,
+            env_connection_map=env_map,
         )
     except Exception as exc:
         return json_error(str(exc), 400)
@@ -465,6 +475,8 @@ def api_cross_pairings_template(
     source_table: str = Query(default=""),
     target_schema: str = Query(default=""),
     target_table: str = Query(default=""),
+    link_id: str = Query(default=""),
+    export_link_all: bool = Query(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
     try:
@@ -474,6 +486,8 @@ def api_cross_pairings_template(
             source_table=source_table,
             target_schema=target_schema,
             target_table=target_table,
+            link_id=link_id,
+            export_link_all=export_link_all,
         )
         return file_download_response(
             content,
@@ -492,10 +506,19 @@ async def api_cross_pairings_upload(
     source_format_profile: str = Form(default="AUTO"),
     target_format_profile: str = Form(default="AUTO"),
     link_id: str = Form(default=""),
+    env_map_json: str = Form(default=""),
     progress_id: str = Form(default=""),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
     raw = await file.read()
+    env_map = None
+    if env_map_json and env_map_json.strip():
+        try:
+            parsed_map = json.loads(env_map_json)
+            if isinstance(parsed_map, dict):
+                env_map = {str(k): str(v) for k, v in parsed_map.items()}
+        except Exception:
+            env_map = None
     return await run_tracked_upload(
         ctx=ctx,
         progress_id=progress_id,
@@ -508,6 +531,7 @@ async def api_cross_pairings_upload(
             "source_format_profile": source_format_profile,
             "target_format_profile": target_format_profile,
             "link_id": link_id or None,
+            "env_connection_map": env_map,
         },
         default_detail="映射铺底完成",
         count_fn=lambda r: (
@@ -616,7 +640,9 @@ def api_cmp_suggest_pairs(
             link_id,
             source_schema=payload.source_schema,
             target_schema=payload.target_schema,
+            min_similarity=payload.min_similarity,
             limit=payload.limit,
+            top_k=payload.top_k,
         )
     except Exception as exc:
         return json_error(str(exc), 400)
@@ -630,6 +656,90 @@ def api_cmp_batch_create_pairs(
 ):
     try:
         return CrossComparatorService(ctx).batch_create_table_pairs(link_id, payload.pairs)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.get("/pairs/unassigned")
+def api_cmp_list_unassigned_pairs(
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    svc = CrossComparatorService(ctx)
+    items = svc.list_unassigned_pairs()
+    return {
+        "ok": True,
+        "count": len(items),
+        "pairs": items,
+        "links": svc.list_links(),
+    }
+
+
+@router.post("/pairs/batch-move")
+def api_cmp_batch_move_pairs(
+    payload: BatchMovePairsPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        return CrossComparatorService(ctx).batch_move_table_pairs(
+            payload.table_keys,
+            target_link_id=payload.target_link_id,
+            source_connection_id=payload.source_connection_id,
+            target_connection_id=payload.target_connection_id,
+        )
+    except KeyError as exc:
+        return json_error(str(exc), 404)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/pairs/auto-assign")
+def api_cmp_auto_assign_pairs(
+    payload: Optional[AutoAssignPairsPayload] = None,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        keys = payload.table_keys if payload else None
+        return CrossComparatorService(ctx).auto_assign_unassigned_pairs(table_keys=keys)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/pairs/batch-delete")
+def api_cmp_batch_delete_pairs(
+    payload: BatchDeletePairsPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        return CrossComparatorService(ctx).batch_delete_table_pairs(payload.table_keys)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/pairs/auto-match")
+def api_cmp_auto_match_columns(
+    payload: AutoMatchColumnsPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        svc = CrossComparatorService(ctx)
+        res = svc.suggest_column_pairs(
+            payload.source_columns,
+            payload.target_columns,
+            existing_pairs=payload.existing_pairs,
+            src_std_map=payload.source_std_map,
+            tgt_std_map=payload.target_std_map,
+            min_similarity=payload.min_similarity,
+            top_k=payload.top_k,
+        )
+        return {
+            "ok": True,
+            "pairings": res["pairings"],
+            "suggestions": res["suggestions"],
+            "matched_count": len(res["suggestions"]),
+            "filtered_out_count": res["filtered_out_count"],
+            "min_similarity": res["min_similarity"],
+            "summary": res["summary"],
+        }
     except Exception as exc:
         return json_error(str(exc), 400)
 
@@ -656,25 +766,6 @@ def api_cmp_delete_pair(
 ):
     try:
         return CrossComparatorService(ctx).delete_table_pair(table_key)
-    except Exception as exc:
-        return json_error(str(exc), 400)
-
-
-@router.post("/pairs/auto-match")
-def api_cmp_auto_match_columns(
-    payload: AutoMatchColumnsPayload,
-    ctx: PlatformContext = Depends(get_platform_context),
-):
-    try:
-        svc = CrossComparatorService(ctx)
-        matched = svc.smart_auto_pair_columns(
-            payload.source_columns,
-            payload.target_columns,
-            existing_pairs=payload.existing_pairs,
-            src_std_map=payload.source_std_map,
-            tgt_std_map=payload.target_std_map,
-        )
-        return {"ok": True, "pairings": matched, "matched_count": len(matched)}
     except Exception as exc:
         return json_error(str(exc), 400)
 
