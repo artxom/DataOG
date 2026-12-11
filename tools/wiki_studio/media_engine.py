@@ -1,9 +1,13 @@
 """Data.O.G Wiki 实景录屏、配音合成、内嵌字幕与步骤轨迹微视频母带引擎 (media_engine.py).
 
 能力：
-1. 沉稳男声配音合成：edge-tts (`zh-CN-YunjianNeural`, `-10Hz`, `-5%`)
-   + FFmpeg 音频母带调音与响度归一化，按文本哈希复用缓存；
-2. 清晰的圆角中文字幕 PNG 渲染器（零 libass 依赖，视网膜级抗锯齿排版）；
+1. 双轨中文神经配音合成 + 汉语多音字发音纠偏：
+   - 默认零配置通道 (`DATAOG_TTS_PROVIDER=edge`)：edge-tts (`zh-CN-YunjianNeural`, `-10Hz`, `-5%`)
+     配合 `pronunciation.py` 单音同音字纠偏与中英混排读音优化；
+   - 原生 SSML 通道 (`DATAOG_TTS_PROVIDER=azure`)：零额外依赖调用微软 Azure Speech REST API，
+     直接注入 `<phoneme alphabet="sapi" ph="...">` 精确音素，保持原字语义韵律与 100% 准确读音；
+   - 配套 FFmpeg 音频母带调音与响度归一化，按 `provider|voice|pitch|rate|payload` 哈希复用缓存；
+2. 清晰的圆角中文字幕 PNG 渲染器（零 libass 依赖，自动剥离内联注音标记，视网膜级抗锯齿排版）；
 3. Playwright 丝滑鼠标光标 + 柔和光晕 + 苹果蓝点击波纹注入器（支持拟真逐字输入）；
 4. 单通道精确音画同步合成（`adelay` 逐镜精确落位 + 开篇极简标题卡 + H.264 + faststart）；
 5. 静音循环步骤操作轨迹微视频切分器（1280×800 @ 20fps H.264 无音轨 + 关键结果帧 WebP 封面）。
@@ -19,12 +23,19 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import edge_tts
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from tools.wiki_studio.pronunciation import (
+    prepare_azure_ssml,
+    prepare_edge_tts_text,
+    strip_pronunciation_markup,
+)
 
 PINGFANG_PATH = "/System/Library/AssetsV2/com_apple_MobileAsset_Font8/86ba2c91f017a3749571a82f2c6d890ac7ffb2fb.asset/AssetData/PingFang.ttc"
 HEITI_PATH = "/System/Library/Fonts/STHeiti Medium.ttc"
@@ -90,47 +101,29 @@ def ffprobe_duration(path: str) -> float:
 
 
 def _clean_tts_text(text: str) -> str:
-    """优化中英混排朗读流畅度，同时保持字幕清晰易读."""
-    s = text
-    replacements = [
-        ("Data.O.G", "Data O G"),
-        (".dataog.db", " dataog 点 db"),
-        (".dogapp", " dogapp"),
-        ("v5.0.0", "五点零"),
-        ("5.0.0", "五点零"),
-        ("5.0", "五点零"),
-        ("GaussDB(DWS)", "华为 D W S"),
-        ("GaussDB", "高斯数据库"),
-        ("Inceptor", "星环"),
-        ("MySQL", "My S Q L"),
-        ("DWS", "D W S"),
-        ("SQL", "S Q L"),
-        ("XML", "X M L"),
-        ("DDL", "D D L"),
-        ("CSV", "C S V"),
-        ("HTML", "H T M L"),
-        ("JDBC", "J D B C"),
-        ("Git/SVN", "Git 和 S V N"),
-        ("SVN", "S V N"),
-        ("NVARCHAR2", "N VARCHAR 2"),
-        ("EXPLAIN", "Explain"),
-        ("CONFIRM", "Confirm"),
-        ("⌘K", "Command K"),
-        ("/goal", "goal 任务模式"),
-        ("Goal", "Goal"),
-        ("N:1", "多对一"),
-        ("JBO", "J B O"),
-        ("ETL", "E T L"),
-        ("AI", "A I"),
-    ]
-    for old, new in replacements:
-        s = s.replace(old, new)
-    return s
+    """将解说文本编译为 Edge TTS 口播稿（含中英混排优化与汉语多音字同音纠偏，不改字幕原稿）."""
+    return prepare_edge_tts_text(text)
+
+
+def _resolve_tts_config() -> Tuple[str, str, str, str]:
+    """解析当前 TTS 通道与声线配置（支持 DATAOG_TTS_PROVIDER=edge|azure|auto 及声线覆盖）."""
+    raw_provider = os.environ.get("DATAOG_TTS_PROVIDER", "edge").strip().lower()
+    has_azure = bool(os.environ.get("AZURE_SPEECH_KEY", "").strip() and os.environ.get("AZURE_SPEECH_REGION", "").strip())
+    if raw_provider == "auto":
+        provider = "azure" if has_azure else "edge"
+    elif raw_provider in ("edge", "azure"):
+        provider = raw_provider
+    else:
+        provider = "edge"
+    voice = os.environ.get("DATAOG_TTS_VOICE", VOICE_NAME).strip() or VOICE_NAME
+    pitch = os.environ.get("DATAOG_TTS_PITCH", VOICE_PITCH).strip() or VOICE_PITCH
+    rate = os.environ.get("DATAOG_TTS_RATE", VOICE_RATE).strip() or VOICE_RATE
+    return provider, voice, pitch, rate
 
 
 def _split_subtitle_phrases(subtitle_text: str, total_dur: float) -> List[Tuple[float, float, str]]:
     """将一句解说按自然标点与中文语块切分为每条 12–26 字的短字幕条，杜绝词中硬断."""
-    raw = subtitle_text.strip()
+    raw = strip_pronunciation_markup(subtitle_text).strip()
     if not raw:
         return []
     parts = [p.strip() for p in re.split(r"(?<=[。！？；，、：])", raw) if p.strip()]
@@ -218,14 +211,21 @@ class StepClipSpec:
     post_hold: float = 1.55
 
 
-async def _synth_one_edge_tts(spoken_text: str, mp3_path: str) -> None:
+async def _synth_one_edge_tts(
+    spoken_text: str,
+    mp3_path: str,
+    *,
+    voice: str = VOICE_NAME,
+    pitch: str = VOICE_PITCH,
+    rate: str = VOICE_RATE,
+) -> None:
     for attempt in range(4):
         try:
             comm = edge_tts.Communicate(
                 spoken_text,
-                voice=VOICE_NAME,
-                pitch=VOICE_PITCH,
-                rate=VOICE_RATE,
+                voice=voice,
+                pitch=pitch,
+                rate=rate,
             )
             await comm.save(mp3_path)
             if os.path.isfile(mp3_path) and os.path.getsize(mp3_path) > 512:
@@ -236,22 +236,61 @@ async def _synth_one_edge_tts(spoken_text: str, mp3_path: str) -> None:
             await asyncio.sleep(1.5 * (attempt + 1))
 
 
+def _synth_one_azure_tts(ssml_xml: str, mp3_path: str) -> None:
+    """纯标准库调用微软 Azure Speech REST API，原生支持 SSML <phoneme alphabet="sapi"> 精确多音字注音."""
+    key = os.environ.get("AZURE_SPEECH_KEY", "").strip()
+    region = os.environ.get("AZURE_SPEECH_REGION", "").strip()
+    if not key or not region:
+        raise RuntimeError("使用 DATAOG_TTS_PROVIDER=azure 时必须配置环境变量 AZURE_SPEECH_KEY 与 AZURE_SPEECH_REGION")
+    endpoint = f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1"
+    payload = ssml_xml.encode("utf-8")
+    headers = {
+        "Ocp-Apim-Subscription-Key": key,
+        "Content-Type": "application/ssml+xml",
+        "X-Microsoft-OutputFormat": "audio-24khz-96kbitrate-mono-mp3",
+        "User-Agent": "DataOGWikiStudio/5.0",
+    }
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+            if len(data) > 512:
+                Path(mp3_path).write_bytes(data)
+                return
+            raise RuntimeError(f"Azure Speech 返回音频过短 ({len(data)} bytes)")
+        except Exception:
+            if attempt == 3:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+
+
 def synthesize_scenes(scenes: Sequence[SceneSpec], work_dir: str) -> List[SynthesizedScene]:
     os.makedirs(work_dir, exist_ok=True)
     from tools.wiki_studio.paths import get_work_root
 
+    provider, voice, pitch, rate = _resolve_tts_config()
     tts_cache_dir = get_work_root("tts_cache")
     results: List[SynthesizedScene] = []
     for idx, sc in enumerate(scenes):
         raw_mp3 = os.path.join(work_dir, f"scene_{idx:02d}_{sc.scene_id}_raw.mp3")
         master_wav = os.path.join(work_dir, f"scene_{idx:02d}_{sc.scene_id}_master.wav")
-        spoken = _clean_tts_text(sc.spoken or sc.subtitle)
-        cache_key = hashlib.sha256(f"{VOICE_NAME}|{VOICE_PITCH}|{VOICE_RATE}|{spoken}".encode("utf-8")).hexdigest()[:24]
+        raw_spoken = sc.spoken or sc.subtitle
+        if provider == "azure":
+            tts_payload = prepare_azure_ssml(raw_spoken, voice=voice, pitch=pitch, rate=rate)
+        else:
+            tts_payload = _clean_tts_text(raw_spoken)
+        cache_key = hashlib.sha256(
+            f"{provider}|{voice}|{pitch}|{rate}|{tts_payload}".encode("utf-8")
+        ).hexdigest()[:24]
         cached_wav = tts_cache_dir / f"{cache_key}.wav"
         if cached_wav.is_file() and cached_wav.stat().st_size >= 1024:
             shutil.copy2(cached_wav, master_wav)
         if not os.path.isfile(master_wav) or os.path.getsize(master_wav) < 1024:
-            asyncio.run(_synth_one_edge_tts(spoken, raw_mp3))
+            if provider == "azure":
+                _synth_one_azure_tts(tts_payload, raw_mp3)
+            else:
+                asyncio.run(_synth_one_edge_tts(tts_payload, raw_mp3, voice=voice, pitch=pitch, rate=rate))
             subprocess.run(
                 [
                     "ffmpeg",
@@ -273,7 +312,7 @@ def synthesize_scenes(scenes: Sequence[SceneSpec], work_dir: str) -> List[Synthe
         if os.path.isfile(master_wav) and not cached_wav.is_file():
             shutil.copy2(master_wav, cached_wav)
         dur = ffprobe_duration(master_wav)
-        local_cues = _split_subtitle_phrases(sc.subtitle, dur)
+        local_cues = _split_subtitle_phrases(strip_pronunciation_markup(sc.subtitle), dur)
         results.append(SynthesizedScene(spec=sc, audio_path=master_wav, duration=dur, local_cues=local_cues))
     return results
 

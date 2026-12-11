@@ -33,8 +33,14 @@
    - 按「**实际工程场景 → 界面操作 → 确定结果或安全机制**」行文，用具体行数、规则与防护机制替代空洞自夸。
    - 视频单句控制在 **15–30 字**，单段口播 **2–3 句（约 12–22 秒）**，严格做到画面点到哪里、解说讲到哪里。
    - 脚本与字幕保留规范英文及术语写法，朗读发音统一交由 `media_engine.py` 的 `_clean_tts_text()` 处理。
-4. **审稿先行门禁**：
-   - 严禁未经自检直接跑 `cli.py record`；涉及重录多支视频或调整整体解说基调时，**必须先将拟录解说词交由用户审阅确认，通过后再合成配音与录屏**。
+4. **汉语多音字发音纠偏与双轨 TTS 通道**：
+   - 依托 `pronunciation_lexicon.json` 与 `pronunciation.py` 实现**字幕与口播物理分离**：
+     - 字幕轨始终剥离注音标记、保留 100% 干净原文；
+     - **默认免费通道 (`DATAOG_TTS_PROVIDER=edge`)**：因 Edge 免费接口拒收 SSML `<phoneme>`，口播轨按词典单遍最长匹配替换为经听检验证的单音同音字（如 `缺行→缺航`、`行内编辑→航内编辑`、`去重→去崇`、`校验→叫验`、`回调→回掉`、`查数→查述`、`重载→崇宰`），同时保护 `执行/运行/数据/查数据/调整` 不被误改；
+     - **原生 SSML 专业通道 (`DATAOG_TTS_PROVIDER=azure`)**：配置环境变量 `AZURE_SPEECH_KEY` 与 `AZURE_SPEECH_REGION` 后零额外依赖切换至微软官方 Azure Speech REST API，同一词典自动编译为原生 `<phoneme alphabet="sapi" ph="...">` 音素标记；
+     - **偶发歧义内联注音**：可在脚本中写 `{原词|pinyin}`（如 `资深{同行|tong2 hang2}`）或 `{原词=口播词}`，字幕自动剥离、口播按通道编译。
+5. **审稿与发音审计先行门禁**：
+   - 严禁未经自检直接跑 `cli.py record`；录制前先运行 `python3 tools/wiki_studio/cli.py audit-pronunciation --strict` 排查未覆盖高危多音字（可附加 `--sample-audio <dir>` 快速试听），涉及重录多支视频或调整整体解说基调时，**必须先将拟录解说词交由用户审阅确认，通过后再合成配音与录屏**。
    - 下次全量重录刷新 `wiki/assets/js/wiki_data.js` 时，同步将上述典型叫卖/土味禁用词加入 `cli.py` 的 `FORBIDDEN_READER_TOKENS`，纳入 `verify-assets` 长期守卫。
 
 ## 3. 触发机制：仅在明确要求更新 Wiki 时按 CHANGELOG 增量重录
@@ -45,10 +51,16 @@
 # 1. 自动读取 CHANGELOG.md 自上次录制基线以来的新增条目 + git diff，列出建议重录的视频与章节
 python3 tools/wiki_studio/cli.py status
 
-# 2. 零依赖核验 wiki/ 全量视频、步骤微视频、封面零缺失、零孤立、零 XSS、零敏感词
+# 2. 零依赖扫描解说词中的多音字纠偏命中与未覆盖高危词（--strict 用作录前门禁）
+python3 tools/wiki_studio/cli.py audit-pronunciation --strict
+
+# （可选）仅为命中多音字的段落合成短 MP3 快速试听发音
+/tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py audit-pronunciation --sample-audio /tmp/wiki_pron_samples
+
+# 3. 零依赖核验 wiki/ 全量视频、步骤微视频、封面零缺失、零孤立、零 XSS、零敏感词
 python3 tools/wiki_studio/cli.py verify-assets
 
-# 3. 仅刷新手册文案并重新生成 wiki/assets/js/wiki_data.js（不重录媒体）
+# 4. 仅刷新手册文案并重新生成 wiki/assets/js/wiki_data.js（不重录媒体）
 python3 tools/wiki_studio/cli.py build-data --version 5.0.0
 ```
 

@@ -1,0 +1,920 @@
+{
+  "schema_version": "1.0",
+  "description": "Data.O.G Wiki 汉语多音字发音纠偏词典（单一事实源：同步驱动 Edge TTS 单音同音字纠偏、Azure Speech 原生 SSML <phoneme> 注音及录前高危多音字静态扫描）",
+  "critical_polyphones": [
+    "行",
+    "重",
+    "校",
+    "调",
+    "数",
+    "载",
+    "长",
+    "倒",
+    "弹",
+    "塞",
+    "传",
+    "角",
+    "差",
+    "还",
+    "率",
+    "降",
+    "脏",
+    "露",
+    "供",
+    "模",
+    "卡",
+    "切"
+  ],
+  "phrase_rules": [
+    {
+      "word": "多重校验",
+      "edge_spoken": "多崇叫验",
+      "phonemes": [
+        {"index": 1, "char": "重", "sapi": "chong 2"},
+        {"index": 2, "char": "校", "sapi": "jiao 4"}
+      ],
+      "note": "防止误读为 duo zhong xiao yan"
+    },
+    {
+      "word": "行内编辑",
+      "edge_spoken": "航内编辑",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}],
+      "note": "表格行内编辑，防止误读为 xing nei"
+    },
+    {
+      "word": "行内规范",
+      "edge_spoken": "航内规范",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}],
+      "note": "银行内部规范"
+    },
+    {
+      "word": "热重载",
+      "edge_spoken": "热崇宰",
+      "phonemes": [
+        {"index": 1, "char": "重", "sapi": "chong 2"},
+        {"index": 2, "char": "载", "sapi": "zai 3"}
+      ],
+      "note": "hot reload"
+    },
+    {
+      "word": "冷重载",
+      "edge_spoken": "冷崇宰",
+      "phonemes": [
+        {"index": 1, "char": "重", "sapi": "chong 2"},
+        {"index": 2, "char": "载", "sapi": "zai 3"}
+      ],
+      "note": "cold reload"
+    },
+    {
+      "word": "农商行",
+      "edge_spoken": "农商航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "城商行",
+      "edge_spoken": "城商航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "国有行",
+      "edge_spoken": "国有航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "股份行",
+      "edge_spoken": "股份航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "还原点",
+      "edge_spoken": "环原点",
+      "phonemes": [{"index": 0, "char": "还", "sapi": "huan 2"}]
+    },
+    {
+      "word": "非阻塞",
+      "edge_spoken": "非阻涩",
+      "phonemes": [{"index": 2, "char": "塞", "sapi": "se 4"}]
+    },
+    {
+      "word": "重映射",
+      "edge_spoken": "崇映射",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重定级",
+      "edge_spoken": "崇定级",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "数据行",
+      "edge_spoken": "数据航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "记录行",
+      "edge_spoken": "记录航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "结果行",
+      "edge_spoken": "结果航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "差异行",
+      "edge_spoken": "差异航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "空白行",
+      "edge_spoken": "空白航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "新增行",
+      "edge_spoken": "新增航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "僵尸行",
+      "edge_spoken": "僵尸航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "垃圾行",
+      "edge_spoken": "垃圾航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "多少行",
+      "edge_spoken": "多少航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "若干行",
+      "edge_spoken": "若干航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "当前行",
+      "edge_spoken": "当前航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "整行",
+      "edge_spoken": "整航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "该行",
+      "edge_spoken": "该航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "此行",
+      "edge_spoken": "此航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "某行",
+      "edge_spoken": "某航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "各行",
+      "edge_spoken": "各航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "全行",
+      "edge_spoken": "全航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "本行",
+      "edge_spoken": "本航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "我行",
+      "edge_spoken": "我航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "支行",
+      "edge_spoken": "支航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "总行",
+      "edge_spoken": "总航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "分行",
+      "edge_spoken": "分航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "商行",
+      "edge_spoken": "商航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "大行",
+      "edge_spoken": "大航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "跨行",
+      "edge_spoken": "跨航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行里",
+      "edge_spoken": "航里",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "同行",
+      "edge_spoken": "同航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}],
+      "note": "同业/专业同行"
+    },
+    {
+      "word": "排行",
+      "edge_spoken": "排航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "缺行",
+      "edge_spoken": "缺航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "空行",
+      "edge_spoken": "空航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "单行",
+      "edge_spoken": "单航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "多行",
+      "edge_spoken": "多航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "逐行",
+      "edge_spoken": "逐航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "按行",
+      "edge_spoken": "按航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "改行",
+      "edge_spoken": "改航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "删行",
+      "edge_spoken": "删航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "漏行",
+      "edge_spoken": "漏航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "增行",
+      "edge_spoken": "增航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "插行",
+      "edge_spoken": "插航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "补行",
+      "edge_spoken": "补航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "首行",
+      "edge_spoken": "首航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "尾行",
+      "edge_spoken": "尾航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "末行",
+      "edge_spoken": "末航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "每行",
+      "edge_spoken": "每航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "几行",
+      "edge_spoken": "几航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "换行",
+      "edge_spoken": "换航",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行数",
+      "edge_spoken": "航数",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行号",
+      "edge_spoken": "航号",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行首",
+      "edge_spoken": "航首",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行尾",
+      "edge_spoken": "航尾",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行级",
+      "edge_spoken": "航级",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行存",
+      "edge_spoken": "航存",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行内",
+      "edge_spoken": "航内",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "行锁",
+      "edge_spoken": "航锁",
+      "phonemes": [{"index": 0, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "重载",
+      "edge_spoken": "崇宰",
+      "phonemes": [
+        {"index": 0, "char": "重", "sapi": "chong 2"},
+        {"index": 1, "char": "载", "sapi": "zai 3"}
+      ]
+    },
+    {
+      "word": "重填",
+      "edge_spoken": "崇填",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重跑",
+      "edge_spoken": "崇跑",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重输",
+      "edge_spoken": "崇输",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重开",
+      "edge_spoken": "崇开",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重刷",
+      "edge_spoken": "崇刷",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重录",
+      "edge_spoken": "崇录",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重连",
+      "edge_spoken": "崇连",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重算",
+      "edge_spoken": "崇算",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重排",
+      "edge_spoken": "崇排",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重查",
+      "edge_spoken": "崇查",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重发",
+      "edge_spoken": "崇发",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重放",
+      "edge_spoken": "崇放",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重做",
+      "edge_spoken": "崇做",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重导",
+      "edge_spoken": "崇导",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重装",
+      "edge_spoken": "崇装",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重压",
+      "edge_spoken": "崇压",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "去重",
+      "edge_spoken": "去崇",
+      "phonemes": [{"index": 1, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "多重",
+      "edge_spoken": "多崇",
+      "phonemes": [{"index": 1, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "双重",
+      "edge_spoken": "双崇",
+      "phonemes": [{"index": 1, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "三重",
+      "edge_spoken": "三崇",
+      "phonemes": [{"index": 1, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "校验",
+      "edge_spoken": "叫验",
+      "phonemes": [{"index": 0, "char": "校", "sapi": "jiao 4"}]
+    },
+    {
+      "word": "校准",
+      "edge_spoken": "叫准",
+      "phonemes": [{"index": 0, "char": "校", "sapi": "jiao 4"}]
+    },
+    {
+      "word": "校对",
+      "edge_spoken": "叫对",
+      "phonemes": [{"index": 0, "char": "校", "sapi": "jiao 4"}]
+    },
+    {
+      "word": "校核",
+      "edge_spoken": "叫核",
+      "phonemes": [{"index": 0, "char": "校", "sapi": "jiao 4"}]
+    },
+    {
+      "word": "复校",
+      "edge_spoken": "复叫",
+      "phonemes": [{"index": 1, "char": "校", "sapi": "jiao 4"}]
+    },
+    {
+      "word": "回调",
+      "edge_spoken": "回掉",
+      "phonemes": [{"index": 1, "char": "调", "sapi": "diao 4"}]
+    },
+    {
+      "word": "调取",
+      "edge_spoken": "掉取",
+      "phonemes": [{"index": 0, "char": "调", "sapi": "diao 4"}]
+    },
+    {
+      "word": "调出",
+      "edge_spoken": "掉出",
+      "phonemes": [{"index": 0, "char": "调", "sapi": "diao 4"}]
+    },
+    {
+      "word": "调宽",
+      "edge_spoken": "条宽",
+      "phonemes": [{"index": 0, "char": "调", "sapi": "tiao 2"}]
+    },
+    {
+      "word": "调码",
+      "edge_spoken": "条码",
+      "phonemes": [{"index": 0, "char": "调", "sapi": "tiao 2"}]
+    },
+    {
+      "word": "位长",
+      "edge_spoken": "位常",
+      "phonemes": [{"index": 1, "char": "长", "sapi": "chang 2"}]
+    },
+    {
+      "word": "原长",
+      "edge_spoken": "原常",
+      "phonemes": [{"index": 1, "char": "长", "sapi": "chang 2"}]
+    },
+    {
+      "word": "定长",
+      "edge_spoken": "定常",
+      "phonemes": [{"index": 1, "char": "长", "sapi": "chang 2"}]
+    },
+    {
+      "word": "变长",
+      "edge_spoken": "变常",
+      "phonemes": [{"index": 1, "char": "长", "sapi": "chang 2"}]
+    },
+    {
+      "word": "列长",
+      "edge_spoken": "列常",
+      "phonemes": [{"index": 1, "char": "长", "sapi": "chang 2"}]
+    },
+    {
+      "word": "还原",
+      "edge_spoken": "环原",
+      "phonemes": [{"index": 0, "char": "还", "sapi": "huan 2"}]
+    },
+    {
+      "word": "归还",
+      "edge_spoken": "归环",
+      "phonemes": [{"index": 1, "char": "还", "sapi": "huan 2"}]
+    },
+    {
+      "word": "还款",
+      "edge_spoken": "环款",
+      "phonemes": [{"index": 0, "char": "还", "sapi": "huan 2"}]
+    },
+    {
+      "word": "倒序",
+      "edge_spoken": "到序",
+      "phonemes": [{"index": 0, "char": "倒", "sapi": "dao 4"}]
+    },
+    {
+      "word": "倒排",
+      "edge_spoken": "到排",
+      "phonemes": [{"index": 0, "char": "倒", "sapi": "dao 4"}]
+    },
+    {
+      "word": "弹窗",
+      "edge_spoken": "谈窗",
+      "phonemes": [{"index": 0, "char": "弹", "sapi": "tan 2"}]
+    },
+    {
+      "word": "弹出",
+      "edge_spoken": "谈出",
+      "phonemes": [{"index": 0, "char": "弹", "sapi": "tan 2"}]
+    },
+    {
+      "word": "弹框",
+      "edge_spoken": "谈框",
+      "phonemes": [{"index": 0, "char": "弹", "sapi": "tan 2"}]
+    },
+    {
+      "word": "阻塞",
+      "edge_spoken": "阻涩",
+      "phonemes": [{"index": 1, "char": "塞", "sapi": "se 4"}]
+    },
+    {
+      "word": "拥塞",
+      "edge_spoken": "拥涩",
+      "phonemes": [{"index": 1, "char": "塞", "sapi": "se 4"}]
+    },
+    {
+      "word": "补传",
+      "edge_spoken": "补船",
+      "phonemes": [{"index": 1, "char": "传", "sapi": "chuan 2"}]
+    },
+    {
+      "word": "透传",
+      "edge_spoken": "透船",
+      "phonemes": [{"index": 1, "char": "传", "sapi": "chuan 2"}]
+    },
+    {
+      "word": "回传",
+      "edge_spoken": "回船",
+      "phonemes": [{"index": 1, "char": "传", "sapi": "chuan 2"}]
+    },
+    {
+      "word": "仅差",
+      "edge_spoken": "仅岔",
+      "phonemes": [{"index": 1, "char": "差", "sapi": "cha 4"}]
+    },
+    {
+      "word": "不差",
+      "edge_spoken": "不岔",
+      "phonemes": [{"index": 1, "char": "差", "sapi": "cha 4"}]
+    },
+    {
+      "word": "容差",
+      "edge_spoken": "容插",
+      "phonemes": [{"index": 1, "char": "差", "sapi": "cha 1"}]
+    }
+  ],
+  "regex_rules": [
+    {
+      "id": "numeric_row_hang",
+      "pattern": "([一二两三四五六七八九十百千万亿零\\d]+\\s*)行(?![为动程业政走驶使])",
+      "edge_template": "{g1}航",
+      "azure_template": "{g1}<phoneme alphabet=\"sapi\" ph=\"hang 2\">行</phoneme>",
+      "note": "数量词后的行一律读 hang2（如 一行、两百行、1500 行、几百行）"
+    },
+    {
+      "id": "verb_shu_data_ops",
+      "pattern": "([查问改核对漏丢取导补跑写读清删落验])数(?![据字量值仓位码组学度目额一])",
+      "edge_template": "{g1}述",
+      "azure_template": "{g1}<phoneme alphabet=\"sapi\" ph=\"shu 4\">数</phoneme>",
+      "note": "数据操作短语中的数一律读 shu4（如 查数、对数、漏数），负向前瞻排除查数据等词"
+    }
+  ],
+  "safe_words": [
+    "银行",
+    "执行",
+    "运行",
+    "进行",
+    "并行",
+    "串行",
+    "可行",
+    "流行",
+    "自行",
+    "推行",
+    "发行",
+    "先行",
+    "强行",
+    "放行",
+    "行为",
+    "行动",
+    "行程",
+    "行业",
+    "行政",
+    "就行",
+    "通行",
+    "履行",
+    "践行",
+    "绕行",
+    "上行",
+    "下行",
+    "重要",
+    "重点",
+    "重新",
+    "重复",
+    "重置",
+    "重建",
+    "重启",
+    "重试",
+    "重写",
+    "重命名",
+    "重构",
+    "重叠",
+    "重型",
+    "重头戏",
+    "严重",
+    "权重",
+    "侧重",
+    "慎重",
+    "注重",
+    "尊重",
+    "并重",
+    "沉重",
+    "繁重",
+    "学校",
+    "高校",
+    "校园",
+    "院校",
+    "调整",
+    "调优",
+    "微调",
+    "细调",
+    "协调",
+    "基调",
+    "强调",
+    "调用",
+    "调度",
+    "调研",
+    "调查",
+    "单调",
+    "查数据",
+    "改数据",
+    "导数据",
+    "核数据",
+    "写数据",
+    "读数据",
+    "删数据",
+    "丢数据",
+    "漏数据",
+    "取数据",
+    "对数据",
+    "数据",
+    "数据库",
+    "数仓",
+    "数字",
+    "数量",
+    "数值",
+    "数组",
+    "小数",
+    "整数",
+    "参数",
+    "函数",
+    "计数",
+    "笔数",
+    "位数",
+    "条数",
+    "次数",
+    "步数",
+    "天数",
+    "页数",
+    "总数",
+    "余数",
+    "系数",
+    "倍数",
+    "分数",
+    "倒数",
+    "多数",
+    "少数",
+    "绝大多数",
+    "数万",
+    "数千",
+    "数百",
+    "数十",
+    "数倍",
+    "长度",
+    "长期",
+    "长文本",
+    "长脚本",
+    "长事务",
+    "长耗时",
+    "长时间",
+    "长对话",
+    "长上下文",
+    "长连接",
+    "长视频",
+    "长存储",
+    "长表",
+    "超长",
+    "增长",
+    "成长",
+    "擅长",
+    "冗长",
+    "漫长",
+    "较长",
+    "很长",
+    "不够长",
+    "太长",
+    "更长",
+    "拉长",
+    "延长",
+    "加载",
+    "卸载",
+    "下载",
+    "挂载",
+    "装载",
+    "承载",
+    "负载",
+    "过载",
+    "搭载",
+    "记载",
+    "还有",
+    "还是",
+    "还能",
+    "还会",
+    "还没",
+    "还要",
+    "还可",
+    "还带",
+    "还支持",
+    "还留",
+    "还写",
+    "还标",
+    "还把",
+    "还配",
+    "还集",
+    "还百",
+    "还需",
+    "还顺",
+    "还算",
+    "还给",
+    "还自动",
+    "还提供",
+    "倒计时",
+    "倒过去",
+    "倒数据",
+    "颠倒",
+    "压倒",
+    "差异",
+    "差额",
+    "偏差",
+    "误差",
+    "差不多",
+    "落差",
+    "反差",
+    "差值",
+    "差集",
+    "上传",
+    "下传",
+    "传入",
+    "传出",
+    "传给",
+    "传上去",
+    "传上来",
+    "传输",
+    "传递",
+    "传播",
+    "传统",
+    "传源码",
+    "能传",
+    "卡片",
+    "卡顿",
+    "卡位",
+    "卡在",
+    "速查卡",
+    "标题卡",
+    "澄清卡",
+    "角色",
+    "角标",
+    "右上角",
+    "左上角",
+    "右下角",
+    "左下角",
+    "视角",
+    "角度",
+    "圆角",
+    "主角",
+    "配角",
+    "利率",
+    "年利率",
+    "一致率",
+    "落标率",
+    "命中率",
+    "频率",
+    "速率",
+    "效率",
+    "概率",
+    "比率",
+    "降级",
+    "下降",
+    "降低",
+    "降噪",
+    "降维",
+    "脏数据",
+    "脏绑定",
+    "泄露",
+    "暴露",
+    "披露",
+    "提供",
+    "供应",
+    "供验收",
+    "供评审",
+    "供开发",
+    "供团队",
+    "大模型",
+    "模型",
+    "模式",
+    "模板",
+    "模块",
+    "模拟",
+    "规模",
+    "一模一样",
+    "切换",
+    "切分",
+    "切片",
+    "切回",
+    "切到",
+    "切看",
+    "切名",
+    "切成了",
+    "切窗口",
+    "切出去",
+    "一切",
+    "密切",
+    "确切"
+  ]
+}
