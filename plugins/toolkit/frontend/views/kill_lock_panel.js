@@ -81,6 +81,7 @@ export class KillLockPanel {
     onRunCompleted,
     onOpenAuditDetail,
     onStepChanged = null,
+    activityBar = null,
   }) {
     this.getConnections = getConnections;
     this.getActiveConnectionId = getActiveConnectionId;
@@ -91,9 +92,12 @@ export class KillLockPanel {
     this.onRunCompleted = onRunCompleted;
     this.onOpenAuditDetail = onOpenAuditDetail;
     this.onStepChanged = onStepChanged;
+    this.activityBar = activityBar;
 
     this.root = el("div", { className: "tk-canvas-scroll" });
     this.step = 1; // 1: target | 2: review | 3: guard | 4: receipt
+    this._renderedStep = 0;
+    this._step3Refs = null;
 
     this.form = {
       selectedTables: [],
@@ -111,6 +115,7 @@ export class KillLockPanel {
     this._activeTaskId = "";
     this._activeAbortCtrl = null;
     this._pollTimer = null;
+    this._pollInFlight = false;
     this._elapsedTimer = null;
     this._aiDiagCache = new Map();
   }
@@ -132,6 +137,29 @@ export class KillLockPanel {
     clearInterval(this._elapsedTimer);
     this._pollTimer = null;
     this._elapsedTimer = null;
+    this._pollInFlight = false;
+  }
+
+  _syncScanBtnsDom() {
+    const conn = this._activeConnection();
+    const isSqlite = this._isSqliteConn(conn);
+    const isGuard = this.form.options.mode === "guard";
+    const hasTables = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
+    const canScan =
+      Boolean(conn) &&
+      !this.busyScan &&
+      (!isGuard || hasTables) &&
+      (!isSqlite || this.form.options.simulate_demo);
+    const scanBtn = this.root.querySelector("#tkKillScanBtn");
+    if (scanBtn) {
+      scanBtn.disabled = !canScan;
+      scanBtn.textContent = this.busyScan ? "扫描中…" : "扫描持锁会话 →";
+    }
+    const rescanBtn = this.root.querySelector("#tkKillRescanBtn");
+    if (rescanBtn) {
+      rescanBtn.disabled = this.busyScan;
+      rescanBtn.textContent = this.busyScan ? "扫描中…" : "重新扫描";
+    }
   }
 
   _activeConnection() {
@@ -250,25 +278,39 @@ export class KillLockPanel {
       return;
     }
 
-    const taskId = createTaskId("kill_scan");
     this.busyScan = true;
-    this.render();
+    this._syncScanBtnsDom();
+    let updatedScan = false;
     try {
-      const res = await toolkitApi.scanKillLock(this._buildPayload(), { taskId });
+      const payload = this._buildPayload();
+      const res = this.activityBar
+        ? await this.activityBar.track(
+            "扫描持锁会话",
+            (taskOpts) => toolkitApi.scanKillLock(payload, taskOpts),
+            { prefix: "kill_scan" }
+          )
+        : await toolkitApi.scanKillLock(payload, { taskId: createTaskId("kill_scan") });
       if (res.supported === false) {
         Toast.warn(res.message || "当前数据源不支持集群会话扫描");
         return;
       }
       this.scanResult = res;
       this.selectedSessionKeys = new Set((res.sessions || []).map((s) => s.session_key));
+      updatedScan = true;
       this._setStep(2);
       const cnt = Number(res.summary?.matched || 0);
       Toast.success(cnt > 0 ? `扫描完成，命中 ${cnt} 个会话` : "扫描完成，当前无阻塞会话");
     } catch (err) {
-      Toast.error(err.message || "扫描持锁会话失败");
+      if (!isAbortError(err)) {
+        Toast.error(err.message || "扫描持锁会话失败");
+      }
     } finally {
       this.busyScan = false;
-      this.render();
+      if (updatedScan) {
+        this.render();
+      } else {
+        this._syncScanBtnsDom();
+      }
     }
   }
 
@@ -392,28 +434,44 @@ export class KillLockPanel {
   _startProgressPolling(taskId) {
     this._stopProgressPolling();
     const poll = async () => {
-      if (!this.busyExec || this._activeTaskId !== taskId) return;
+      if (!this.busyExec || this._activeTaskId !== taskId || this._pollInFlight) return;
+      this._pollInFlight = true;
       try {
         const res = await toolkitApi.getKillLockProgress(taskId);
-        if (res?.found && res.progress && this.liveProgress) {
+        if (res?.found && res.progress && this.liveProgress && this._activeTaskId === taskId) {
           this.liveProgress = {
             ...this.liveProgress,
             ...res.progress,
             started_at_ms: this.liveProgress.started_at_ms,
+            elapsed_ms: Math.max(0, Date.now() - this.liveProgress.started_at_ms),
             cancelling: this.liveProgress.cancelling,
           };
-          this.render();
+          this._patchStep3Progress();
         }
       } catch (_err) {
         // 轮询瞬时异常静默跳过
+      } finally {
+        this._pollInFlight = false;
       }
     };
     this._pollTimer = setInterval(poll, 360);
     this._elapsedTimer = setInterval(() => {
       if (this.step === 3 && this.liveProgress) {
-        this.liveProgress.elapsed_ms = Date.now() - this.liveProgress.started_at_ms;
-        const metaEl = this.root.querySelector("#tkKillProgressMetaLine");
+        this.liveProgress.elapsed_ms = Math.max(0, Date.now() - this.liveProgress.started_at_ms);
+        const metaEl = this._step3Refs?.metaEl || this.root.querySelector("#tkKillProgressMetaLine");
         if (metaEl) metaEl.textContent = this._formatProgressMeta(this.liveProgress);
+        if (this._step3Refs?.timeoutFillEl && this.liveProgress.mode === "guard") {
+          const elapsedPct = Math.min(
+            100,
+            Math.round(
+              (Number(this.liveProgress.elapsed_ms || 0) /
+                1000 /
+                Math.max(1, Number(this.liveProgress.max_timeout_sec || 300))) *
+                100
+            )
+          );
+          this._step3Refs.timeoutFillEl.style.width = `${elapsedPct}%`;
+        }
       }
     }, 450);
   }
@@ -430,7 +488,7 @@ export class KillLockPanel {
     if (!this.busyExec || !this._activeTaskId) return;
     if (this.liveProgress) {
       this.liveProgress.cancelling = true;
-      this.render();
+      this._patchStep3Progress();
     }
     try {
       await tasksApi.cancel(this._activeTaskId);
@@ -773,7 +831,7 @@ export class KillLockPanel {
 
   // ==================== 第 1 步：选定目标 ====================
 
-  _renderStep1() {
+  _renderStep1(animate = false) {
     const conn = this._activeConnection();
     const isSqlite = this._isSqliteConn(conn);
     const opts = this.form.options;
@@ -860,7 +918,7 @@ export class KillLockPanel {
 
     return el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       el(
         "div",
         { className: "tk-card-header" },
@@ -1009,11 +1067,11 @@ export class KillLockPanel {
 
   // ==================== 第 2 步：核对会话 ====================
 
-  _renderStep2() {
+  _renderStep2(animate = false) {
     const sr = this.scanResult;
     if (!sr) {
       this._setStep(1);
-      return this._renderStep1();
+      return this._renderStep1(animate);
     }
     const sessions = sr.sessions || [];
     const sum = sr.summary || {};
@@ -1113,7 +1171,7 @@ export class KillLockPanel {
 
     return el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       el(
         "div",
         { className: "tk-card-header" },
@@ -1136,6 +1194,7 @@ export class KillLockPanel {
           { className: "tk-row" },
           sr.simulated ? el("span", { className: "tk-pill is-primary", text: "仿真数据" }) : null,
           el("button", {
+            id: "tkKillRescanBtn",
             type: "button",
             className: "mac-btn btn-xs",
             disabled: this.busyScan,
@@ -1196,38 +1255,23 @@ export class KillLockPanel {
     );
   }
 
-  // ==================== 第 3 步：苹果风格静默清场进度 ====================
+  // ==================== 第 3 步：苹果风格静默清场进度（零闪烁原地更新） ====================
 
-  _renderStep3() {
+  _patchStep3Progress() {
+    const refs = this._step3Refs;
     const p = this.liveProgress;
-    if (!p) {
-      this._setStep(1);
-      return this._renderStep1();
-    }
+    if (!refs || !refs.section?.isConnected || !p) return;
 
     const quietTarget = Math.max(1, Number(p.quiet_target_sec || 10));
     const quietSec = Math.max(0, Math.min(quietTarget, Number(p.quiet_sec || 0)));
     const isKilling = p.phase === "KILLING" || (p.last_loop_killed > 0 && quietSec === 0);
     const pct = p.mode === "guard" ? Math.round((quietSec / quietTarget) * 100) : 65;
 
-    const r = 58;
-    const circ = 2 * Math.PI * r;
-    const dashOffset = circ * (1 - pct / 100);
+    const dashOffset = refs.circ * (1 - pct / 100);
     const fgToneClass = isKilling ? "is-warning" : quietSec > 0 ? "is-success" : "";
-
-    const ringSvg = svgEl(
-      "svg",
-      { class: "tk-ring-svg", viewBox: "0 0 136 136", "aria-label": `静默进度 ${quietSec} / ${quietTarget} 秒` },
-      svgEl("circle", { class: "tk-ring-bg", cx: "68", cy: "68", r: String(r) }),
-      svgEl("circle", {
-        class: `tk-ring-fg ${fgToneClass}`.trim(),
-        cx: "68",
-        cy: "68",
-        r: String(r),
-        "stroke-dasharray": circ.toFixed(1),
-        "stroke-dashoffset": dashOffset.toFixed(1),
-      })
-    );
+    refs.ringSvg.setAttribute("aria-label", `静默进度 ${quietSec} / ${quietTarget} 秒`);
+    refs.ringFg.setAttribute("stroke-dashoffset", dashOffset.toFixed(2));
+    refs.ringFg.setAttribute("class", `tk-ring-fg ${fgToneClass}`.trim());
 
     const centerMain = p.mode === "guard" ? `${quietSec} / ${quietTarget}s` : `${p.total_killed || 0}`;
     const centerSub = p.cancelling
@@ -1237,50 +1281,143 @@ export class KillLockPanel {
       : p.mode === "guard"
       ? "连续静默"
       : "已终结";
+    if (refs.centerMainEl.textContent !== centerMain) refs.centerMainEl.textContent = centerMain;
+    if (refs.centerSubEl.textContent !== centerSub) refs.centerSubEl.textContent = centerSub;
 
-    // 静默秒数胶囊轨道（最多显示 15 颗）
-    const pillCount = Math.min(15, quietTarget);
-    const quietPills =
-      p.mode === "guard"
-        ? Array.from({ length: pillCount }, (_, i) => {
-            const threshold = Math.ceil(((i + 1) * quietTarget) / pillCount);
-            const done = quietSec >= threshold;
-            const current = !done && quietSec === threshold - 1 && !isKilling;
-            return el("span", {
-              className: `tk-day-pill tabular-nums ${done ? "is-done" : current ? "is-current" : ""}`.trim(),
-              text: `${threshold}s`,
-            });
-          })
-        : [];
+    const nextDotCls = `tk-dot is-${isKilling ? "warning" : "success"} tk-pulse-soft`;
+    if (refs.nowDotEl.className !== nextDotCls) refs.nowDotEl.className = nextDotCls;
+    const nowTxt = p.cancelling ? "正在安全停止守护并封存回执…" : p.last_event || "正在守护清场…";
+    if (refs.nowTextEl.textContent !== nowTxt) refs.nowTextEl.textContent = nowTxt;
+    if (refs.nowTextEl.title !== nowTxt) refs.nowTextEl.title = nowTxt;
 
-    const elapsedPct = Math.min(
-      100,
-      Math.round((Number(p.elapsed_ms || 0) / 1000 / Math.max(1, Number(p.max_timeout_sec || 300))) * 100)
-    );
+    const metaTxt = this._formatProgressMeta(p);
+    if (refs.metaEl.textContent !== metaTxt) refs.metaEl.textContent = metaTxt;
+
+    const isGuard = p.mode === "guard";
+    refs.timeoutBarEl.hidden = !isGuard;
+    if (isGuard) {
+      const elapsedPct = Math.min(
+        100,
+        Math.round((Number(p.elapsed_ms || 0) / 1000 / Math.max(1, Number(p.max_timeout_sec || 300))) * 100)
+      );
+      refs.timeoutFillEl.style.width = `${elapsedPct}%`;
+    }
+
+    const pillCount = isGuard ? Math.min(15, quietTarget) : 0;
+    const quietKey = `${isGuard ? 1 : 0}:${quietTarget}:${pillCount}`;
+    if (refs.quietKey !== quietKey) {
+      refs.quietKey = quietKey;
+      refs.quietPills = [];
+      for (let i = 0; i < pillCount; i += 1) {
+        const threshold = Math.ceil(((i + 1) * quietTarget) / pillCount);
+        refs.quietPills.push({
+          threshold,
+          el: el("span", { className: "tk-day-pill tabular-nums", text: `${threshold}s` }),
+        });
+      }
+      refs.quietTrackEl.hidden = pillCount === 0;
+      clearEl(
+        refs.quietTrackEl,
+        refs.quietPills.map((item) => item.el)
+      );
+    }
+    for (const item of refs.quietPills) {
+      const done = quietSec >= item.threshold;
+      const current = !done && quietSec === item.threshold - 1 && !isKilling;
+      const nextCls = `tk-day-pill tabular-nums ${done ? "is-done" : current ? "is-current" : ""}`.trim();
+      if (item.el.className !== nextCls) item.el.className = nextCls;
+    }
+
+    const k1 = `${p.total_killed || 0}`;
+    const k2 = `${p.last_loop_matched || 0}`;
+    const k3 = `${(p.total_gone || 0) + (p.total_failed || 0)}`;
+    if (refs.kpiKilledEl.textContent !== k1) refs.kpiKilledEl.textContent = k1;
+    if (refs.kpiMatchedEl.textContent !== k2) refs.kpiMatchedEl.textContent = k2;
+    if (refs.kpiSkippedEl.textContent !== k3) refs.kpiSkippedEl.textContent = k3;
 
     const events = (p.events || []).slice(0, 12);
-    const eventRows = events.map((ev) => {
-      const tone = ev.status === "SUCCESS" ? "success" : ev.status === "SKIPPED" ? "warning" : "error";
-      const sym = ev.status === "SUCCESS" ? "✓" : ev.status === "SKIPPED" ? "↷" : "!";
-      const label = ev.status === "SUCCESS" ? "已终结" : ev.status === "SKIPPED" ? "已退出" : "异常";
-      return el(
-        "div",
-        { className: "tk-inset-row tk-queue-row" },
-        el(
+    refs.eventListEl.hidden = events.length === 0;
+    const evSig = events.map((ev) => `${ev.time || ""}|${ev.coorname || ""}|${ev.pid || ""}|${ev.status || ""}`).join("\n");
+    if (refs.eventSig !== evSig) {
+      const prevScroll = refs.eventListEl.scrollTop;
+      refs.eventSig = evSig;
+      const eventRows = events.map((ev) => {
+        const tone = ev.status === "SUCCESS" ? "success" : ev.status === "SKIPPED" ? "warning" : "error";
+        const sym = ev.status === "SUCCESS" ? "✓" : ev.status === "SKIPPED" ? "↷" : "!";
+        const label = ev.status === "SUCCESS" ? "已终结" : ev.status === "SKIPPED" ? "已退出" : "异常";
+        return el(
           "div",
-          { className: "tk-row" },
-          el("span", { className: `tk-queue-icon is-${tone}`, text: sym }),
-          el("span", { className: "tk-muted-tag mono", text: ev.time || "" }),
-          el("span", { className: "mono", text: `${ev.coorname || "local"} · ${ev.pid}` }),
-          el("span", { className: "tk-muted-line", text: `${ev.usename || "-"}@${ev.client_ip || "local"}` })
-        ),
-        el("span", { className: `tk-pill is-${tone}`, text: label })
-      );
+          { className: "tk-inset-row tk-queue-row" },
+          el(
+            "div",
+            { className: "tk-queue-row-main" },
+            el("span", { className: `tk-queue-icon is-${tone}`, text: sym }),
+            el("span", { className: "tk-muted-tag mono", text: ev.time || "" }),
+            el("span", { className: "mono tk-queue-row-name", text: `${ev.coorname || "local"} · ${ev.pid}` }),
+            el("span", { className: "tk-muted-line tk-queue-row-name", text: `${ev.usename || "-"}@${ev.client_ip || "local"}` })
+          ),
+          el("span", { className: `tk-pill is-${tone}`, text: label })
+        );
+      });
+      clearEl(refs.eventListEl, eventRows);
+      refs.eventListEl.scrollTop = prevScroll;
+    }
+
+    refs.stopBtn.disabled = Boolean(p.cancelling);
+    const stopTxt = p.cancelling ? "正在停止…" : "停止守护";
+    if (refs.stopBtn.textContent !== stopTxt) refs.stopBtn.textContent = stopTxt;
+  }
+
+  _renderStep3(animate = false) {
+    if (!this.liveProgress) {
+      this._setStep(1);
+      return this._renderStep1(animate);
+    }
+
+    const r = 58;
+    const circ = 2 * Math.PI * r;
+    const ringFg = svgEl("circle", {
+      class: "tk-ring-fg",
+      cx: "72",
+      cy: "72",
+      r: String(r),
+      "stroke-dasharray": circ.toFixed(2),
+      "stroke-dashoffset": circ.toFixed(2),
+    });
+    const ringSvg = svgEl(
+      "svg",
+      { class: "tk-ring-svg", viewBox: "0 0 144 144", "aria-label": "静默进度" },
+      svgEl("circle", { class: "tk-ring-bg", cx: "72", cy: "72", r: String(r) }),
+      ringFg
+    );
+
+    const centerMainEl = el("span", { className: "tk-ring-pct tabular-nums", text: "0" });
+    const centerSubEl = el("span", { className: "tk-ring-steps", text: "连续静默" });
+    const nowDotEl = el("span", { className: "tk-dot is-success tk-pulse-soft" });
+    const nowTextEl = el("span", { className: "tk-progress-now-label", text: "正在守护清场…" });
+    const metaEl = el("div", {
+      id: "tkKillProgressMetaLine",
+      className: "tk-muted-line tabular-nums tk-progress-meta",
+      text: "",
+    });
+    const timeoutFillEl = el("div", { className: "tk-timeout-fill", style: { width: "0%" } });
+    const timeoutBarEl = el("div", { className: "tk-timeout-bar" }, timeoutFillEl);
+    const quietTrackEl = el("div", { className: "tk-day-track" });
+    const kpiKilledEl = el("div", { className: "tk-kpi-val tabular-nums", text: "0" });
+    const kpiMatchedEl = el("div", { className: "tk-kpi-val tabular-nums", text: "0" });
+    const kpiSkippedEl = el("div", { className: "tk-kpi-val tabular-nums", text: "0" });
+    const eventListEl = el("div", { className: "tk-inset-group tk-live-event-list" });
+    const stopBtn = el("button", {
+      id: "tkKillStopBtn",
+      type: "button",
+      className: "mac-btn",
+      text: "停止守护",
+      onClick: () => this._handleStopGuard(),
     });
 
-    return el(
+    const section = el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       el(
         "div",
         { className: "tk-progress-hero" },
@@ -1288,80 +1425,61 @@ export class KillLockPanel {
           "div",
           { className: "tk-ring-wrap" },
           ringSvg,
-          el(
-            "div",
-            { className: "tk-ring-center" },
-            el("span", { className: "tk-ring-pct tabular-nums", text: centerMain }),
-            el("span", { className: "tk-ring-steps", text: centerSub })
-          )
+          el("div", { className: "tk-ring-center" }, centerMainEl, centerSubEl)
         ),
-        el(
-          "div",
-          { className: "tk-progress-now" },
-          el("span", { className: `tk-dot is-${isKilling ? "warning" : "success"} tk-pulse-soft` }),
-          el("span", { text: p.cancelling ? "正在安全停止守护并封存回执…" : p.last_event || "正在守护清场…" })
-        ),
-        el("div", {
-          id: "tkKillProgressMetaLine",
-          className: "tk-muted-line tabular-nums",
-          text: this._formatProgressMeta(p),
-        }),
-        p.mode === "guard"
-          ? el("div", { className: "tk-timeout-bar" }, el("div", { className: "tk-timeout-fill", style: { width: `${elapsedPct}%` } }))
-          : null,
-        quietPills.length ? el("div", { className: "tk-day-track" }, quietPills) : null
+        el("div", { className: "tk-progress-now" }, nowDotEl, nowTextEl),
+        metaEl,
+        timeoutBarEl,
+        quietTrackEl
       ),
-
       el(
         "div",
         { className: "tk-kpi-3" },
-        el(
-          "div",
-          { className: "tk-kpi-tile" },
-          el("div", { className: "tk-kpi-label", text: "累计终结" }),
-          el("div", { className: "tk-kpi-val tabular-nums", text: `${p.total_killed || 0}` })
-        ),
-        el(
-          "div",
-          { className: "tk-kpi-tile" },
-          el("div", { className: "tk-kpi-label", text: "本轮命中" }),
-          el("div", { className: "tk-kpi-val tabular-nums", text: `${p.last_loop_matched || 0}` })
-        ),
-        el(
-          "div",
-          { className: "tk-kpi-tile" },
-          el("div", { className: "tk-kpi-label", text: "跳过 / 异常" }),
-          el("div", { className: "tk-kpi-val tabular-nums", text: `${(p.total_gone || 0) + (p.total_failed || 0)}` })
-        )
+        el("div", { className: "tk-kpi-tile" }, el("div", { className: "tk-kpi-label", text: "累计终结" }), kpiKilledEl),
+        el("div", { className: "tk-kpi-tile" }, el("div", { className: "tk-kpi-label", text: "本轮命中" }), kpiMatchedEl),
+        el("div", { className: "tk-kpi-tile" }, el("div", { className: "tk-kpi-label", text: "跳过 / 异常" }), kpiSkippedEl)
       ),
-
-      eventRows.length ? el("div", { className: "tk-inset-group tk-live-event-list" }, eventRows) : null,
-
-      el(
-        "div",
-        { className: "tk-progress-foot" },
-        el("button", {
-          id: "tkKillStopBtn",
-          type: "button",
-          className: "mac-btn",
-          disabled: Boolean(p.cancelling),
-          text: p.cancelling ? "正在停止…" : "停止守护",
-          onClick: () => this._handleStopGuard(),
-        })
-      )
+      eventListEl,
+      el("div", { className: "tk-progress-foot" }, stopBtn)
     );
+
+    this._step3Refs = {
+      section,
+      circ,
+      ringSvg,
+      ringFg,
+      centerMainEl,
+      centerSubEl,
+      nowDotEl,
+      nowTextEl,
+      metaEl,
+      timeoutBarEl,
+      timeoutFillEl,
+      quietTrackEl,
+      quietKey: "",
+      quietPills: [],
+      kpiKilledEl,
+      kpiMatchedEl,
+      kpiSkippedEl,
+      eventListEl,
+      eventSig: "",
+      stopBtn,
+    };
+
+    return section;
   }
 
   // ==================== 第 4 步：完成回执 ====================
 
-  _renderStep4() {
+  _renderStep4(animate = false) {
     if (!this.execResult) {
       this._setStep(1);
-      return this._renderStep1();
+      return this._renderStep1(animate);
     }
     return buildReceiptCard({
       receipt: this.execResult,
       mode: "stage",
+      animate,
       aiDiagCache: this._aiDiagCache,
       onNewJob: () => {
         this._setStep(1);
@@ -1372,22 +1490,31 @@ export class KillLockPanel {
   }
 
   render() {
-    const prevTop = this.root.scrollTop;
+    const stepChanged = this._renderedStep !== this.step;
+    if (this.step === 3 && !stepChanged && this._step3Refs?.section?.isConnected) {
+      this._patchStep3Progress();
+      return;
+    }
+
+    const prevTop = stepChanged ? 0 : this.root.scrollTop;
+    if (this.step !== 3) {
+      this._step3Refs = null;
+    }
+
     let stageCard;
-    if (this.step === 1) stageCard = this._renderStep1();
-    else if (this.step === 2) stageCard = this._renderStep2();
-    else if (this.step === 3) stageCard = this._renderStep3();
-    else stageCard = this._renderStep4();
+    if (this.step === 1) stageCard = this._renderStep1(stepChanged);
+    else if (this.step === 2) stageCard = this._renderStep2(stepChanged);
+    else if (this.step === 3) stageCard = this._renderStep3(stepChanged);
+    else stageCard = this._renderStep4(stepChanged);
 
     clearEl(
       this.root,
-      el(
-        "div",
-        { className: `tk-center-stage ${this.step === 1 || this.step === 3 ? "is-centered-y" : ""}`.trim() },
-        this._renderStepper(),
-        stageCard
-      )
+      el("div", { className: "tk-center-stage" }, this._renderStepper(), stageCard)
     );
+    this._renderedStep = this.step;
+    if (this.step === 3) {
+      this._patchStep3Progress();
+    }
     this.root.scrollTop = prevTop;
   }
 }

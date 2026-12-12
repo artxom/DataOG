@@ -30,8 +30,11 @@ from backend.ddl_sanitizer import (
     classify_ddl_statement,
     extract_ddl_column_names,
     extract_schema_from_set_search_path,
+    is_ddl_sync_backup_table,
     is_excluded_backup_table,
+    is_system_schema,
     make_safe_backup_name,
+    parse_ddl_sync_backup_table,
     sanitize_ddl_for_target,
     split_sql_statements,
     strip_dws_inline_partition_clause,
@@ -693,6 +696,163 @@ class TestDdlSyncEndToEndAsgi(unittest.TestCase):
         ).json()
         self.assertEqual(skip_exec["status"], "SUCCESS")
         self.assertEqual(skip_exec["summary"]["skipped_tables"], 1)
+
+        # 9. 一键清理备份表全链路验证（批次探查 + 全局扫描 + 安全拦截 + 原子清理 + 不可变审计存证 + 幂等复跑）
+        sync_run_id = ok_exec["run_id"]
+        self.assertEqual(ok_exec["target_connection_id"], "conn_target_sqlite")
+        self.assertEqual(len(ok_exec["backup_tables"]), 1)
+        bak_tbl_name = ok_exec["backup_tables"][0]["table_name"]
+        self.assertTrue(is_ddl_sync_backup_table(bak_tbl_name))
+        self.assertFalse(is_ddl_sync_backup_table("dim_customer"))
+        self.assertFalse(is_ddl_sync_backup_table("dim_customer_bak"))
+        self.assertFalse(is_ddl_sync_backup_table("sqlite_sequence"))
+        self.assertTrue(is_system_schema("pg_catalog"))
+        self.assertTrue(is_system_schema("pg_toast_temp_1"))
+        self.assertIsNotNone(parse_ddl_sync_backup_table(f"{bak_tbl_name}_2"))
+
+        # 9a. 按批次实时探查备份表
+        list_run = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/backups/list",
+            json={"run_id": sync_run_id},
+        )
+        self.assertEqual(list_run.status_code, 200)
+        lr_data = list_run.json()
+        self.assertTrue(lr_data["ok"])
+        self.assertEqual(lr_data["connection_id"], "conn_target_sqlite")
+        self.assertEqual(lr_data["summary"]["existing"], 1)
+        self.assertEqual(lr_data["items"][0]["table_name"], bak_tbl_name)
+        self.assertTrue(lr_data["items"][0]["exists"])
+        self.assertEqual(lr_data["items"][0]["row_count_est"], 2)
+        self.assertEqual(lr_data["items"][0]["origin_fq_name"], "main.dim_customer")
+
+        # 9b. 按目标连接全局扫描备份表
+        list_conn = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/backups/list",
+            json={"connection_id": "conn_target_sqlite"},
+        ).json()
+        self.assertTrue(list_conn["ok"])
+        self.assertTrue(any(it["table_name"] == bak_tbl_name for it in list_conn["items"]))
+
+        # 9c. 安全防呆锁：缺少 confirm_drop=True 必须拦截
+        no_confirm = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/backups/cleanup",
+            json={
+                "connection_id": "conn_target_sqlite",
+                "backup_tables": [{"schema_name": "main", "table_name": bak_tbl_name}],
+                "confirm_drop": False,
+            },
+        )
+        self.assertEqual(no_confirm.status_code, 400)
+
+        # 9d. 安全白名单硬护栏：尝试清理非备份正式业务表必须被拦截且原表毫发无损
+        bad_drop = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/backups/cleanup",
+            json={
+                "connection_id": "conn_target_sqlite",
+                "backup_tables": [{"schema_name": "main", "table_name": "dim_customer"}],
+                "confirm_drop": True,
+            },
+        )
+        self.assertEqual(bad_drop.status_code, 400)
+        self.assertIn("安全护栏拦截", bad_drop.json().get("error", ""))
+
+        # 9e. 确认清理备份表并校验审计回执与物理落盘结果
+        clean_resp = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/backups/cleanup",
+            json={
+                "connection_id": "conn_target_sqlite",
+                "backup_tables": [{"schema_name": "main", "table_name": bak_tbl_name}],
+                "source_run_id": sync_run_id,
+                "confirm_drop": True,
+            },
+        )
+        self.assertEqual(clean_resp.status_code, 200)
+        clean_res = clean_resp.json()
+        self.assertEqual(clean_res["status"], "SUCCESS")
+        self.assertEqual(clean_res["mode"], "cleanup_backups")
+        self.assertEqual(clean_res["summary"]["dropped_count"], 1)
+        self.assertEqual(clean_res["dropped_fqs"], [f"main.{bak_tbl_name}"])
+
+        with contextlib.closing(sqlite3.connect(self.target_db_path)) as conn:
+            rem_baks = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'dim_customer_bak_%'"
+            ).fetchall()
+            self.assertEqual(len(rem_baks), 0)
+            live_cnt = conn.execute("SELECT COUNT(1) FROM dim_customer").fetchone()[0]
+            self.assertEqual(live_cnt, 2)
+
+        # 校验原同步回执不可变摘要仍然有效，新清理回执摘要有效且记录精确 DROP SQL
+        orig_detail = self.client.get(f"/api/modules/toolkit/audit/runs/{sync_run_id}").json()
+        self.assertTrue(orig_detail["digest_valid"])
+        clean_detail = self.client.get(f"/api/modules/toolkit/audit/runs/{clean_res['run_id']}").json()
+        self.assertTrue(clean_detail["digest_valid"])
+        self.assertEqual(clean_detail["run"]["parent_run_id"], sync_run_id)
+        self.assertEqual(clean_detail["items"][0]["action_type"], "DROP_BACKUP_TABLE")
+        self.assertIn("DROP TABLE IF EXISTS", clean_detail["items"][0]["executed_sql"])
+
+        # 9f. 再次探查原批次应显示已清理 (exists=False)，重复清理幂等跳过
+        list_after = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/backups/list",
+            json={"run_id": sync_run_id},
+        ).json()
+        self.assertEqual(list_after["summary"]["existing"], 0)
+        self.assertEqual(list_after["summary"]["already_gone"], 1)
+        self.assertFalse(list_after["items"][0]["exists"])
+
+        clean_again = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/backups/cleanup",
+            json={
+                "connection_id": "conn_target_sqlite",
+                "backup_tables": [{"schema_name": "main", "table_name": bak_tbl_name}],
+                "source_run_id": sync_run_id,
+                "confirm_drop": True,
+            },
+        ).json()
+        self.assertEqual(clean_again["status"], "SKIPPED")
+        self.assertEqual(clean_again["summary"]["already_gone_count"], 1)
+
+    def test_pg_dialect_backup_list_and_drop_guards(self) -> None:
+        pg = PostgresDialectAdapter(db_type="POSTGRESQL", default_schema="rdam")
+        dws = DwsDialectAdapter(db_type="DWS", default_schema="rdam")
+
+        class _PgBakSess(_MockPgSession):
+            def probe_all(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[List[Tuple[Any, ...]]]:
+                _ = params
+                if "pg_total_relation_size" in sql.lower():
+                    return [
+                        ("rdam", "fact_sales_bak_20261211_175500", "r", 1200, 65536),
+                        ("rdam", "fact_sales_bak_manual", "r", 10, 8192),
+                        ("pg_catalog", "sys_bak_20261211_175500", "r", 1, 8192),
+                    ]
+                return []
+
+            def probe_one(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[Tuple[Any, ...]]:
+                _ = params
+                if "c.relkind in ('r', 'p')" in sql.lower():
+                    return ("rdam", "fact_sales_bak_20261211_175500")
+                return super().probe_one(sql, params)
+
+        sess = _PgBakSess(is_dws=False)
+        listed = dws.list_backup_tables(sess, env={"has_relispartition": True})
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["fq_name"], "rdam.fact_sales_bak_20261211_175500")
+        self.assertEqual(listed[0]["size_bytes"], 65536)
+
+        with self.assertRaises(ValueError):
+            pg.drop_backup_table(sess, "rdam", "fact_sales")
+        with self.assertRaises(ValueError):
+            pg.drop_backup_table(sess, "pg_catalog", "fact_sales_bak_20261211_175500")
+
+        res_restrict = pg.drop_backup_table(sess, "rdam", "fact_sales_bak_20261211_175500", cascade=False)
+        self.assertTrue(res_restrict["dropped"])
+        self.assertEqual(res_restrict["executed_sql"], 'DROP TABLE IF EXISTS "rdam"."fact_sales_bak_20261211_175500"')
+
+        res_cascade = dws.drop_backup_table(sess, "rdam", "fact_sales_bak_20261211_175500", cascade=True)
+        self.assertTrue(res_cascade["dropped"])
+        self.assertEqual(
+            res_cascade["executed_sql"],
+            'DROP TABLE IF EXISTS "rdam"."fact_sales_bak_20261211_175500" CASCADE',
+        )
 
 
 if __name__ == "__main__":

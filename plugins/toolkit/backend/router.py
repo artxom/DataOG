@@ -21,6 +21,8 @@ from .schemas import (
     AIRunDiagnosePayload,
     CopyDateRequestPayload,
     DateColumnSuggestPayload,
+    DdlBackupCleanupPayload,
+    DdlBackupListPayload,
     DdlSnapshotImportPayload,
     DdlSyncRequestPayload,
     KillLockRequestPayload,
@@ -293,6 +295,63 @@ def api_ddl_sync_progress(
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> Dict[str, Any]:
     return ToolkitService(ctx).get_ddl_sync_progress(task_id)
+
+
+@router.post("/tools/ddl-sync/backups/list")
+def api_list_ddl_backups(
+    payload: DdlBackupListPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return ToolkitService(ctx).list_ddl_backups(
+            connection_id=payload.connection_id,
+            run_id=payload.run_id,
+            schema_filter=payload.schema_filter,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/tools/ddl-sync/backups/cleanup")
+async def api_cleanup_ddl_backups(
+    request: Request,
+    payload: DdlBackupCleanupPayload,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    svc = ToolkitService(ctx)
+    params = payload.model_dump()
+    eff_tid = extract_task_id(request, task_id)
+
+    def _run_cleanup(
+        p: Dict[str, Any],
+        *,
+        progress_cb: Any = None,
+        cancel_check: Any = None,
+    ) -> Dict[str, Any]:
+        return svc.cleanup_ddl_backups(
+            p,
+            task_id=eff_tid,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title="表结构同步 · 清理备份表",
+        start_detail="正在校验备份表白名单并准备安全清理…",
+        fn=_run_cleanup,
+        args=(params,),
+        inject_progress_cb=True,
+        inject_cancel_check=True,
+        count_fn=lambda r: (
+            int((r.get("summary") or {}).get("dropped_count") or 0),
+            max(1, int((r.get("summary") or {}).get("matched_tables") or 1)),
+        ),
+        detail_fn=lambda r: str(r.get("message") or "备份表清理完成"),
+    )
 
 
 @router.get("/tools/ddl-sync/snapshots")

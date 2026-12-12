@@ -7,7 +7,12 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..db_session import ManagedDbSession
-from ..ddl_sanitizer import make_safe_backup_name
+from ..ddl_sanitizer import (
+    is_ddl_sync_backup_table,
+    is_system_schema,
+    make_safe_backup_name,
+    parse_ddl_sync_backup_table,
+)
 from .base import (
     ColumnMeta,
     DateFormatKind,
@@ -490,4 +495,89 @@ class SqliteDialectAdapter(DialectAdapter):
             "type_cast_cols": [],
             "resynced_sequences": [],
             "executed_sqls": [insert_sql],
+        }
+
+    def list_backup_tables(
+        self,
+        session: ManagedDbSession,
+        *,
+        schema_filter: str = "",
+        env: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        _ = env
+        sch_clean = str(schema_filter or "").strip().strip('"').lower()
+        if sch_clean and sch_clean != "main":
+            return []
+        rows = session.query_all(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        )
+        items: List[Dict[str, Any]] = []
+        for r in rows:
+            tbl = str(r[0] or "")
+            parsed = parse_ddl_sync_backup_table(tbl)
+            if not parsed:
+                continue
+            cnt = 0
+            try:
+                cnt_val = session.query_scalar(f"SELECT COUNT(*) FROM {self.quote_ident(tbl)}", default=0)
+                cnt = max(0, int(cnt_val or 0))
+            except Exception:
+                cnt = 0
+            items.append(
+                {
+                    "schema_name": "main",
+                    "table_name": tbl,
+                    "fq_name": f"main.{tbl}",
+                    "backup_time": parsed["backup_time"],
+                    "base_hint": parsed["base_hint"],
+                    "row_count_est": cnt,
+                    "size_bytes": 0,
+                    "is_partitioned": False,
+                    "exists": True,
+                }
+            )
+        items.sort(key=lambda x: (x["backup_time"], x["table_name"]), reverse=True)
+        return items
+
+    def drop_backup_table(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        cascade: bool = False,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = (cascade, env)
+        sch_in = str(schema_name or "main").strip().strip('"')
+        tbl_in = str(table_name or "").strip().strip('"')
+        if is_system_schema(sch_in):
+            raise ValueError(f"严禁清理系统目录 [{sch_in}] 下的对象")
+        if not is_ddl_sync_backup_table(tbl_in):
+            raise ValueError(f"安全护栏拦截：[{tbl_in}] 不是结构同步生成的 *_bak_YYYYMMDD_HHMMSS 备份表，禁止清理")
+
+        row = session.query_one(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND lower(name) = lower(?) LIMIT 1",
+            (tbl_in,),
+        )
+        if not row:
+            return {
+                "dropped": False,
+                "already_gone": True,
+                "actual_schema": "main",
+                "actual_table": tbl_in,
+                "executed_sql": "",
+            }
+        act_tbl = str(row[0])
+        if not is_ddl_sync_backup_table(act_tbl):
+            raise ValueError(f"安全护栏拦截：目标 [{act_tbl}] 不满足备份表白名单")
+
+        drop_sql = f"DROP TABLE IF EXISTS {self.quote_ident(act_tbl)}"
+        session.execute(drop_sql)
+        return {
+            "dropped": True,
+            "already_gone": False,
+            "actual_schema": "main",
+            "actual_table": act_tbl,
+            "executed_sql": drop_sql,
         }

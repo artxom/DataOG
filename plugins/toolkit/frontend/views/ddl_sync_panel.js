@@ -15,7 +15,7 @@ import { SqlCodeBox } from "/js/ui/sql_code_box.js";
 import { createTaskId } from "/js/ui/task_activity_bar.js";
 import { Toast } from "/js/ui/toast.js";
 import { toolkitApi } from "../api.js";
-import { buildReceiptCard, formatDurationCompact } from "./receipt_card.js";
+import { buildReceiptCard, formatDurationCompact, openBackupCleanupModal } from "./receipt_card.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const TOOL_ID = "ddl_extract_restore";
@@ -83,8 +83,10 @@ export class DdlSyncPanel {
     getSnapshots,
     onSnapshotsChanged,
     onRunCompleted,
+    onCleanupBackupsCompleted = null,
     onOpenAuditDetail,
     onStepChanged = null,
+    activityBar = null,
   }) {
     this.getConnections = getConnections;
     this.getActiveConnectionId = getActiveConnectionId;
@@ -95,11 +97,15 @@ export class DdlSyncPanel {
     this.getSnapshots = getSnapshots;
     this.onSnapshotsChanged = onSnapshotsChanged;
     this.onRunCompleted = onRunCompleted;
+    this.onCleanupBackupsCompleted = onCleanupBackupsCompleted;
     this.onOpenAuditDetail = onOpenAuditDetail;
     this.onStepChanged = onStepChanged;
+    this.activityBar = activityBar;
 
     this.root = el("div", { className: "tk-canvas-scroll" });
     this.step = 1; // 1: scope | 2: review | 3: progress | 4: receipt
+    this._renderedStep = 0;
+    this._step3Refs = null;
 
     this.form = {
       mode: "direct_sync", // direct_sync | extract_only | restore_snapshot
@@ -121,6 +127,7 @@ export class DdlSyncPanel {
     this._activeTaskId = "";
     this._activeAbortCtrl = null;
     this._pollTimer = null;
+    this._pollInFlight = false;
     this._elapsedTimer = null;
     this._aiDiagCache = new Map();
     this._aiPlanCache = new WeakMap();
@@ -143,6 +150,20 @@ export class DdlSyncPanel {
     clearInterval(this._elapsedTimer);
     this._pollTimer = null;
     this._elapsedTimer = null;
+    this._pollInFlight = false;
+  }
+
+  _syncPlanBtnDom() {
+    const btn = this.root.querySelector("#tkDdlPlanBtn");
+    if (!btn) return;
+    btn.disabled = !this._canPlan();
+    btn.textContent = this.busyPlan
+      ? this.form.mode === "extract_only"
+        ? "读取中…"
+        : "核对中…"
+      : this.form.mode === "extract_only"
+      ? "提取预检 →"
+      : "核对结构 →";
   }
 
   _activeConnection() {
@@ -318,11 +339,18 @@ export class DdlSyncPanel {
       return;
     }
 
-    const taskId = createTaskId("ddl_plan");
     this.busyPlan = true;
-    this.render();
+    this._syncPlanBtnDom();
     try {
-      const res = await toolkitApi.planDdlSync(this._buildPayload(), { taskId });
+      const payload = this._buildPayload();
+      const title = mode === "extract_only" ? "读取表结构" : "读取并核对表结构";
+      const res = this.activityBar
+        ? await this.activityBar.track(
+            title,
+            (taskOpts) => toolkitApi.planDdlSync(payload, taskOpts),
+            { prefix: "ddl_plan" }
+          )
+        : await toolkitApi.planDdlSync(payload, { taskId: createTaskId("ddl_plan") });
       this.planResult = res;
       this.selectedPlanKeys = new Set(
         (res.tables || [])
@@ -333,10 +361,16 @@ export class DdlSyncPanel {
       const cnt = Number(res.summary?.total || 0);
       Toast.success(cnt > 0 ? `预检完成，命中 ${cnt} 张表` : "未匹配到符合条件的物理表");
     } catch (err) {
-      Toast.error(err.message || "结构预检失败");
+      if (!isAbortError(err)) {
+        Toast.error(err.message || "结构预检失败");
+      }
     } finally {
       this.busyPlan = false;
-      this.render();
+      if (this.step === 2) {
+        this.render();
+      } else {
+        this._syncPlanBtnDom();
+      }
     }
   }
 
@@ -459,27 +493,41 @@ export class DdlSyncPanel {
   _startProgressPolling(taskId) {
     this._stopProgressPolling();
     const poll = async () => {
-      if (!this.busyExec || this._activeTaskId !== taskId) return;
+      if (!this.busyExec || this._activeTaskId !== taskId || this._pollInFlight) return;
+      this._pollInFlight = true;
       try {
         const res = await toolkitApi.getDdlSyncProgress(taskId);
-        if (res?.found && res.progress && this.liveProgress) {
+        if (res?.found && res.progress && this.liveProgress && this._activeTaskId === taskId) {
+          const prevPct = Number(this.liveProgress.percent || 0);
+          const nextPctRaw = res.progress.percent;
+          const nextStatus = String(res.progress.status || this.liveProgress.status || "RUNNING").toUpperCase();
+          const effPct =
+            nextPctRaw !== undefined && nextPctRaw !== null && Number.isFinite(Number(nextPctRaw))
+              ? nextStatus === "RUNNING"
+                ? Math.max(prevPct, Number(nextPctRaw))
+                : Number(nextPctRaw)
+              : prevPct;
           this.liveProgress = {
             ...this.liveProgress,
             ...res.progress,
+            percent: effPct,
             started_at_ms: this.liveProgress.started_at_ms,
+            elapsed_ms: Math.max(0, Date.now() - this.liveProgress.started_at_ms),
             cancelling: this.liveProgress.cancelling,
           };
-          this.render();
+          this._patchStep3Progress();
         }
       } catch (_err) {
         // 忽略瞬时轮询错误
+      } finally {
+        this._pollInFlight = false;
       }
     };
     this._pollTimer = setInterval(poll, 360);
     this._elapsedTimer = setInterval(() => {
       if (this.step === 3 && this.liveProgress) {
-        this.liveProgress.elapsed_ms = Date.now() - this.liveProgress.started_at_ms;
-        const metaEl = this.root.querySelector("#tkDdlProgressMetaLine");
+        this.liveProgress.elapsed_ms = Math.max(0, Date.now() - this.liveProgress.started_at_ms);
+        const metaEl = this._step3Refs?.metaEl || this.root.querySelector("#tkDdlProgressMetaLine");
         if (metaEl) metaEl.textContent = this._formatProgressMeta(this.liveProgress);
       }
     }, 450);
@@ -501,7 +549,7 @@ export class DdlSyncPanel {
     if (!this.busyExec || !this._activeTaskId) return;
     if (this.liveProgress) {
       this.liveProgress.cancelling = true;
-      this.render();
+      this._patchStep3Progress();
     }
     try {
       await tasksApi.cancel(this._activeTaskId);
@@ -1150,7 +1198,7 @@ export class DdlSyncPanel {
 
   // ==================== 第 1 步：选定范围 ====================
 
-  _renderStep1() {
+  _renderStep1(animate = false) {
     const conns = this.getConnections() || [];
     const srcConn = this._activeConnection();
     const tgtConn = this._targetConnection();
@@ -1441,7 +1489,7 @@ export class DdlSyncPanel {
 
     return el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       el(
         "div",
         { className: "tk-card-header" },
@@ -1454,6 +1502,23 @@ export class DdlSyncPanel {
             className: "mac-btn btn-xs",
             text: `快照仓 (${snaps.length})`,
             onClick: () => this._openSnapshotsModal(),
+          }),
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            text: "备份表",
+            title: "扫描并一键清理目标库历史 *_bak_ 备份表",
+            onClick: () => {
+              const targetCid =
+                mode === "extract_only"
+                  ? srcConn?.connection_id || ""
+                  : tgtConn?.connection_id || srcConn?.connection_id || "";
+              openBackupCleanupModal({
+                connectionId: targetCid,
+                connections: conns,
+                onCleaned: (res) => this.onCleanupBackupsCompleted?.(res),
+              });
+            },
           }),
           el("button", {
             type: "button",
@@ -1490,7 +1555,13 @@ export class DdlSyncPanel {
           type: "button",
           className: "mac-btn mac-btn-primary tk-cta-primary",
           disabled: !this._canPlan(),
-          text: this.busyPlan ? "核对中…" : mode === "extract_only" ? "提取预检 →" : "核对结构 →",
+          text: this.busyPlan
+            ? mode === "extract_only"
+              ? "读取中…"
+              : "核对中…"
+            : mode === "extract_only"
+            ? "提取预检 →"
+            : "核对结构 →",
           onClick: () => this.handlePlan(),
         })
       )
@@ -1515,9 +1586,9 @@ export class DdlSyncPanel {
 
   // ==================== 第 2 步：核对结构 ====================
 
-  _renderStep2() {
+  _renderStep2(animate = false) {
     const plan = this.planResult;
-    if (!plan) return this._renderStep1();
+    if (!plan) return this._renderStep1(animate);
 
     const isExtract = plan.mode === "extract_only";
     const summary = plan.summary || {};
@@ -1615,7 +1686,7 @@ export class DdlSyncPanel {
 
     return el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       el(
         "div",
         { className: "tk-card-header" },
@@ -1688,9 +1759,51 @@ export class DdlSyncPanel {
     );
   }
 
-  // ==================== 第 3 步：同步进度（苹果风 SVG 环形总进度） ====================
+  // ==================== 第 3 步：同步进度（苹果风 SVG 环形总进度，零闪烁原地更新） ====================
 
-  _renderStep3() {
+  _buildStep3QueueRow(t) {
+    const iconEl = el("span", { className: "tk-queue-icon", text: "○" });
+    const nameEl = el("span", {
+      className: "mono tk-queue-row-name",
+      title: t.fq_name || "",
+      text: t.fq_name || "",
+    });
+    const msgEl = el("span", {
+      className: "tk-muted-line tabular-nums tk-queue-row-msg",
+      text: "等待中",
+    });
+    const rowEl = el(
+      "div",
+      { className: "tk-inset-row tk-queue-row" },
+      el("div", { className: "tk-queue-row-main" }, iconEl, nameEl),
+      msgEl
+    );
+    return { fqName: t.fq_name || "", rowEl, iconEl, nameEl, msgEl };
+  }
+
+  _applyStep3QueueRow(ref, t) {
+    const st = String(t.status || "PENDING").toUpperCase();
+    const iconSpec =
+      st === "SUCCESS"
+        ? ["✓", "is-success"]
+        : st === "FAILED"
+        ? ["×", "is-error"]
+        : st === "PARTIAL" || st === "SKIPPED"
+        ? ["!", "is-warning"]
+        : st === "RUNNING"
+        ? ["●", "is-primary tk-pulse-soft"]
+        : ["○", ""];
+    const nextIconClass = `tk-queue-icon ${iconSpec[1]}`.trim();
+    if (ref.iconEl.className !== nextIconClass) ref.iconEl.className = nextIconClass;
+    if (ref.iconEl.textContent !== iconSpec[0]) ref.iconEl.textContent = iconSpec[0];
+    const nextMsg = t.message || (st === "PENDING" ? "等待中" : st === "RUNNING" ? "执行中" : st);
+    if (ref.msgEl.textContent !== nextMsg) ref.msgEl.textContent = nextMsg;
+    if (ref.msgEl.title !== nextMsg) ref.msgEl.title = nextMsg;
+  }
+
+  _patchStep3Progress() {
+    const refs = this._step3Refs;
+    if (!refs || !refs.section?.isConnected) return;
     const p = this.liveProgress || {
       percent: 8,
       done_steps: 0,
@@ -1705,65 +1818,125 @@ export class DdlSyncPanel {
     };
 
     const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+    const offset = refs.circ * (1 - pct / 100);
+    refs.ringFg.setAttribute("stroke-dashoffset", offset.toFixed(2));
+    refs.ringFg.setAttribute("class", `tk-ring-fg ${pct >= 100 ? "is-success" : ""}`.trim());
+
+    const pctTxt = `${pct}%`;
+    if (refs.pctEl.textContent !== pctTxt) refs.pctEl.textContent = pctTxt;
+    const stepsTxt = `${p.done_steps || 0} / ${p.total_steps || 1} 表`;
+    if (refs.stepsEl.textContent !== stepsTxt) refs.stepsEl.textContent = stepsTxt;
+
+    const nowTblTxt = p.cancelling ? "正在安全中止并回滚…" : p.active_table || "正在同步…";
+    if (refs.nowTableEl.textContent !== nowTblTxt) refs.nowTableEl.textContent = nowTblTxt;
+    if (refs.nowTableEl.title !== nowTblTxt) refs.nowTableEl.title = nowTblTxt;
+
+    const stageTxt = p.cancelling ? "中止中" : p.active_stage || "";
+    refs.nowStageEl.hidden = !stageTxt;
+    if (stageTxt && refs.nowStageEl.textContent !== stageTxt) {
+      refs.nowStageEl.textContent = stageTxt;
+    }
+
+    const metaTxt = this._formatProgressMeta(p);
+    if (refs.metaEl.textContent !== metaTxt) refs.metaEl.textContent = metaTxt;
+
+    // 阶段胶囊：同构原地切换 className，保持 CSS 过渡顺滑
+    const phases = Array.isArray(p.phases) ? p.phases : [];
+    const phaseKey = phases.join("|");
+    if (refs.phaseKey !== phaseKey) {
+      refs.phaseKey = phaseKey;
+      refs.phasePillEls = phases.map((ph) => el("span", { className: "tk-day-pill", text: ph }));
+      clearEl(refs.phaseTrackEl, refs.phasePillEls);
+    }
+    const activePhaseIdx = Number(p.active_phase_idx || 0);
+    refs.phasePillEls.forEach((pillEl, idx) => {
+      const cls =
+        idx < activePhaseIdx ? "is-done" : idx === activePhaseIdx ? "is-current" : "";
+      const nextCls = `tk-day-pill ${cls}`.trim();
+      if (pillEl.className !== nextCls) pillEl.className = nextCls;
+    });
+
+    // 逐表队列：原地更新状态图标与文案，绝不销毁滚动容器或重播入场动效
+    const tables = Array.isArray(p.tables) ? p.tables : [];
+    refs.queueGroupEl.hidden = tables.length === 0;
+    const tblKey = tables.map((t) => t.fq_name || "").join("\n");
+    if (refs.tableListKey !== tblKey) {
+      const prevScroll = refs.queueGroupEl.scrollTop;
+      refs.tableListKey = tblKey;
+      refs.queueRows = tables.map((t) => this._buildStep3QueueRow(t));
+      clearEl(
+        refs.queueGroupEl,
+        refs.queueRows.map((r) => r.rowEl)
+      );
+      refs.queueGroupEl.scrollTop = prevScroll;
+    }
+    let runningIdx = -1;
+    tables.forEach((t, idx) => {
+      const rowRef = refs.queueRows[idx];
+      if (rowRef) this._applyStep3QueueRow(rowRef, t);
+      if (String(t.status || "").toUpperCase() === "RUNNING") runningIdx = idx;
+    });
+    if (runningIdx >= 0 && runningIdx !== refs.lastRunningIdx) {
+      refs.lastRunningIdx = runningIdx;
+      const activeRow = refs.queueRows[runningIdx]?.rowEl;
+      if (activeRow && refs.queueGroupEl.scrollHeight > refs.queueGroupEl.clientHeight) {
+        const rowTop = activeRow.offsetTop;
+        const rowBottom = rowTop + activeRow.offsetHeight;
+        const viewTop = refs.queueGroupEl.scrollTop;
+        const viewBottom = viewTop + refs.queueGroupEl.clientHeight;
+        if (rowTop < viewTop) {
+          refs.queueGroupEl.scrollTop = rowTop;
+        } else if (rowBottom > viewBottom) {
+          refs.queueGroupEl.scrollTop = rowBottom - refs.queueGroupEl.clientHeight;
+        }
+      }
+    }
+
+    refs.cancelBtn.disabled = Boolean(p.cancelling);
+    const cancelTxt = p.cancelling ? "正在中止…" : "停止同步";
+    if (refs.cancelBtn.textContent !== cancelTxt) refs.cancelBtn.textContent = cancelTxt;
+  }
+
+  _renderStep3(animate = false) {
     const radius = 58;
     const circ = 2 * Math.PI * radius;
-    const offset = circ * (1 - pct / 100);
 
+    const ringFg = svgEl("circle", {
+      class: "tk-ring-fg",
+      cx: "72",
+      cy: "72",
+      r: String(radius),
+      "stroke-dasharray": circ.toFixed(2),
+      "stroke-dashoffset": circ.toFixed(2),
+    });
     const ringSvg = svgEl(
       "svg",
       { class: "tk-ring-svg", viewBox: "0 0 144 144", "aria-hidden": "true" },
       svgEl("circle", { class: "tk-ring-bg", cx: "72", cy: "72", r: String(radius) }),
-      svgEl("circle", {
-        class: `tk-ring-fg ${pct >= 100 ? "is-success" : ""}`.trim(),
-        cx: "72",
-        cy: "72",
-        r: String(radius),
-        "stroke-dasharray": circ.toFixed(2),
-        "stroke-dashoffset": offset.toFixed(2),
-      })
+      ringFg
     );
 
-    const phasePills = (p.phases || []).map((ph, idx) => {
-      const cls =
-        idx < (p.active_phase_idx || 0)
-          ? "is-done"
-          : idx === (p.active_phase_idx || 0)
-          ? "is-current"
-          : "";
-      return el("span", { className: `tk-day-pill ${cls}`.trim(), text: ph });
+    const pctEl = el("div", { className: "tk-ring-pct tabular-nums", text: "0%" });
+    const stepsEl = el("div", { className: "tk-ring-steps tabular-nums", text: "0 / 1 表" });
+    const nowTableEl = el("span", { className: "mono tk-progress-now-label", text: "正在同步…" });
+    const nowStageEl = el("span", { className: "tk-pill is-primary", text: "" });
+    const metaEl = el("div", {
+      id: "tkDdlProgressMetaLine",
+      className: "tk-muted-line tabular-nums tk-progress-meta",
+      text: "",
+    });
+    const phaseTrackEl = el("div", { className: "tk-day-track" });
+    const queueGroupEl = el("div", { className: "tk-inset-group tk-progress-queue" });
+    const cancelBtn = el("button", {
+      type: "button",
+      className: "mac-btn",
+      text: "停止同步",
+      onClick: () => this._handleCancelExec(),
     });
 
-    const queueRows = (p.tables || []).map((t) => {
-      const st = String(t.status || "PENDING").toUpperCase();
-      const iconSpec =
-        st === "SUCCESS"
-          ? ["✓", "is-success"]
-          : st === "FAILED"
-          ? ["×", "is-error"]
-          : st === "PARTIAL" || st === "SKIPPED"
-          ? ["!", "is-warning"]
-          : st === "RUNNING"
-          ? ["●", "is-primary tk-pulse-soft"]
-          : ["○", ""];
-      return el(
-        "div",
-        { className: "tk-inset-row tk-queue-row" },
-        el(
-          "div",
-          { className: "tk-row" },
-          el("span", { className: `tk-queue-icon ${iconSpec[1]}`.trim(), text: iconSpec[0] }),
-          el("span", { className: "mono", text: t.fq_name })
-        ),
-        el("span", {
-          className: "tk-muted-line tabular-nums",
-          text: t.message || (st === "PENDING" ? "等待中" : st === "RUNNING" ? "执行中" : st),
-        })
-      );
-    });
-
-    return el(
+    const section = el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       el(
         "div",
         { className: "tk-progress-hero" },
@@ -1771,52 +1944,52 @@ export class DdlSyncPanel {
           "div",
           { className: "tk-ring-wrap" },
           ringSvg,
-          el(
-            "div",
-            { className: "tk-ring-center" },
-            el("div", { className: "tk-ring-pct tabular-nums", text: `${pct}%` }),
-            el("div", {
-              className: "tk-ring-steps tabular-nums",
-              text: `${p.done_steps || 0} / ${p.total_steps || 1} 表`,
-            })
-          )
+          el("div", { className: "tk-ring-center" }, pctEl, stepsEl)
         ),
         el(
           "div",
           { className: "tk-progress-now" },
           el("span", { className: "tk-dot is-primary tk-pulse-soft" }),
-          el("span", { className: "mono", text: p.active_table || "正在同步…" }),
-          p.active_stage ? el("span", { className: "tk-pill is-primary", text: p.active_stage }) : null
+          nowTableEl,
+          nowStageEl
         ),
-        el("div", {
-          id: "tkDdlProgressMetaLine",
-          className: "tk-muted-line tabular-nums",
-          text: this._formatProgressMeta(p),
-        }),
-        el("div", { className: "tk-day-track" }, phasePills)
+        metaEl,
+        phaseTrackEl
       ),
-      queueRows.length ? el("div", { className: "tk-inset-group" }, queueRows) : null,
-      el(
-        "div",
-        { className: "tk-progress-foot" },
-        el("button", {
-          type: "button",
-          className: "mac-btn",
-          disabled: Boolean(p.cancelling),
-          text: p.cancelling ? "正在中止…" : "停止同步",
-          onClick: () => this._handleCancelExec(),
-        })
-      )
+      queueGroupEl,
+      el("div", { className: "tk-progress-foot" }, cancelBtn)
     );
+
+    this._step3Refs = {
+      section,
+      circ,
+      ringFg,
+      pctEl,
+      stepsEl,
+      nowTableEl,
+      nowStageEl,
+      metaEl,
+      phaseTrackEl,
+      phaseKey: "",
+      phasePillEls: [],
+      queueGroupEl,
+      tableListKey: "",
+      queueRows: [],
+      lastRunningIdx: -1,
+      cancelBtn,
+    };
+
+    return section;
   }
 
   // ==================== 第 4 步：完成回执（复用共享 Apple Pay 回执单） ====================
 
-  _renderStep4() {
-    if (!this.execResult) return this._renderStep1();
+  _renderStep4(animate = false) {
+    if (!this.execResult) return this._renderStep1(animate);
     return buildReceiptCard({
       receipt: this.execResult,
       mode: "stage",
+      animate,
       aiDiagCache: this._aiDiagCache,
       onRetryFailed: (failedTables, runId) => {
         this.form.selectedTables = [...failedTables];
@@ -1835,27 +2008,58 @@ export class DdlSyncPanel {
       },
       onOpenHistory: (runId) => this.onOpenAuditDetail?.(runId),
       onRestoreSnapshot: (snapshotId) => this.openRestoreWithSnapshot(snapshotId),
+      onCleanupBackups: ({ runId, connectionId }) => {
+        openBackupCleanupModal({
+          connectionId: connectionId || this._targetConnection()?.connection_id || "",
+          runId,
+          connections: this.getConnections() || [],
+          onCleaned: (res) => {
+            if (this.execResult) {
+              if (!(this.execResult._cleanedBackupFqs instanceof Set)) {
+                this.execResult._cleanedBackupFqs = new Set();
+              }
+              for (const fq of [...(res.dropped_fqs || []), ...(res.already_gone_fqs || [])]) {
+                const low = String(fq || "").toLowerCase();
+                if (low) {
+                  this.execResult._cleanedBackupFqs.add(low);
+                  if (low.includes(".")) this.execResult._cleanedBackupFqs.add(low.split(".", 2)[1]);
+                }
+              }
+              this.render();
+            }
+            this.onCleanupBackupsCompleted?.(res);
+          },
+        });
+      },
     });
   }
 
   render() {
-    const prevTop = this.root.scrollTop;
-    const isStep3 = this.step === 3;
+    const stepChanged = this._renderedStep !== this.step;
+    if (this.step === 3 && !stepChanged && this._step3Refs?.section?.isConnected) {
+      this._patchStep3Progress();
+      return;
+    }
+
+    const prevTop = stepChanged ? 0 : this.root.scrollTop;
+    if (this.step !== 3) {
+      this._step3Refs = null;
+    }
+
     let bodyCard;
-    if (this.step === 2) bodyCard = this._renderStep2();
-    else if (this.step === 3) bodyCard = this._renderStep3();
-    else if (this.step === 4) bodyCard = this._renderStep4();
-    else bodyCard = this._renderStep1();
+    if (this.step === 2) bodyCard = this._renderStep2(stepChanged);
+    else if (this.step === 3) bodyCard = this._renderStep3(stepChanged);
+    else if (this.step === 4) bodyCard = this._renderStep4(stepChanged);
+    else bodyCard = this._renderStep1(stepChanged);
 
     clearEl(
       this.root,
-      el(
-        "div",
-        { className: `tk-center-stage ${isStep3 ? "is-centered-y" : ""}`.trim() },
-        this._renderStepper(),
-        bodyCard
-      )
+      el("div", { className: "tk-center-stage" }, this._renderStepper(), bodyCard)
     );
+    this._renderedStep = this.step;
+    if (this.step === 3) {
+      this._patchStep3Progress();
+    }
     this.root.scrollTop = prevTop;
   }
 }

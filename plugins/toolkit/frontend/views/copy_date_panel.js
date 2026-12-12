@@ -168,6 +168,8 @@ export class CopyDatePanel {
 
     this.root = el("div", { className: "tk-canvas-scroll" });
     this.step = 1; // 1: scope | 2: preflight | 3: progress | 4: receipt
+    this._renderedStep = 0;
+    this._step3Refs = null;
 
     const defSrc = defaultDateIso(-1);
     const defTgt = defaultDateIso(0);
@@ -194,6 +196,7 @@ export class CopyDatePanel {
     this._activeTaskId = "";
     this._activeAbortCtrl = null;
     this._pollTimer = null;
+    this._pollInFlight = false;
     this._elapsedTimer = null;
     this._suggestTimer = null;
     this._suggestHost = null;
@@ -218,6 +221,7 @@ export class CopyDatePanel {
     clearInterval(this._elapsedTimer);
     this._pollTimer = null;
     this._elapsedTimer = null;
+    this._pollInFlight = false;
   }
 
   _effectiveTargetDateExpr() {
@@ -394,6 +398,7 @@ export class CopyDatePanel {
       !this.form.dateColumn.trim() ||
       !parseIsoDayStrict(this.form.sourceDate) ||
       !sum.valid;
+    nextBtn.textContent = this.busyPlan ? "预检中…" : "下一步：预检 →";
   }
 
   _buildPayload({ overrideTables = null, parentRunId = "" } = {}) {
@@ -439,7 +444,7 @@ export class CopyDatePanel {
     }
 
     this.busyPlan = true;
-    this.render();
+    this._syncStep1CtaDom();
     try {
       const payload = this._buildPayload();
       const res = await this.activityBar.track(
@@ -461,7 +466,11 @@ export class CopyDatePanel {
       }
     } finally {
       this.busyPlan = false;
-      this.render();
+      if (this.step === 2) {
+        this.render();
+      } else {
+        this._syncStep1CtaDom();
+      }
     }
   }
 
@@ -595,33 +604,47 @@ export class CopyDatePanel {
   _startProgressPolling(taskId) {
     this._stopProgressPolling();
     const poll = async () => {
-      if (!this.busyExec || this._activeTaskId !== taskId) return;
+      if (!this.busyExec || this._activeTaskId !== taskId || this._pollInFlight) return;
+      this._pollInFlight = true;
       try {
         const res = await toolkitApi.getCopyDateProgress(taskId);
-        if (res?.found && res.progress && this.liveProgress) {
+        if (res?.found && res.progress && this.liveProgress && this._activeTaskId === taskId) {
+          const prevPct = Number(this.liveProgress.percent || 0);
+          const nextPctRaw = res.progress.percent;
+          const nextStatus = String(res.progress.status || this.liveProgress.status || "RUNNING").toUpperCase();
+          const effPct =
+            nextPctRaw !== undefined && nextPctRaw !== null && Number.isFinite(Number(nextPctRaw))
+              ? nextStatus === "RUNNING"
+                ? Math.max(prevPct, Number(nextPctRaw))
+                : Number(nextPctRaw)
+              : prevPct;
           this.liveProgress = {
             ...this.liveProgress,
             ...res.progress,
+            percent: effPct,
             started_at_ms: this.liveProgress.started_at_ms,
+            elapsed_ms: Math.max(0, Date.now() - this.liveProgress.started_at_ms),
             cancelling: this.liveProgress.cancelling,
           };
-          this.render();
+          this._patchStep3Progress();
         }
       } catch (_err) {
         // 轮询瞬时异常静默跳过
+      } finally {
+        this._pollInFlight = false;
       }
     };
     this._pollTimer = setInterval(poll, 360);
     this._elapsedTimer = setInterval(() => {
       if (this.step === 3 && this.liveProgress) {
-        this.liveProgress.elapsed_ms = Date.now() - this.liveProgress.started_at_ms;
+        this.liveProgress.elapsed_ms = Math.max(0, Date.now() - this.liveProgress.started_at_ms);
         this._syncElapsedTextDom();
       }
     }, 500);
   }
 
   _syncElapsedTextDom() {
-    const elMeta = this.root.querySelector("#tkProgressMetaLine");
+    const elMeta = this._step3Refs?.metaEl || this.root.querySelector("#tkProgressMetaLine");
     if (!elMeta || !this.liveProgress) return;
     elMeta.textContent = this._formatProgressMetaLine(this.liveProgress);
   }
@@ -641,7 +664,7 @@ export class CopyDatePanel {
     if (!this.busyExec || !this._activeTaskId) return;
     if (this.liveProgress) {
       this.liveProgress.cancelling = true;
-      this.render();
+      this._patchStep3Progress();
     }
     try {
       await tasksApi.cancel(this._activeTaskId);
@@ -1092,7 +1115,7 @@ export class CopyDatePanel {
 
   // ==================== 第 1 步：选定范围 ====================
 
-  _renderStep1() {
+  _renderStep1(animate = false) {
     const conn = (this.getConnections() || []).find((c) => c.connection_id === this.getActiveConnectionId());
     const dialect = conn?.dialect || {};
     const tgtExpr = this._effectiveTargetDateExpr();
@@ -1227,7 +1250,7 @@ export class CopyDatePanel {
 
     return el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       // 卡片顶栏：标题 + 安静的按需工具按钮
       el(
         "div",
@@ -1398,11 +1421,11 @@ export class CopyDatePanel {
 
   // ==================== 第 2 步：核对清单 ====================
 
-  _renderStep2() {
+  _renderStep2(animate = false) {
     const pr = this.planResult;
     if (!pr) {
       this._setStep(1);
-      return this._renderStep1();
+      return this._renderStep1(animate);
     }
     const tables = pr.tables || [];
     const selectedExec = tables.filter((t) => t.status !== "BLOCKED" && !this.excludedInPlan.has(t.fq_name));
@@ -1487,7 +1510,7 @@ export class CopyDatePanel {
 
     return el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       // 顶栏：返回修改 + 标题 + 日期摘要 + AI 风险按钮
       el(
         "div",
@@ -1585,91 +1608,209 @@ export class CopyDatePanel {
     );
   }
 
-  // ==================== 第 3 步：苹果风格总体进度展示 ====================
+  // ==================== 第 3 步：苹果风格总体进度展示（零闪烁原地更新） ====================
 
-  _renderStep3() {
-    const p = this.liveProgress;
-    if (!p) {
-      this._setStep(1);
-      return this._renderStep1();
+  _buildStep3QueueRow(t) {
+    const iconEl = el("span", { className: "tk-queue-icon", text: "·" });
+    const nameEl = el("span", {
+      className: "mono tk-queue-row-name tk-muted-line",
+      title: t.fq_name || "",
+      text: t.fq_name || "",
+    });
+    const rightEl = el("span", {
+      className: "tk-muted-line tabular-nums tk-queue-row-msg",
+      text: "等待中",
+    });
+    const rowEl = el(
+      "div",
+      { className: "tk-inset-row tk-queue-row" },
+      el("div", { className: "tk-queue-row-main" }, iconEl, nameEl),
+      rightEl
+    );
+    return { fqName: t.fq_name || "", status: "", rowEl, iconEl, nameEl, rightEl };
+  }
+
+  _applyStep3QueueRow(ref, t, totalDaysFallback) {
+    const st = String(t.status || "PENDING").toUpperCase();
+    let rightTxt;
+    if (st === "SUCCESS") {
+      rightTxt = `+${formatCompactCount(t.inserted_rows || 0)} 行`;
+    } else if (st === "FAILED") {
+      rightTxt = "已回滚";
+    } else if (st === "SKIPPED") {
+      rightTxt = "已跳过";
+    } else if (st === "RUNNING") {
+      rightTxt = `${t.days_done || 0} / ${t.total_days || totalDaysFallback} 天`;
+    } else {
+      rightTxt = "等待中";
     }
 
-    const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
-    const r = 58;
-    const circ = 2 * Math.PI * r;
-    const dashOffset = circ * (1 - pct / 100);
+    if (ref.status !== st) {
+      ref.status = st;
+      if (st === "SUCCESS") {
+        ref.iconEl.className = "tk-queue-icon is-success";
+        clearEl(ref.iconEl);
+        ref.iconEl.textContent = "✓";
+      } else if (st === "FAILED") {
+        ref.iconEl.className = "tk-queue-icon is-error";
+        clearEl(ref.iconEl);
+        ref.iconEl.textContent = "!";
+      } else if (st === "SKIPPED") {
+        ref.iconEl.className = "tk-queue-icon is-warning";
+        clearEl(ref.iconEl);
+        ref.iconEl.textContent = "↷";
+      } else if (st === "RUNNING") {
+        ref.iconEl.className = "tk-queue-icon is-primary";
+        clearEl(ref.iconEl, el("span", { className: "tk-dot is-primary tk-pulse-soft" }));
+      } else {
+        ref.iconEl.className = "tk-queue-icon";
+        clearEl(ref.iconEl);
+        ref.iconEl.textContent = "·";
+      }
+      ref.nameEl.className = `mono tk-queue-row-name ${st === "PENDING" ? "tk-muted-line" : ""}`.trim();
+    }
 
-    const ringSvg = svgEl(
-      "svg",
-      { class: "tk-ring-svg", viewBox: "0 0 136 136", "aria-label": `总体进度 ${pct}%` },
-      svgEl("circle", { class: "tk-ring-bg", cx: "68", cy: "68", r: String(r) }),
-      svgEl("circle", {
-        class: "tk-ring-fg",
-        cx: "68",
-        cy: "68",
-        r: String(r),
-        "stroke-dasharray": circ.toFixed(1),
-        "stroke-dashoffset": dashOffset.toFixed(1),
-      })
-    );
+    if (ref.rightEl.textContent !== rightTxt) {
+      ref.rightEl.textContent = rightTxt;
+      ref.rightEl.title = rightTxt;
+    }
+  }
+
+  _patchStep3Progress() {
+    const refs = this._step3Refs;
+    const p = this.liveProgress;
+    if (!refs || !refs.section?.isConnected || !p) return;
+
+    const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+    const dashOffset = refs.circ * (1 - pct / 100);
+    refs.ringSvg.setAttribute("aria-label", `总体进度 ${pct}%`);
+    refs.ringFg.setAttribute("stroke-dashoffset", dashOffset.toFixed(2));
+    refs.ringFg.setAttribute("class", `tk-ring-fg ${pct >= 100 ? "is-success" : ""}`.trim());
+
+    const pctTxt = `${pct}%`;
+    if (refs.pctEl.textContent !== pctTxt) refs.pctEl.textContent = pctTxt;
+    const stepsTxt = `${p.done_steps || 0} / ${p.total_steps || 1}`;
+    if (refs.stepsEl.textContent !== stepsTxt) refs.stepsEl.textContent = stepsTxt;
 
     const tables = p.tables || [];
     const activeTbl = tables[p.active_table_idx] || tables[0] || { fq_name: p.active_table || "-", days_done: 0 };
+    const nowTxt = p.cancelling
+      ? "正在安全中止并回滚…"
+      : `正在处理 ${p.active_table || activeTbl.fq_name || p.connection_name}`;
+    if (refs.nowTextEl.textContent !== nowTxt) refs.nowTextEl.textContent = nowTxt;
+    if (refs.nowTextEl.title !== nowTxt) refs.nowTextEl.title = nowTxt;
+
+    const metaTxt = this._formatProgressMetaLine(p);
+    if (refs.metaEl.textContent !== metaTxt) refs.metaEl.textContent = metaTxt;
+
     const allDays = p.days || [];
     const visibleDays = allDays.slice(0, 12);
     const hiddenDaysCount = Math.max(0, allDays.length - visibleDays.length);
-
-    const dayPills = visibleDays.map((d, idx) => {
-      const done = idx < Number(activeTbl.days_done || 0);
-      const current = idx === Number(p.active_day_idx || 0) && activeTbl.status === "RUNNING";
-      return el("span", {
-        className: `tk-day-pill tabular-nums ${done ? "is-done" : current ? "is-current" : ""}`.trim(),
-        text: d.length >= 10 ? d.slice(5) : d,
-      });
+    const dayKey = `${visibleDays.join("|")}#${hiddenDaysCount}`;
+    if (refs.dayKey !== dayKey) {
+      refs.dayKey = dayKey;
+      refs.dayPillEls = visibleDays.map((d) =>
+        el("span", {
+          className: "tk-day-pill tabular-nums",
+          text: d.length >= 10 ? d.slice(5) : d,
+        })
+      );
+      const extraPill =
+        hiddenDaysCount > 0
+          ? [el("span", { className: "tk-day-pill tabular-nums", text: `+${hiddenDaysCount} 天` })]
+          : [];
+      refs.dayTrackEl.hidden = visibleDays.length === 0;
+      clearEl(refs.dayTrackEl, [...refs.dayPillEls, ...extraPill]);
+    }
+    const activeDaysDone = Number(activeTbl.days_done || 0);
+    const activeDayIdx = Number(p.active_day_idx || 0);
+    const isTblRunning = activeTbl.status === "RUNNING";
+    refs.dayPillEls.forEach((pillEl, idx) => {
+      const done = idx < activeDaysDone;
+      const current = idx === activeDayIdx && isTblRunning;
+      const nextCls = `tk-day-pill tabular-nums ${done ? "is-done" : current ? "is-current" : ""}`.trim();
+      if (pillEl.className !== nextCls) pillEl.className = nextCls;
     });
-    if (hiddenDaysCount > 0) {
-      dayPills.push(el("span", { className: "tk-day-pill tabular-nums", text: `+${hiddenDaysCount} 天` }));
+
+    refs.queueGroupEl.hidden = tables.length === 0;
+    const tblKey = tables.map((t) => t.fq_name || "").join("\n");
+    if (refs.tableListKey !== tblKey) {
+      const prevScroll = refs.queueGroupEl.scrollTop;
+      refs.tableListKey = tblKey;
+      refs.queueRows = tables.map((t) => this._buildStep3QueueRow(t));
+      clearEl(
+        refs.queueGroupEl,
+        refs.queueRows.map((r) => r.rowEl)
+      );
+      refs.queueGroupEl.scrollTop = prevScroll;
+    }
+    let runningIdx = -1;
+    tables.forEach((t, idx) => {
+      const rowRef = refs.queueRows[idx];
+      if (rowRef) this._applyStep3QueueRow(rowRef, t, allDays.length);
+      if (String(t.status || "").toUpperCase() === "RUNNING") runningIdx = idx;
+    });
+    if (runningIdx >= 0 && runningIdx !== refs.lastRunningIdx) {
+      refs.lastRunningIdx = runningIdx;
+      const activeRow = refs.queueRows[runningIdx]?.rowEl;
+      if (activeRow && refs.queueGroupEl.scrollHeight > refs.queueGroupEl.clientHeight) {
+        const rowTop = activeRow.offsetTop;
+        const rowBottom = rowTop + activeRow.offsetHeight;
+        const viewTop = refs.queueGroupEl.scrollTop;
+        const viewBottom = viewTop + refs.queueGroupEl.clientHeight;
+        if (rowTop < viewTop) refs.queueGroupEl.scrollTop = rowTop;
+        else if (rowBottom > viewBottom) refs.queueGroupEl.scrollTop = rowBottom - refs.queueGroupEl.clientHeight;
+      }
     }
 
-    const queueRows = tables.map((t) => {
-      const st = String(t.status || "PENDING").toUpperCase();
-      let iconEl;
-      let rightTxt;
-      if (st === "SUCCESS") {
-        iconEl = el("span", { className: "tk-queue-icon is-success", text: "✓" });
-        rightTxt = `+${formatCompactCount(t.inserted_rows || 0)} 行`;
-      } else if (st === "FAILED") {
-        iconEl = el("span", { className: "tk-queue-icon is-error", text: "!" });
-        rightTxt = "已回滚";
-      } else if (st === "SKIPPED") {
-        iconEl = el("span", { className: "tk-queue-icon is-warning", text: "↷" });
-        rightTxt = "已跳过";
-      } else if (st === "RUNNING") {
-        iconEl = el("span", { className: "tk-queue-icon is-primary" }, el("span", { className: "tk-dot is-primary tk-pulse-soft" }));
-        rightTxt = `${t.days_done || 0} / ${t.total_days || allDays.length} 天`;
-      } else {
-        iconEl = el("span", { className: "tk-queue-icon", text: "·" });
-        rightTxt = "等待中";
-      }
-      return el(
-        "div",
-        { className: "tk-inset-row tk-queue-row" },
-        el(
-          "div",
-          { className: "tk-row" },
-          iconEl,
-          el("span", {
-            className: `mono ${st === "PENDING" ? "tk-muted-line" : ""}`,
-            text: t.fq_name,
-          })
-        ),
-        el("span", { className: "tk-muted-line tabular-nums", text: rightTxt })
-      );
+    refs.cancelBtn.disabled = Boolean(p.cancelling);
+    const cancelTxt = p.cancelling ? "正在中止…" : "停止并回滚当前表";
+    if (refs.cancelBtn.textContent !== cancelTxt) refs.cancelBtn.textContent = cancelTxt;
+  }
+
+  _renderStep3(animate = false) {
+    if (!this.liveProgress) {
+      this._setStep(1);
+      return this._renderStep1(animate);
+    }
+
+    const r = 58;
+    const circ = 2 * Math.PI * r;
+    const ringFg = svgEl("circle", {
+      class: "tk-ring-fg",
+      cx: "72",
+      cy: "72",
+      r: String(r),
+      "stroke-dasharray": circ.toFixed(2),
+      "stroke-dashoffset": circ.toFixed(2),
+    });
+    const ringSvg = svgEl(
+      "svg",
+      { class: "tk-ring-svg", viewBox: "0 0 144 144", "aria-label": "总体进度 0%" },
+      svgEl("circle", { class: "tk-ring-bg", cx: "72", cy: "72", r: String(r) }),
+      ringFg
+    );
+
+    const pctEl = el("span", { className: "tk-ring-pct tabular-nums", text: "0%" });
+    const stepsEl = el("span", { className: "tk-ring-steps tabular-nums", text: "0 / 1" });
+    const nowTextEl = el("span", { className: "tk-progress-now-label", text: "正在准备…" });
+    const metaEl = el("div", {
+      id: "tkProgressMetaLine",
+      className: "tk-muted-line tabular-nums tk-progress-meta",
+      text: "",
+    });
+    const dayTrackEl = el("div", { className: "tk-day-track" });
+    const queueGroupEl = el("div", { className: "tk-inset-group tk-progress-queue" });
+    const cancelBtn = el("button", {
+      type: "button",
+      className: "mac-btn",
+      text: "停止并回滚当前表",
+      onClick: () => this._handleCancelExecution(),
     });
 
-    return el(
+    const section = el(
       "section",
-      { className: "tk-apple-card tk-stage-enter" },
+      { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
       el(
         "div",
         { className: "tk-progress-hero" },
@@ -1677,58 +1818,54 @@ export class CopyDatePanel {
           "div",
           { className: "tk-ring-wrap" },
           ringSvg,
-          el(
-            "div",
-            { className: "tk-ring-center" },
-            el("span", { className: "tk-ring-pct tabular-nums", text: `${pct}%` }),
-            el("span", {
-              className: "tk-ring-steps tabular-nums",
-              text: `${p.done_steps || 0} / ${p.total_steps || 1}`,
-            })
-          )
+          el("div", { className: "tk-ring-center" }, pctEl, stepsEl)
         ),
         el(
           "div",
           { className: "tk-progress-now" },
           el("span", { className: "tk-dot is-primary tk-pulse-soft" }),
-          el("span", {
-            text: p.cancelling
-              ? "正在安全中止并回滚…"
-              : `正在处理 ${p.active_table || activeTbl.fq_name || p.connection_name}`,
-          })
+          nowTextEl
         ),
-        el("div", {
-          id: "tkProgressMetaLine",
-          className: "tk-muted-line tabular-nums",
-          text: this._formatProgressMetaLine(p),
-        }),
-        dayPills.length ? el("div", { className: "tk-day-track" }, dayPills) : null
+        metaEl,
+        dayTrackEl
       ),
-      queueRows.length ? el("div", { className: "tk-inset-group" }, queueRows) : null,
-      el(
-        "div",
-        { className: "tk-progress-foot" },
-        el("button", {
-          type: "button",
-          className: "mac-btn",
-          disabled: Boolean(p.cancelling),
-          text: p.cancelling ? "正在中止…" : "停止并回滚当前表",
-          onClick: () => this._handleCancelExecution(),
-        })
-      )
+      queueGroupEl,
+      el("div", { className: "tk-progress-foot" }, cancelBtn)
     );
+
+    this._step3Refs = {
+      section,
+      circ,
+      ringSvg,
+      ringFg,
+      pctEl,
+      stepsEl,
+      nowTextEl,
+      metaEl,
+      dayTrackEl,
+      dayKey: "",
+      dayPillEls: [],
+      queueGroupEl,
+      tableListKey: "",
+      queueRows: [],
+      lastRunningIdx: -1,
+      cancelBtn,
+    };
+
+    return section;
   }
 
   // ==================== 第 4 步：Apple Pay 风格清晰回执单 ====================
 
-  _renderStep4() {
+  _renderStep4(animate = false) {
     if (!this.execResult) {
       this._setStep(1);
-      return this._renderStep1();
+      return this._renderStep1(animate);
     }
     return buildReceiptCard({
       receipt: this.execResult,
       mode: "stage",
+      animate,
       aiDiagCache: this._aiDiagCache,
       onRetryFailed: (failedTables, parentRunId) =>
         this.handleExecute({ overrideTables: failedTables, parentRunId }),
@@ -1741,22 +1878,31 @@ export class CopyDatePanel {
   }
 
   render() {
-    const prevTop = this.root.scrollTop;
+    const stepChanged = this._renderedStep !== this.step;
+    if (this.step === 3 && !stepChanged && this._step3Refs?.section?.isConnected) {
+      this._patchStep3Progress();
+      return;
+    }
+
+    const prevTop = stepChanged ? 0 : this.root.scrollTop;
+    if (this.step !== 3) {
+      this._step3Refs = null;
+    }
+
     let stageCard;
-    if (this.step === 1) stageCard = this._renderStep1();
-    else if (this.step === 2) stageCard = this._renderStep2();
-    else if (this.step === 3) stageCard = this._renderStep3();
-    else stageCard = this._renderStep4();
+    if (this.step === 1) stageCard = this._renderStep1(stepChanged);
+    else if (this.step === 2) stageCard = this._renderStep2(stepChanged);
+    else if (this.step === 3) stageCard = this._renderStep3(stepChanged);
+    else stageCard = this._renderStep4(stepChanged);
 
     clearEl(
       this.root,
-      el(
-        "div",
-        { className: `tk-center-stage ${this.step === 1 || this.step === 3 ? "is-centered-y" : ""}`.trim() },
-        this._renderStepper(),
-        stageCard
-      )
+      el("div", { className: "tk-center-stage" }, this._renderStepper(), stageCard)
     );
+    this._renderedStep = this.step;
+    if (this.step === 3) {
+      this._patchStep3Progress();
+    }
     this.root.scrollTop = prevTop;
   }
 }

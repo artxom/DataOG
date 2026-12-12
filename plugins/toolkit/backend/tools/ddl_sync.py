@@ -28,7 +28,10 @@ from ..db_session import (
 )
 from ..ddl_sanitizer import (
     extract_ddl_column_names,
+    is_ddl_sync_backup_table,
     is_excluded_backup_table,
+    is_system_schema,
+    parse_ddl_sync_backup_table,
     sanitize_ddl_for_target,
 )
 from ..ddl_snapshots import DdlSnapshotService, normalize_ddl_item
@@ -39,6 +42,69 @@ from .base import BaseTool, ToolCategory, ToolDescriptor
 _VALID_MODES = frozenset({"direct_sync", "extract_only", "restore_snapshot"})
 _VALID_EXISTING_POLICIES = frozenset({"backup_rebuild", "skip_existing", "rebuild_no_data"})
 _VALID_RESTORE_ERROR_POLICIES = frozenset({"rollback", "keep_backup"})
+_BACKUP_NAME_IN_MSG_RE = re.compile(r"备份为\s*\[([^\]]+)\]")
+
+
+def _extract_backup_tables_from_audit_detail(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """从审计批次详情（兼容新旧版本）提取严格符合白名单的备份表清单."""
+    run = detail.get("run") or {}
+    snap = run.get("plan_snapshot") or {}
+    items = detail.get("items") or []
+
+    out: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, str]] = set()
+
+    for raw in snap.get("backup_tables") or []:
+        if not isinstance(raw, dict):
+            continue
+        sch = str(raw.get("schema_name") or "").strip().strip('"')
+        tbl = str(raw.get("table_name") or "").strip().strip('"')
+        if not tbl or not is_ddl_sync_backup_table(tbl) or is_system_schema(sch):
+            continue
+        key = (sch.lower(), tbl.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "schema_name": sch,
+                "table_name": tbl,
+                "fq_name": f"{sch}.{tbl}" if sch else tbl,
+                "origin_fq_name": str(raw.get("origin_fq_name") or ""),
+                "restored_rows": int(raw.get("restored_rows") or 0),
+            }
+        )
+
+    if out:
+        return out
+
+    # 兼容 v1.1.0 / v1.1.1 历史回执：从 TABLE_SUMMARY 的 error_message 精准解析 "备份为 [xxx]"
+    for it in items:
+        if str(it.get("phase") or "") != "TABLE_SUMMARY":
+            continue
+        msg = str(it.get("error_message") or "")
+        m = _BACKUP_NAME_IN_MSG_RE.search(msg)
+        if not m:
+            continue
+        bak_tbl = str(m.group(1) or "").strip().strip('"')
+        sch = str(it.get("schema_name") or "").strip().strip('"')
+        orig_tbl = str(it.get("table_name") or "").strip().strip('"')
+        if not bak_tbl or not is_ddl_sync_backup_table(bak_tbl) or is_system_schema(sch):
+            continue
+        key = (sch.lower(), bak_tbl.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(
+            {
+                "schema_name": sch,
+                "table_name": bak_tbl,
+                "fq_name": f"{sch}.{bak_tbl}" if sch else bak_tbl,
+                "origin_fq_name": f"{sch}.{orig_tbl}" if (sch and orig_tbl) else orig_tbl,
+                "restored_rows": int(it.get("affected_rows") or 0),
+            }
+        )
+    return out
 
 DEFAULT_DDL_SYNC_OPTIONS: Dict[str, Any] = {
     "existing_table_policy": "backup_rebuild",  # backup_rebuild | skip_existing | rebuild_no_data
@@ -314,10 +380,10 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.0.1",
+            version="1.1.0",
             summary=(
                 "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS 双向方言清洗、双库直连同步与离线快照搬迁、"
-                "63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键与 SHA-256 审计账本。"
+                "63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"
             ),
             status="active",
             supported_dialects=("DWS", "POSTGRESQL", "SQLITE"),
@@ -331,6 +397,7 @@ class DdlSyncTool(BaseTool):
                 "ddl_extract",
                 "ddl_sync",
                 "ddl_snapshots",
+                "backup_cleanup",
                 "audit_ledger",
                 "workspace_presets",
             ),
@@ -883,6 +950,7 @@ class DdlSyncTool(BaseTool):
 
         seq = 0
         table_results: List[Dict[str, Any]] = []
+        backup_tables_meta: List[Dict[str, Any]] = []
         detail_lines: List[str] = []
 
         for idx, it in enumerate(extracted):
@@ -1164,6 +1232,7 @@ class DdlSyncTool(BaseTool):
         skipped_cnt = 0
         failed_cnt = len(extract_errors)
         table_results: List[Dict[str, Any]] = []
+        backup_tables_meta: List[Dict[str, Any]] = []
         detail_lines: List[str] = []
         failed_table_names: List[str] = [e["fq_name"] for e in extract_errors]
         deferred_fk_queue: List[Tuple[str, str, str]] = []  # (schema, fq, fk_sql)
@@ -1435,6 +1504,17 @@ class DdlSyncTool(BaseTool):
                             if bak_info is not None:
                                 backed_up_cnt += 1
                                 rebuilt_cnt += 1
+                                bak_sch = str(bak_info.get("backup_schema") or act_sch or "").strip()
+                                if backup_name and is_ddl_sync_backup_table(backup_name):
+                                    backup_tables_meta.append(
+                                        {
+                                            "schema_name": bak_sch,
+                                            "table_name": backup_name,
+                                            "fq_name": f"{bak_sch}.{backup_name}" if bak_sch else backup_name,
+                                            "origin_fq_name": fq_disp,
+                                            "restored_rows": restored_rows,
+                                        }
+                                    )
                             else:
                                 created_cnt += 1
 
@@ -1658,12 +1738,14 @@ class DdlSyncTool(BaseTool):
         plan_snapshot = {
             "mode": mode,
             "source_connection_name": src_label,
+            "target_connection_id": tgt_conn_id,
             "target_connection_name": tgt_snap["connection_name"],
             "dialect_direction": direction,
             "snapshot_id": str(params.get("snapshot_id") or ""),
             "created_count": created_cnt,
             "rebuilt_count": rebuilt_cnt,
             "backed_up_count": backed_up_cnt,
+            "backup_tables": backup_tables_meta,
             "restored_tables_count": restored_tbl_cnt,
             "restored_rows": total_restored_rows,
             "fk_total": fk_total,
@@ -1696,6 +1778,8 @@ class DdlSyncTool(BaseTool):
             "run_id": run_id,
             "status": final_status,
             "connection_name": f"{src_label} → {tgt_snap['connection_name']}",
+            "target_connection_id": tgt_conn_id,
+            "target_connection_name": tgt_snap["connection_name"],
             "dialect_direction": direction,
             "audit_digest": final_run.get("audit_digest") or "",
             "digest_valid": True,
@@ -1721,5 +1805,443 @@ class DdlSyncTool(BaseTool):
                 "duration_ms": duration_ms,
             },
             "tables": table_results,
+            "backup_tables": backup_tables_meta,
             "failed_tables": failed_table_names,
+        }
+
+    # ==================== 一键清理备份表（列表探查 + 安全清理 + 审计存证） ====================
+
+    def list_backups(
+        self,
+        ctx: Any,
+        *,
+        connection_id: str = "",
+        run_id: str = "",
+        schema_filter: str = "",
+    ) -> Dict[str, Any]:
+        """探查目标库或指定审计批次下仍存留的 *_bak_YYYYMMDD_HHMMSS 安全备份表."""
+        audit = AuditService(ctx.store)
+        eff_conn_id = str(connection_id or "").strip()
+        clean_run_id = str(run_id or "").strip()
+        recorded_items: List[Dict[str, Any]] = []
+
+        if clean_run_id:
+            detail = audit.get_run_detail(clean_run_id)
+            run_row = detail.get("run") or {}
+            params = run_row.get("params") or {}
+            snap = run_row.get("plan_snapshot") or {}
+            if not eff_conn_id:
+                eff_conn_id = str(
+                    run_row.get("target_connection_id")
+                    or snap.get("target_connection_id")
+                    or params.get("target_connection_id")
+                    or run_row.get("connection_id")
+                    or ""
+                ).strip()
+            recorded_items = _extract_backup_tables_from_audit_detail(detail)
+
+        if not eff_conn_id:
+            raise ValueError("请先选择目标数据源连接")
+
+        conn_snap = get_connection_profile_snapshot(ctx, eff_conn_id)
+        dialect = create_dialect_adapter(conn_snap["db_type"], default_schema=conn_snap["default_schema"])
+        if not dialect.capabilities.supports_ddl_extract:
+            raise ValueError(f"数据源方言 [{dialect.capabilities.display_name}] 暂不支持备份表扫描与清理")
+
+        with open_readonly_session(ctx, eff_conn_id, timeout_sec=60) as sess:
+            dialect.probe_runtime_mode(sess)
+            env = dialect.probe_ddl_env(sess)
+            live_items = dialect.list_backup_tables(sess, schema_filter=schema_filter, env=env)
+
+        is_pg_family = dialect.capabilities.dialect_id in ("POSTGRESQL", "DWS")
+        live_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        live_by_tbl: Dict[str, Dict[str, Any]] = {}
+        for lv in live_items:
+            sch_l = str(lv.get("schema_name") or "").lower()
+            tbl_l = str(lv.get("table_name") or "").lower()
+            live_by_key[(sch_l, tbl_l)] = lv
+            live_by_tbl.setdefault(tbl_l, lv)
+
+        def _preview_drop_sql(sch: str, tbl: str) -> str:
+            if dialect.capabilities.dialect_id == "SQLITE":
+                return f"DROP TABLE IF EXISTS {dialect.quote_ident(tbl)};"
+            return f"DROP TABLE IF EXISTS {dialect.format_fq_table(sch, tbl)};"
+
+        result_items: List[Dict[str, Any]] = []
+        if clean_run_id:
+            for rec in recorded_items:
+                sch = str(rec.get("schema_name") or "")
+                tbl = str(rec.get("table_name") or "")
+                parsed = parse_ddl_sync_backup_table(tbl) or {}
+                live = live_by_key.get((sch.lower(), tbl.lower())) or live_by_tbl.get(tbl.lower())
+                eff_sch = str(live["schema_name"]) if live else sch
+                eff_tbl = str(live["table_name"]) if live else tbl
+                result_items.append(
+                    {
+                        "schema_name": eff_sch,
+                        "table_name": eff_tbl,
+                        "fq_name": f"{eff_sch}.{eff_tbl}" if eff_sch else eff_tbl,
+                        "origin_fq_name": str(rec.get("origin_fq_name") or ""),
+                        "source_run_id": clean_run_id,
+                        "backup_time": (live or {}).get("backup_time") or parsed.get("backup_time") or "",
+                        "base_hint": (live or {}).get("base_hint") or parsed.get("base_hint") or "",
+                        "row_count_est": int((live or {}).get("row_count_est") or 0),
+                        "size_bytes": int((live or {}).get("size_bytes") or 0),
+                        "is_partitioned": bool((live or {}).get("is_partitioned")),
+                        "exists": live is not None,
+                        "drop_sql": _preview_drop_sql(eff_sch, eff_tbl),
+                    }
+                )
+        else:
+            # 结合近期审计回执补充原表名与批次号提示（轻量非致命）
+            origin_map: Dict[Tuple[str, str], Tuple[str, str]] = {}
+            try:
+                recent = audit.list_runs(tool_id=self.descriptor.tool_id, page=1, page_size=40)
+                for r in recent.get("items") or []:
+                    snap = r.get("plan_snapshot") or {}
+                    for bt in snap.get("backup_tables") or []:
+                        if not isinstance(bt, dict):
+                            continue
+                        k = (
+                            str(bt.get("schema_name") or "").lower(),
+                            str(bt.get("table_name") or "").lower(),
+                        )
+                        origin_map.setdefault(k, (str(bt.get("origin_fq_name") or ""), str(r.get("run_id") or "")))
+            except Exception:
+                pass
+
+            for lv in live_items:
+                sch = str(lv.get("schema_name") or "")
+                tbl = str(lv.get("table_name") or "")
+                orig_fq, src_rid = origin_map.get((sch.lower(), tbl.lower()), ("", ""))
+                result_items.append(
+                    {
+                        **lv,
+                        "origin_fq_name": orig_fq,
+                        "source_run_id": src_rid,
+                        "drop_sql": _preview_drop_sql(sch, tbl),
+                    }
+                )
+
+        existing_cnt = sum(1 for it in result_items if it.get("exists"))
+        gone_cnt = len(result_items) - existing_cnt
+        total_bytes = sum(int(it.get("size_bytes") or 0) for it in result_items if it.get("exists"))
+
+        return {
+            "ok": True,
+            "connection_id": eff_conn_id,
+            "connection_name": conn_snap["connection_name"],
+            "db_type": conn_snap["db_type"],
+            "supports_cascade": is_pg_family,
+            "run_id": clean_run_id,
+            "items": result_items,
+            "summary": {
+                "total": len(result_items),
+                "existing": existing_cnt,
+                "already_gone": gone_cnt,
+                "total_size_bytes": total_bytes,
+            },
+        }
+
+    def cleanup_backups(
+        self,
+        ctx: Any,
+        params: Dict[str, Any],
+        *,
+        task_id: str = "",
+        progress_cb: Optional[Callable[..., None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """安全清理已确认无误的 *_bak_YYYYMMDD_HHMMSS 备份表，全程写入不可变 SHA-256 审计账本."""
+        if not bool(params.get("confirm_drop", False)):
+            raise ValueError("执行备份表清理前必须显式确认（confirm_drop=true）")
+
+        conn_id = str(params.get("connection_id") or "").strip()
+        if not conn_id:
+            raise ValueError("请先指定目标数据源连接")
+
+        raw_targets = params.get("backup_tables") or []
+        if not isinstance(raw_targets, list) or not raw_targets:
+            raise ValueError("请至少选择一张待清理的备份表")
+
+        source_run_id = str(params.get("source_run_id") or "").strip()
+        lock_timeout_sec = max(1, min(300, int(params.get("lock_timeout_sec") or 5)))
+        cascade = bool(params.get("cascade", False))
+        continue_on_error = bool(params.get("continue_on_error", True))
+
+        # 入口前置白名单硬校验：任一非备份表或系统目录立即拒绝，绝不打开可写会话
+        targets: List[Tuple[str, str]] = []
+        seen: set[Tuple[str, str]] = set()
+        for raw in raw_targets:
+            if isinstance(raw, dict):
+                sch = str(raw.get("schema_name") or "").strip().strip('"')
+                tbl = str(raw.get("table_name") or "").strip().strip('"')
+            else:
+                s_raw = str(raw or "").strip()
+                if "." in s_raw:
+                    sch, tbl = [p.strip().strip('"') for p in s_raw.split(".", 1)]
+                else:
+                    sch, tbl = "", s_raw.strip('"')
+            if not tbl:
+                continue
+            if is_system_schema(sch):
+                raise ValueError(f"安全护栏拦截：禁止清理系统目录 [{sch}] 下的对象")
+            if not is_ddl_sync_backup_table(tbl):
+                raise ValueError(f"安全护栏拦截：[{tbl}] 不是结构同步生成的 *_bak_YYYYMMDD_HHMMSS 备份表，禁止清理")
+            key = (sch.lower(), tbl.lower())
+            if key not in seen:
+                seen.add(key)
+                targets.append((sch, tbl))
+
+        if not targets:
+            raise ValueError("未提供有效的待清理备份表")
+
+        t_start = time.perf_counter()
+        conn_snap = get_connection_profile_snapshot(ctx, conn_id)
+        dialect = create_dialect_adapter(conn_snap["db_type"], default_schema=conn_snap["default_schema"])
+        if not dialect.capabilities.supports_ddl_extract:
+            raise ValueError(f"数据源方言 [{dialect.capabilities.display_name}] 暂不支持备份表清理")
+
+        lock_owner = f"DDL-CLEAN-{task_id or int(time.time())}"
+        lock_targets = [f"{s}.{t}" if s else t for s, t in targets]
+        held_locks = TABLE_LOCK_REGISTRY.acquire_many(conn_id, lock_targets, lock_owner)
+
+        audit = AuditService(ctx.store)
+        run_id = audit.create_run(
+            tool_id=self.descriptor.tool_id,
+            tool_version=self.descriptor.version,
+            connection_id=conn_id,
+            connection_name=conn_snap["connection_name"],
+            db_type=conn_snap["db_type"],
+            connection_target_snapshot=conn_snap["target_snapshot"],
+            target_connection_id=conn_id,
+            target_connection_name=conn_snap["connection_name"],
+            params={
+                "mode": "cleanup_backups",
+                "target_connection_id": conn_id,
+                "source_run_id": source_run_id,
+                "backup_tables": [{"schema_name": s, "table_name": t} for s, t in targets],
+            },
+            options={
+                "lock_timeout_sec": lock_timeout_sec,
+                "cascade": cascade,
+                "continue_on_error": continue_on_error,
+            },
+            task_id=task_id,
+            parent_run_id=source_run_id,
+        )
+
+        dropped_cnt = 0
+        already_gone_cnt = 0
+        failed_cnt = 0
+        cancelled = False
+        dropped_fqs: List[str] = []
+        already_gone_fqs: List[str] = []
+        failed_tables: List[str] = []
+        table_results: List[Dict[str, Any]] = []
+        detail_lines: List[str] = []
+        seq = 0
+
+        try:
+            with open_writable_session(
+                ctx,
+                conn_id,
+                timeout_sec=max(60, lock_timeout_sec * 6),
+                supports_savepoint=dialect.capabilities.supports_savepoint,
+            ) as sess:
+                dialect.probe_runtime_mode(sess)
+                env = dialect.probe_ddl_env(sess)
+                total = len(targets)
+
+                for idx, (sch, tbl) in enumerate(targets, start=1):
+                    if cancel_check and cancel_check():
+                        cancelled = True
+                        break
+                    fq_disp = f"{sch}.{tbl}" if sch else tbl
+                    if progress_cb:
+                        pct = int(95 * idx / max(1, total))
+                        progress_cb(pct, "清理备份表", f"正在清理 {fq_disp} ({idx}/{total})…", idx, total)
+
+                    t_item = time.perf_counter()
+                    executed_sqls: List[str] = []
+                    try:
+                        sess.begin()
+                        lt_sql = dialect.apply_lock_timeout(sess, lock_timeout_sec)
+                        if lt_sql:
+                            executed_sqls.append(lt_sql)
+                        res = dialect.drop_backup_table(sess, sch, tbl, cascade=cascade, env=env)
+                        if res.get("executed_sql"):
+                            executed_sqls.append(str(res["executed_sql"]))
+                        sess.commit()
+
+                        dur_ms = int(round((time.perf_counter() - t_item) * 1000.0))
+                        act_sch = str(res.get("actual_schema") or sch or "")
+                        act_tbl = str(res.get("actual_table") or tbl)
+                        act_fq = f"{act_sch}.{act_tbl}" if act_sch else act_tbl
+
+                        if res.get("already_gone"):
+                            already_gone_cnt += 1
+                            already_gone_fqs.append(act_fq)
+                            msg = "备份表已不存在（已跳过）"
+                            status_item = "SKIPPED"
+                            detail_lines.append(f"  [已不存在] {act_fq:<40} | 耗时: {_format_duration_sec(dur_ms):>6}")
+                        else:
+                            dropped_cnt += 1
+                            dropped_fqs.append(act_fq)
+                            msg = "已安全清理备份表" + (" (CASCADE)" if cascade else "")
+                            status_item = "SUCCESS"
+                            detail_lines.append(f"  [清理成功] {act_fq:<40} | 耗时: {_format_duration_sec(dur_ms):>6}")
+
+                        seq += 1
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=seq,
+                            schema_name=act_sch,
+                            table_name=act_tbl,
+                            phase="TABLE_SUMMARY",
+                            action_type="DROP_BACKUP_TABLE",
+                            status=status_item,
+                            affected_rows=0,
+                            duration_ms=dur_ms,
+                            executed_sql=";\n".join(executed_sqls) + (";" if executed_sqls else ""),
+                            error_message=msg,
+                        )
+                        table_results.append(
+                            {
+                                "fq_name": act_fq,
+                                "schema_name": act_sch,
+                                "table_name": act_tbl,
+                                "status": status_item,
+                                "duration_ms": dur_ms,
+                                "message": msg,
+                            }
+                        )
+                    except Exception as exc:
+                        try:
+                            sess.rollback()
+                        except Exception:
+                            pass
+                        dur_ms = int(round((time.perf_counter() - t_item) * 1000.0))
+                        failed_cnt += 1
+                        failed_tables.append(fq_disp)
+                        err_str = str(exc)
+                        seq += 1
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=seq,
+                            schema_name=sch,
+                            table_name=tbl,
+                            phase="TABLE_SUMMARY",
+                            action_type="DROP_BACKUP_TABLE",
+                            status="FAILED",
+                            affected_rows=0,
+                            duration_ms=dur_ms,
+                            executed_sql=";\n".join(executed_sqls) + (";" if executed_sqls else ""),
+                            error_message=err_str,
+                        )
+                        table_results.append(
+                            {
+                                "fq_name": fq_disp,
+                                "schema_name": sch,
+                                "table_name": tbl,
+                                "status": "FAILED",
+                                "duration_ms": dur_ms,
+                                "message": err_str,
+                            }
+                        )
+                        detail_lines.append(f"  [清理失败] {fq_disp:<40} | 报错: {err_str}")
+                        if not continue_on_error:
+                            break
+        finally:
+            TABLE_LOCK_REGISTRY.release_many(held_locks, lock_owner)
+
+        duration_ms = int(round((time.perf_counter() - t_start) * 1000.0))
+        if cancelled:
+            final_status = "CANCELLED"
+        elif failed_cnt == 0:
+            final_status = "SUCCESS" if dropped_cnt > 0 else "SKIPPED"
+        elif dropped_cnt > 0 or already_gone_cnt > 0:
+            final_status = "PARTIAL"
+        else:
+            final_status = "FAILED"
+
+        report_lines = [
+            "================================================================================",
+            "                     【表结构同步 - 历史备份表清理报告】                       ",
+            "================================================================================",
+            f"  目标连接 : {conn_snap['connection_name']} ({conn_snap['db_type']})",
+            f"  关联批次 : {source_run_id or '全局扫描'}",
+            f"  级联模式 : {'CASCADE' if cascade else 'RESTRICT（安全默认）'}",
+            f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"  统计汇总 : 目标 {len(targets)} 表 | 已清理 {dropped_cnt} 表 | 已不存在 {already_gone_cnt} 表 | 失败 {failed_cnt} 表",
+            "--------------------------------------------------------------------------------",
+            "【明细列表】:",
+            *(detail_lines if detail_lines else ["  (无待清理记录)"]),
+            "================================================================================",
+        ]
+        report_text = "\n".join(report_lines)
+
+        plan_snapshot = {
+            "mode": "cleanup_backups",
+            "source_run_id": source_run_id,
+            "target_connection_id": conn_id,
+            "target_connection_name": conn_snap["connection_name"],
+            "dialect_direction": f"{conn_snap['db_type']} · 清理备份",
+            "dropped_count": dropped_cnt,
+            "already_gone_count": already_gone_cnt,
+            "failed_count": failed_cnt,
+            "cascade": cascade,
+        }
+        final_run = audit.finalize_run(
+            run_id,
+            status=final_status,
+            matched_tables=len(targets),
+            succeeded_tables=dropped_cnt,
+            failed_tables=failed_cnt,
+            skipped_tables=already_gone_cnt,
+            duration_ms=duration_ms,
+            report_text=report_text,
+            plan_snapshot=plan_snapshot,
+        )
+
+        if progress_cb:
+            progress_cb(
+                100,
+                "清理完成",
+                f"已清理 {dropped_cnt} 张备份表" + (f"，失败 {failed_cnt} 张" if failed_cnt else ""),
+                dropped_cnt + already_gone_cnt,
+                max(1, len(targets)),
+            )
+
+        return {
+            "ok": True,
+            "tool_id": self.descriptor.tool_id,
+            "mode": "cleanup_backups",
+            "run_id": run_id,
+            "source_run_id": source_run_id,
+            "connection_id": conn_id,
+            "connection_name": conn_snap["connection_name"],
+            "dialect_direction": plan_snapshot["dialect_direction"],
+            "status": final_status,
+            "audit_digest": final_run.get("audit_digest") or "",
+            "digest_valid": True,
+            "report_text": report_text,
+            "message": (
+                f"已清理 {dropped_cnt} 张备份表"
+                + (f"（{already_gone_cnt} 张已不存在）" if already_gone_cnt else "")
+                + (f"，失败 {failed_cnt} 张" if failed_cnt else "")
+            ),
+            "summary": {
+                "matched_tables": len(targets),
+                "succeeded_tables": dropped_cnt,
+                "dropped_count": dropped_cnt,
+                "already_gone_count": already_gone_cnt,
+                "skipped_tables": already_gone_cnt,
+                "failed_tables": failed_cnt,
+                "duration_ms": duration_ms,
+            },
+            "tables": table_results,
+            "dropped_fqs": dropped_fqs,
+            "already_gone_fqs": already_gone_fqs,
+            "failed_tables": failed_tables,
         }

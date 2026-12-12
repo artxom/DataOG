@@ -77,12 +77,12 @@ export class PluginView {
           this.copyDatePanel.handleConnectionChanged(connectionId, focusTables || []);
           this.killLockPanel.handleConnectionChanged(connectionId, focusTables || []);
           this.ddlSyncPanel.handleConnectionChanged(connectionId, focusTables || []);
+          this.refreshHeader?.();
         } else {
           this.copyDatePanel.setSelectedTablesFromTree(focusTables || []);
           this.killLockPanel.setSelectedTablesFromTree(focusTables || []);
           this.ddlSyncPanel.setSelectedTablesFromTree(focusTables || []);
         }
-        this.refreshHeader?.();
       },
       onIgnoreSchema: ({ connectionId, schemaName }) => this._handleIgnoreSchemas(connectionId, schemaName),
       onIgnoreOtherSchemas: ({ connectionId, keepSchemaName, otherSchemas }) =>
@@ -113,8 +113,14 @@ export class PluginView {
         this.refreshHeader?.();
       },
       onStepChanged: (step) => {
-        // 第 3 步采用专属苹果风环形进度卡片，隐藏顶栏重复进度条
+        // 第 3 步采用专属苹果风环形进度卡片，隐藏顶栏重复进度条；进入第 2 步后收起冗余已完成浮条
         if (this.activeTab === "copy_date") {
+          if (
+            !this.activityBar.isRunning &&
+            (step === 3 || (step === 2 && this.activityBar.el.classList.contains("is-done")))
+          ) {
+            this.activityBar.hide();
+          }
           this.activityWrap.classList.toggle("is-hidden", step === 3);
         }
       },
@@ -141,9 +147,16 @@ export class PluginView {
       },
       onStepChanged: (step) => {
         if (this.activeTab === "dws_session_guard") {
+          if (
+            !this.activityBar.isRunning &&
+            (step === 3 || (step === 2 && this.activityBar.el.classList.contains("is-done")))
+          ) {
+            this.activityBar.hide();
+          }
           this.activityWrap.classList.toggle("is-hidden", step === 3);
         }
       },
+      activityBar: this.activityBar,
     });
 
     this.ddlSyncPanel = new DdlSyncPanel({
@@ -160,6 +173,7 @@ export class PluginView {
       onRunCompleted: () => {
         this._refreshAuditCount();
       },
+      onCleanupBackupsCompleted: (res) => this._handleBackupsCleaned(res),
       onOpenAuditDetail: (runId) => {
         this.activeTab = "audit";
         this._mountActivePanel();
@@ -168,13 +182,21 @@ export class PluginView {
       },
       onStepChanged: (step) => {
         if (this.activeTab === "ddl_extract_restore") {
+          if (
+            !this.activityBar.isRunning &&
+            (step === 3 || (step === 2 && this.activityBar.el.classList.contains("is-done")))
+          ) {
+            this.activityBar.hide();
+          }
           this.activityWrap.classList.toggle("is-hidden", step === 3);
         }
       },
+      activityBar: this.activityBar,
     });
 
     this.auditPanel = new AuditPanel({
       getConnections: () => this.connections,
+      onCleanupBackupsCompleted: (res) => this._handleBackupsCleaned(res),
       onTotalChanged: (total) => {
         if (this.totalRuns !== total) {
           this.totalRuns = total;
@@ -374,6 +396,51 @@ export class PluginView {
       }
     } catch (_err) {
       // ignore
+    }
+  }
+
+  async _handleBackupsCleaned(res) {
+    this._refreshAuditCount();
+    const cid = String(res?.connection_id || "").trim();
+    const dropped = [...(res?.dropped_fqs || []), ...(res?.already_gone_fqs || [])];
+    if (!cid || !dropped.length) return;
+
+    // 1. 立即乐观剔除目录树缓存中已清理的备份表（0ms 响应）
+    const droppedSet = new Set();
+    for (const fq of dropped) {
+      const low = String(fq || "").trim().toLowerCase();
+      if (!low) continue;
+      droppedSet.add(low);
+      if (low.includes(".")) droppedSet.add(low.split(".", 2)[1]);
+    }
+    const cachedTree = store.state.catalogTrees?.[cid];
+    if (cachedTree && Array.isArray(cachedTree.tables)) {
+      const nextTables = cachedTree.tables.filter((t) => {
+        const sn = String(t.schema_name || "").trim().toLowerCase();
+        const tn = String(t.table_name || "").trim().toLowerCase();
+        const fq = sn ? `${sn}.${tn}` : tn;
+        return !droppedSet.has(fq) && !droppedSet.has(tn);
+      });
+      if (nextTables.length !== cachedTree.tables.length) {
+        store.updateCatalogTree(cid, { ...cachedTree, tables: nextTables });
+        this.databaseTree.renderTreeBody();
+      }
+    }
+
+    // 2. 静默后台同步最新元数据目录（优先 refreshMetadataTree，降级 getMetadataTree）
+    try {
+      let treeRes = null;
+      try {
+        treeRes = await platformApi.refreshMetadataTree(cid);
+      } catch (_refreshErr) {
+        treeRes = await platformApi.getMetadataTree(cid, true);
+      }
+      if (treeRes) {
+        store.updateCatalogTree(cid, treeRes);
+        this.databaseTree.renderTreeBody();
+      }
+    } catch (_err) {
+      // 元数据后台刷新失败不影响清理结果
     }
   }
 

@@ -69,6 +69,18 @@ export const toolkitApi = {
       cache: "no-store",
     }),
 
+  listDdlBackups: (payload) =>
+    requestJson(`${BASE}/tools/ddl-sync/backups/list`, {
+      method: "POST",
+      body: payload,
+    }),
+
+  cleanupDdlBackups: (payload, opts = {}) =>
+    requestJson(
+      `${BASE}/tools/ddl-sync/backups/cleanup`,
+      withRequestOpts({ method: "POST", body: payload }, opts)
+    ),
+
   listDdlSnapshots: (limit = 50) =>
     requestJson(`${BASE}/tools/ddl-sync/snapshots?limit=${encodeURIComponent(String(limit))}`, {
       cache: "no-store",

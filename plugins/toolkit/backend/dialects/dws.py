@@ -1362,3 +1362,25 @@ class DwsDialectAdapter(DialectAdapter):
         return self._pg_helper().restore_data_from_backup(
             session, new_schema, new_table, bak_schema, bak_table, env=env
         )
+
+    def list_backup_tables(
+        self,
+        session: ManagedDbSession,
+        *,
+        schema_filter: str = "",
+        env: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        return self._pg_helper().list_backup_tables(session, schema_filter=schema_filter, env=env)
+
+    def drop_backup_table(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        cascade: bool = False,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        return self._pg_helper().drop_backup_table(
+            session, schema_name, table_name, cascade=cascade, env=env
+        )

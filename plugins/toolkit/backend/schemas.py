@@ -148,3 +148,24 @@ class DdlSnapshotImportPayload(BaseModel):
     content: str = Field(..., min_length=1)
     default_schema: str = Field(default="public", max_length=128)
     notes: str = Field(default="", max_length=500)
+
+
+class DdlBackupListPayload(BaseModel):
+    connection_id: str = Field(default="", max_length=128)
+    run_id: str = Field(default="", max_length=64)
+    schema_filter: str = Field(default="", max_length=128)
+
+
+class DdlBackupTargetPayload(BaseModel):
+    schema_name: str = Field(default="", max_length=128)
+    table_name: str = Field(..., min_length=1, max_length=128)
+
+
+class DdlBackupCleanupPayload(BaseModel):
+    connection_id: str = Field(..., min_length=1, max_length=128)
+    backup_tables: List[DdlBackupTargetPayload] = Field(..., min_length=1)
+    source_run_id: str = Field(default="", max_length=64)
+    lock_timeout_sec: int = Field(default=5, ge=1, le=300)
+    cascade: bool = Field(default=False)
+    continue_on_error: bool = Field(default=True)
+    confirm_drop: bool = Field(default=False)

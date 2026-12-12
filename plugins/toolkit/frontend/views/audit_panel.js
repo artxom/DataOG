@@ -9,6 +9,7 @@ import { toolkitApi } from "../api.js";
 import {
   buildReceiptCard,
   formatCompactCount,
+  openBackupCleanupModal,
   statusVisualMeta,
 } from "./receipt_card.js";
 
@@ -76,10 +77,11 @@ function summarizeTablesFromItems(items = []) {
 }
 
 export class AuditPanel {
-  constructor({ getConnections, onRerunFromAudit, onTotalChanged = null }) {
+  constructor({ getConnections, onRerunFromAudit, onTotalChanged = null, onCleanupBackupsCompleted = null }) {
     this.getConnections = getConnections;
     this.onRerunFromAudit = onRerunFromAudit;
     this.onTotalChanged = onTotalChanged;
+    this.onCleanupBackupsCompleted = onCleanupBackupsCompleted;
 
     this.root = el("div", { className: "tk-canvas-scroll" });
     this.filters = {
@@ -96,6 +98,8 @@ export class AuditPanel {
     this.aiDiagCache = new Map();
     this.loading = false;
     this.snapshotOpen = false;
+    this._lastAnimatedRunId = "";
+    this._cleanedBackupsByRun = new Map();
     this._kwTimer = null;
   }
 
@@ -215,6 +219,8 @@ export class AuditPanel {
         snap.source_connection_name && snap.target_connection_name
           ? `${snap.source_connection_name} → ${snap.target_connection_name}`
           : run.connection_name || run.connection_id || "";
+      const targetConnId =
+        run.target_connection_id || snap.target_connection_id || params.target_connection_id || run.connection_id || "";
       return {
         tool_id: toolId,
         run_id: run.run_id,
@@ -222,12 +228,15 @@ export class AuditPanel {
         mode: snap.mode || params.mode || "direct_sync",
         snapshot_id: snap.snapshot_id || "",
         snapshot_name: snap.snapshot_name || "",
+        target_connection_id: targetConnId,
         connection_name: connLabel,
         dialect_direction: snap.dialect_direction || "",
         audit_digest: run.audit_digest || "",
         digest_valid: detail.digest_valid,
         error: run.error_message || "",
         report_text: run.report_text || "",
+        backup_tables: Array.isArray(snap.backup_tables) ? snap.backup_tables : [],
+        _cleanedBackupFqs: this._cleanedBackupsByRun.get(run.run_id) || new Set(),
         summary: {
           matched_tables: Number(run.matched_tables || tables.length),
           succeeded_tables: Number(run.succeeded_tables || 0),
@@ -236,6 +245,8 @@ export class AuditPanel {
           created_count: Number(snap.created_count || 0),
           rebuilt_count: Number(snap.rebuilt_count || 0),
           backed_up_count: Number(snap.backed_up_count || 0),
+          dropped_count: Number(snap.dropped_count ?? run.succeeded_tables ?? 0),
+          already_gone_count: Number(snap.already_gone_count ?? run.skipped_tables ?? 0),
           restored_tables_count: Number(snap.restored_tables_count || 0),
           total_inserted_rows: Number(run.total_inserted_rows || snap.restored_rows || 0),
           fk_total: Number(snap.fk_total || 0),
@@ -398,8 +409,11 @@ export class AuditPanel {
           const vis = statusVisualMeta(r.status, r.tool_id);
           const params = r.params || {};
           const snap = r.plan_snapshot || {};
+          const isCleanup = isDdlSync && (snap.mode === "cleanup_backups" || params.mode === "cleanup_backups");
           const rangeTxt = isGuard
             ? (params.target_tables || []).slice(0, 2).join("、") || "全库阻塞会话"
+            : isCleanup
+            ? snap.dialect_direction || "清理备份表"
             : isDdlSync
             ? snap.dialect_direction || (params.mode === "extract_only" ? "提取快照" : "跨库同步")
             : params.source_date && params.target_date
@@ -407,10 +421,12 @@ export class AuditPanel {
             : r.db_type || "";
           const metricTxt = isGuard
             ? `终结 ${Number(r.succeeded_tables || 0)} 进程`
+            : isCleanup
+            ? `清理 ${Number(r.succeeded_tables || 0)} 表`
             : isDdlSync
             ? `${Number(r.succeeded_tables || 0)} 表${Number(r.total_inserted_rows || 0) > 0 ? ` · ${formatCompactCount(r.total_inserted_rows)} 行` : ""}`
             : `${formatCompactCount(r.total_inserted_rows || 0)} 行`;
-          const toolLabel = isGuard ? "表锁清场" : isDdlSync ? "结构同步" : "日期复制";
+          const toolLabel = isGuard ? "表锁清场" : isCleanup ? "清理备份" : isDdlSync ? "结构同步" : "日期复制";
           const isSelected = r.run_id === activeRunId;
           return el(
             "button",
@@ -504,14 +520,41 @@ export class AuditPanel {
     const items = this.selectedDetail.items || [];
     const normalized = this._buildNormalizedReceipt(this.selectedDetail);
 
+    const shouldAnimate = Boolean(run.run_id && run.run_id !== this._lastAnimatedRunId);
+    if (run.run_id) this._lastAnimatedRunId = run.run_id;
+
     const card = buildReceiptCard({
       receipt: normalized,
       mode: "history",
+      animate: shouldAnimate,
       preloadedItems: items,
       aiDiagCache: this.aiDiagCache,
       onRetryFailed: (failedTables, runId) =>
         this.onRerunFromAudit?.(run, { retryFailedOnly: true, failedTables, parentRunId: runId }),
-      onRerun: () => this.onRerunFromAudit?.(run, { retryFailedOnly: false }),
+      onRerun:
+        normalized.mode === "cleanup_backups"
+          ? null
+          : () => this.onRerunFromAudit?.(run, { retryFailedOnly: false }),
+      onCleanupBackups: ({ runId, connectionId }) => {
+        openBackupCleanupModal({
+          connectionId: connectionId || normalized.target_connection_id || "",
+          runId,
+          connections: this.getConnections() || [],
+          onCleaned: (res) => {
+            const set = this._cleanedBackupsByRun.get(run.run_id) || new Set();
+            for (const fq of [...(res.dropped_fqs || []), ...(res.already_gone_fqs || [])]) {
+              const low = String(fq || "").toLowerCase();
+              if (low) {
+                set.add(low);
+                if (low.includes(".")) set.add(low.split(".", 2)[1]);
+              }
+            }
+            this._cleanedBackupsByRun.set(run.run_id, set);
+            this.render();
+            this.onCleanupBackupsCompleted?.(res);
+          },
+        });
+      },
     });
 
     const snapshotDetails = el(

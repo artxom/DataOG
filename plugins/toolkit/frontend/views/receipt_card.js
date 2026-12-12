@@ -4,7 +4,7 @@
  * 严格遵循零 innerHTML / 零原生阻塞弹窗。
  */
 
-import { badge, clearEl, copyText, el, svgIcon } from "/js/core/dom.js";
+import { badge, clearEl, copyText, el, formatBytes, svgIcon } from "/js/core/dom.js";
 import { Modal } from "/js/ui/modal.js";
 import { SqlCodeBox } from "/js/ui/sql_code_box.js";
 import { Toast } from "/js/ui/toast.js";
@@ -29,6 +29,405 @@ export function formatDurationCompact(ms) {
   const m = Math.floor(sec / 60);
   const s = Math.round(sec % 60);
   return `${m}m ${s}s`;
+}
+
+const BACKUP_NAME_IN_MSG_RE = /备份为\s*\[([^\]]+)\]/;
+const BACKUP_TABLE_RE = /_bak_\d{8}_\d{6}(?:_\d+)?$/i;
+
+function syncSelectTitle(sel) {
+  if (!sel) return;
+  const opt = sel.options?.[sel.selectedIndex];
+  sel.title = opt ? opt.text : "";
+}
+
+/**
+ * 从结构同步回执中提取本次产生的安全备份表清单（兼容 v1.1.0/v1.1.1 历史回执）
+ */
+export function extractReceiptBackupTables(receipt) {
+  if (!receipt || receipt.tool_id !== "ddl_extract_restore") return [];
+  if (receipt.mode === "extract_only" || receipt.mode === "cleanup_backups") return [];
+  const out = [];
+  const seen = new Set();
+
+  const pushItem = (schemaName, tableName, originFq = "") => {
+    const sch = String(schemaName || "").trim();
+    const tbl = String(tableName || "").trim();
+    if (!tbl || !BACKUP_TABLE_RE.test(tbl)) return;
+    const fq = sch ? `${sch}.${tbl}` : tbl;
+    const key = fq.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ schema_name: sch, table_name: tbl, fq_name: fq, origin_fq_name: originFq });
+  };
+
+  for (const bt of receipt.backup_tables || []) {
+    if (bt && typeof bt === "object") {
+      pushItem(bt.schema_name, bt.table_name, bt.origin_fq_name || "");
+    }
+  }
+  if (out.length) return out;
+
+  for (const t of receipt.tables || []) {
+    if (!t || typeof t !== "object") continue;
+    const sch = t.schema_name || (String(t.fq_name || "").includes(".") ? String(t.fq_name).split(".", 2)[0] : "");
+    if (t.backup_name) {
+      pushItem(sch, t.backup_name, t.fq_name || "");
+    } else if (t.message) {
+      const m = String(t.message).match(BACKUP_NAME_IN_MSG_RE);
+      if (m && m[1]) pushItem(sch, m[1], t.fq_name || "");
+    }
+  }
+  return out;
+}
+
+/**
+ * Apple Sheet 风格一键清理备份表弹窗（支持「指定回执批次」与「目标库全局扫描」双模式）
+ */
+export function openBackupCleanupModal({
+  connectionId = "",
+  runId = "",
+  connections = [],
+  onCleaned = null,
+} = {}) {
+  const isRunScoped = Boolean(String(runId || "").trim());
+  const connList = Array.isArray(connections) ? connections : [];
+  let activeConnId = String(connectionId || connList[0]?.connection_id || "").trim();
+  let loading = true;
+  let cleaning = false;
+  let errorMsg = "";
+  let listData = null;
+  let selectedKeys = new Set();
+  let cascade = false;
+
+  const bodyEl = el("div", { className: "tk-sheet-stack" });
+  const cancelBtn = el("button", {
+    type: "button",
+    className: "mac-btn",
+    text: "关闭",
+    onClick: () => Modal.close("cancel"),
+  });
+  const confirmBtn = el("button", {
+    type: "button",
+    className: "mac-btn tk-btn-danger",
+    disabled: true,
+    text: "确认清理",
+    onClick: () => runCleanup(),
+  });
+
+  const itemKey = (it) => `${String(it.schema_name || "").toLowerCase()}.${String(it.table_name || "").toLowerCase()}`;
+
+  const getExistingItems = () => (listData?.items || []).filter((it) => it.exists !== false);
+
+  const getSelectedItems = () => getExistingItems().filter((it) => selectedKeys.has(itemKey(it)));
+
+  const syncFooter = () => {
+    const selCount = getSelectedItems().length;
+    cancelBtn.disabled = cleaning;
+    confirmBtn.disabled = loading || cleaning || selCount === 0;
+    confirmBtn.textContent = cleaning
+      ? "正在清理…"
+      : selCount > 0
+      ? `确认清理 (${selCount} 张)`
+      : "确认清理";
+  };
+
+  const renderBody = () => {
+    const nodes = [];
+
+    // 全局模式允许顶部切换目标数据源并重新扫描
+    if (!isRunScoped) {
+      const connSel = el(
+        "select",
+        {
+          className: "mac-input tk-sheet-select",
+          "aria-label": "选择待扫描备份表的数据源",
+          disabled: loading || cleaning,
+          onChange: (e) => {
+            syncSelectTitle(e.target);
+            activeConnId = e.target.value;
+            loadBackups();
+          },
+        },
+        connList.length
+          ? connList.map((c) =>
+              el("option", {
+                value: c.connection_id,
+                selected: c.connection_id === activeConnId,
+                text: `${c.name} (${c.db_type})`,
+              })
+            )
+          : el("option", { value: "", text: "暂无数据源" })
+      );
+      syncSelectTitle(connSel);
+      nodes.push(
+        el(
+          "div",
+          { className: "tk-row-between" },
+          el("div", { className: "tk-row" }, el("span", { className: "tk-field-label", text: "目标库" }), connSel),
+          el("button", {
+            type: "button",
+            className: "mac-btn btn-xs",
+            disabled: loading || cleaning || !activeConnId,
+            text: loading ? "扫描中…" : "重新扫描",
+            onClick: () => loadBackups(),
+          })
+        )
+      );
+    }
+
+    if (loading) {
+      nodes.push(
+        el(
+          "div",
+          { className: "tk-inset-group" },
+          el(
+            "div",
+            { className: "tk-inset-row tk-receipt-empty" },
+            el("span", { className: "tk-muted-line", text: "正在实时校验目标库备份表状态…" })
+          )
+        )
+      );
+      clearEl(bodyEl, nodes);
+      syncFooter();
+      return;
+    }
+
+    if (errorMsg) {
+      nodes.push(el("div", { className: "tk-inline-alert is-error", text: errorMsg }));
+      clearEl(bodyEl, nodes);
+      syncFooter();
+      return;
+    }
+
+    const items = listData?.items || [];
+    const existingItems = getExistingItems();
+    const selItems = getSelectedItems();
+    const totalBytes = Number(listData?.summary?.total_size_bytes || 0);
+    const sizeNote = totalBytes > 0 ? ` · 约 ${formatBytes(totalBytes)}` : "";
+
+    // 精简统计 + 全选/清空胶囊
+    nodes.push(
+      el(
+        "div",
+        { className: "tk-row-between" },
+        el("span", {
+          className: "tk-muted-line tabular-nums",
+          text: existingItems.length
+            ? `${listData?.connection_name || ""} · 待清理 ${existingItems.length} 张${sizeNote}`
+            : `${listData?.connection_name || ""} · 暂无待清理备份表`,
+        }),
+        existingItems.length > 0
+          ? el(
+              "div",
+              { className: "tk-row" },
+              el("button", {
+                type: "button",
+                className: "tk-quick-btn",
+                disabled: cleaning,
+                text: selItems.length === existingItems.length ? "全不选" : "全选",
+                onClick: () => {
+                  if (selItems.length === existingItems.length) {
+                    selectedKeys.clear();
+                  } else {
+                    selectedKeys = new Set(existingItems.map(itemKey));
+                  }
+                  renderBody();
+                },
+              })
+            )
+          : null
+      )
+    );
+
+    if (items.length === 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "tk-inset-group" },
+          el(
+            "div",
+            { className: "tk-inset-row tk-receipt-empty" },
+            el("span", {
+              className: "tk-muted-line",
+              text: isRunScoped ? "本批次未产生需要清理的备份表" : "当前目标库下未检测到遗留的 *_bak_YYYYMMDD_HHMMSS 备份表",
+            })
+          )
+        )
+      );
+    } else {
+      const listRows = items.map((it) => {
+        const key = itemKey(it);
+        const exists = it.exists !== false;
+        const checked = exists && selectedKeys.has(key);
+        const metaParts = [
+          it.origin_fq_name ? `原表 ${it.origin_fq_name}` : null,
+          it.backup_time || null,
+          exists && Number(it.row_count_est || 0) > 0 ? `${formatCompactCount(it.row_count_est)} 行` : exists ? "0 行" : null,
+          exists && Number(it.size_bytes || 0) > 0 ? formatBytes(it.size_bytes) : null,
+          it.is_partitioned ? "分区表" : null,
+        ].filter(Boolean);
+
+        return el(
+          "label",
+          {
+            className: `tk-inset-row tk-check-row ${!exists ? "is-blocked" : ""}`.trim(),
+          },
+          el(
+            "div",
+            { className: "tk-check-left" },
+            el("input", {
+              type: "checkbox",
+              checked,
+              disabled: !exists || cleaning,
+              "aria-label": `选择备份表 ${it.fq_name}`,
+              onChange: (e) => {
+                if (e.target.checked) selectedKeys.add(key);
+                else selectedKeys.delete(key);
+                renderBody();
+              },
+            }),
+            el(
+              "div",
+              { className: "tk-check-meta" },
+              el("div", { className: "tk-check-name mono", text: it.fq_name }),
+              metaParts.length ? el("div", { className: "tk-check-sub", text: metaParts.join(" · ") }) : null
+            )
+          ),
+          el(
+            "div",
+            { className: "tk-check-right" },
+            el("span", {
+              className: `tk-pill ${exists ? "is-warning" : "is-success"}`,
+              text: exists ? "存留" : "已清理",
+            })
+          )
+        );
+      });
+      nodes.push(el("div", { className: "tk-inset-group tk-backup-list" }, listRows));
+    }
+
+    // PG/DWS 可选 CASCADE 开关（默认关闭，遵守 RESTRICT 最小权限）
+    if (listData?.supports_cascade && existingItems.length > 0) {
+      nodes.push(
+        el(
+          "div",
+          { className: "tk-inset-group" },
+          el(
+            "label",
+            { className: "tk-inset-row tk-sheet-row", style: { cursor: "pointer" } },
+            el("span", { className: "tk-sheet-row-label", text: "存在外键依赖时允许级联清理 (CASCADE)" }),
+            el("input", {
+              type: "checkbox",
+              checked: cascade,
+              disabled: cleaning,
+              onChange: (e) => {
+                cascade = Boolean(e.target.checked);
+                renderBody();
+              },
+            })
+          )
+        )
+      );
+    }
+
+    // 按需折叠 SQL 预览
+    if (selItems.length > 0) {
+      const sqlLines = selItems
+        .map((it) => {
+          const base = String(it.drop_sql || "").replace(/;\s*$/, "");
+          if (!base) return "";
+          return `${base}${cascade && listData?.supports_cascade ? " CASCADE" : ""};`;
+        })
+        .filter(Boolean)
+        .join("\n");
+      nodes.push(
+        el(
+          "details",
+          { className: "tk-details-quiet" },
+          el("summary", { text: `预览清理 SQL (${selItems.length} 条)` }),
+          el(
+            "div",
+            { className: "tk-details-body" },
+            el("pre", { className: "tk-pre-box mono tk-backup-sql-pre", text: sqlLines })
+          )
+        )
+      );
+    }
+
+    clearEl(bodyEl, nodes);
+    syncFooter();
+  };
+
+  const loadBackups = async () => {
+    if (!activeConnId && !isRunScoped) {
+      loading = false;
+      errorMsg = "请先选择一个目标数据源";
+      renderBody();
+      return;
+    }
+    loading = true;
+    errorMsg = "";
+    renderBody();
+    try {
+      const res = await toolkitApi.listDdlBackups({
+        connection_id: activeConnId,
+        run_id: isRunScoped ? runId : "",
+      });
+      listData = res;
+      if (res.connection_id) activeConnId = res.connection_id;
+      selectedKeys = new Set((res.items || []).filter((it) => it.exists !== false).map(itemKey));
+    } catch (err) {
+      errorMsg = err.message || "扫描备份表失败";
+      listData = null;
+      selectedKeys.clear();
+    } finally {
+      loading = false;
+      renderBody();
+    }
+  };
+
+  const runCleanup = async () => {
+    const picked = getSelectedItems();
+    if (!picked.length || cleaning || !activeConnId) return;
+    cleaning = true;
+    syncFooter();
+    try {
+      const res = await toolkitApi.cleanupDdlBackups({
+        connection_id: activeConnId,
+        backup_tables: picked.map((it) => ({
+          schema_name: it.schema_name || "",
+          table_name: it.table_name,
+        })),
+        source_run_id: isRunScoped ? runId : "",
+        cascade: Boolean(cascade && listData?.supports_cascade),
+        confirm_drop: true,
+      });
+      Modal.close("cleaned");
+      if (res.status === "SUCCESS") {
+        Toast.success(res.message || `已清理 ${picked.length} 张备份表`);
+      } else if (res.status === "SKIPPED") {
+        Toast.info(res.message || "所选备份表已不存在");
+      } else if (res.status === "PARTIAL") {
+        Toast.warn(res.message || "部分备份表清理失败，请查看审计回执");
+      } else {
+        Toast.error(res.message || "备份表清理失败");
+      }
+      onCleaned?.(res);
+    } catch (err) {
+      Toast.error(err.message || "清理备份表失败");
+      cleaning = false;
+      renderBody();
+    }
+  };
+
+  Modal.open({
+    title: isRunScoped ? "清理本批次备份表" : "清理历史备份表",
+    width: "min(620px, 94vw)",
+    body: bodyEl,
+    footer: [cancelBtn, confirmBtn],
+  });
+
+  loadBackups();
 }
 
 export function statusVisualMeta(status, toolId = "") {
@@ -260,6 +659,7 @@ export function openRawReportModal(runId, reportText) {
 export function buildReceiptCard({
   receipt,
   mode = "stage", // "stage" | "history"
+  animate = true,
   preloadedItems = null,
   aiDiagCache = null,
   onRetryFailed = null,
@@ -267,6 +667,7 @@ export function buildReceiptCard({
   onRerun = null,
   onOpenHistory = null,
   onRestoreSnapshot = null,
+  onCleanupBackups = null,
 }) {
   const runId = receipt.run_id || "";
   const toolId = String(receipt.tool_id || "copy_date");
@@ -375,19 +776,35 @@ export function buildReceiptCard({
   } else if (isDdlSync) {
     const tables = receipt.tables || [];
     const isExtract = receipt.mode === "extract_only";
+    const isCleanup = receipt.mode === "cleanup_backups";
     failedTables =
       receipt.failed_tables ||
       tables.filter((t) => String(t.status || "").toUpperCase() === "FAILED").map((t) => t.fq_name);
 
     const succCnt = Number(summary.succeeded_tables ?? tables.filter((t) => t.status === "SUCCESS").length);
     const totalTables = Number(summary.matched_tables ?? tables.length);
-    if (status === "SUCCESS" && isExtract) {
+    if (isCleanup) {
+      if (status === "SUCCESS") heroTitle = "备份表已清理";
+      else if (status === "SKIPPED") heroTitle = "备份表均已不存在";
+      else if (status === "PARTIAL") heroTitle = `部分清理（${failedTables.length} 表失败）`;
+      else heroTitle = "备份表清理失败";
+    } else if (status === "SUCCESS" && isExtract) {
       heroTitle = "DDL 快照已提取";
     } else if (status === "PARTIAL" && failedTables.length) {
       heroTitle = `部分完成（${failedTables.length} 表失败）`;
     }
 
-    if (isExtract) {
+    if (isCleanup) {
+      const droppedCnt = Number(summary.dropped_count ?? succCnt);
+      const goneCnt = Number(summary.already_gone_count ?? summary.skipped_tables ?? 0);
+      const failCnt = Number(summary.failed_tables ?? failedTables.length);
+      kpiItems = [
+        ["已清理表数", `${droppedCnt} / ${totalTables}`],
+        ["已不存在", `${goneCnt} 表`],
+        ["失败表数", `${failCnt} 表`],
+        ["执行耗时", formatDurationCompact(summary.duration_ms)],
+      ];
+    } else if (isExtract) {
       kpiItems = [
         ["导出表数", `${succCnt} / ${totalTables}`],
         ["分区 / 外键", `${summary.partitioned_count || 0} / ${summary.fk_total || 0}`],
@@ -413,7 +830,9 @@ export function buildReceiptCard({
       ? tables.map((t) => {
           const tv = statusVisualMeta(t.status, toolId);
           const fq = t.fq_name || (t.schema_name ? `${t.schema_name}.${t.table_name}` : t.table_name || "-");
-          const metricText = isExtract
+          const metricText = isCleanup
+            ? formatDurationCompact(t.duration_ms)
+            : isExtract
             ? `${t.col_count || 0} 列`
             : Number(t.restored_rows || 0) > 0
             ? `+${formatCompactCount(t.restored_rows)} 行`
@@ -533,15 +952,23 @@ export function buildReceiptCard({
   const hasErrorOrWarn =
     status === "FAILED" || status === "PARTIAL" || status === "TIMEOUT" || Boolean(receipt.error);
   const hasLedgerRows = isSessionGuard ? (receipt.sessions || []).length > 0 : (receipt.tables || []).length > 0;
+  const receiptBackups = isDdlSync ? extractReceiptBackupTables(receipt) : [];
+  const cleanedSet = receipt._cleanedBackupFqs instanceof Set ? receipt._cleanedBackupFqs : new Set();
+  const remainingBackups = receiptBackups.filter(
+    (b) => !cleanedSet.has(b.fq_name.toLowerCase()) && !cleanedSet.has(b.table_name.toLowerCase())
+  );
 
   return el(
     "section",
-    { className: "tk-apple-card tk-stage-enter tk-receipt-card" },
+    { className: `tk-apple-card ${animate ? "tk-stage-enter " : ""}tk-receipt-card`.trim() },
     // Hero status block
     el(
       "div",
       { className: "tk-receipt-hero" },
-      el("div", { className: `tk-hero-glyph is-${vis.tone} tk-check-pop`, text: vis.symbol }),
+      el("div", {
+        className: `tk-hero-glyph is-${vis.tone} ${animate ? "tk-check-pop" : ""}`.trim(),
+        text: vis.symbol,
+      }),
       el("h2", { className: "tk-hero-title", text: heroTitle }),
       el(
         "div",
@@ -668,6 +1095,21 @@ export function buildReceiptCard({
               text: `重试失败表 (${failedTables.length})`,
               onClick: () => onRetryFailed(failedTables, runId),
             })
+          : null,
+        isDdlSync && receiptBackups.length > 0 && onCleanupBackups
+          ? remainingBackups.length > 0
+            ? el("button", {
+                type: "button",
+                className: "mac-btn tk-btn-danger-soft",
+                text: `清理备份表 (${remainingBackups.length})`,
+                onClick: () =>
+                  onCleanupBackups({
+                    runId,
+                    connectionId: receipt.target_connection_id || "",
+                    backupTables: remainingBackups,
+                  }),
+              })
+            : el("span", { className: "tk-pill is-success", text: "✓ 备份已清理" })
           : null,
         isDdlSync && receipt.snapshot_id && onRestoreSnapshot
           ? el("button", {
