@@ -86,6 +86,24 @@ _EXCLUDED_BACKUP_PATTERNS = (
     re.compile(r"_bak_", re.IGNORECASE),
 )
 
+# 严格匹配 ddl_sync 自动生成的安全备份表后缀（含碰撞序号 _1/_2）
+DDL_SYNC_BACKUP_TABLE_RE = re.compile(
+    r"^(?P<base>.+?)_bak_(?P<ymd>\d{8})_(?P<hms>\d{6})(?:_(?P<seq>\d+))?$",
+    re.IGNORECASE,
+)
+
+_SYSTEM_SCHEMAS_LOWER = frozenset(
+    {
+        "pg_catalog",
+        "information_schema",
+        "pg_toast",
+        "cstore",
+        "dbe_perf",
+        "sqlite_master",
+        "sqlite_temp_master",
+    }
+)
+
 _IDENT_PART = r'(?:"(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)'
 
 
@@ -95,6 +113,39 @@ def is_excluded_backup_table(table_name: str) -> bool:
     if not name:
         return True
     return any(p.search(name) for p in _EXCLUDED_BACKUP_PATTERNS)
+
+
+def is_system_schema(schema_name: str) -> bool:
+    """判断 Schema 是否属于数据库系统目录（严禁执行清理/删除）."""
+    low = str(schema_name or "").strip().strip('"').lower()
+    if not low:
+        return False
+    return low in _SYSTEM_SCHEMAS_LOWER or low.startswith("pg_toast") or low.startswith("pg_temp")
+
+
+def parse_ddl_sync_backup_table(table_name: str) -> Optional[Dict[str, str]]:
+    """严格解析由 ddl_sync 生成的时间戳备份表名；非备份表返回 None."""
+    clean = str(table_name or "").strip().strip('"')
+    if not clean or clean.lower().startswith("sqlite_"):
+        return None
+    m = DDL_SYNC_BACKUP_TABLE_RE.match(clean)
+    if not m:
+        return None
+    ymd = m.group("ymd")
+    hms = m.group("hms")
+    backup_time = f"{ymd[0:4]}-{ymd[4:6]}-{ymd[6:8]} {hms[0:2]}:{hms[2:4]}:{hms[4:6]}"
+    return {
+        "base_hint": m.group("base"),
+        "backup_time": backup_time,
+        "ymd": ymd,
+        "hms": hms,
+        "seq": m.group("seq") or "",
+    }
+
+
+def is_ddl_sync_backup_table(table_name: str) -> bool:
+    """硬性白名单校验：仅允许清理严格符合 *_bak_YYYYMMDD_HHMMSS[_N] 规范的备份表."""
+    return parse_ddl_sync_backup_table(table_name) is not None
 
 
 def split_sql_statements(sql_text: str) -> List[str]:

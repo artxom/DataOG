@@ -899,6 +899,28 @@ class DialectAdapter(abc.ABC):
         _ = (session, new_schema, new_table, bak_schema, bak_table, env)
         raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现备份表数据回插")
 
+    def list_backup_tables(
+        self,
+        session: ManagedDbSession,
+        *,
+        schema_filter: str = "",
+        env: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        _ = (session, schema_filter, env)
+        raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现历史备份表扫描")
+
+    def drop_backup_table(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        cascade: bool = False,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = (session, schema_name, table_name, cascade, env)
+        raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现备份表安全清理")
+
     def list_active_sessions(self, session: ManagedDbSession, *, filters: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现集群活跃会话监控")
 

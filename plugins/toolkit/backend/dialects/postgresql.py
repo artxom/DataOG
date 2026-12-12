@@ -9,7 +9,13 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..db_session import ManagedDbSession
-from ..ddl_sanitizer import build_restore_column_select_expr, make_safe_backup_name
+from ..ddl_sanitizer import (
+    build_restore_column_select_expr,
+    is_ddl_sync_backup_table,
+    is_system_schema,
+    make_safe_backup_name,
+    parse_ddl_sync_backup_table,
+)
 from .base import (
     SYSTEM_SCHEMAS,
     ColumnMeta,
@@ -1715,4 +1721,134 @@ class PostgresDialectAdapter(DialectAdapter):
             "type_cast_cols": type_cast_cols,
             "resynced_sequences": resynced_seqs,
             "executed_sqls": executed_sqls,
+        }
+
+    def list_backup_tables(
+        self,
+        session: ManagedDbSession,
+        *,
+        schema_filter: str = "",
+        env: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        eff_env = env or self.probe_ddl_env(session)
+        part_clause = "AND NOT c.relispartition" if eff_env.get("has_relispartition") else ""
+        sch_clean = str(schema_filter or "").strip().strip('"')
+        where_extra = "AND lower(n.nspname) = lower(%s)" if sch_clean else ""
+        params: Tuple[Any, ...] = (sch_clean,) if sch_clean else ()
+
+        sql_with_size = f"""
+            SELECT n.nspname::text,
+                   c.relname::text,
+                   c.relkind::text,
+                   GREATEST(0, COALESCE(c.reltuples, 0))::bigint,
+                   COALESCE(pg_catalog.pg_total_relation_size(c.oid), 0)::bigint
+            FROM pg_catalog.pg_class c
+            INNER JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('r', 'p')
+              {part_clause}
+              AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'cstore', 'dbe_perf')
+              AND n.nspname NOT LIKE 'pg_toast%%'
+              AND n.nspname NOT LIKE 'pg_temp%%'
+              AND c.relname LIKE '%%\\_bak\\_%%' ESCAPE '\\'
+              {where_extra}
+            ORDER BY n.nspname, c.relname
+        """
+        rows = session.probe_all(sql_with_size, params)
+        if rows is None:
+            sql_no_size = f"""
+                SELECT n.nspname::text,
+                       c.relname::text,
+                       c.relkind::text,
+                       GREATEST(0, COALESCE(c.reltuples, 0))::bigint,
+                       0::bigint
+                FROM pg_catalog.pg_class c
+                INNER JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p')
+                  {part_clause}
+                  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'cstore', 'dbe_perf')
+                  AND n.nspname NOT LIKE 'pg_toast%%'
+                  AND n.nspname NOT LIKE 'pg_temp%%'
+                  AND c.relname LIKE '%%\\_bak\\_%%' ESCAPE '\\'
+                  {where_extra}
+                ORDER BY n.nspname, c.relname
+            """
+            rows = session.probe_all(sql_no_size, params) or []
+
+        items: List[Dict[str, Any]] = []
+        for r in rows:
+            sch = str(r[0] or "")
+            tbl = str(r[1] or "")
+            if is_system_schema(sch):
+                continue
+            parsed = parse_ddl_sync_backup_table(tbl)
+            if not parsed:
+                continue
+            items.append(
+                {
+                    "schema_name": sch,
+                    "table_name": tbl,
+                    "fq_name": f"{sch}.{tbl}" if sch else tbl,
+                    "backup_time": parsed["backup_time"],
+                    "base_hint": parsed["base_hint"],
+                    "row_count_est": max(0, int(r[3] or 0)),
+                    "size_bytes": max(0, int(r[4] or 0)),
+                    "is_partitioned": str(r[2] or "").lower() == "p",
+                    "exists": True,
+                }
+            )
+        items.sort(key=lambda x: (x["backup_time"], x["schema_name"], x["table_name"]), reverse=True)
+        return items
+
+    def drop_backup_table(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        cascade: bool = False,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = env
+        sch_in = str(schema_name or "").strip().strip('"')
+        tbl_in = str(table_name or "").strip().strip('"')
+        if is_system_schema(sch_in):
+            raise ValueError(f"严禁清理系统目录 [{sch_in}] 下的对象")
+        if not is_ddl_sync_backup_table(tbl_in):
+            raise ValueError(f"安全护栏拦截：[{tbl_in}] 不是结构同步生成的 *_bak_YYYYMMDD_HHMMSS 备份表，禁止清理")
+
+        eff_sch = sch_in or self.get_current_schema(session) or self.default_schema or "public"
+        row = session.probe_one(
+            """
+            SELECT n.nspname::text, c.relname::text
+            FROM pg_catalog.pg_class c
+            INNER JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE lower(n.nspname) = lower(%s)
+              AND lower(c.relname) = lower(%s)
+              AND c.relkind IN ('r', 'p')
+            ORDER BY (n.nspname = %s AND c.relname = %s) DESC
+            LIMIT 1
+            """,
+            (eff_sch, tbl_in, eff_sch, tbl_in),
+        )
+        if not row:
+            return {
+                "dropped": False,
+                "already_gone": True,
+                "actual_schema": eff_sch,
+                "actual_table": tbl_in,
+                "executed_sql": "",
+            }
+        act_sch, act_tbl = str(row[0]), str(row[1])
+        if is_system_schema(act_sch) or not is_ddl_sync_backup_table(act_tbl):
+            raise ValueError(f"安全护栏拦截：目标 [{act_sch}.{act_tbl}] 不满足备份表白名单")
+
+        fq = self.format_fq_table(act_sch, act_tbl)
+        drop_sql = f"DROP TABLE IF EXISTS {fq}{' CASCADE' if cascade else ''}"
+        session.execute(drop_sql)
+        return {
+            "dropped": True,
+            "already_gone": False,
+            "actual_schema": act_sch,
+            "actual_table": act_tbl,
+            "executed_sql": drop_sql,
         }

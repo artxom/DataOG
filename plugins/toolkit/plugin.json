@@ -3,7 +3,7 @@
   "api_version": "4.0",
   "plugin_id": "toolkit",
   "name": "便利工具箱",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "summary": "面向 PostgreSQL / 华为 DWS / 星环 Inceptor(ORC ACID & ArgoDB) 的可审计数仓运维工具箱",
   "author": "artxom",
   "min_platform_version": "4.0.0",

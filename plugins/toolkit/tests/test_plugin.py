@@ -113,6 +113,7 @@ class TestPluginStandalone(unittest.TestCase):
         select_count = 0
         for rel in (
             "frontend/view.js",
+            "frontend/views/receipt_card.js",
             "frontend/views/copy_date_panel.js",
             "frontend/views/kill_lock_panel.js",
             "frontend/views/ddl_sync_panel.js",
@@ -211,6 +212,51 @@ class TestPluginStandalone(unittest.TestCase):
         self.assertNotIn("仅填参 · 绝不盲执 SQL", copy_src)
         self.assertNotIn("私有库永久留存 · 只增不删", audit_src)
         self.assertNotIn("可扩展工具箱架构与后续能力路线图", roadmap_src)
+
+        # 6. Anti-flicker / anti-jump guards: in-place Step 3 patching, step-change-only entrance, stable layout
+        for rel_name, src in (
+            ("ddl_sync_panel.js", ddl_src),
+            ("copy_date_panel.js", copy_src),
+            ("kill_lock_panel.js", kill_src),
+        ):
+            self.assertIn("_patchStep3Progress", src, msg=f"{rel_name} missing in-place Step 3 patcher")
+            self.assertIn("_renderedStep", src, msg=f"{rel_name} missing step-change guard")
+            self.assertNotIn(
+                '"tk-apple-card tk-stage-enter"',
+                src,
+                msg=f"{rel_name} must not unconditionally attach tk-stage-enter on every render",
+            )
+            self.assertNotIn(
+                "is-centered-y",
+                src,
+                msg=f"{rel_name} must not use vertical auto-centering that jumps as content height changes",
+            )
+            m_poll = re.search(r"_startProgressPolling\(taskId\)\s*\{", src)
+            self.assertIsNotNone(m_poll, msg=f"{rel_name} missing _startProgressPolling")
+            poll_body = self._extract_balanced_braces(src, m_poll.end() - 1)
+            self.assertNotIn(
+                "this.render()",
+                poll_body,
+                msg=f"{rel_name} _startProgressPolling must patch DOM in-place instead of calling this.render()",
+            )
+            self.assertIn(
+                "this._patchStep3Progress()",
+                poll_body,
+                msg=f"{rel_name} _startProgressPolling must invoke _patchStep3Progress()",
+            )
+
+        self.assertNotIn(".tk-center-stage.is-centered-y", css_src)
+        self.assertIn("scrollbar-gutter: stable;", css_src)
+        m_act = re.search(r"\.tk-activity-wrap\s*\{([^}]+)\}", css_src)
+        self.assertIsNotNone(m_act, msg="Missing .tk-activity-wrap rule")
+        self.assertIn("position: absolute;", m_act.group(1))
+
+        # 7. One-click backup table cleanup modal & receipt wiring
+        self.assertIn("openBackupCleanupModal", receipt_src)
+        self.assertIn("extractReceiptBackupTables", receipt_src)
+        self.assertIn("openBackupCleanupModal", ddl_src)
+        self.assertIn("openBackupCleanupModal", audit_src)
+        self.assertIn("清理备份表", receipt_src)
 
 
 if __name__ == "__main__":

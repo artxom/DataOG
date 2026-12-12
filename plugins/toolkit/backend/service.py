@@ -264,6 +264,38 @@ class ToolkitService:
             return {"ok": True, "found": False, "progress": None}
         return {"ok": True, "found": True, "progress": snap}
 
+    def list_ddl_backups(
+        self,
+        *,
+        connection_id: str = "",
+        run_id: str = "",
+        schema_filter: str = "",
+    ) -> Dict[str, Any]:
+        tool = self.registry.get("ddl_extract_restore")
+        return tool.list_backups(
+            self.ctx,
+            connection_id=connection_id,
+            run_id=run_id,
+            schema_filter=schema_filter,
+        )
+
+    def cleanup_ddl_backups(
+        self,
+        params: Dict[str, Any],
+        *,
+        task_id: str = "",
+        progress_cb: Optional[Callable[..., None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        tool = self.registry.get("ddl_extract_restore")
+        return tool.cleanup_backups(
+            self.ctx,
+            params,
+            task_id=task_id,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+
     def list_ddl_snapshots(self, limit: int = 50) -> List[Dict[str, Any]]:
         return self.ddl_snapshots.list_snapshots(limit=limit)
 
