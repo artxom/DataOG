@@ -1,0 +1,340 @@
+"""Data.O.G「数据迁移」插件 FastAPI 路由层 (router.py).
+
+全部 @router.* 端点严格注入 Gate 2 依赖 `get_platform_context` 并声明完整类型注解。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any, AsyncIterator, Dict
+
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import StreamingResponse
+
+from core.platform.context import PlatformContext, get_platform_context
+from core.platform.http_utils import MEDIA_TYPE_HTML, MEDIA_TYPE_JSON, file_download_response, json_error
+
+from .archive import inspect_archive
+from .audit import get_receipt, list_receipts, render_receipt_html
+from .guard import WriteGuardBlockedError, list_connection_guards, update_connection_guard
+from .index_guard import list_index_backups, restore_index_backup
+from .schemas import (
+    ArchiveInspectPayload,
+    GuardUpdatePayload,
+    JobResumePayload,
+    JobStartPayload,
+    JobStopPayload,
+    PlanRunPayload,
+    PlanSavePayload,
+    PreflightPayload,
+    ReconcilePayload,
+    ScheduleUpdatePayload,
+    SidecarSettingsPayload,
+)
+from .service import DataMigratorService
+from .sidecar_bridge import probe_sidecar_status, update_sidecar_settings
+
+router = APIRouter(prefix="/api/modules/data_migrator", tags=["data_migrator"])
+
+
+@router.get("/overview")
+def api_overview(ctx: PlatformContext = Depends(get_platform_context)) -> Dict[str, Any]:
+    return DataMigratorService(ctx).get_overview()
+
+
+# ---------- 环境分级与默认只读写入保护锁 ----------
+
+@router.get("/guards")
+def api_list_guards(ctx: PlatformContext = Depends(get_platform_context)) -> Dict[str, Any]:
+    DataMigratorService(ctx)
+    return {"ok": True, "items": list_connection_guards(ctx)}
+
+
+@router.put("/guards/{connection_id}")
+def api_update_guard(
+    connection_id: str,
+    payload: GuardUpdatePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        item = update_connection_guard(
+            ctx,
+            connection_id,
+            env_tier=payload.env_tier,
+            write_locked=payload.write_locked,
+            unlock_minutes=payload.unlock_minutes,
+            note=payload.note,
+        )
+        return {"ok": True, "item": item, "items": list_connection_guards(ctx)}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+# ---------- Rust Sidecar 与引擎设置 ----------
+
+@router.get("/sidecar")
+def api_get_sidecar(ctx: PlatformContext = Depends(get_platform_context)) -> Dict[str, Any]:
+    DataMigratorService(ctx)
+    return {"ok": True, "sidecar": probe_sidecar_status(ctx.store)}
+
+
+@router.put("/sidecar")
+def api_update_sidecar(
+    payload: SidecarSettingsPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        status = update_sidecar_settings(
+            ctx.store,
+            sidecar_path=payload.sidecar_path,
+            enabled=payload.enabled,
+            mask_salt=payload.mask_salt,
+            default_archive_dir=payload.default_archive_dir,
+        )
+        return {"ok": True, "sidecar": status}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+# ---------- 归档探测与迁移前置体检 ----------
+
+@router.post("/archive/inspect")
+def api_inspect_archive(
+    payload: ArchiveInspectPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        info = inspect_archive(payload.archive_path, verify_checksums=payload.verify_checksums)
+        return {"ok": True, "archive": info}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/preflight")
+def api_preflight(
+    payload: PreflightPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).preflight(payload.model_dump())
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+# ---------- 迁移作业生命周期：启动、实时遥测、双级停止、断点续跑 ----------
+
+@router.post("/jobs/start")
+def api_start_job(
+    payload: JobStartPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).start_job(payload.model_dump())
+    except WriteGuardBlockedError as exc:
+        return json_error(str(exc), 403)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.get("/jobs/{job_id}")
+def api_get_job(
+    job_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return {"ok": True, "job": DataMigratorService(ctx).get_job_detail(job_id)}
+    except Exception as exc:
+        return json_error(str(exc), 404)
+
+
+@router.get("/jobs/{job_id}/events")
+async def api_job_events(
+    job_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> StreamingResponse:
+    svc = DataMigratorService(ctx)
+
+    async def _gen() -> AsyncIterator[str]:
+        while True:
+            try:
+                snap = svc.get_job_detail(job_id)
+            except Exception as exc:
+                yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
+                return
+            yield f"event: progress\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
+            if snap.get("status") != "running":
+                yield f"event: done\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
+                return
+            await asyncio.sleep(0.35)
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")
+
+
+@router.post("/jobs/{job_id}/stop")
+def api_stop_job(
+    job_id: str,
+    payload: JobStopPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).stop_job(job_id, mode=payload.mode)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/jobs/{job_id}/resume")
+def api_resume_job(
+    job_id: str,
+    payload: JobResumePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).resume_job(
+            job_id,
+            mode=payload.mode,
+            run_sync=payload.run_sync,
+        )
+    except WriteGuardBlockedError as exc:
+        return json_error(str(exc), 403)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+# ---------- 跨库轧差核对 ----------
+
+@router.post("/reconcile")
+def api_reconcile(
+    payload: ReconcilePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).reconcile(payload.model_dump())
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+# ---------- 可复用方案集、轻定时与 Sidecar CLI 导出 ----------
+
+@router.get("/plans")
+def api_list_plans(ctx: PlatformContext = Depends(get_platform_context)) -> Dict[str, Any]:
+    return {"ok": True, "items": DataMigratorService(ctx).list_plans()}
+
+
+@router.post("/plans")
+def api_save_plan(
+    payload: PlanSavePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        item = DataMigratorService(ctx).save_plan(payload.model_dump())
+        return {"ok": True, "item": item}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.delete("/plans/{plan_id}")
+def api_delete_plan(
+    plan_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Dict[str, Any]:
+    deleted = DataMigratorService(ctx).delete_plan(plan_id)
+    return {"ok": True, "deleted": deleted}
+
+
+@router.post("/plans/{plan_id}/run")
+def api_run_plan(
+    plan_id: str,
+    payload: PlanRunPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).run_plan(
+            plan_id,
+            variables=payload.variables,
+            run_sync=payload.run_sync,
+        )
+    except WriteGuardBlockedError as exc:
+        return json_error(str(exc), 403)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.get("/plans/{plan_id}/cli-export")
+def api_export_plan_cli(
+    plan_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return {"ok": True, "bundle": DataMigratorService(ctx).export_plan_cli(plan_id)}
+    except Exception as exc:
+        return json_error(str(exc), 404)
+
+
+@router.put("/plans/{plan_id}/schedule")
+def api_update_schedule(
+    plan_id: str,
+    payload: ScheduleUpdatePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        sched = DataMigratorService(ctx).update_schedule(plan_id, payload.model_dump())
+        return {"ok": True, "schedule": sched}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+# ---------- 审计回执账本与防丢索引恢复 ----------
+
+@router.get("/receipts")
+def api_list_receipts(
+    limit: int = Query(default=60, ge=1, le=300),
+    action_type: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Dict[str, Any]:
+    DataMigratorService(ctx)
+    items = list_receipts(ctx.store, limit=limit, action_type=action_type)
+    pending_indexes = list_index_backups(ctx.store, pending_only=True)
+    return {"ok": True, "items": items, "pending_indexes": pending_indexes}
+
+
+@router.get("/receipts/{receipt_id}/download")
+def api_download_receipt(
+    receipt_id: str,
+    fmt: str = Query(default="html"),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    DataMigratorService(ctx)
+    rcp = get_receipt(ctx.store, receipt_id)
+    if not rcp:
+        return json_error(f"未找到回执记录: {receipt_id}", 404)
+    if str(fmt or "html").lower() == "json":
+        raw = json.dumps(rcp, ensure_ascii=False, indent=2).encode("utf-8")
+        return file_download_response(raw, f"{rcp['receipt_id']}.json", media_type=MEDIA_TYPE_JSON)
+    html_bytes = render_receipt_html(rcp).encode("utf-8")
+    return file_download_response(html_bytes, f"{rcp['receipt_id']}.html", media_type=MEDIA_TYPE_HTML)
+
+
+@router.get("/index-backups")
+def api_list_index_backups(
+    pending_only: bool = Query(default=False),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Dict[str, Any]:
+    DataMigratorService(ctx)
+    return {"ok": True, "items": list_index_backups(ctx.store, pending_only=pending_only)}
+
+
+@router.post("/index-backups/{backup_id}/restore")
+def api_restore_index_backup(
+    backup_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        res = restore_index_backup(ctx, backup_id)
+        return {"ok": True, "result": res}
+    except Exception as exc:
+        return json_error(str(exc), 400)

@@ -1,0 +1,117 @@
+"""Data.O.G 数据迁移插件 Pydantic 请求契约模型 (schemas.py)."""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class GuardUpdatePayload(BaseModel):
+    env_tier: str = Field(..., min_length=1, max_length=24)
+    write_locked: bool = True
+    unlock_minutes: int = Field(default=30, ge=0, le=1440)
+    note: str = Field(default="", max_length=200)
+
+
+class SidecarSettingsPayload(BaseModel):
+    sidecar_path: Optional[str] = None
+    enabled: Optional[bool] = None
+    mask_salt: Optional[str] = None
+    default_archive_dir: Optional[str] = None
+
+
+class ColumnMappingItem(BaseModel):
+    source_column: str
+    source_type: str = ""
+    target_column: str = ""
+    target_type: str = ""
+    is_not_null: bool = False
+    is_primary_key: bool = False
+    keep: bool = True
+    mask_rule: str = "none"
+
+
+class DerivedColumnItem(BaseModel):
+    expr: str
+    target_column: str
+    target_type: str = "VARCHAR(64)"
+    keep: bool = True
+
+
+class TableSpecPayload(BaseModel):
+    src_schema: str = ""
+    src_table: str
+    tgt_schema: str = ""
+    tgt_table: str = ""
+    write_mode: str = ""
+    where_sql: str = ""
+    delete_where_sql: str = ""
+    shard_strategy: str = "auto"
+    shard_column: str = ""
+    shard_count: int = Field(default=0, ge=0, le=32)
+    custom_predicates: List[str] = Field(default_factory=list)
+    key_columns: List[str] = Field(default_factory=list)
+    column_mappings: List[ColumnMappingItem] = Field(default_factory=list)
+    derived_columns: List[DerivedColumnItem] = Field(default_factory=list)
+    reconcile_columns: List[str] = Field(default_factory=list)
+    auto_create_target: bool = True
+
+
+class PreflightPayload(BaseModel):
+    job_mode: str = "db2db"  # db2db | export | restore
+    src_conn_id: str = ""
+    tgt_conn_id: str = ""
+    archive_path: str = ""
+    archive_compression: str = "gzip"
+    write_mode: str = "append"
+    perf_preset: str = "balanced"
+    variables: Dict[str, Any] = Field(default_factory=dict)
+    advanced: Dict[str, Any] = Field(default_factory=dict)
+    tables: List[TableSpecPayload] = Field(default_factory=list)
+
+
+class JobStartPayload(PreflightPayload):
+    title: str = ""
+    plan_id: str = ""
+    run_sync: bool = False  # 测试或轻量任务可选择同步等待完成
+
+
+class JobStopPayload(BaseModel):
+    mode: str = "graceful"  # graceful | abort
+
+
+class JobResumePayload(BaseModel):
+    mode: str = "unfinished"  # unfinished | failed_only | fresh
+    run_sync: bool = False
+
+
+class ReconcilePayload(BaseModel):
+    job_id: str = ""
+    src_conn_id: str = ""
+    tgt_conn_id: str = ""
+    variables: Dict[str, Any] = Field(default_factory=dict)
+    tables: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class ArchiveInspectPayload(BaseModel):
+    archive_path: str
+    verify_checksums: bool = False
+
+
+class PlanSavePayload(PreflightPayload):
+    plan_id: str = ""
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=400)
+
+
+class PlanRunPayload(BaseModel):
+    variables: Dict[str, Any] = Field(default_factory=dict)
+    run_sync: bool = False
+
+
+class ScheduleUpdatePayload(BaseModel):
+    cron_expr: str = Field(default="30 2 * * *", min_length=5, max_length=80)
+    enabled: bool = False
+    skip_if_running: bool = True
+    variables: Dict[str, Any] = Field(default_factory=dict)

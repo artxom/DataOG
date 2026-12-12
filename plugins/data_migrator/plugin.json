@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "api_version": "4.0",
+  "plugin_id": "data_migrator",
+  "name": "数据迁移",
+  "version": "1.0.0",
+  "summary": "高性能异构数据库迁移、极速摆渡归档与轧差验收工作台",
+  "author": "artxom",
+  "min_platform_version": "4.0.0",
+  "max_platform_version": "",
+  "desktop_app": {
+    "app_id": "data_migrator",
+    "title": "数据迁移",
+    "default_summary": "异构数据迁移 · 归档摆渡 · 轧差验收",
+    "entry_js": "register.js",
+    "stylesheets": [
+      "style.css"
+    ],
+    "order": 70
+  },
+  "backend": {
+    "entry": "backend/__init__.py",
+    "api_prefix": "/api/modules/data_migrator"
+  },
+  "storage": {
+    "workspace_tables": [
+      "plg_data_migrator_plans",
+      "plg_data_migrator_plan_tables",
+      "plg_data_migrator_schedules"
+    ],
+    "private_tables": [
+      "plg_data_migrator_conn_guards",
+      "plg_data_migrator_jobs",
+      "plg_data_migrator_shards",
+      "plg_data_migrator_index_backups",
+      "plg_data_migrator_audit_receipts",
+      "plg_data_migrator_settings"
+    ],
+    "workspace_meta_keys": [
+      "data_migrator_last_src_conn_id",
+      "data_migrator_last_tgt_conn_id",
+      "data_migrator_last_plan_id"
+    ]
+  }
+}
