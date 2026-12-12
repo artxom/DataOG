@@ -1,0 +1,1486 @@
+"""Data.O.G「数据迁移」插件核心编排主服务 (service.py).
+
+统一协调：
+- 概览、连接安全写锁、Rust Sidecar 引擎探测与配置；
+- 迁移前置体检（元数据探测、星型类型诊断、金融小数锁、智能分片与通道规划）；
+- 异步/同步作业运行、双级停止（安全暂停/秒级强停）、实时吞吐遥测与断点持久化；
+- 断点续跑（铁律跳过清表与删表重建）、合并防丢索引卸建与恢复、.dogarc 原子归档导出与还原；
+- 并发跨库行数/金额轧差核对、方案集与轻定时调度、不可篡改 SHA-256 审计账本。
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from typing import Any, Dict, List, Optional, Sequence
+
+from core.platform.context import PlatformContext
+
+from .archive import (
+    inspect_archive,
+    iter_archive_shard_batches,
+    resolve_builtin_compression,
+    write_archive_manifest,
+    write_csv_shard_atomic,
+)
+from .audit import attach_reconcile_to_receipt, get_receipt, list_receipts, record_receipt
+from .db_session import get_endpoint_fingerprint, get_profile_summary, open_readonly_conn, open_writable_conn
+from .engines import CancelToken, build_select_expressions, get_protocol_adapter, run_decoupled_db2db_table
+from .guard import assert_write_allowed, get_connection_guard, list_connection_guards
+from .index_guard import backup_and_drop_secondary_indexes, list_index_backups, restore_index_backup
+from .masking import MASK_RULES, compile_row_transformer, render_sql_variables
+from .planner import (
+    PERF_PRESETS,
+    compute_job_fingerprint,
+    plan_table_shards,
+    resolve_perf_config,
+    select_adaptive_highway,
+)
+from .reconciler import reconcile_table_pair
+from .scheduler import LOCAL_SCHEDULER, upsert_plan_schedule
+from .sidecar_bridge import (
+    SETTING_MASK_SALT,
+    export_plan_cli_bundle,
+    get_setting,
+    probe_sidecar_status,
+)
+from .storage_schema import ensure_migrator_schema
+from .type_mapper import (
+    build_create_table_ddl,
+    map_column_type,
+    normalize_dialect,
+    qualify_table,
+    validate_no_financial_downgrade,
+)
+
+
+def _now_str() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _safe_slug(text: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9_]+", "_", str(text or "table")).strip("_") or "table"
+
+
+class _LiveJobState:
+    """运行中任务的实时遥测内存态（供 SSE 与轮询零延迟读取）."""
+
+    def __init__(self, job_id: str, total_tables: int, total_shards: int, engine_used: str) -> None:
+        self.lock = threading.Lock()
+        self.job_id = job_id
+        self.cancel_token = CancelToken()
+        self.status = "running"
+        self.engine_used = engine_used
+        self.total_tables = total_tables
+        self.done_tables = 0
+        self.total_shards = max(1, total_shards)
+        self.done_shards = 0
+        self.failed_shards = 0
+        self.rows_done = 0
+        self.bytes_done = 0
+        self.mem_mb = 0.0
+        self.mb_per_sec = 0.0
+        self.sparkline: List[float] = [0.0]
+        self.current_table = ""
+        self.active_highway = ""
+        self.started_ts = time.perf_counter()
+        self.table_states: List[Dict[str, Any]] = []
+        self.shards: List[Dict[str, Any]] = []
+        self.error_msg = ""
+        self._last_sample_ts = self.started_ts
+        self._last_sample_bytes = 0
+
+    def add_progress(self, rows: int, nbytes: int, mem_bytes: int) -> None:
+        now = time.perf_counter()
+        with self.lock:
+            self.rows_done += int(rows or 0)
+            self.bytes_done += int(nbytes or 0)
+            self.mem_mb = round(max(0, mem_bytes) / (1024 * 1024), 1)
+            dt = now - self._last_sample_ts
+            if dt >= 0.35:
+                delta_b = max(0, self.bytes_done - self._last_sample_bytes)
+                spd = round((delta_b / (1024 * 1024)) / max(0.05, dt), 2)
+                self.mb_per_sec = spd
+                self.sparkline = (self.sparkline + [spd])[-18:]
+                self._last_sample_ts = now
+                self._last_sample_bytes = self.bytes_done
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            elapsed_ms = int((time.perf_counter() - self.started_ts) * 1000)
+            pct = 100 if self.status == "done" else min(99, int((self.done_shards / max(1, self.total_shards)) * 100))
+            if self.status == "running" and pct == 0 and self.rows_done > 0:
+                pct = 5
+            avg_spd = round((self.bytes_done / (1024 * 1024)) / max(0.05, elapsed_ms / 1000.0), 2)
+            return {
+                "job_id": self.job_id,
+                "status": self.status,
+                "engine_used": self.engine_used,
+                "pct": pct,
+                "total_tables": self.total_tables,
+                "done_tables": self.done_tables,
+                "total_shards": self.total_shards,
+                "done_shards": self.done_shards,
+                "failed_shards": self.failed_shards,
+                "rows_done": self.rows_done,
+                "bytes_done": self.bytes_done,
+                "mem_mb": self.mem_mb,
+                "mb_per_sec": self.mb_per_sec or avg_spd,
+                "avg_mb_per_sec": avg_spd,
+                "sparkline": list(self.sparkline),
+                "current_table": self.current_table,
+                "active_highway": self.active_highway,
+                "elapsed_ms": elapsed_ms,
+                "table_states": [dict(t) for t in self.table_states],
+                "shards": [dict(s) for s in self.shards],
+                "error_msg": self.error_msg,
+            }
+
+
+_LIVE_JOBS_LOCK = threading.Lock()
+_LIVE_JOBS: Dict[str, _LiveJobState] = {}
+
+
+class DataMigratorService:
+    """Data.O.G 数据迁移插件核心服务."""
+
+    def __init__(self, ctx: PlatformContext) -> None:
+        self.ctx = ctx
+        ensure_migrator_schema(ctx.store)
+
+    # =========================================================================
+    # 1. 概览与基础字典
+    # =========================================================================
+
+    def get_overview(self) -> Dict[str, Any]:
+        connections = list_connection_guards(self.ctx)
+        sidecar = probe_sidecar_status(self.ctx.store)
+        pending_indexes = list_index_backups(self.ctx.store, pending_only=True)
+        plans = self.list_plans()
+        receipts = list_receipts(self.ctx.store, limit=50)
+        active_jobs = []
+        with _LIVE_JOBS_LOCK:
+            for j in _LIVE_JOBS.values():
+                if j.status == "running":
+                    active_jobs.append(j.snapshot())
+
+        return {
+            "ok": True,
+            "plugin_id": "data_migrator",
+            "connections": connections,
+            "sidecar": sidecar,
+            "presets": list(PERF_PRESETS.values()),
+            "mask_rules": [{"id": k, **v} for k, v in MASK_RULES.items()],
+            "write_modes": [
+                {"id": "append", "label": "追加写入"},
+                {"id": "truncate", "label": "清表重灌"},
+                {"id": "delete_insert", "label": "按日期先删后写"},
+                {"id": "recreate", "label": "删表重建"},
+                {"id": "upsert", "label": "主键合并"},
+            ],
+            "last_src_conn_id": self.ctx.store.get_meta("data_migrator_last_src_conn_id", ""),
+            "last_tgt_conn_id": self.ctx.store.get_meta("data_migrator_last_tgt_conn_id", ""),
+            "plan_count": len(plans),
+            "receipt_count": len(receipts),
+            "pending_index_count": len(pending_indexes),
+            "pending_indexes": pending_indexes,
+            "active_jobs": active_jobs,
+        }
+
+    # =========================================================================
+    # 2. 迁移前置体检：表结构探查、星型映射、智能分片与通道规划
+    # =========================================================================
+
+    def _get_source_columns(
+        self,
+        *,
+        job_mode: str,
+        src_conn_id: str,
+        archive_manifest: Optional[Dict[str, Any]],
+        src_schema: str,
+        src_table: str,
+    ) -> Dict[str, Any]:
+        if job_mode == "restore":
+            if not archive_manifest:
+                raise ValueError("归档还原模式必须提供有效的 .dogarc 归档路径")
+            for tbl in archive_manifest.get("tables") or []:
+                if tbl.get("table_name") == src_table and (not src_schema or tbl.get("schema_name") == src_schema):
+                    return {
+                        "columns": tbl.get("columns") or [],
+                        "primary_keys": tbl.get("primary_keys") or [],
+                        "distribute_keys": tbl.get("distribute_keys") or [],
+                        "archive_table_meta": tbl,
+                    }
+            raise ValueError(f"归档清单中未找到表 {src_schema}.{src_table}")
+
+        meta = self.ctx.metadata_hub.get_table_metadata(src_conn_id, src_schema or "main", src_table)
+        if hasattr(meta, "to_dict"):
+            meta_dict = meta.to_dict()
+        elif isinstance(meta, dict):
+            meta_dict = meta
+        else:
+            meta_dict = {"columns": []}
+        cols = meta_dict.get("columns") or []
+        pks = list(meta_dict.get("primary_keys") or [])
+        if not pks:
+            pks = [str(c.get("column_name")) for c in cols if c.get("is_primary_key")]
+        return {
+            "columns": cols,
+            "primary_keys": pks,
+            "distribute_keys": list(meta_dict.get("distribute_keys") or []),
+            "archive_table_meta": None,
+        }
+
+    def preflight(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        job_mode = str(req.get("job_mode") or "db2db").strip().lower()
+        src_conn_id = str(req.get("src_conn_id") or "").strip()
+        tgt_conn_id = str(req.get("tgt_conn_id") or "").strip()
+        archive_path = str(req.get("archive_path") or "").strip()
+        archive_comp = str(req.get("archive_compression") or "gzip").strip().lower()
+        write_mode = str(req.get("write_mode") or "append").strip().lower()
+        perf_preset = str(req.get("perf_preset") or "balanced").strip().lower()
+        variables = dict(req.get("variables") or {})
+        advanced = dict(req.get("advanced") or {})
+        raw_tables = list(req.get("tables") or [])
+
+        src_prof = self.ctx.connection_hub.require_profile(src_conn_id) if job_mode != "restore" and src_conn_id else None
+        tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id) if job_mode != "export" and tgt_conn_id else None
+        archive_info = inspect_archive(archive_path) if job_mode == "restore" and archive_path else None
+
+        if job_mode == "restore" and archive_info and not raw_tables:
+            raw_tables = [
+                {
+                    "src_schema": t.get("schema_name", ""),
+                    "src_table": t.get("table_name", ""),
+                    "tgt_schema": getattr(tgt_prof, "default_schema", "") if tgt_prof else "",
+                    "tgt_table": t.get("table_name", ""),
+                }
+                for t in archive_info.get("tables") or []
+            ]
+
+        if not raw_tables:
+            raise ValueError("请至少选择 1 张需要迁移或归档的表")
+
+        src_db_type = (
+            normalize_dialect(archive_info.get("source_db_type", "SQLITE"))
+            if job_mode == "restore" and archive_info
+            else normalize_dialect(getattr(src_prof, "db_type", "SQLITE"))
+        )
+        tgt_db_type = (
+            src_db_type
+            if job_mode == "export"
+            else normalize_dialect(getattr(tgt_prof, "db_type", "SQLITE"))
+        )
+
+        sidecar = probe_sidecar_status(self.ctx.store)
+        perf_cfg = resolve_perf_config(perf_preset, advanced)
+        tgt_guard = get_connection_guard(self.ctx.store, tgt_conn_id) if tgt_conn_id and job_mode != "export" else None
+
+        planned_tables: List[Dict[str, Any]] = []
+        total_est_rows = 0
+        total_shards = 0
+
+        for spec in raw_tables:
+            src_schema = str(spec.get("src_schema") or (getattr(src_prof, "default_schema", "") if src_prof else "") or "main").strip()
+            src_table = str(spec.get("src_table") or "").strip()
+            tgt_schema = str(spec.get("tgt_schema") or (getattr(tgt_prof, "default_schema", "") if tgt_prof else src_schema) or "main").strip()
+            tgt_table = str(spec.get("tgt_table") or src_table).strip()
+            eff_write_mode = str(spec.get("write_mode") or write_mode).strip().lower()
+            where_sql = str(spec.get("where_sql") or "").strip()
+            delete_where_sql = str(spec.get("delete_where_sql") or where_sql).strip()
+
+            meta_info = self._get_source_columns(
+                job_mode=job_mode,
+                src_conn_id=src_conn_id,
+                archive_manifest=archive_info,
+                src_schema=src_schema,
+                src_table=src_table,
+            )
+            src_cols = meta_info["columns"]
+            pks = list(spec.get("key_columns") or meta_info["primary_keys"])
+
+            # 合并用户已调优的列映射或自动通过星型中间体系推导
+            existing_map = {
+                str(c.get("source_column") or "").lower(): c
+                for c in (spec.get("column_mappings") or [])
+                if c.get("source_column")
+            }
+            mappings: List[Dict[str, Any]] = []
+            warn_cnt = 0
+            confirm_cnt = 0
+            mask_cnt = 0
+            auto_reconcile_cols: List[str] = []
+
+            for c in src_cols:
+                cname = str(c.get("column_name") or "")
+                ctype = str(c.get("data_type") or "TEXT")
+                mapped = map_column_type(ctype, src_db_type, tgt_db_type)
+                user_c = existing_map.get(cname.lower())
+
+                tgt_col_name = str(user_c.get("target_column") or cname) if user_c else cname
+                tgt_col_type = str(user_c.get("target_type") or mapped["target_type"]) if user_c else mapped["target_type"]
+                keep = bool(user_c.get("keep", True)) if user_c else True
+                mask_rule = str(user_c.get("mask_rule") or "none") if user_c else "none"
+                if keep:
+                    validate_no_financial_downgrade(ctype, tgt_col_type)
+                    if mask_rule != "none":
+                        mask_cnt += 1
+                    if mapped["diag_level"] == "semantic_warn":
+                        warn_cnt += 1
+                    elif mapped["diag_level"] == "manual_confirm":
+                        confirm_cnt += 1
+                    if mapped["is_financial_decimal"] or any(
+                        tok in ctype.lower() for tok in ("amt", "decimal", "numeric", "real", "double", "float")
+                    ) or any(tok in cname.lower() for tok in ("amt", "amount", "bal", "balance", "limit")):
+                        auto_reconcile_cols.append(cname)
+
+                mappings.append(
+                    {
+                        "source_column": cname,
+                        "source_type": ctype,
+                        "target_column": tgt_col_name,
+                        "target_type": tgt_col_type,
+                        "is_not_null": bool(c.get("is_not_null")),
+                        "is_primary_key": bool(c.get("is_primary_key")) or (cname in pks),
+                        "keep": keep,
+                        "mask_rule": mask_rule,
+                        "diag_level": mapped["diag_level"],
+                        "diag_note": mapped["diag_note"],
+                        "is_financial_decimal": mapped["is_financial_decimal"],
+                    }
+                )
+
+            derived_cols = list(spec.get("derived_columns") or [])
+            ddl_cols = list(mappings) + [
+                {
+                    "target_column": d.get("target_column"),
+                    "target_type": d.get("target_type") or "VARCHAR(64)",
+                    "keep": bool(d.get("keep", True)),
+                }
+                for d in derived_cols
+            ]
+            create_ddl = build_create_table_ddl(
+                tgt_schema,
+                tgt_table,
+                ddl_cols,
+                tgt_db_type,
+                primary_keys=pks,
+                distribute_keys=meta_info["distribute_keys"],
+            )
+
+            highway = select_adaptive_highway(
+                job_mode=job_mode,
+                src_profile=src_prof,
+                tgt_profile=tgt_prof,
+                column_mappings=mappings,
+                rust_sidecar_ready=bool(sidecar.get("available")),
+                archive_compression=archive_comp,
+            )
+
+            if job_mode == "restore" and meta_info.get("archive_table_meta"):
+                arc_shards = meta_info["archive_table_meta"].get("shards") or []
+                shard_plan = {
+                    "strategy_used": "archive_shards",
+                    "strategy_label": f"归档分片直读 ({len(arc_shards)} 片)",
+                    "estimated_rows": sum(int(s.get("rows") or 0) for s in arc_shards),
+                    "shards": [
+                        {
+                            "shard_idx": int(s.get("shard_idx", i)),
+                            "label": str(s.get("file") or f"shard_{i}"),
+                            "predicate_sql": "",
+                            "archive_shard": s,
+                        }
+                        for i, s in enumerate(arc_shards)
+                    ],
+                }
+            else:
+                shard_plan = plan_table_shards(
+                    self.ctx,
+                    src_conn_id=src_conn_id,
+                    schema_name=src_schema,
+                    table_name=src_table,
+                    columns=src_cols,
+                    highway=highway,
+                    perf_cfg=perf_cfg,
+                    shard_strategy=str(spec.get("shard_strategy") or "auto"),
+                    shard_column=str(spec.get("shard_column") or ""),
+                    requested_shards=int(spec.get("shard_count") or 0),
+                    base_where=where_sql,
+                    custom_predicates=spec.get("custom_predicates") or [],
+                    variables=variables,
+                )
+
+            reconcile_cols = list(spec.get("reconcile_columns") or auto_reconcile_cols[:4])
+            est_rows = int(shard_plan.get("estimated_rows") or 0)
+            total_est_rows += est_rows
+            total_shards += len(shard_plan.get("shards") or [])
+
+            planned_tables.append(
+                {
+                    "table_key": f"{src_schema}.{src_table}",
+                    "src_schema": src_schema,
+                    "src_table": src_table,
+                    "tgt_schema": tgt_schema,
+                    "tgt_table": tgt_table,
+                    "write_mode": eff_write_mode,
+                    "where_sql": where_sql,
+                    "delete_where_sql": delete_where_sql,
+                    "key_columns": pks,
+                    "column_mappings": mappings,
+                    "derived_columns": derived_cols,
+                    "reconcile_columns": reconcile_cols,
+                    "auto_create_target": bool(spec.get("auto_create_target", True)),
+                    "create_ddl": create_ddl,
+                    "highway": highway,
+                    "shard_strategy_used": shard_plan["strategy_used"],
+                    "shard_strategy_label": shard_plan["strategy_label"],
+                    "shards": shard_plan["shards"],
+                    "estimated_rows": est_rows,
+                    "warn_count": warn_cnt,
+                    "confirm_count": confirm_cnt,
+                    "mask_count": mask_cnt,
+                }
+            )
+
+        src_fp = get_endpoint_fingerprint(src_prof) if src_prof else ""
+        tgt_fp = get_endpoint_fingerprint(tgt_prof) if tgt_prof else ""
+        fingerprint = compute_job_fingerprint(
+            job_mode=job_mode,
+            src_fp=src_fp,
+            tgt_fp=tgt_fp,
+            archive_path=archive_path,
+            write_mode=write_mode,
+            table_plans=planned_tables,
+        )
+
+        # 检查是否已有同指纹的未完成断点可续跑
+        resumable_job_id = ""
+        with self.ctx.store.module_db(scope="private") as conn:
+            row = conn.execute(
+                """
+                SELECT job_id FROM plg_data_migrator_jobs
+                WHERE fingerprint = ? AND status IN ('paused', 'aborted', 'failed', 'partial')
+                ORDER BY started_at DESC LIMIT 1
+                """,
+                (fingerprint,),
+            ).fetchone()
+            if row:
+                resumable_job_id = str(row["job_id"])
+
+        return {
+            "ok": True,
+            "job_mode": job_mode,
+            "src_db_type": src_db_type,
+            "tgt_db_type": tgt_db_type,
+            "source_summary": get_profile_summary(src_prof) if src_prof else {"name": archive_path, "db_type": src_db_type},
+            "target_summary": get_profile_summary(tgt_prof) if tgt_prof else {"name": archive_path, "db_type": tgt_db_type},
+            "target_guard": tgt_guard,
+            "perf_config": perf_cfg,
+            "sidecar_available": bool(sidecar.get("available")),
+            "fingerprint": fingerprint,
+            "resumable_job_id": resumable_job_id,
+            "total_estimated_rows": total_est_rows,
+            "total_shards": total_shards,
+            "tables": planned_tables,
+        }
+
+    # =========================================================================
+    # 3. 作业启动、断点持久化、双级停止与续跑（铁律禁清表）
+    # =========================================================================
+
+    def start_job(self, req: Dict[str, Any], *, is_resume: bool = False, resume_from_job_id: str = "", resume_mode: str = "unfinished") -> Dict[str, Any]:
+        plan = self.preflight(req)
+        job_mode = plan["job_mode"]
+        src_conn_id = str(req.get("src_conn_id") or "").strip()
+        tgt_conn_id = str(req.get("tgt_conn_id") or "").strip()
+        archive_path = str(req.get("archive_path") or "").strip()
+        archive_comp = str(req.get("archive_compression") or "gzip").strip().lower()
+        write_mode = str(req.get("write_mode") or "append").strip().lower()
+        perf_preset = str(req.get("perf_preset") or "balanced").strip().lower()
+        variables = dict(req.get("variables") or {})
+        tables = plan["tables"]
+
+        # 内核级写入安全护栏检查（未解锁目标库直接阻断并写不可篡改拦截日志）
+        tgt_guard = None
+        if job_mode != "export":
+            tgt_guard = assert_write_allowed(
+                self.ctx,
+                tgt_conn_id,
+                action=f"{job_mode}:{write_mode}",
+                target_objects=[f"{t['tgt_schema']}.{t['tgt_table']}" for t in tables],
+                source_label=plan["source_summary"].get("name", ""),
+            )
+        elif not archive_path:
+            raise ValueError("导出本地归档模式必须指定归档目录路径")
+
+        # 记录最近使用的连接
+        if src_conn_id:
+            self.ctx.store.save_meta("data_migrator_last_src_conn_id", src_conn_id)
+        if tgt_conn_id:
+            self.ctx.store.save_meta("data_migrator_last_tgt_conn_id", tgt_conn_id)
+
+        # 若为续跑，继承原作业已完成的分片状态
+        completed_shard_keys: Dict[str, Dict[str, Any]] = {}
+        if is_resume and resume_from_job_id and resume_mode != "fresh":
+            with self.ctx.store.module_db(scope="private") as conn:
+                rows = conn.execute(
+                    "SELECT * FROM plg_data_migrator_shards WHERE job_id = ?",
+                    (resume_from_job_id,),
+                ).fetchall()
+                for r in rows:
+                    d = dict(r)
+                    sk = f"{d['table_key']}::{d['shard_idx']}"
+                    if resume_mode == "failed_only":
+                        if d["status"] == "done":
+                            completed_shard_keys[sk] = d
+                    else:
+                        if d["status"] == "done":
+                            completed_shard_keys[sk] = d
+
+        job_id = f"JOB-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+        title = str(req.get("title") or "").strip() or (
+            f"{plan['source_summary'].get('name', '')} → {plan['target_summary'].get('name', '')}"
+        )
+        engine_used = tables[0]["highway"]["highway"] if tables else "builtin"
+        total_shards = sum(len(t["shards"]) for t in tables)
+        now_s = _now_str()
+
+        # 初始化作业主表与全部分片断点行
+        with self.ctx.store.module_db(scope="private") as conn:
+            conn.execute(
+                """
+                INSERT INTO plg_data_migrator_jobs (
+                    job_id, fingerprint, plan_id, title, job_mode,
+                    src_conn_id, src_label, tgt_conn_id, tgt_label,
+                    write_mode, perf_preset, engine_used, status, is_resume,
+                    total_tables, done_tables, total_shards, done_shards, failed_shards,
+                    total_rows, total_bytes, avg_mb_per_sec, elapsed_ms,
+                    config_json, summary_json, reconcile_json, error_msg, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, 0, ?, ?, 0, 0, 0, 0.0, 0, ?, '{}', '{}', '', ?, '')
+                """,
+                (
+                    job_id,
+                    plan["fingerprint"],
+                    str(req.get("plan_id") or ""),
+                    title,
+                    job_mode,
+                    src_conn_id,
+                    plan["source_summary"].get("name", ""),
+                    tgt_conn_id,
+                    plan["target_summary"].get("name", ""),
+                    write_mode,
+                    perf_preset,
+                    engine_used,
+                    1 if is_resume else 0,
+                    len(tables),
+                    total_shards,
+                    len(completed_shard_keys),
+                    json.dumps(req, ensure_ascii=False),
+                    now_s,
+                ),
+            )
+            for t in tables:
+                for sh in t["shards"]:
+                    sk = f"{t['table_key']}::{sh['shard_idx']}"
+                    prev = completed_shard_keys.get(sk)
+                    sid = f"{job_id}::{t['table_key']}::{sh['shard_idx']}"
+                    sh["shard_id"] = sid
+                    sh["table_key"] = t["table_key"]
+                    sh["strategy"] = t["shard_strategy_used"]
+                    if prev:
+                        sh["status"] = "done"
+                        sh["rows_done"] = int(prev.get("rows_done") or 0)
+                        sh["bytes_done"] = int(prev.get("bytes_done") or 0)
+                    else:
+                        sh["status"] = "pending"
+                        sh["rows_done"] = 0
+                        sh["bytes_done"] = 0
+                    conn.execute(
+                        """
+                        INSERT INTO plg_data_migrator_shards (
+                            shard_id, job_id, fingerprint, table_key, shard_idx,
+                            shard_label, predicate_sql, status, rows_done, bytes_done,
+                            elapsed_ms, error_msg, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
+                        """,
+                        (
+                            sid,
+                            job_id,
+                            plan["fingerprint"],
+                            t["table_key"],
+                            int(sh["shard_idx"]),
+                            str(sh.get("label") or ""),
+                            str(sh.get("predicate_sql") or ""),
+                            sh["status"],
+                            sh["rows_done"],
+                            sh["bytes_done"],
+                            now_s,
+                        ),
+                    )
+
+        live = _LiveJobState(job_id, len(tables), total_shards, engine_used)
+        live.done_shards = len(completed_shard_keys)
+        live.rows_done = sum(int(p.get("rows_done") or 0) for p in completed_shard_keys.values())
+        live.bytes_done = sum(int(p.get("bytes_done") or 0) for p in completed_shard_keys.values())
+        live.table_states = [
+            {
+                "table_key": t["table_key"],
+                "tgt_key": f"{t['tgt_schema']}.{t['tgt_table']}",
+                "status": "pending",
+                "rows_done": sum(int(s.get("rows_done") or 0) for s in t["shards"] if s.get("status") == "done"),
+                "highway": t["highway"]["highway"],
+                "shard_strategy": t["shard_strategy_label"],
+                "index_backup_id": "",
+                "sql_proofs": [],
+                "errors": [],
+            }
+            for t in tables
+        ]
+        live.shards = [
+            {
+                "shard_id": sh["shard_id"],
+                "table_key": t["table_key"],
+                "shard_idx": sh["shard_idx"],
+                "label": sh.get("label", ""),
+                "status": sh["status"],
+                "rows_done": sh["rows_done"],
+            }
+            for t in tables
+            for sh in t["shards"]
+        ]
+
+        with _LIVE_JOBS_LOCK:
+            _LIVE_JOBS[job_id] = live
+
+        runner_args = (
+            job_id,
+            plan,
+            req,
+            live,
+            bool(is_resume),
+            str(tgt_guard.get("env_tier", "")) if tgt_guard else "LOCAL",
+            archive_path,
+            archive_comp,
+            variables,
+        )
+
+        if req.get("run_sync"):
+            self._execute_job_worker(*runner_args)
+            return {"ok": True, "job": self.get_job_detail(job_id)}
+
+        th = threading.Thread(target=self._execute_job_worker, args=runner_args, daemon=True)
+        th.start()
+        return {"ok": True, "job_id": job_id, "job": live.snapshot()}
+
+    def _persist_shard_state(self, sh: Dict[str, Any]) -> None:
+        with self.ctx.store.module_db(scope="private") as conn:
+            conn.execute(
+                """
+                UPDATE plg_data_migrator_shards
+                SET status = ?, rows_done = ?, bytes_done = ?, elapsed_ms = ?, error_msg = ?, updated_at = ?
+                WHERE shard_id = ?
+                """,
+                (
+                    str(sh.get("status") or "pending"),
+                    int(sh.get("rows_done") or 0),
+                    int(sh.get("bytes_done") or 0),
+                    int(sh.get("elapsed_ms") or 0),
+                    str(sh.get("error_msg") or ""),
+                    _now_str(),
+                    str(sh.get("shard_id") or ""),
+                ),
+            )
+
+    def _execute_job_worker(
+        self,
+        job_id: str,
+        plan: Dict[str, Any],
+        req: Dict[str, Any],
+        live: _LiveJobState,
+        is_resume: bool,
+        env_tier: str,
+        archive_path: str,
+        archive_comp: str,
+        variables: Dict[str, Any],
+    ) -> None:
+        job_mode = plan["job_mode"]
+        src_conn_id = str(req.get("src_conn_id") or "").strip()
+        tgt_conn_id = str(req.get("tgt_conn_id") or "").strip()
+        perf_cfg = plan["perf_config"]
+        mask_salt = get_setting(self.ctx.store, SETTING_MASK_SALT, "dataog-migrator")
+        tables = plan["tables"]
+        plan_id = str(req.get("plan_id") or "")
+
+        src_adapter = get_protocol_adapter(plan["src_db_type"])
+        tgt_adapter = get_protocol_adapter(plan["tgt_db_type"])
+        archive_tables_manifest: List[Dict[str, Any]] = []
+        overall_errors: List[str] = []
+
+        def _on_shard_update(sh_upd: Dict[str, Any]) -> None:
+            self._persist_shard_state(sh_upd)
+            with live.lock:
+                for item in live.shards:
+                    if item["shard_id"] == sh_upd.get("shard_id"):
+                        item["status"] = sh_upd.get("status", item["status"])
+                        item["rows_done"] = int(sh_upd.get("rows_done") or item["rows_done"])
+                        break
+                live.done_shards = sum(1 for s in live.shards if s["status"] == "done")
+                live.failed_shards = sum(1 for s in live.shards if s["status"] == "failed")
+
+        try:
+            for t_idx, tplan in enumerate(tables):
+                if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
+                    break
+
+                with live.lock:
+                    live.current_table = tplan["table_key"]
+                    live.active_highway = tplan["highway"]["highway"]
+                    live.table_states[t_idx]["status"] = "running"
+
+                select_exprs, target_cols = build_select_expressions(
+                    tplan["column_mappings"],
+                    tplan["derived_columns"],
+                    plan["src_db_type"],
+                    lambda expr: render_sql_variables(expr, variables),
+                )
+                row_transformer = compile_row_transformer(
+                    tplan["column_mappings"],
+                    salt=mask_salt,
+                    always_clean_nul=any(
+                        str(c.get("mask_rule") or "none") != "none" for c in tplan["column_mappings"]
+                    ),
+                )
+                rendered_del_where = render_sql_variables(tplan.get("delete_where_sql") or "", variables)
+
+                # --- 模式 A：导出本地 .dogarc 归档 ---
+                if job_mode == "export":
+                    exported_shards: List[Dict[str, Any]] = []
+                    t_rows = 0
+                    t_bytes = 0
+                    t_errors: List[str] = []
+                    slug = _safe_slug(tplan["table_key"])
+                    for sh in tplan["shards"]:
+                        if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
+                            break
+                        if sh.get("status") == "done":
+                            continue
+                        t0 = time.perf_counter()
+                        _on_shard_update({**sh, "status": "running", "rows_done": 0, "bytes_done": 0})
+                        sel_sql = src_adapter.build_select_sql(
+                            tplan["src_schema"],
+                            tplan["src_table"],
+                            select_exprs,
+                            str(sh.get("predicate_sql") or ""),
+                        )
+                        try:
+                            def _iter_transformed_batches():
+                                with open_readonly_conn(self.ctx, src_conn_id, timeout_sec=300) as rconn:
+                                    hkey = live.cancel_token.register_handle(rconn, src_adapter.dialect_name)
+                                    try:
+                                        for batch in src_adapter.iter_read_batches(
+                                            rconn, sel_sql, int(perf_cfg["batch_size"]), live.cancel_token
+                                        ):
+                                            out_b = [row_transformer(r) for r in batch] if row_transformer else batch
+                                            live.add_progress(len(out_b), len(out_b) * 48, len(out_b) * 48)
+                                            yield out_b
+                                    finally:
+                                        live.cancel_token.unregister_handle(hkey)
+
+                            sh_meta = write_csv_shard_atomic(
+                                archive_path,
+                                slug,
+                                int(sh["shard_idx"]),
+                                target_cols,
+                                _iter_transformed_batches(),
+                                compression=archive_comp,
+                            )
+                            exported_shards.append(sh_meta)
+                            t_rows += int(sh_meta["rows"])
+                            t_bytes += int(sh_meta["bytes"])
+                            _on_shard_update(
+                                {
+                                    **sh,
+                                    "status": "done",
+                                    "rows_done": sh_meta["rows"],
+                                    "bytes_done": sh_meta["bytes"],
+                                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                                }
+                            )
+                        except Exception as exc:
+                            t_errors.append(str(exc))
+                            overall_errors.append(f"{tplan['table_key']}: {exc}")
+                            _on_shard_update(
+                                {
+                                    **sh,
+                                    "status": "pending" if live.cancel_token.abort_requested else "failed",
+                                    "error_msg": "" if live.cancel_token.abort_requested else str(exc),
+                                }
+                            )
+
+                    archive_tables_manifest.append(
+                        {
+                            "schema_name": tplan["src_schema"],
+                            "table_name": tplan["src_table"],
+                            "primary_keys": tplan["key_columns"],
+                            "columns": [
+                                {
+                                    "column_name": c["target_column"],
+                                    "data_type": c["source_type"],
+                                    "is_not_null": c.get("is_not_null", False),
+                                    "is_primary_key": c.get("is_primary_key", False),
+                                    "mask_rule": c.get("mask_rule", "none"),
+                                }
+                                for c in tplan["column_mappings"]
+                                if c.get("keep", True)
+                            ],
+                            "shards": exported_shards,
+                            "total_rows": t_rows,
+                            "total_bytes": t_bytes,
+                            "compression": resolve_builtin_compression(archive_comp),
+                        }
+                    )
+                    with live.lock:
+                        live.table_states[t_idx]["rows_done"] += t_rows
+                        live.table_states[t_idx]["status"] = "failed" if t_errors else "done"
+                        live.table_states[t_idx]["errors"] = t_errors
+                        if not t_errors:
+                            live.done_tables += 1
+                    continue
+
+                # --- 目标表索引合并备份与临时卸载（仅当开启卸索引加速） ---
+                idx_backup_id = ""
+                if perf_cfg.get("drop_indexes") and tplan["write_mode"] != "recreate":
+                    try:
+                        bk = backup_and_drop_secondary_indexes(
+                            self.ctx,
+                            connection_id=tgt_conn_id,
+                            schema_name=tplan["tgt_schema"],
+                            table_name=tplan["tgt_table"],
+                            job_id=job_id,
+                        )
+                        idx_backup_id = str(bk.get("backup_id") or "")
+                        with live.lock:
+                            live.table_states[t_idx]["index_backup_id"] = idx_backup_id
+                    except Exception:
+                        pass
+
+                # --- 模式 B：.dogarc 本地归档还原至目标库 ---
+                if job_mode == "restore":
+                    t_rows = 0
+                    t_bytes = 0
+                    t_errors = []
+                    sql_proofs: List[str] = []
+                    tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id)
+                    with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=120) as tconn:
+                        sql_proofs.extend(
+                            tgt_adapter.prepare_target_table(
+                                tconn,
+                                schema_name=tplan["tgt_schema"],
+                                table_name=tplan["tgt_table"],
+                                create_ddl=tplan["create_ddl"],
+                                write_mode=tplan["write_mode"],
+                                delete_where_sql=rendered_del_where,
+                                auto_create=bool(tplan.get("auto_create_target", True)),
+                                is_resume=is_resume,
+                            )
+                        )
+                    for sh in tplan["shards"]:
+                        if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
+                            break
+                        if sh.get("status") == "done":
+                            continue
+                        t0 = time.perf_counter()
+                        _on_shard_update({**sh, "status": "running", "rows_done": 0, "bytes_done": 0})
+                        sh_rows = 0
+                        try:
+                            with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=300) as wconn:
+                                hkey = live.cancel_token.register_handle(wconn, tgt_adapter.dialect_name)
+                                try:
+                                    for headers, batch in iter_archive_shard_batches(
+                                        archive_path,
+                                        sh.get("archive_shard") or {},
+                                        batch_size=int(perf_cfg["batch_size"]),
+                                    ):
+                                        if live.cancel_token.abort_requested:
+                                            raise RuntimeError("任务已强行中止")
+                                        out_b = [row_transformer(r) for r in batch] if row_transformer else batch
+                                        written = tgt_adapter.write_batch(
+                                            wconn,
+                                            tplan["tgt_schema"],
+                                            tplan["tgt_table"],
+                                            headers,
+                                            out_b,
+                                            profile=tgt_prof,
+                                        )
+                                        sh_rows += written
+                                        b_est = written * 48
+                                        t_bytes += b_est
+                                        live.add_progress(written, b_est, b_est)
+                                finally:
+                                    live.cancel_token.unregister_handle(hkey)
+                            t_rows += sh_rows
+                            _on_shard_update(
+                                {
+                                    **sh,
+                                    "status": "done",
+                                    "rows_done": sh_rows,
+                                    "bytes_done": sh_rows * 48,
+                                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                                }
+                            )
+                        except Exception as exc:
+                            t_errors.append(str(exc))
+                            overall_errors.append(f"{tplan['table_key']}: {exc}")
+                            _on_shard_update(
+                                {
+                                    **sh,
+                                    "status": "pending" if live.cancel_token.abort_requested else "failed",
+                                    "error_msg": "" if live.cancel_token.abort_requested else str(exc),
+                                }
+                            )
+                    if idx_backup_id and not t_errors and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
+                        restore_index_backup(self.ctx, idx_backup_id)
+                    with live.lock:
+                        live.table_states[t_idx]["rows_done"] += t_rows
+                        live.table_states[t_idx]["sql_proofs"] = sql_proofs
+                        live.table_states[t_idx]["errors"] = t_errors
+                        live.table_states[t_idx]["status"] = "failed" if t_errors else "done"
+                        if not t_errors:
+                            live.done_tables += 1
+                    continue
+
+                # --- 模式 C：库到库高速迁移 ---
+                res = run_decoupled_db2db_table(
+                    self.ctx,
+                    src_conn_id=src_conn_id,
+                    tgt_conn_id=tgt_conn_id,
+                    src_adapter=src_adapter,
+                    tgt_adapter=tgt_adapter,
+                    src_schema=tplan["src_schema"],
+                    src_table=tplan["src_table"],
+                    tgt_schema=tplan["tgt_schema"],
+                    tgt_table=tplan["tgt_table"],
+                    select_exprs=select_exprs,
+                    target_cols=target_cols,
+                    create_ddl=tplan["create_ddl"],
+                    write_mode=tplan["write_mode"],
+                    delete_where_sql=rendered_del_where,
+                    key_cols=tplan["key_columns"],
+                    shards=tplan["shards"],
+                    perf_cfg=perf_cfg,
+                    row_transformer=row_transformer,
+                    cancel_token=live.cancel_token,
+                    is_resume=is_resume,
+                    auto_create=bool(tplan.get("auto_create_target", True)),
+                    on_shard_update=_on_shard_update,
+                    on_progress=live.add_progress,
+                )
+
+                if idx_backup_id and not res["errors"] and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
+                    restore_index_backup(self.ctx, idx_backup_id)
+
+                if res["errors"]:
+                    overall_errors.extend(res["errors"])
+
+                with live.lock:
+                    live.table_states[t_idx]["rows_done"] += int(res["rows_done"] or 0)
+                    live.table_states[t_idx]["sql_proofs"] = res["sql_proofs"]
+                    live.table_states[t_idx]["errors"] = res["errors"]
+                    if live.cancel_token.abort_requested:
+                        live.table_states[t_idx]["status"] = "aborted"
+                    elif live.cancel_token.pause_requested:
+                        live.table_states[t_idx]["status"] = "paused"
+                    elif res["errors"]:
+                        live.table_states[t_idx]["status"] = "failed"
+                    else:
+                        live.table_states[t_idx]["status"] = "done"
+                        live.done_tables += 1
+
+            # 归档模式最终原子写入 manifest.json
+            if job_mode == "export" and archive_tables_manifest and not live.cancel_token.abort_requested:
+                write_archive_manifest(
+                    archive_path,
+                    source_db_type=plan["src_db_type"],
+                    source_name=plan["source_summary"].get("name", ""),
+                    tables_meta=archive_tables_manifest,
+                )
+
+            with live.lock:
+                if live.cancel_token.abort_requested:
+                    live.status = "aborted"
+                elif live.cancel_token.pause_requested:
+                    live.status = "paused"
+                elif overall_errors:
+                    live.status = "partial" if live.done_shards > 0 else "failed"
+                    live.error_msg = "; ".join(overall_errors[:3])
+                else:
+                    live.status = "done"
+
+        except Exception as exc:
+            overall_errors.append(str(exc))
+            with live.lock:
+                live.status = "aborted" if live.cancel_token.abort_requested else "failed"
+                live.error_msg = str(exc)
+        finally:
+            if plan_id:
+                LOCAL_SCHEDULER.release_plan_run(plan_id)
+
+            snap = live.snapshot()
+            finished_at = _now_str()
+            summary_payload = {
+                "total_tables": snap["total_tables"],
+                "done_tables": snap["done_tables"],
+                "total_shards": snap["total_shards"],
+                "done_shards": snap["done_shards"],
+                "failed_shards": snap["failed_shards"],
+                "total_rows": snap["rows_done"],
+                "total_bytes": snap["bytes_done"],
+                "avg_mb_per_sec": snap["avg_mb_per_sec"],
+                "is_resume": is_resume,
+                "archive_path": archive_path if job_mode in ("export", "restore") else "",
+                "tables": snap["table_states"],
+                "errors": overall_errors[:10],
+            }
+            with self.ctx.store.module_db(scope="private") as conn:
+                conn.execute(
+                    """
+                    UPDATE plg_data_migrator_jobs
+                    SET status = ?, done_tables = ?, done_shards = ?, failed_shards = ?,
+                        total_rows = ?, total_bytes = ?, avg_mb_per_sec = ?, elapsed_ms = ?,
+                        summary_json = ?, error_msg = ?, finished_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (
+                        snap["status"],
+                        snap["done_tables"],
+                        snap["done_shards"],
+                        snap["failed_shards"],
+                        snap["rows_done"],
+                        snap["bytes_done"],
+                        snap["avg_mb_per_sec"],
+                        snap["elapsed_ms"],
+                        json.dumps(summary_payload, ensure_ascii=False),
+                        snap["error_msg"],
+                        finished_at,
+                        job_id,
+                    ),
+                )
+
+            action_type = (
+                "archive_export"
+                if job_mode == "export"
+                else ("archive_restore" if job_mode == "restore" else "migration")
+            )
+            record_receipt(
+                self.ctx.store,
+                action_type=action_type,
+                status=snap["status"],
+                job_id=job_id,
+                env_tier=env_tier,
+                engine_used=snap["engine_used"],
+                source_label=plan["source_summary"].get("name", ""),
+                target_label=plan["target_summary"].get("name", ""),
+                elapsed_ms=snap["elapsed_ms"],
+                summary=summary_payload,
+            )
+
+    def stop_job(self, job_id: str, mode: str = "graceful") -> Dict[str, Any]:
+        with _LIVE_JOBS_LOCK:
+            live = _LIVE_JOBS.get(job_id)
+        if not live:
+            return {"ok": False, "message": "未找到正在运行的目标任务"}
+        m = str(mode or "graceful").strip().lower()
+        if m == "abort":
+            live.cancel_token.request_force_abort()
+            return {"ok": True, "mode": "abort", "message": "已下发秒级强停与服务端取消查询指令"}
+        live.cancel_token.request_graceful_pause()
+        return {"ok": True, "mode": "graceful", "message": "已请求安全暂停：在途分片完成后自动停机保留干净断点"}
+
+    def resume_job(self, job_id: str, *, mode: str = "unfinished", run_sync: bool = False) -> Dict[str, Any]:
+        """断点续跑：自动复用原任务配置并在非 fresh 模式下严格跳过清表/删表重建."""
+        with self.ctx.store.module_db(scope="private") as conn:
+            row = conn.execute("SELECT * FROM plg_data_migrator_jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if not row:
+            raise ValueError(f"未找到历史任务记录: {job_id}")
+        orig_cfg = json.loads(row["config_json"] or "{}")
+        orig_cfg["run_sync"] = run_sync
+        is_resume = str(mode or "unfinished").lower() != "fresh"
+        return self.start_job(orig_cfg, is_resume=is_resume, resume_from_job_id=job_id, resume_mode=mode)
+
+    def get_job_detail(self, job_id: str) -> Dict[str, Any]:
+        with _LIVE_JOBS_LOCK:
+            live = _LIVE_JOBS.get(job_id)
+        if live is not None and live.status == "running":
+            snap = live.snapshot()
+            snap["receipt"] = None
+            return snap
+
+        with self.ctx.store.module_db(scope="private") as conn:
+            row = conn.execute("SELECT * FROM plg_data_migrator_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row:
+                raise ValueError(f"未找到迁移任务: {job_id}")
+            shards = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM plg_data_migrator_shards WHERE job_id = ? ORDER BY table_key, shard_idx",
+                    (job_id,),
+                ).fetchall()
+            ]
+        d = dict(row)
+        summary = json.loads(d.get("summary_json") or "{}")
+        reconcile = json.loads(d.get("reconcile_json") or "{}")
+        receipt = get_receipt(self.ctx.store, job_id)
+        total_shards = max(1, int(d.get("total_shards") or 1))
+        done_shards = int(d.get("done_shards") or 0)
+        return {
+            "job_id": d["job_id"],
+            "fingerprint": d.get("fingerprint", ""),
+            "plan_id": d.get("plan_id", ""),
+            "title": d.get("title", ""),
+            "job_mode": d.get("job_mode", "db2db"),
+            "src_conn_id": d.get("src_conn_id", ""),
+            "src_label": d.get("src_label", ""),
+            "tgt_conn_id": d.get("tgt_conn_id", ""),
+            "tgt_label": d.get("tgt_label", ""),
+            "write_mode": d.get("write_mode", "append"),
+            "perf_preset": d.get("perf_preset", "balanced"),
+            "engine_used": d.get("engine_used", "builtin"),
+            "status": d.get("status", "done"),
+            "is_resume": bool(d.get("is_resume")),
+            "pct": 100 if d.get("status") == "done" else int((done_shards / total_shards) * 100),
+            "total_tables": int(d.get("total_tables") or 0),
+            "done_tables": int(d.get("done_tables") or 0),
+            "total_shards": int(d.get("total_shards") or 0),
+            "done_shards": done_shards,
+            "failed_shards": int(d.get("failed_shards") or 0),
+            "rows_done": int(d.get("total_rows") or 0),
+            "bytes_done": int(d.get("total_bytes") or 0),
+            "avg_mb_per_sec": float(d.get("avg_mb_per_sec") or 0.0),
+            "elapsed_ms": int(d.get("elapsed_ms") or 0),
+            "table_states": summary.get("tables") or [],
+            "shards": shards,
+            "reconcile": reconcile,
+            "receipt": receipt,
+            "error_msg": d.get("error_msg", ""),
+            "started_at": d.get("started_at", ""),
+            "finished_at": d.get("finished_at", ""),
+        }
+
+    # =========================================================================
+    # 4. 跨库一键轧差核对
+    # =========================================================================
+
+    def reconcile(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        job_id = str(req.get("job_id") or "").strip()
+        src_conn_id = str(req.get("src_conn_id") or "").strip()
+        tgt_conn_id = str(req.get("tgt_conn_id") or "").strip()
+        variables = dict(req.get("variables") or {})
+        tables = list(req.get("tables") or [])
+
+        if job_id and not tables:
+            with self.ctx.store.module_db(scope="private") as conn:
+                row = conn.execute("SELECT * FROM plg_data_migrator_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if not row:
+                raise ValueError(f"未找到任务 {job_id}")
+            cfg = json.loads(row["config_json"] or "{}")
+            plan = self.preflight(cfg)
+            src_conn_id = str(cfg.get("src_conn_id") or "")
+            tgt_conn_id = str(cfg.get("tgt_conn_id") or "")
+            variables = dict(cfg.get("variables") or {})
+            for t in plan["tables"]:
+                col_map = {c["source_column"]: c["target_column"] for c in t["column_mappings"] if c.get("keep", True)}
+                sum_pairs = [
+                    {"source_column": sc, "target_column": col_map.get(sc, sc)}
+                    for sc in t.get("reconcile_columns") or []
+                    if sc in col_map
+                ]
+                tables.append(
+                    {
+                        "src_schema": t["src_schema"],
+                        "src_table": t["src_table"],
+                        "tgt_schema": t["tgt_schema"],
+                        "tgt_table": t["tgt_table"],
+                        "where_sql": t.get("where_sql") or "",
+                        "sum_columns": sum_pairs,
+                    }
+                )
+
+        if not src_conn_id or not tgt_conn_id or not tables:
+            raise ValueError("轧差核对需要源连接、目标连接及至少一张表定义")
+
+        t0 = time.perf_counter()
+        results = []
+        all_ok = True
+        for t in tables:
+            r = reconcile_table_pair(
+                self.ctx,
+                src_conn_id=src_conn_id,
+                src_schema=str(t.get("src_schema") or ""),
+                src_table=str(t.get("src_table") or ""),
+                tgt_conn_id=tgt_conn_id,
+                tgt_schema=str(t.get("tgt_schema") or ""),
+                tgt_table=str(t.get("tgt_table") or t.get("src_table") or ""),
+                sum_columns=t.get("sum_columns") or [],
+                src_where=str(t.get("where_sql") or ""),
+                tgt_where=str(t.get("tgt_where_sql") or t.get("where_sql") or ""),
+                variables=variables,
+            )
+            if not r["matched"]:
+                all_ok = False
+            results.append(r)
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        reconcile_obj = {
+            "ok": True,
+            "matched": all_ok,
+            "elapsed_ms": elapsed_ms,
+            "tables": results,
+            "checked_at": _now_str(),
+        }
+        if job_id:
+            with self.ctx.store.module_db(scope="private") as conn:
+                conn.execute(
+                    "UPDATE plg_data_migrator_jobs SET reconcile_json = ? WHERE job_id = ?",
+                    (json.dumps(reconcile_obj, ensure_ascii=False), job_id),
+                )
+            attach_reconcile_to_receipt(self.ctx.store, job_id, reconcile_obj)
+
+        src_p = self.ctx.connection_hub.get_profile(src_conn_id)
+        tgt_p = self.ctx.connection_hub.get_profile(tgt_conn_id)
+        record_receipt(
+            self.ctx.store,
+            action_type="reconcile",
+            status="matched" if all_ok else "diff",
+            job_id=job_id,
+            engine_used="reconciler",
+            source_label=getattr(src_p, "name", src_conn_id) if src_p else src_conn_id,
+            target_label=getattr(tgt_p, "name", tgt_conn_id) if tgt_p else tgt_conn_id,
+            elapsed_ms=elapsed_ms,
+            summary={"table_count": len(results), "matched": all_ok},
+            reconcile=reconcile_obj,
+        )
+        return reconcile_obj
+
+    # =========================================================================
+    # 5. 可复用迁移方案集、轻定时与无密码 CLI 导出
+    # =========================================================================
+
+    def list_plans(self) -> List[Dict[str, Any]]:
+        with self.ctx.store.module_db(scope="workspace") as conn:
+            plans = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM plg_data_migrator_plans ORDER BY updated_at DESC"
+                ).fetchall()
+            ]
+            tables_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM plg_data_migrator_plan_tables ORDER BY plan_id, seq_no"
+                ).fetchall()
+            ]
+            sched_rows = {
+                str(r["plan_id"]): dict(r)
+                for r in conn.execute("SELECT * FROM plg_data_migrator_schedules").fetchall()
+            }
+
+        by_plan: Dict[str, List[Dict[str, Any]]] = {}
+        for tr in tables_rows:
+            pid = str(tr["plan_id"])
+            by_plan.setdefault(pid, []).append(
+                {
+                    "item_id": tr["item_id"],
+                    "src_schema": tr["src_schema"],
+                    "src_table": tr["src_table"],
+                    "tgt_schema": tr["tgt_schema"],
+                    "tgt_table": tr["tgt_table"],
+                    "write_mode": tr["write_mode"],
+                    "where_sql": tr["where_sql"],
+                    "delete_where_sql": tr["delete_where_sql"],
+                    "shard_strategy": tr["shard_strategy"],
+                    "shard_column": tr["shard_column"],
+                    "shard_count": int(tr.get("shard_count") or 0),
+                    "custom_predicates": json.loads(tr.get("custom_predicates_json") or "[]"),
+                    "key_columns": json.loads(tr.get("key_columns_json") or "[]"),
+                    "column_mappings": json.loads(tr.get("column_mappings_json") or "[]"),
+                    "derived_columns": json.loads(tr.get("derived_columns_json") or "[]"),
+                    "reconcile_columns": json.loads(tr.get("reconcile_columns_json") or "[]"),
+                    "auto_create_target": bool(tr.get("auto_create_target", 1)),
+                }
+            )
+
+        out: List[Dict[str, Any]] = []
+        for p in plans:
+            pid = str(p["plan_id"])
+            sc = sched_rows.get(pid)
+            sched_obj = None
+            if sc:
+                sched_obj = {
+                    "schedule_id": sc["schedule_id"],
+                    "cron_expr": sc["cron_expr"],
+                    "enabled": bool(sc.get("enabled")),
+                    "skip_if_running": bool(sc.get("skip_if_running", 1)),
+                    "variables": json.loads(sc.get("variables_json") or "{}"),
+                    "last_run_at": sc.get("last_run_at", ""),
+                    "last_status": sc.get("last_status", ""),
+                    "next_run_at": sc.get("next_run_at", ""),
+                }
+            out.append(
+                {
+                    "plan_id": pid,
+                    "name": p["name"],
+                    "description": p.get("description", ""),
+                    "job_mode": p.get("job_mode", "db2db"),
+                    "src_conn_id": p.get("src_conn_id", ""),
+                    "tgt_conn_id": p.get("tgt_conn_id", ""),
+                    "archive_path": p.get("archive_path", ""),
+                    "archive_compression": p.get("archive_compression", "gzip"),
+                    "write_mode": p.get("write_mode", "append"),
+                    "perf_preset": p.get("perf_preset", "balanced"),
+                    "variables": json.loads(p.get("variables_json") or "{}"),
+                    "advanced": json.loads(p.get("advanced_json") or "{}"),
+                    "tables": by_plan.get(pid, []),
+                    "schedule": sched_obj,
+                    "created_at": p.get("created_at", ""),
+                    "updated_at": p.get("updated_at", ""),
+                }
+            )
+        return out
+
+    def get_plan(self, plan_id: str) -> Dict[str, Any]:
+        for p in self.list_plans():
+            if p["plan_id"] == plan_id:
+                return p
+        raise ValueError(f"未找到迁移方案: {plan_id}")
+
+    def save_plan(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        plan_id = str(req.get("plan_id") or "").strip() or f"PLN-{uuid.uuid4().hex[:8].upper()}"
+        now_s = _now_str()
+        tables = list(req.get("tables") or [])
+        with self.ctx.store.module_db(scope="workspace") as conn:
+            existing = conn.execute(
+                "SELECT created_at FROM plg_data_migrator_plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            created_at = str(existing["created_at"]) if existing else now_s
+            conn.execute(
+                """
+                INSERT INTO plg_data_migrator_plans (
+                    plan_id, name, description, job_mode, src_conn_id, tgt_conn_id,
+                    archive_path, archive_compression, write_mode, perf_preset,
+                    variables_json, advanced_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(plan_id) DO UPDATE SET
+                    name = excluded.name,
+                    description = excluded.description,
+                    job_mode = excluded.job_mode,
+                    src_conn_id = excluded.src_conn_id,
+                    tgt_conn_id = excluded.tgt_conn_id,
+                    archive_path = excluded.archive_path,
+                    archive_compression = excluded.archive_compression,
+                    write_mode = excluded.write_mode,
+                    perf_preset = excluded.perf_preset,
+                    variables_json = excluded.variables_json,
+                    advanced_json = excluded.advanced_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    plan_id,
+                    str(req.get("name") or "").strip(),
+                    str(req.get("description") or "").strip(),
+                    str(req.get("job_mode") or "db2db"),
+                    str(req.get("src_conn_id") or ""),
+                    str(req.get("tgt_conn_id") or ""),
+                    str(req.get("archive_path") or ""),
+                    str(req.get("archive_compression") or "gzip"),
+                    str(req.get("write_mode") or "append"),
+                    str(req.get("perf_preset") or "balanced"),
+                    json.dumps(req.get("variables") or {}, ensure_ascii=False),
+                    json.dumps(req.get("advanced") or {}, ensure_ascii=False),
+                    created_at,
+                    now_s,
+                ),
+            )
+            conn.execute("DELETE FROM plg_data_migrator_plan_tables WHERE plan_id = ?", (plan_id,))
+            for seq, t in enumerate(tables):
+                item_id = f"{plan_id}_T{seq:03d}"
+                conn.execute(
+                    """
+                    INSERT INTO plg_data_migrator_plan_tables (
+                        item_id, plan_id, seq_no, src_schema, src_table, tgt_schema, tgt_table,
+                        write_mode, where_sql, delete_where_sql, shard_strategy, shard_column,
+                        shard_count, custom_predicates_json, key_columns_json,
+                        column_mappings_json, derived_columns_json, reconcile_columns_json, auto_create_target
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item_id,
+                        plan_id,
+                        seq,
+                        str(t.get("src_schema") or ""),
+                        str(t.get("src_table") or ""),
+                        str(t.get("tgt_schema") or ""),
+                        str(t.get("tgt_table") or t.get("src_table") or ""),
+                        str(t.get("write_mode") or ""),
+                        str(t.get("where_sql") or ""),
+                        str(t.get("delete_where_sql") or ""),
+                        str(t.get("shard_strategy") or "auto"),
+                        str(t.get("shard_column") or ""),
+                        int(t.get("shard_count") or 0),
+                        json.dumps(t.get("custom_predicates") or [], ensure_ascii=False),
+                        json.dumps(t.get("key_columns") or [], ensure_ascii=False),
+                        json.dumps(t.get("column_mappings") or [], ensure_ascii=False),
+                        json.dumps(t.get("derived_columns") or [], ensure_ascii=False),
+                        json.dumps(t.get("reconcile_columns") or [], ensure_ascii=False),
+                        1 if t.get("auto_create_target", True) else 0,
+                    ),
+                )
+        self.ctx.store.save_meta("data_migrator_last_plan_id", plan_id)
+        return self.get_plan(plan_id)
+
+    def delete_plan(self, plan_id: str) -> bool:
+        with self.ctx.store.module_db(scope="workspace") as conn:
+            conn.execute("DELETE FROM plg_data_migrator_plan_tables WHERE plan_id = ?", (plan_id,))
+            conn.execute("DELETE FROM plg_data_migrator_schedules WHERE plan_id = ?", (plan_id,))
+            cur = conn.execute("DELETE FROM plg_data_migrator_plans WHERE plan_id = ?", (plan_id,))
+            return bool(cur.rowcount)
+
+    def run_plan(self, plan_id: str, *, variables: Optional[Dict[str, Any]] = None, run_sync: bool = False) -> Dict[str, Any]:
+        plan = self.get_plan(plan_id)
+        merged_vars = dict(plan.get("variables") or {})
+        merged_vars.update(variables or {})
+        req = {
+            "plan_id": plan_id,
+            "title": plan["name"],
+            "job_mode": plan["job_mode"],
+            "src_conn_id": plan["src_conn_id"],
+            "tgt_conn_id": plan["tgt_conn_id"],
+            "archive_path": plan["archive_path"],
+            "archive_compression": plan["archive_compression"],
+            "write_mode": plan["write_mode"],
+            "perf_preset": plan["perf_preset"],
+            "variables": merged_vars,
+            "advanced": plan.get("advanced") or {},
+            "tables": plan["tables"],
+            "run_sync": run_sync,
+        }
+        return self.start_job(req)
+
+    def export_plan_cli(self, plan_id: str) -> Dict[str, Any]:
+        plan = self.get_plan(plan_id)
+        return export_plan_cli_bundle(self.ctx, plan)
+
+    def update_schedule(self, plan_id: str, req: Dict[str, Any]) -> Dict[str, Any]:
+        self.get_plan(plan_id)
+        return upsert_plan_schedule(
+            self.ctx.store,
+            plan_id=plan_id,
+            cron_expr=str(req.get("cron_expr") or "30 2 * * *"),
+            enabled=bool(req.get("enabled", False)),
+            skip_if_running=bool(req.get("skip_if_running", True)),
+            variables=dict(req.get("variables") or {}),
+        )

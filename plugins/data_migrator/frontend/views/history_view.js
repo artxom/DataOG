@@ -1,0 +1,281 @@
+/**
+ * 「历史回执」视图：Apple Wallet 交易账单式不可篡改审计回执、断点续跑与遗留索引一键恢复 (views/history_view.js)
+ */
+
+import { clearEl, el } from "/js/core/dom.js";
+import { Toast } from "/js/ui/toast.js";
+import { migratorApi } from "../api.js";
+
+function shortEngineLabel(raw) {
+  const txt = String(raw || "");
+  if (!txt) return "-";
+  if (txt.includes("Tier 0") || txt.includes("库内直传")) return "库内直传";
+  if (txt.includes("Rust") && txt.includes("COPY")) return "Rust COPY";
+  if (txt.includes("Rust")) return "Rust 极速";
+  if (txt === "reconciler") return "并发轧差";
+  if (txt === "guard") return "安全护栏";
+  if (txt === "index_guard") return "索引守卫";
+  return txt.length > 10 ? "内置通道" : txt;
+}
+
+const ACTION_LABELS = {
+  migration: "库到库迁移",
+  archive_export: "本地归档导出",
+  archive_restore: "归档还原",
+  reconcile: "跨库轧差验收",
+  index_restore: "二级索引恢复",
+  write_blocked: "拦截越权写入",
+  guard_change: "环境写锁变更",
+};
+
+export class HistoryView {
+  constructor(hooks) {
+    this.hooks = hooks;
+    this.root = el("div", { className: "dm-scroll" });
+    this.stage = el("div", { className: "dm-stage dm-stage-wide" });
+    this.root.appendChild(this.stage);
+
+    this.receipts = [];
+    this.pendingIndexes = [];
+    this.selectedId = "";
+  }
+
+  async load() {
+    try {
+      const res = await migratorApi.listReceipts(80);
+      this.receipts = res.items || [];
+      this.pendingIndexes = res.pending_indexes || [];
+      if (!this.selectedId && this.receipts.length) {
+        this.selectedId = this.receipts[0].receipt_id;
+      }
+      this.render();
+    } catch (err) {
+      Toast.error(err.message || "加载历史回执失败");
+    }
+  }
+
+  render() {
+    clearEl(this.stage);
+
+    // 遗留未恢复二级索引醒目一键恢复栏
+    if (this.pendingIndexes.length) {
+      const banner = el("div", { className: "dm-card dm-list" });
+      for (const bk of this.pendingIndexes) {
+        banner.appendChild(
+          el(
+            "div",
+            { className: "dm-row", style: { background: "color-mix(in srgb, var(--status-warn) 10%, transparent)" } },
+            el(
+              "div",
+              {},
+              el("div", {
+                className: "dm-title-sm",
+                text: `存在待补建二级索引：${bk.schema_name ? bk.schema_name + "." : ""}${bk.table_name} (${bk.index_count} 项)`,
+              }),
+              el("div", { className: "dm-muted", text: `备份编号 ${bk.backup_id} · 采用合并防覆盖留存` })
+            ),
+            el("button", {
+              type: "button",
+              className: "mac-btn mac-btn-primary",
+              text: "一键恢复索引",
+              onClick: async () => {
+                try {
+                  const res = await migratorApi.restoreIndexBackup(bk.backup_id);
+                  Toast.success(res.result?.ok ? "已成功恢复全部索引并刷新统计信息" : "部分索引恢复异常，请查审计明细");
+                  this.load();
+                  this.hooks.onRefreshOverview?.();
+                } catch (err) {
+                  Toast.error(err.message || "恢复索引失败");
+                }
+              },
+            })
+          )
+        );
+      }
+      this.stage.appendChild(banner);
+    }
+
+    if (!this.receipts.length) {
+      this.stage.appendChild(
+        el(
+          "div",
+          { className: "dm-card dm-card-pad", style: { textAlign: "center", padding: "40px 20px" } },
+          el("div", { className: "dm-title-sm", text: "暂无执行回执与审计记录" }),
+          el("div", {
+            className: "dm-muted",
+            style: { marginTop: "6px" },
+            text: "所有迁移作业、轧差核对、索引恢复及越权写拦截均会自动生成带 SHA-256 存证的不可篡改回执。",
+          })
+        )
+      );
+      return;
+    }
+
+    const cur = this.receipts.find((r) => r.receipt_id === this.selectedId) || this.receipts[0];
+    this.selectedId = cur.receipt_id;
+
+    // 左侧 Wallet 交易账单列表
+    const leftList = el("div", { className: "dm-card dm-list" });
+    for (const r of this.receipts) {
+      const dotCls =
+        r.status === "done" || r.status === "ok" || r.status === "matched"
+          ? "dm-dot-ok"
+          : r.status === "paused" || r.status === "partial"
+          ? "dm-dot-warn"
+          : "dm-dot-danger";
+      leftList.appendChild(
+        el(
+          "button",
+          {
+            type: "button",
+            className: `dm-wallet-item ${r.receipt_id === cur.receipt_id ? "is-selected" : ""}`.trim(),
+            onClick: () => {
+              this.selectedId = r.receipt_id;
+              this.render();
+            },
+          },
+          el(
+            "div",
+            { className: "dm-flex-between" },
+            el("span", { className: "dm-title-sm", text: ACTION_LABELS[r.action_type] || r.action_type }),
+            el("span", { className: `dm-dot ${dotCls}` })
+          ),
+          el("div", {
+            className: "dm-muted",
+            style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+            text: r.target_label || r.source_label || r.receipt_id,
+          }),
+          el("div", { className: "dm-muted tnum", text: r.created_at })
+        )
+      );
+    }
+
+    // 右侧回执单详情
+    const detail = el("div", { className: "dm-card dm-card-pad", style: { display: "flex", flexDirection: "column", gap: "14px" } });
+    const summary = cur.summary || {};
+    const statusOk = ["done", "ok", "matched"].includes(cur.status);
+    const canResume = Boolean(cur.job_id) && ["paused", "aborted", "failed", "partial"].includes(cur.status);
+
+    detail.appendChild(
+      el(
+        "div",
+        { className: "dm-flex-between" },
+        el(
+          "div",
+          {},
+          el("div", { style: { fontSize: "16px", fontWeight: "700" }, text: ACTION_LABELS[cur.action_type] || cur.action_type }),
+          el("div", {
+            className: "dm-muted tnum",
+            text: `${cur.receipt_id} · ${cur.source_label || "-"} → ${cur.target_label || "-"} · ${cur.created_at}`,
+          })
+        ),
+        el("span", {
+          className: statusOk ? "dm-tag dm-tag-ok" : cur.status === "blocked" ? "dm-tag dm-tag-prod" : "dm-tag dm-tag-uat",
+          text: `${cur.status}${cur.digest_valid ? " · 验签有效" : " · 摘要异常"}`,
+        })
+      )
+    );
+
+    detail.appendChild(
+      el(
+        "div",
+        { className: "dm-kpi-grid", style: { gridTemplateColumns: "repeat(3, minmax(0, 1fr))" } },
+        [
+          ["执行引擎", shortEngineLabel(cur.engine_used)],
+          ["写入行数", summary.total_rows !== undefined ? Number(summary.total_rows).toLocaleString() : "-"],
+          ["总耗时", `${cur.elapsed_ms || 0} ms`],
+        ].map(([k, v]) =>
+          el("div", { className: "dm-kpi-tile", title: cur.engine_used || "" }, el("div", { className: "dm-kpi-val tnum", text: v }), el("div", { className: "dm-kpi-lbl", text: k }))
+        )
+      )
+    );
+
+    if (summary.reason) {
+      detail.appendChild(el("div", { className: "dm-lock-banner", text: summary.reason }));
+    }
+
+    if (Array.isArray(summary.tables) && summary.tables.length) {
+      const tCard = el("div", { className: "dm-card dm-list" });
+      for (const t of summary.tables) {
+        tCard.appendChild(
+          el(
+            "div",
+            { className: "dm-row", style: { padding: "9px 12px" } },
+            el("span", { className: "mono dm-title-sm", text: `${t.table_key} → ${t.tgt_key || ""}` }),
+            el("span", {
+              className: "dm-muted tnum",
+              text: `${Number(t.rows_done || 0).toLocaleString()} 行 · ${t.status || ""}`,
+            })
+          )
+        );
+      }
+      detail.appendChild(tCard);
+    }
+
+    if (cur.reconcile && Array.isArray(cur.reconcile.tables) && cur.reconcile.tables.length) {
+      const rBox = el("div", {
+        className: cur.reconcile.matched ? "dm-reconcile-box is-matched" : "dm-reconcile-box is-diff",
+      });
+      rBox.appendChild(
+        el("div", {
+          className: "dm-title-sm",
+          text: cur.reconcile.matched ? "✓ 跨库轧差验收一致" : "⚠ 跨库轧差存在差异",
+        })
+      );
+      for (const rt of cur.reconcile.tables) {
+        rBox.appendChild(
+          el("div", {
+            className: "mono tnum",
+            style: { fontSize: "12px" },
+            text: `${rt.table_key}: 源 ${rt.source_rows} / 目标 ${rt.target_rows} (差 ${rt.row_diff})`,
+          })
+        );
+      }
+      detail.appendChild(rBox);
+    }
+
+    const footActs = el("div", { className: "dm-flex-row" });
+    if (canResume) {
+      footActs.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          text: "续跑未完成分片",
+          onClick: async () => {
+            try {
+              const res = await migratorApi.resumeJob(cur.job_id, "unfinished");
+              this.hooks.onAttachJob?.(res.job_id || res.job?.job_id, res.job);
+            } catch (err) {
+              Toast.error(err.message || "续跑失败");
+            }
+          },
+        })
+      );
+    }
+    footActs.appendChild(
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        text: "导出 HTML 凭证",
+        onClick: () => migratorApi.downloadReceipt(cur.receipt_id, "html"),
+      }),
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        text: "导出 JSON",
+        onClick: () => migratorApi.downloadReceipt(cur.receipt_id, "json"),
+      })
+    );
+
+    detail.appendChild(
+      el(
+        "div",
+        { className: "dm-flex-between", style: { paddingTop: "10px", borderTop: "1px solid var(--os-border)" } },
+        el("span", { className: "mono dm-muted", text: `SHA-256 · ${(cur.sha256_digest || "").slice(0, 22)}…` }),
+        footActs
+      )
+    );
+
+    this.stage.appendChild(el("div", { className: "dm-wallet-grid" }, leftList, detail));
+  }
+}

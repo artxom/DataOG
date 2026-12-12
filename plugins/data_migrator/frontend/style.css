@@ -1,0 +1,698 @@
+/**
+ * Data.O.G「数据迁移」插件专属样式 (style.css)
+ * Apple macOS HIG 风格：渐进聚焦大留白、Inset Grouped List、SVG 环形进度、Apple Pay 回执单
+ * 严禁修改 workbench.css，全部使用 --os-* / --status-* 双色自适应令牌。
+ */
+
+.dm-root {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  color: var(--os-text);
+  background: var(--os-subtle-bg);
+}
+
+.dm-root .tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.dm-root .mono {
+  font-family: var(--font-mono);
+}
+
+/* 左侧目录栏：支持渐进聚焦安静收起 */
+.dm-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--os-sidebar-bg);
+  transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+}
+
+.dm-sidebar.is-collapsed {
+  width: 0 !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  opacity: 0;
+  pointer-events: none;
+  border-right: none !important;
+}
+
+.dm-resizer-hidden {
+  display: none !important;
+}
+
+.dm-tree-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 顶栏分段切换与状态胶囊 */
+.dm-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--os-seg-track);
+  gap: 2px;
+}
+
+.dm-seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--os-text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 13px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.dm-seg-btn:hover {
+  color: var(--os-text);
+}
+
+.dm-seg-btn.is-active {
+  background: var(--os-seg-thumb);
+  color: var(--os-text);
+  font-weight: 600;
+  box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.12);
+}
+
+.dm-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dm-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  color: var(--os-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.dm-pill-btn:hover {
+  background: var(--os-hover);
+  border-color: var(--os-border-strong);
+}
+
+.dm-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dm-dot-ok { background: var(--status-success); }
+.dm-dot-warn { background: var(--status-warn); }
+.dm-dot-danger { background: var(--status-danger); }
+.dm-dot-info { background: var(--os-accent); }
+
+/* 右侧主画布 */
+.dm-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--os-subtle-bg);
+}
+
+.dm-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 24px 28px 40px;
+}
+
+.dm-stage {
+  max-width: 780px;
+  margin: 0 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.dm-stage-wide {
+  max-width: 960px;
+}
+
+/* Stepper */
+.dm-stepper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+
+.dm-step-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--os-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 999px;
+  cursor: default;
+}
+
+.dm-step-item.is-clickable {
+  cursor: pointer;
+}
+
+.dm-step-item.is-clickable:hover {
+  color: var(--os-text);
+}
+
+.dm-step-item.is-current {
+  color: var(--os-text);
+  font-weight: 600;
+}
+
+.dm-step-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--os-seg-track);
+  color: var(--os-text-secondary);
+}
+
+.dm-step-item.is-current .dm-step-num {
+  background: var(--os-accent);
+  color: #ffffff;
+}
+
+.dm-step-item.is-done .dm-step-num {
+  background: color-mix(in srgb, var(--status-success) 18%, transparent);
+  color: var(--status-success);
+}
+
+.dm-step-line {
+  width: 20px;
+  height: 1px;
+  background: var(--os-border-strong);
+}
+
+.dm-step-line.is-done {
+  background: var(--status-success);
+}
+
+/* Apple Inset Grouped Card */
+.dm-card {
+  background: var(--os-win-bg);
+  border: 1px solid var(--os-border);
+  border-radius: 14px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+.dm-card-pad {
+  padding: 18px 20px;
+}
+
+.dm-list {
+  overflow: hidden;
+}
+
+.dm-row {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--os-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.dm-row:last-child {
+  border-bottom: none;
+}
+
+/* 语义柔和徽章 */
+.dm-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.dm-tag-prod {
+  background: color-mix(in srgb, var(--status-danger) 13%, transparent);
+  color: var(--status-danger);
+}
+
+.dm-tag-uat {
+  background: color-mix(in srgb, var(--status-warn) 15%, transparent);
+  color: var(--status-warn);
+}
+
+.dm-tag-dev,
+.dm-tag-ok {
+  background: color-mix(in srgb, var(--status-success) 14%, transparent);
+  color: var(--status-success);
+}
+
+.dm-tag-info {
+  background: color-mix(in srgb, var(--os-accent) 13%, transparent);
+  color: var(--os-accent);
+}
+
+.dm-tag-muted {
+  background: var(--os-seg-track);
+  color: var(--os-text-secondary);
+  font-weight: 500;
+}
+
+/* Step 1: From A --> To B Visual Pair */
+.dm-pair-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 40px minmax(0, 1fr);
+  gap: 12px;
+  align-items: stretch;
+}
+
+.dm-pair-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dm-arrow-circle {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  color: var(--os-accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.dm-end-card {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  justify-content: space-between;
+}
+
+.dm-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  background: var(--os-subtle-bg);
+  border: 1px solid var(--os-border);
+}
+
+.dm-chip-x {
+  border: none;
+  background: transparent;
+  color: var(--os-muted);
+  cursor: pointer;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.dm-chip-x:hover {
+  color: var(--status-danger);
+}
+
+.dm-lock-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  color: var(--status-danger);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* Step 2: 3-Card Performance Presets */
+.dm-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.dm-preset-card {
+  text-align: left;
+  padding: 14px 15px;
+  border-radius: 13px;
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  color: var(--os-text);
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dm-preset-card:hover {
+  border-color: var(--os-border-strong);
+}
+
+.dm-preset-card.is-selected {
+  border-color: var(--os-accent);
+  box-shadow: 0 0 0 1px var(--os-accent);
+}
+
+/* Step 3: Calm SVG Ring Progress */
+.dm-progress-hero {
+  padding: 30px 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 18px;
+}
+
+.dm-ring-box {
+  position: relative;
+  width: 156px;
+  height: 156px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dm-ring-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.dm-ring-pct {
+  font-size: 32px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+
+.dm-ring-sub {
+  font-size: 12px;
+  color: var(--os-text-secondary);
+  margin-top: 3px;
+}
+
+@keyframes dmPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.4; transform: scale(0.82); }
+}
+
+.dm-pulse {
+  animation: dmPulse 1.5s ease-in-out infinite;
+}
+
+.dm-spark-box {
+  width: 100%;
+  max-width: 460px;
+  padding: 10px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.dm-pill-track {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  max-width: 460px;
+}
+
+.dm-shard-pill {
+  height: 7px;
+  width: 18px;
+  border-radius: 999px;
+  background: var(--os-border-strong);
+  transition: background 0.2s ease;
+}
+
+.dm-shard-pill.is-done { background: var(--status-success); }
+.dm-shard-pill.is-running { background: var(--os-accent); }
+.dm-shard-pill.is-failed { background: var(--status-danger); }
+
+/* Step 4: Apple Pay Receipt */
+.dm-receipt-card {
+  padding: 28px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.dm-receipt-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.dm-status-circle {
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.dm-status-circle.is-ok {
+  background: color-mix(in srgb, var(--status-success) 15%, transparent);
+  color: var(--status-success);
+}
+
+.dm-status-circle.is-warn {
+  background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+  color: var(--status-warn);
+}
+
+.dm-status-circle.is-err {
+  background: color-mix(in srgb, var(--status-danger) 15%, transparent);
+  color: var(--status-danger);
+}
+
+.dm-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.dm-kpi-tile {
+  padding: 12px 10px;
+  border-radius: 11px;
+  background: var(--os-subtle-bg);
+  border: 1px solid var(--os-border);
+  text-align: center;
+}
+
+.dm-kpi-val {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.dm-kpi-lbl {
+  font-size: 11px;
+  color: var(--os-text-secondary);
+  margin-top: 3px;
+}
+
+.dm-reconcile-box {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dm-reconcile-box.is-matched {
+  border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
+  background: color-mix(in srgb, var(--status-success) 8%, transparent);
+}
+
+.dm-reconcile-box.is-diff {
+  border-color: color-mix(in srgb, var(--status-danger) 35%, transparent);
+  background: color-mix(in srgb, var(--status-danger) 8%, transparent);
+}
+
+/* History Apple Wallet Split */
+.dm-wallet-grid {
+  display: grid;
+  grid-template-columns: 270px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.dm-wallet-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--os-border);
+  background: transparent;
+  color: var(--os-text);
+  font-family: inherit;
+  padding: 12px 14px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dm-wallet-item:last-child {
+  border-bottom: none;
+}
+
+.dm-wallet-item:hover {
+  background: var(--os-hover);
+}
+
+.dm-wallet-item.is-selected {
+  background: var(--os-select);
+}
+
+/* Toggle Switch */
+.dm-switch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  border: none;
+  background: var(--os-border-strong);
+  cursor: pointer;
+  transition: background 0.18s ease;
+  flex-shrink: 0;
+}
+
+.dm-switch.is-on {
+  background: var(--status-success);
+}
+
+.dm-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--os-win-bg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 0.18s ease;
+}
+
+.dm-switch.is-on::after {
+  transform: translateX(16px);
+}
+
+/* 通用小按钮与排版 */
+.dm-flex-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dm-flex-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dm-muted {
+  color: var(--os-text-secondary);
+  font-size: 12px;
+}
+
+.dm-title-sm {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.dm-code-block {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
+  word-break: normal;
+}
+
+@media (max-width: 820px) {
+  .dm-pair-grid { grid-template-columns: 1fr; }
+  .dm-preset-grid { grid-template-columns: 1fr; }
+  .dm-kpi-grid { grid-template-columns: repeat(2, 1fr); }
+  .dm-wallet-grid { grid-template-columns: 1fr; }
+}
