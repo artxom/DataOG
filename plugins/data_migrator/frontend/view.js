@@ -177,7 +177,7 @@ export class PluginView {
       focusConnId,
       onUpdated: (nextList) => {
         this.connections = nextList || this.connections;
-        this.wizardView.render();
+        if (this.wizardView.step !== 3) this.wizardView.render();
         this.refreshHeader?.();
       },
     });
@@ -188,7 +188,7 @@ export class PluginView {
       sidecar: this.sidecar,
       onUpdated: (nextSidecar) => {
         this.sidecar = nextSidecar;
-        this.wizardView.render();
+        if (this.wizardView.step !== 3) this.wizardView.render();
         this.refreshHeader?.();
       },
     });
@@ -316,6 +316,19 @@ export class PluginView {
       const activeSrc = this.wizardView.srcConnId || this.connections[0]?.connection_id || "";
       if (activeSrc) {
         this.databaseTree.setActiveConnection(activeSrc);
+      }
+
+      // 若后台已有运行中任务且当前处于空闲第 1 步，自动平滑接管实时进度流，永不丢失现场
+      if (
+        Array.isArray(res.active_jobs) &&
+        res.active_jobs.length > 0 &&
+        this.wizardView.step === 1 &&
+        !this.wizardView.activeJobId
+      ) {
+        const running = res.active_jobs[0];
+        if (running?.job_id) {
+          this.wizardView.attachRunningJob(running.job_id, running);
+        }
       }
 
       this.refreshHeader?.();

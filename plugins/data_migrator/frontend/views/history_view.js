@@ -78,14 +78,21 @@ export class HistoryView {
               type: "button",
               className: "mac-btn mac-btn-primary",
               text: "一键恢复索引",
-              onClick: async () => {
+              onClick: async (e) => {
+                const btn = e.currentTarget;
+                if (btn.disabled) return;
+                btn.disabled = true;
+                btn.textContent = "恢复中...";
                 try {
                   const res = await migratorApi.restoreIndexBackup(bk.backup_id);
                   Toast.success(res.result?.ok ? "已成功恢复全部索引并刷新统计信息" : "部分索引恢复异常，请查审计明细");
-                  this.load();
+                  await this.load();
                   this.hooks.onRefreshOverview?.();
                 } catch (err) {
                   Toast.error(err.message || "恢复索引失败");
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = "一键恢复索引";
                 }
               },
             })
@@ -241,12 +248,19 @@ export class HistoryView {
           type: "button",
           className: "mac-btn mac-btn-primary",
           text: "续跑未完成分片",
-          onClick: async () => {
+          onClick: async (e) => {
+            const btn = e.currentTarget;
+            if (btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = "续跑启动中...";
             try {
               const res = await migratorApi.resumeJob(cur.job_id, "unfinished");
               this.hooks.onAttachJob?.(res.job_id || res.job?.job_id, res.job);
             } catch (err) {
               Toast.error(err.message || "续跑失败");
+            } finally {
+              btn.disabled = false;
+              btn.textContent = "续跑未完成分片";
             }
           },
         })
@@ -257,13 +271,39 @@ export class HistoryView {
         type: "button",
         className: "mac-btn",
         text: "导出 HTML 凭证",
-        onClick: () => migratorApi.downloadReceipt(cur.receipt_id, "html"),
+        onClick: async (e) => {
+          const btn = e.currentTarget;
+          if (btn.disabled) return;
+          btn.disabled = true;
+          btn.textContent = "导出中...";
+          try {
+            await migratorApi.downloadReceipt(cur.receipt_id, "html");
+          } catch (err) {
+            Toast.error(err.message || "导出 HTML 凭证失败");
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "导出 HTML 凭证";
+          }
+        },
       }),
       el("button", {
         type: "button",
         className: "mac-btn",
         text: "导出 JSON",
-        onClick: () => migratorApi.downloadReceipt(cur.receipt_id, "json"),
+        onClick: async (e) => {
+          const btn = e.currentTarget;
+          if (btn.disabled) return;
+          btn.disabled = true;
+          btn.textContent = "导出中...";
+          try {
+            await migratorApi.downloadReceipt(cur.receipt_id, "json");
+          } catch (err) {
+            Toast.error(err.message || "导出 JSON 失败");
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "导出 JSON";
+          }
+        },
       })
     );
 

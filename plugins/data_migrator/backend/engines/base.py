@@ -9,7 +9,13 @@ import time
 import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
-from ..db_session import cancel_raw_connection, open_readonly_conn, open_writable_conn, probe_replication_lag_ms
+from ..db_session import (
+    cancel_raw_connection,
+    open_readonly_conn,
+    open_writable_conn,
+    probe_replication_lag_ms,
+    snapshot_pg_cancel_handle,
+)
 from ..type_mapper import build_create_table_ddl, normalize_dialect, qualify_table, quote_ident
 
 
@@ -24,28 +30,49 @@ class CancelToken:
         self._lock = threading.Lock()
         self._pause_event = threading.Event()
         self._abort_event = threading.Event()
-        self._active_handles: Dict[int, Tuple[Any, str, Any]] = {}
+        self._active_handles: Dict[int, Tuple[Any, str, Any, Any]] = {}
+
+    @staticmethod
+    def _dispatch_cancel(raw_conn: Any, db_type: str, stmt: Any, pg_cancel: Any) -> None:
+        def _run() -> None:
+            try:
+                cancel_raw_connection(raw_conn, db_type, stmt, pg_cancel=pg_cancel)
+            finally:
+                if pg_cancel is not None:
+                    pg_cancel.release()
+
+        threading.Thread(target=_run, daemon=True).start()
 
     def register_handle(self, raw_conn: Any, db_type: str, stmt: Any = None) -> int:
         key = id(raw_conn)
+        pg_cancel = snapshot_pg_cancel_handle(raw_conn, db_type)
+        already_aborted = False
         with self._lock:
-            self._active_handles[key] = (raw_conn, db_type, stmt)
+            if self._abort_event.is_set():
+                already_aborted = True
+            else:
+                self._active_handles[key] = (raw_conn, db_type, stmt, pg_cancel)
+        if already_aborted:
+            self._dispatch_cancel(raw_conn, db_type, stmt, pg_cancel)
         return key
 
     def unregister_handle(self, key: int) -> None:
         with self._lock:
-            self._active_handles.pop(key, None)
+            entry = self._active_handles.pop(key, None)
+        if entry is not None and entry[3] is not None:
+            entry[3].release()
 
     def request_graceful_pause(self) -> None:
         self._pause_event.set()
 
     def request_force_abort(self) -> None:
         self._pause_event.set()
-        self._abort_event.set()
         with self._lock:
+            self._abort_event.set()
             handles = list(self._active_handles.values())
-        for raw_conn, db_type, stmt in handles:
-            cancel_raw_connection(raw_conn, db_type, active_stmt=stmt)
+            self._active_handles.clear()
+        for raw_conn, db_type, stmt, pg_cancel in handles:
+            self._dispatch_cancel(raw_conn, db_type, stmt, pg_cancel)
 
     @property
     def pause_requested(self) -> bool:
@@ -117,7 +144,9 @@ class BaseProtocolAdapter:
         table_name: str,
         select_exprs: Sequence[str],
         predicate_sql: str = "",
+        partition_name: str = "",
     ) -> str:
+        _ = partition_name
         fq = qualify_table(schema_name, table_name, self.dialect_name)
         cols_sql = ", ".join(select_exprs)
         where = f" WHERE {predicate_sql}" if str(predicate_sql or "").strip() else ""
@@ -343,13 +372,14 @@ def run_decoupled_db2db_table(
     auto_create: bool = True,
     on_shard_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_progress: Optional[Callable[[int, int, int], None]] = None,
+    on_read_progress: Optional[Callable[[int, int, int], None]] = None,
 ) -> Dict[str, Any]:
     """读写解耦有界背压管道：支持 R 路并发读 + 单流扇出 W 路并发写 + 临时表高速 STAGE_UPSERT."""
     tgt_prof = ctx.connection_hub.require_profile(tgt_conn_id)
     src_prof = ctx.connection_hub.require_profile(src_conn_id)
     batch_size = int(perf_cfg.get("batch_size") or 5000)
     mem_budget_bytes = max(32, int(perf_cfg.get("memory_budget_mb") or 512)) * 1024 * 1024
-    max_queue_items = max(4, min(64, mem_budget_bytes // max(1, batch_size * 256)))
+    max_queue_items = max(4, mem_budget_bytes // max(1, batch_size * 256))
     lag_limit_ms = int(perf_cfg.get("lag_limit_ms") or 0)
     shard_sleep_ms = int(perf_cfg.get("shard_sleep_ms") or 0)
 
@@ -460,11 +490,20 @@ def run_decoupled_db2db_table(
                 "errors": errors,
             }
     else:
-        # 3. 读写解耦有界背压管道（支持多片并行或单流扇出多写）
+        # 3. 读写解耦有界背压管道（支持 PG/DWS 真 COPY 流直通 + 多片并行或单流扇出多写）
         eff_readers = max(1, min(int(perf_cfg.get("reader_concurrency") or 2), max(1, len(pending_shards))))
         eff_writers = max(1, min(int(perf_cfg.get("writer_concurrency") or 4), tgt_adapter.max_writer_concurrency))
+        chunk_bytes = max(1, int(perf_cfg.get("chunk_bytes_mb") or 8)) * 1024 * 1024
+        commit_bytes = max(8, int(perf_cfg.get("commit_bytes_mb") or 64)) * 1024 * 1024
+        use_native_copy_pipe = (
+            row_transformer is None
+            and bool(getattr(src_adapter, "supports_native_copy_pipe", False))
+            and bool(getattr(tgt_adapter, "supports_native_copy_pipe", False))
+            and hasattr(tgt_adapter, "stream_copy_pipe_shard")
+        )
         stats_lock = threading.Lock()
         in_flight_bytes = [0]
+        lag_probe_enabled = [lag_limit_ms > 0]
 
         def _process_single_shard(sh: Dict[str, Any]) -> None:
             nonlocal total_rows, total_bytes, done_shards, failed_shards
@@ -472,7 +511,10 @@ def run_decoupled_db2db_table(
                 return
             t0 = time.perf_counter()
             pred = str(sh.get("predicate_sql") or "")
-            sel_sql = src_adapter.build_select_sql(src_schema, src_table, select_exprs, pred)
+            part_name = str(sh.get("partition_name") or "")
+            sel_sql = src_adapter.build_select_sql(
+                src_schema, src_table, select_exprs, pred, partition_name=part_name
+            )
             with stats_lock:
                 if len(sql_proofs) < 6:
                     sql_proofs.append(sel_sql)
@@ -482,27 +524,132 @@ def run_decoupled_db2db_table(
             # 若仅 1 个分片且目标支持多并发写，则该分片采用 1-to-N 扇出队列并行写
             fanout_writers = eff_writers if len(pending_shards) == 1 else max(1, eff_writers // eff_readers)
             fanout_writers = min(fanout_writers, tgt_adapter.max_writer_concurrency)
+
+            # 快速通道：内置 PG/DWS -> PG/DWS 无脱敏真 COPY TO STDOUT -> COPY FROM STDIN 零解析管道
+            if use_native_copy_pipe:
+                try:
+                    sh_rows, sh_bytes = tgt_adapter.stream_copy_pipe_shard(
+                        ctx,
+                        src_conn_id=src_conn_id,
+                        tgt_conn_id=tgt_conn_id,
+                        select_sql=sel_sql,
+                        tgt_schema=tgt_schema,
+                        write_table=write_table,
+                        target_cols=target_cols,
+                        fanout_writers=fanout_writers,
+                        chunk_bytes=chunk_bytes,
+                        commit_bytes=commit_bytes,
+                        mem_budget_bytes=max(32 * 1024 * 1024, mem_budget_bytes // eff_readers),
+                        cancel_token=cancel_token,
+                        on_progress=on_progress,
+                        on_read_progress=on_read_progress,
+                    )
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    with stats_lock:
+                        total_rows += sh_rows
+                        total_bytes += sh_bytes
+                        done_shards += 1
+                    if on_shard_update:
+                        on_shard_update(
+                            {
+                                **sh,
+                                "status": "done",
+                                "rows_done": sh_rows,
+                                "bytes_done": sh_bytes,
+                                "elapsed_ms": elapsed_ms,
+                                "error_msg": "",
+                            }
+                        )
+                    if shard_sleep_ms > 0 and not cancel_token.abort_requested:
+                        time.sleep(shard_sleep_ms / 1000.0)
+                    return
+                except JobAbortedError:
+                    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    if on_shard_update:
+                        on_shard_update(
+                            {
+                                **sh,
+                                "status": "pending",
+                                "rows_done": 0,
+                                "bytes_done": 0,
+                                "elapsed_ms": elapsed_ms,
+                                "error_msg": "",
+                            }
+                        )
+                    return
+                except Exception as pipe_exc:
+                    if getattr(pipe_exc, "_fallback_to_cursor", False):
+                        # 仅在尚未写出任何行且源端 COPY TO STDOUT 不支持时安全降级至游标读取
+                        pass
+                    else:
+                        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        with stats_lock:
+                            failed_shards += 1
+                            errors.append(f"{sh.get('label')}: {pipe_exc}")
+                        if on_shard_update:
+                            on_shard_update(
+                                {
+                                    **sh,
+                                    "status": "failed",
+                                    "rows_done": 0,
+                                    "bytes_done": 0,
+                                    "elapsed_ms": elapsed_ms,
+                                    "error_msg": str(pipe_exc),
+                                }
+                            )
+                        return
+
             chunk_q: "queue.Queue[Optional[Tuple[List[List[Any]], int]]]" = queue.Queue(maxsize=max_queue_items)
             writer_err: List[BaseException] = []
+            read_failed_evt = threading.Event()
+            src_conn_lock = threading.Lock()
+            src_conn_ref: List[Optional[Tuple[Any, Any]]] = [None]
             shard_rows = [0]
             shard_bytes = [0]
 
+            def _cancel_shard_source() -> None:
+                with src_conn_lock:
+                    entry = src_conn_ref[0]
+                    src_conn_ref[0] = None
+                if entry is not None:
+                    rc, pg_c = entry
+                    CancelToken._dispatch_cancel(rc, src_adapter.dialect_name, None, pg_c)
+
             def _writer_worker() -> None:
+                last_lag_ts = time.monotonic()
                 try:
                     with open_writable_conn(ctx, tgt_conn_id, timeout_sec=300) as wconn:
                         whkey = cancel_token.register_handle(wconn, tgt_adapter.dialect_name)
                         try:
                             while True:
-                                item = chunk_q.get()
+                                item = None
+                                while True:
+                                    if cancel_token.abort_requested:
+                                        raise JobAbortedError("任务已强行中止")
+                                    if writer_err or read_failed_evt.is_set():
+                                        return
+                                    try:
+                                        item = chunk_q.get(timeout=0.2)
+                                        break
+                                    except queue.Empty:
+                                        continue
+                                released = False
+                                b_size = 0
                                 try:
                                     if item is None:
                                         return
                                     batch_rows, b_size = item
                                     if cancel_token.abort_requested:
                                         raise JobAbortedError("任务已强行中止")
-                                    if lag_limit_ms > 0:
+                                    if writer_err or read_failed_evt.is_set():
+                                        return
+                                    # 限频主备延迟探测（最多每 5 秒一次，不支持时自动永久关闭，严禁每批往返！）
+                                    if lag_probe_enabled[0] and (time.monotonic() - last_lag_ts) >= 5.0:
+                                        last_lag_ts = time.monotonic()
                                         lag = probe_replication_lag_ms(wconn, tgt_adapter.dialect_name)
-                                        if lag is not None and lag > lag_limit_ms:
+                                        if lag is None:
+                                            lag_probe_enabled[0] = False
+                                        elif lag > lag_limit_ms:
                                             time.sleep(min(2.0, lag / 1000.0))
                                     written = tgt_adapter.write_batch(
                                         wconn,
@@ -516,14 +663,20 @@ def run_decoupled_db2db_table(
                                         shard_rows[0] += written
                                         shard_bytes[0] += b_size
                                         in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
+                                        cur_mem = in_flight_bytes[0]
+                                        released = True
                                     if on_progress:
-                                        on_progress(written, b_size, in_flight_bytes[0])
+                                        on_progress(written, b_size, cur_mem)
                                 finally:
+                                    if item is not None and not released and b_size > 0:
+                                        with stats_lock:
+                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
                                     chunk_q.task_done()
                         finally:
                             cancel_token.unregister_handle(whkey)
                 except BaseException as exc:
                     writer_err.append(exc)
+                    _cancel_shard_source()
 
             w_threads = [threading.Thread(target=_writer_worker, daemon=True) for _ in range(fanout_writers)]
             for wt in w_threads:
@@ -533,6 +686,9 @@ def run_decoupled_db2db_table(
             try:
                 with open_readonly_conn(ctx, src_conn_id, timeout_sec=300) as rconn:
                     rhkey = cancel_token.register_handle(rconn, src_adapter.dialect_name)
+                    src_pg_cancel = snapshot_pg_cancel_handle(rconn, src_adapter.dialect_name)
+                    with src_conn_lock:
+                        src_conn_ref[0] = (rconn, src_pg_cancel)
                     try:
                         for raw_batch in src_adapter.iter_read_batches(rconn, sel_sql, batch_size, cancel_token):
                             if writer_err:
@@ -547,23 +703,107 @@ def run_decoupled_db2db_table(
                             # 字节配额背压控制（永不 OOM）
                             while in_flight_bytes[0] > mem_budget_bytes and not cancel_token.abort_requested and not writer_err:
                                 time.sleep(0.02)
+                            if writer_err:
+                                raise writer_err[0]
+                            if cancel_token.abort_requested:
+                                raise JobAbortedError("任务已强行中止")
                             with stats_lock:
                                 in_flight_bytes[0] += b_size
-                            chunk_q.put((out_batch, b_size))
+                                cur_mem = in_flight_bytes[0]
+                            if on_read_progress:
+                                on_read_progress(len(out_batch), b_size, cur_mem)
+                            while True:
+                                if writer_err:
+                                    with stats_lock:
+                                        in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
+                                    raise writer_err[0]
+                                if cancel_token.abort_requested:
+                                    with stats_lock:
+                                        in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
+                                    raise JobAbortedError("任务已强行中止")
+                                try:
+                                    chunk_q.put((out_batch, b_size), timeout=0.2)
+                                    break
+                                except queue.Full:
+                                    continue
                     finally:
+                        with src_conn_lock:
+                            leftover = src_conn_ref[0]
+                            src_conn_ref[0] = None
+                        if leftover is not None and leftover[1] is not None:
+                            leftover[1].release()
                         cancel_token.unregister_handle(rhkey)
             except BaseException as exc:
                 read_exc = exc
+                read_failed_evt.set()
             finally:
-                for _ in range(fanout_writers):
-                    try:
-                        chunk_q.put(None, timeout=2.0)
-                    except Exception:
-                        pass
-                for wt in w_threads:
-                    wt.join(timeout=15.0)
+                def _drain_pending_batches() -> None:
+                    while True:
+                        try:
+                            dropped = chunk_q.get_nowait()
+                            if dropped is not None:
+                                with stats_lock:
+                                    in_flight_bytes[0] = max(0, in_flight_bytes[0] - int(dropped[1]))
+                            chunk_q.task_done()
+                        except queue.Empty:
+                            break
 
-            final_err = read_exc or (writer_err[0] if writer_err else None)
+                def _send_abort_wakeups() -> None:
+                    for _ in range(fanout_writers):
+                        if not any(wt.is_alive() for wt in w_threads):
+                            break
+                        try:
+                            chunk_q.put_nowait(None)
+                        except queue.Full:
+                            break
+
+                aborted_or_err = bool(writer_err or read_exc is not None or cancel_token.abort_requested)
+                if aborted_or_err:
+                    _drain_pending_batches()
+                    _send_abort_wakeups()
+                else:
+                    sentinels = 0
+                    while sentinels < fanout_writers and any(wt.is_alive() for wt in w_threads):
+                        if writer_err or cancel_token.abort_requested:
+                            aborted_or_err = True
+                            _drain_pending_batches()
+                            _send_abort_wakeups()
+                            break
+                        try:
+                            chunk_q.put(None, timeout=0.2)
+                            sentinels += 1
+                        except queue.Full:
+                            continue
+
+                if not aborted_or_err:
+                    while any(wt.is_alive() for wt in w_threads):
+                        if cancel_token.abort_requested or writer_err:
+                            aborted_or_err = True
+                            _drain_pending_batches()
+                            _send_abort_wakeups()
+                            break
+                        for wt in w_threads:
+                            if wt.is_alive():
+                                wt.join(timeout=0.5)
+
+                if any(wt.is_alive() for wt in w_threads):
+                    deadline = time.monotonic() + 15.0
+                    for wt in w_threads:
+                        if wt.is_alive():
+                            wt.join(timeout=max(0.1, deadline - time.monotonic()))
+
+            if cancel_token.abort_requested:
+                final_err = (
+                    read_exc
+                    if isinstance(read_exc, JobAbortedError)
+                    else (writer_err[0] if writer_err else read_exc)
+                )
+                if final_err is None:
+                    final_err = JobAbortedError("任务已强行中止")
+            else:
+                final_err = (writer_err[0] if writer_err else None) or read_exc
+                if final_err is None and any(wt.is_alive() for wt in w_threads):
+                    final_err = RuntimeError("写入线程未能正常退出，已阻断不完整分片提交")
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             if final_err is not None:
                 is_abort = isinstance(final_err, JobAbortedError) or cancel_token.abort_requested
@@ -612,15 +852,19 @@ def run_decoupled_db2db_table(
         try:
             if failed_shards == 0 and not cancel_token.abort_requested and not cancel_token.pause_requested:
                 with open_writable_conn(ctx, tgt_conn_id, timeout_sec=300) as mconn:
-                    merge_sql = tgt_adapter.merge_staging_to_target(
-                        mconn,
-                        schema_name=tgt_schema,
-                        staging_table=write_table,
-                        target_table=tgt_table,
-                        target_cols=target_cols,
-                        key_cols=key_cols,
-                    )
-                    sql_proofs.append(merge_sql)
+                    mhkey = cancel_token.register_handle(mconn, tgt_adapter.dialect_name)
+                    try:
+                        merge_sql = tgt_adapter.merge_staging_to_target(
+                            mconn,
+                            schema_name=tgt_schema,
+                            staging_table=write_table,
+                            target_table=tgt_table,
+                            target_cols=target_cols,
+                            key_cols=key_cols,
+                        )
+                        sql_proofs.append(merge_sql)
+                    finally:
+                        cancel_token.unregister_handle(mhkey)
         finally:
             try:
                 with open_writable_conn(ctx, tgt_conn_id, timeout_sec=60) as dconn:

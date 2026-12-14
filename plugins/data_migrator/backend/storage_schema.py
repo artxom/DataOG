@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+import threading
+import weakref
+from typing import Any, Dict, Tuple
 
 WORKSPACE_TABLES = (
     "plg_data_migrator_plans",
@@ -26,8 +28,74 @@ WORKSPACE_META_KEYS = (
 )
 
 
-def ensure_migrator_schema(store: Any) -> None:
-    """幂等注册全部工作区共享表与本机私有表（严格零凭据落入工作区表）."""
+_SCHEMA_ENSURED_LOCK = threading.Lock()
+_SCHEMA_ENSURED_KEYS: Dict[int, Tuple[Any, Tuple[str, str]]] = {}
+
+
+def _evict_store_key(store_id: int) -> None:
+    with _SCHEMA_ENSURED_LOCK:
+        _SCHEMA_ENSURED_KEYS.pop(store_id, None)
+
+
+def _store_has_registered_migrator_tables(store: Any) -> bool:
+    for attr in ("_plugin_private_tables", "_private_tables"):
+        tbls = getattr(store, attr, None)
+        if isinstance(tbls, set):
+            if "plg_data_migrator_jobs" not in tbls:
+                return False
+            break
+    for attr in ("_plugin_workspace_tables", "_workspace_tables"):
+        tbls = getattr(store, attr, None)
+        if isinstance(tbls, set):
+            if "plg_data_migrator_plans" not in tbls:
+                return False
+            break
+    return True
+
+
+def _is_cache_hit_locked(store: Any, store_id: int, paths_key: Tuple[str, str]) -> bool:
+    entry = _SCHEMA_ENSURED_KEYS.get(store_id)
+    if entry is None:
+        return False
+    ref, cached_paths = entry
+    if cached_paths != paths_key:
+        return False
+    if ref is not None and ref() is not store:
+        return False
+    return _store_has_registered_migrator_tables(store)
+
+
+def ensure_migrator_schema(store: Any, *, force: bool = False) -> None:
+    """幂等注册全部工作区共享表与本机私有表（严格零凭据落入工作区表）。
+    按 `(id(store), private_db_path, workspace_db_path)` 线程安全记忆化，
+    既保证切换工作区或卸载重装后立即重建表结构，又消除常规 API / 轮询请求上的 SQLite DDL 锁争用。
+    """
+    store_id = id(store)
+    paths_key = (
+        str(getattr(store, "private_db_path", "") or ""),
+        str(getattr(store, "workspace_db_path", "") or ""),
+    )
+    if not force:
+        with _SCHEMA_ENSURED_LOCK:
+            if _is_cache_hit_locked(store, store_id, paths_key):
+                return
+
+    with _SCHEMA_ENSURED_LOCK:
+        if not force and _is_cache_hit_locked(store, store_id, paths_key):
+            return
+        _register_all_migrator_schemas(store)
+        store_ref = None
+        try:
+            store_ref = weakref.ref(store)
+            if store_id not in _SCHEMA_ENSURED_KEYS:
+                weakref.finalize(store, _evict_store_key, store_id)
+        except TypeError:
+            store_ref = None
+        if store_ref is not None:
+            _SCHEMA_ENSURED_KEYS[store_id] = (store_ref, paths_key)
+
+
+def _register_all_migrator_schemas(store: Any) -> None:
     # ---------- Layer 3: Workspace Tables (团队共享，零凭据) ----------
     store.register_table_schema(
         "plg_data_migrator_plans",
@@ -244,6 +312,7 @@ def ensure_migrator_schema(store: Any) -> None:
             shard_idx INTEGER NOT NULL DEFAULT 0,
             shard_label TEXT NOT NULL DEFAULT '',
             predicate_sql TEXT NOT NULL DEFAULT '',
+            partition_name TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'pending',
             rows_done INTEGER NOT NULL DEFAULT 0,
             bytes_done INTEGER NOT NULL DEFAULT 0,
@@ -256,6 +325,7 @@ def ensure_migrator_schema(store: Any) -> None:
             ("fingerprint", "TEXT NOT NULL DEFAULT ''"),
             ("shard_label", "TEXT NOT NULL DEFAULT ''"),
             ("predicate_sql", "TEXT NOT NULL DEFAULT ''"),
+            ("partition_name", "TEXT NOT NULL DEFAULT ''"),
             ("status", "TEXT NOT NULL DEFAULT 'pending'"),
             ("rows_done", "INTEGER NOT NULL DEFAULT 0"),
             ("bytes_done", "INTEGER NOT NULL DEFAULT 0"),

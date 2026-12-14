@@ -45,8 +45,8 @@
    ```
 5. **独立插件发版（触发 GitHub Actions 矩阵校验 + Ed25519 签名打包 + 独立 Release，与主程序 `v*` 标签彻底隔离）**：
    ```bash
-   git tag -a plugin/data_migrator/v1.0.0 -m "Release plugin data_migrator v1.0.0"
-   git push origin plugin/data_migrator/v1.0.0
+   git tag -a plugin/data_migrator/v1.1.0 -m "Release plugin data_migrator v1.1.0"
+   git push origin plugin/data_migrator/v1.1.0
    ```
    本地离线打包预检或手动签名打包（备选）：
    ```bash

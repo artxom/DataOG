@@ -9,7 +9,7 @@ import asyncio
 import json
 from typing import Any, AsyncIterator, Dict
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import StreamingResponse
 
 from core.platform.context import PlatformContext, get_platform_context
@@ -32,8 +32,16 @@ from .schemas import (
     ScheduleUpdatePayload,
     SidecarSettingsPayload,
 )
-from .service import DataMigratorService
-from .sidecar_bridge import probe_sidecar_status, update_sidecar_settings
+from .service import DataMigratorService, get_live_job_snapshot
+from .sidecar_bridge import (
+    MAX_SIDECAR_UPLOAD_BYTES,
+    get_local_build_status,
+    install_sidecar_binary,
+    probe_sidecar_status,
+    run_sidecar_selftest,
+    start_local_sidecar_build,
+    update_sidecar_settings,
+)
 
 router = APIRouter(prefix="/api/modules/data_migrator", tags=["data_migrator"])
 
@@ -77,7 +85,7 @@ def api_update_guard(
 @router.get("/sidecar")
 def api_get_sidecar(ctx: PlatformContext = Depends(get_platform_context)) -> Dict[str, Any]:
     DataMigratorService(ctx)
-    return {"ok": True, "sidecar": probe_sidecar_status(ctx.store)}
+    return {"ok": True, "sidecar": probe_sidecar_status(ctx.store, force_refresh=True)}
 
 
 @router.put("/sidecar")
@@ -95,6 +103,50 @@ def api_update_sidecar(
             default_archive_dir=payload.default_archive_dir,
         )
         return {"ok": True, "sidecar": status}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/sidecar/upload")
+async def api_upload_sidecar(
+    file: UploadFile = File(...),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        raw = await file.read(MAX_SIDECAR_UPLOAD_BYTES + 1)
+        if len(raw) > MAX_SIDECAR_UPLOAD_BYTES:
+            return json_error("Rust Sidecar 二进制超过 64 MB 限制", 400)
+        status = await asyncio.to_thread(install_sidecar_binary, ctx.store, file.filename or "", raw)
+        return {"ok": True, "sidecar": status}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/sidecar/build")
+def api_build_sidecar(ctx: PlatformContext = Depends(get_platform_context)) -> Any:
+    try:
+        DataMigratorService(ctx)
+        build_state = start_local_sidecar_build(ctx.store)
+        return {"ok": True, "build_state": build_state}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.get("/sidecar/build-status")
+def api_build_sidecar_status(ctx: PlatformContext = Depends(get_platform_context)) -> Dict[str, Any]:
+    DataMigratorService(ctx)
+    bstate = get_local_build_status()
+    sidecar = probe_sidecar_status(ctx.store, force_refresh=(bstate.get("status") == "done"))
+    return {"ok": True, "build_state": bstate, "sidecar": sidecar}
+
+
+@router.post("/sidecar/selftest")
+def api_selftest_sidecar(ctx: PlatformContext = Depends(get_platform_context)) -> Any:
+    try:
+        DataMigratorService(ctx)
+        res = run_sidecar_selftest(ctx.store)
+        return {"ok": True, "selftest": res}
     except Exception as exc:
         return json_error(str(exc), 400)
 
@@ -145,6 +197,9 @@ def api_get_job(
     job_id: str,
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> Any:
+    live_snap = get_live_job_snapshot(job_id)
+    if live_snap is not None:
+        return {"ok": True, "job": live_snap}
     try:
         return {"ok": True, "job": DataMigratorService(ctx).get_job_detail(job_id)}
     except Exception as exc:
@@ -156,22 +211,34 @@ async def api_job_events(
     job_id: str,
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> StreamingResponse:
-    svc = DataMigratorService(ctx)
-
     async def _gen() -> AsyncIterator[str]:
+        tick = 0
         while True:
-            try:
-                snap = svc.get_job_detail(job_id)
-            except Exception as exc:
-                yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
-                return
+            snap = get_live_job_snapshot(job_id)
+            if snap is None:
+                try:
+                    snap = await asyncio.to_thread(lambda: DataMigratorService(ctx).get_job_detail(job_id))
+                except Exception as exc:
+                    yield f"event: error\ndata: {json.dumps({'error': str(exc)}, ensure_ascii=False)}\n\n"
+                    return
             yield f"event: progress\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
             if snap.get("status") != "running":
                 yield f"event: done\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
                 return
-            await asyncio.sleep(0.35)
+            tick += 1
+            if tick % 12 == 0:
+                yield ": heartbeat\n\n"
+            await asyncio.sleep(0.25)
 
-    return StreamingResponse(_gen(), media_type="text/event-stream")
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.post("/jobs/{job_id}/stop")

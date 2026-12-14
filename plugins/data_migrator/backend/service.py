@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import collections
+import concurrent.futures
 import datetime
 import json
 import os
@@ -45,9 +47,12 @@ from .reconciler import reconcile_table_pair
 from .scheduler import LOCAL_SCHEDULER, upsert_plan_schedule
 from .sidecar_bridge import (
     SETTING_MASK_SALT,
+    build_endpoint_credentials,
     export_plan_cli_bundle,
     get_setting,
     probe_sidecar_status,
+    resolve_active_sidecar_binary,
+    run_sidecar_ipc_job,
 )
 from .storage_schema import ensure_migrator_schema
 from .type_mapper import (
@@ -67,24 +72,133 @@ def _safe_slug(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_]+", "_", str(text or "table")).strip("_") or "table"
 
 
-class _LiveJobState:
-    """运行中任务的实时遥测内存态（供 SSE 与轮询零延迟读取）."""
+_SIDECAR_NON_FALLBACK_PATTERNS = (
+    "23505",
+    "23502",
+    "23503",
+    "23514",
+    "22p02",
+    "22001",
+    "22003",
+    "22007",
+    "42p01",
+    "42703",
+    "42601",
+    "42501",
+    "duplicate key",
+    "violates",
+    "does not exist",
+    "syntax error",
+    "permission denied for",
+    "invalid input syntax",
+    "value too long",
+    "constraint",
+    "stage_upsert",
+)
 
-    def __init__(self, job_id: str, total_tables: int, total_shards: int, engine_used: str) -> None:
+_SIDECAR_FALLBACK_PATTERNS = (
+    "28000",
+    "28p01",
+    "invalid username/password",
+    "password authentication failed",
+    "login denied",
+    "pg_hba",
+    "认证",
+    "scram",
+    "sha-256",
+    "sha256",
+    "md5",
+    "sm3",
+    "opengauss",
+    "gaussdb",
+    "ssl",
+    "tls",
+    "sslrequest",
+    "certificate",
+    "handshake",
+    "握手",
+    "连接",
+    "解析地址",
+    "startup",
+    "rust sidecar 异常退出",
+    "unexpectedeof",
+    "unexpected eof",
+    "broken pipe",
+    "connection reset",
+    "connection refused",
+    "timed out",
+    "timeout",
+    "exec format error",
+    "winerror",
+    "bad cpu type",
+    "no such file",
+    "cannot execute",
+    "permission denied",
+    "dll",
+    "oserror",
+    "暂不支持方言",
+)
+
+
+def _is_sidecar_prestream_fallback_error(err_text: str) -> bool:
+    """判断 Rust Sidecar 在写出 0 行前的异常是否属于连接/TLS/认证握手不兼容（严格排除目标 SQL/约束/DDL 错误）."""
+    low = str(err_text or "").strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _SIDECAR_NON_FALLBACK_PATTERNS):
+        return False
+    return any(tok in low for tok in _SIDECAR_FALLBACK_PATTERNS)
+
+
+class _LiveJobState:
+    """运行中任务的实时遥测内存态（供 SSE 与轮询零延迟、零 SQLite 锁争用读取）."""
+
+    def __init__(
+        self,
+        job_id: str,
+        total_tables: int,
+        total_shards: int,
+        engine_used: str,
+        *,
+        job_mode: str = "db2db",
+        src_label: str = "",
+        tgt_label: str = "",
+        is_resume: bool = False,
+        total_estimated_rows: int = 0,
+        mem_budget_mb: int = 1024,
+        phase: str = "preparing",
+        phase_detail: str = "正在初始化传输通道...",
+    ) -> None:
         self.lock = threading.Lock()
         self.job_id = job_id
+        self.job_mode = job_mode
+        self.src_label = src_label
+        self.tgt_label = tgt_label
+        self.is_resume = bool(is_resume)
         self.cancel_token = CancelToken()
         self.status = "running"
         self.engine_used = engine_used
+        self.phase = phase
+        self.phase_detail = phase_detail
         self.total_tables = total_tables
         self.done_tables = 0
         self.total_shards = max(1, total_shards)
         self.done_shards = 0
         self.failed_shards = 0
+        self.total_estimated_rows = max(0, int(total_estimated_rows or 0))
         self.rows_done = 0
+        self.rows_read = 0
         self.bytes_done = 0
+        self.bytes_read = 0
         self.mem_mb = 0.0
+        self.buffer_mb = 0.0
+        self.rss_mb = 0.0
+        self.mem_budget_mb = max(64, int(mem_budget_mb or 1024))
         self.mb_per_sec = 0.0
+        self.rows_per_sec = 0
+        self.active_readers = 0
+        self.active_writers = 0
+        self.queue_depth = 0
         self.sparkline: List[float] = [0.0]
         self.current_table = ""
         self.active_highway = ""
@@ -92,34 +206,150 @@ class _LiveJobState:
         self.table_states: List[Dict[str, Any]] = []
         self.shards: List[Dict[str, Any]] = []
         self.error_msg = ""
-        self._last_sample_ts = self.started_ts
-        self._last_sample_bytes = 0
+        self._window: collections.deque = collections.deque([(self.started_ts, 0, 0)], maxlen=32)
+        self._read_window: collections.deque = collections.deque([(self.started_ts, 0, 0)], maxlen=32)
+        self._last_spark_ts = self.started_ts
+        self._last_sidecar_ts = 0.0
 
-    def add_progress(self, rows: int, nbytes: int, mem_bytes: int) -> None:
+    def set_phase(self, phase: str, detail: str = "") -> None:
+        with self.lock:
+            if phase:
+                self.phase = str(phase)
+            if detail:
+                self.phase_detail = str(detail)
+
+    @staticmethod
+    def _sample_window(win: collections.deque, now: float, total_bytes: int, total_rows: int) -> tuple[float, int]:
+        win.append((now, total_bytes, total_rows))
+        while len(win) > 2 and (now - win[0][0]) > 2.0:
+            win.popleft()
+        old_ts, old_b, old_r = win[0]
+        dt = now - old_ts
+        if dt >= 0.15:
+            db = max(0, total_bytes - old_b)
+            dr = max(0, total_rows - old_r)
+            return round((db / (1024 * 1024)) / dt, 4), int(round(dr / dt))
+        return 0.0, 0
+
+    def _record_window_locked(self, now: float, eff_bytes: int, eff_rows: int) -> None:
+        w_mb, w_rps = self._sample_window(self._window, now, self.bytes_done, self.rows_done)
+        r_mb, r_rps = self._sample_window(self._read_window, now, self.bytes_read, self.rows_read)
+        if self.bytes_done > 0:
+            self.mb_per_sec = w_mb
+            self.rows_per_sec = w_rps if w_rps > 0 else r_rps
+        else:
+            self.mb_per_sec = r_mb
+            self.rows_per_sec = r_rps
+        if (now - self._last_spark_ts) >= 0.25:
+            self.sparkline = (self.sparkline + [self.mb_per_sec])[-28:]
+            self._last_spark_ts = now
+
+    def add_read_progress(self, rows: int, nbytes: int, mem_bytes: int) -> None:
         now = time.perf_counter()
         with self.lock:
-            self.rows_done += int(rows or 0)
-            self.bytes_done += int(nbytes or 0)
-            self.mem_mb = round(max(0, mem_bytes) / (1024 * 1024), 1)
-            dt = now - self._last_sample_ts
-            if dt >= 0.35:
-                delta_b = max(0, self.bytes_done - self._last_sample_bytes)
-                spd = round((delta_b / (1024 * 1024)) / max(0.05, dt), 2)
-                self.mb_per_sec = spd
-                self.sparkline = (self.sparkline + [spd])[-18:]
-                self._last_sample_ts = now
-                self._last_sample_bytes = self.bytes_done
+            self.rows_read += int(rows or 0)
+            self.bytes_read += int(nbytes or 0)
+            buf_mb = round(max(0, mem_bytes) / (1024 * 1024), 1)
+            self.buffer_mb = buf_mb
+            self.mem_mb = max(buf_mb, self.rss_mb)
+            self._record_window_locked(now, self.bytes_read, self.rows_read)
+
+    def add_progress(self, rows: int, nbytes: int, mem_bytes: int, *, t_idx: Optional[int] = None) -> None:
+        now = time.perf_counter()
+        with self.lock:
+            r_inc = int(rows or 0)
+            b_inc = int(nbytes or 0)
+            self.rows_done += r_inc
+            self.bytes_done += b_inc
+            self.rows_read = max(self.rows_read, self.rows_done)
+            self.bytes_read = max(self.bytes_read, self.bytes_done)
+            if t_idx is not None and 0 <= t_idx < len(self.table_states):
+                self.table_states[t_idx]["rows_done"] = int(self.table_states[t_idx].get("rows_done") or 0) + r_inc
+            buf_mb = round(max(0, mem_bytes) / (1024 * 1024), 1)
+            self.buffer_mb = buf_mb
+            self.mem_mb = max(buf_mb, self.rss_mb)
+            self._record_window_locked(now, self.bytes_done, self.rows_done)
+
+    def apply_sidecar_progress(
+        self,
+        evt: Dict[str, Any],
+        *,
+        base_rows: int,
+        base_bytes: int,
+        t_idx: int,
+        table_base_rows: int,
+    ) -> None:
+        now = time.perf_counter()
+        with self.lock:
+            t_rows = int(evt.get("rows_done") or 0)
+            t_bytes = int(evt.get("bytes_done") or 0)
+            t_read_rows = int(evt.get("rows_read") or t_rows)
+            t_read_bytes = int(evt.get("bytes_read") or t_bytes)
+            self.rows_done = base_rows + t_rows
+            self.bytes_done = base_bytes + t_bytes
+            self.rows_read = base_rows + t_read_rows
+            self.bytes_read = base_bytes + t_read_bytes
+            if 0 <= t_idx < len(self.table_states):
+                self.table_states[t_idx]["rows_done"] = table_base_rows + t_rows
+
+            self.mem_mb = round(float(evt.get("mem_mb") or 0.0), 1)
+            self.buffer_mb = round(float(evt.get("buffer_mb") or 0.0), 1)
+            self.rss_mb = round(float(evt.get("rss_mb") or 0.0), 1)
+            self.mb_per_sec = round(float(evt.get("mb_per_sec") or 0.0), 4)
+            self.rows_per_sec = int(evt.get("rows_per_sec") or 0)
+            self.active_readers = int(evt.get("active_readers") or 0)
+            self.active_writers = int(evt.get("active_writers") or 0)
+            self.queue_depth = int(evt.get("queue_depth") or 0)
+            if evt.get("phase"):
+                self.phase = str(evt["phase"])
+            if evt.get("phase_detail"):
+                self.phase_detail = str(evt["phase_detail"])
+            self._last_sidecar_ts = now
+            if (now - self._last_spark_ts) >= 0.25:
+                self.sparkline = (self.sparkline + [self.mb_per_sec])[-28:]
+                self._last_spark_ts = now
 
     def snapshot(self) -> Dict[str, Any]:
+        now = time.perf_counter()
         with self.lock:
-            elapsed_ms = int((time.perf_counter() - self.started_ts) * 1000)
-            pct = 100 if self.status == "done" else min(99, int((self.done_shards / max(1, self.total_shards)) * 100))
-            if self.status == "running" and pct == 0 and self.rows_done > 0:
-                pct = 5
-            avg_spd = round((self.bytes_done / (1024 * 1024)) / max(0.05, elapsed_ms / 1000.0), 2)
+            elapsed_ms = int((now - self.started_ts) * 1000)
+            elapsed_sec = max(0.05, elapsed_ms / 1000.0)
+            eff_bytes = self.bytes_done if self.bytes_done > 0 else self.bytes_read
+            eff_rows = self.rows_done if self.rows_done > 0 else self.rows_read
+            avg_spd = round((eff_bytes / (1024 * 1024)) / elapsed_sec, 4)
+
+            # 若非 Sidecar 刚推送过且超过 2 秒无新批到达，按滑动窗口诚实刷新瞬时速率（绝不卡死在旧峰值）
+            if self.status == "running" and (now - self._last_sidecar_ts) > 1.5 and self._window:
+                self._record_window_locked(now, eff_bytes, eff_rows)
+
+            if self.status == "done":
+                pct = 100
+            else:
+                shard_pct = int((self.done_shards / max(1, self.total_shards)) * 100)
+                row_pct = (
+                    min(99, int((eff_rows / self.total_estimated_rows) * 99))
+                    if self.total_estimated_rows > 0 and eff_rows > 0
+                    else 0
+                )
+                pct = min(99, max(shard_pct, row_pct))
+                if self.status == "running" and pct == 0 and eff_rows > 0:
+                    pct = 1
+
+            eta_ms: Optional[int] = None
+            if self.status == "running" and self.total_estimated_rows > eff_rows > 0:
+                eff_rps = self.rows_per_sec if self.rows_per_sec > 0 else (eff_rows / elapsed_sec)
+                if eff_rps > 0:
+                    eta_ms = int(((self.total_estimated_rows - eff_rows) / eff_rps) * 1000)
+
             return {
                 "job_id": self.job_id,
+                "job_mode": self.job_mode,
+                "src_label": self.src_label,
+                "tgt_label": self.tgt_label,
+                "is_resume": self.is_resume,
                 "status": self.status,
+                "phase": self.phase,
+                "phase_detail": self.phase_detail,
                 "engine_used": self.engine_used,
                 "pct": pct,
                 "total_tables": self.total_tables,
@@ -127,19 +357,42 @@ class _LiveJobState:
                 "total_shards": self.total_shards,
                 "done_shards": self.done_shards,
                 "failed_shards": self.failed_shards,
+                "total_estimated_rows": self.total_estimated_rows,
                 "rows_done": self.rows_done,
+                "rows_read": self.rows_read,
                 "bytes_done": self.bytes_done,
                 "mem_mb": self.mem_mb,
-                "mb_per_sec": self.mb_per_sec or avg_spd,
+                "buffer_mb": self.buffer_mb,
+                "rss_mb": self.rss_mb,
+                "mem_budget_mb": self.mem_budget_mb,
+                "mb_per_sec": self.mb_per_sec,
+                "rows_per_sec": self.rows_per_sec,
                 "avg_mb_per_sec": avg_spd,
+                "active_readers": self.active_readers,
+                "active_writers": self.active_writers,
+                "queue_depth": self.queue_depth,
                 "sparkline": list(self.sparkline),
                 "current_table": self.current_table,
                 "active_highway": self.active_highway,
                 "elapsed_ms": elapsed_ms,
+                "eta_ms": eta_ms,
                 "table_states": [dict(t) for t in self.table_states],
                 "shards": [dict(s) for s in self.shards],
                 "error_msg": self.error_msg,
             }
+
+
+def get_live_job_snapshot(job_id: str) -> Optional[Dict[str, Any]]:
+    """供 SSE 与轮询端点零 SQLite 锁争用直读运行态内存快照（在锁内严格核验 status 杜绝终态丢回执竞态）."""
+    with _LIVE_JOBS_LOCK:
+        live = _LIVE_JOBS.get(job_id)
+    if live is None:
+        return None
+    snap = live.snapshot()
+    if snap.get("status") != "running":
+        return None
+    snap["receipt"] = None
+    return snap
 
 
 _LIVE_JOBS_LOCK = threading.Lock()
@@ -281,11 +534,7 @@ class DataMigratorService:
         perf_cfg = resolve_perf_config(perf_preset, advanced)
         tgt_guard = get_connection_guard(self.ctx.store, tgt_conn_id) if tgt_conn_id and job_mode != "export" else None
 
-        planned_tables: List[Dict[str, Any]] = []
-        total_est_rows = 0
-        total_shards = 0
-
-        for spec in raw_tables:
+        def _plan_one_table(spec: Dict[str, Any]) -> Dict[str, Any]:
             src_schema = str(spec.get("src_schema") or (getattr(src_prof, "default_schema", "") if src_prof else "") or "main").strip()
             src_table = str(spec.get("src_table") or "").strip()
             tgt_schema = str(spec.get("tgt_schema") or (getattr(tgt_prof, "default_schema", "") if tgt_prof else src_schema) or "main").strip()
@@ -304,7 +553,6 @@ class DataMigratorService:
             src_cols = meta_info["columns"]
             pks = list(spec.get("key_columns") or meta_info["primary_keys"])
 
-            # 合并用户已调优的列映射或自动通过星型中间体系推导
             existing_map = {
                 str(c.get("source_column") or "").lower(): c
                 for c in (spec.get("column_mappings") or [])
@@ -417,35 +665,40 @@ class DataMigratorService:
 
             reconcile_cols = list(spec.get("reconcile_columns") or auto_reconcile_cols[:4])
             est_rows = int(shard_plan.get("estimated_rows") or 0)
-            total_est_rows += est_rows
-            total_shards += len(shard_plan.get("shards") or [])
 
-            planned_tables.append(
-                {
-                    "table_key": f"{src_schema}.{src_table}",
-                    "src_schema": src_schema,
-                    "src_table": src_table,
-                    "tgt_schema": tgt_schema,
-                    "tgt_table": tgt_table,
-                    "write_mode": eff_write_mode,
-                    "where_sql": where_sql,
-                    "delete_where_sql": delete_where_sql,
-                    "key_columns": pks,
-                    "column_mappings": mappings,
-                    "derived_columns": derived_cols,
-                    "reconcile_columns": reconcile_cols,
-                    "auto_create_target": bool(spec.get("auto_create_target", True)),
-                    "create_ddl": create_ddl,
-                    "highway": highway,
-                    "shard_strategy_used": shard_plan["strategy_used"],
-                    "shard_strategy_label": shard_plan["strategy_label"],
-                    "shards": shard_plan["shards"],
-                    "estimated_rows": est_rows,
-                    "warn_count": warn_cnt,
-                    "confirm_count": confirm_cnt,
-                    "mask_count": mask_cnt,
-                }
-            )
+            return {
+                "table_key": f"{src_schema}.{src_table}",
+                "src_schema": src_schema,
+                "src_table": src_table,
+                "tgt_schema": tgt_schema,
+                "tgt_table": tgt_table,
+                "write_mode": eff_write_mode,
+                "where_sql": where_sql,
+                "delete_where_sql": delete_where_sql,
+                "key_columns": pks,
+                "column_mappings": mappings,
+                "derived_columns": derived_cols,
+                "reconcile_columns": reconcile_cols,
+                "auto_create_target": bool(spec.get("auto_create_target", True)),
+                "create_ddl": create_ddl,
+                "highway": highway,
+                "shard_strategy_used": shard_plan["strategy_used"],
+                "shard_strategy_label": shard_plan["strategy_label"],
+                "shards": shard_plan["shards"],
+                "estimated_rows": est_rows,
+                "warn_count": warn_cnt,
+                "confirm_count": confirm_cnt,
+                "mask_count": mask_cnt,
+            }
+
+        if len(raw_tables) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(raw_tables))) as pool:
+                planned_tables = list(pool.map(_plan_one_table, raw_tables))
+        else:
+            planned_tables = [_plan_one_table(raw_tables[0])]
+
+        total_est_rows = sum(int(t.get("estimated_rows") or 0) for t in planned_tables)
+        total_shards = sum(len(t.get("shards") or []) for t in planned_tables)
 
         src_fp = get_endpoint_fingerprint(src_prof) if src_prof else ""
         tgt_fp = get_endpoint_fingerprint(tgt_prof) if tgt_prof else ""
@@ -493,38 +746,13 @@ class DataMigratorService:
     # 3. 作业启动、断点持久化、双级停止与续跑（铁律禁清表）
     # =========================================================================
 
-    def start_job(self, req: Dict[str, Any], *, is_resume: bool = False, resume_from_job_id: str = "", resume_mode: str = "unfinished") -> Dict[str, Any]:
-        plan = self.preflight(req)
-        job_mode = plan["job_mode"]
-        src_conn_id = str(req.get("src_conn_id") or "").strip()
-        tgt_conn_id = str(req.get("tgt_conn_id") or "").strip()
-        archive_path = str(req.get("archive_path") or "").strip()
-        archive_comp = str(req.get("archive_compression") or "gzip").strip().lower()
-        write_mode = str(req.get("write_mode") or "append").strip().lower()
-        perf_preset = str(req.get("perf_preset") or "balanced").strip().lower()
-        variables = dict(req.get("variables") or {})
-        tables = plan["tables"]
-
-        # 内核级写入安全护栏检查（未解锁目标库直接阻断并写不可篡改拦截日志）
-        tgt_guard = None
-        if job_mode != "export":
-            tgt_guard = assert_write_allowed(
-                self.ctx,
-                tgt_conn_id,
-                action=f"{job_mode}:{write_mode}",
-                target_objects=[f"{t['tgt_schema']}.{t['tgt_table']}" for t in tables],
-                source_label=plan["source_summary"].get("name", ""),
-            )
-        elif not archive_path:
-            raise ValueError("导出本地归档模式必须指定归档目录路径")
-
-        # 记录最近使用的连接
-        if src_conn_id:
-            self.ctx.store.save_meta("data_migrator_last_src_conn_id", src_conn_id)
-        if tgt_conn_id:
-            self.ctx.store.save_meta("data_migrator_last_tgt_conn_id", tgt_conn_id)
-
-        # 若为续跑，继承原作业已完成的分片状态
+    def _load_completed_shards(
+        self,
+        *,
+        is_resume: bool,
+        resume_from_job_id: str,
+        resume_mode: str,
+    ) -> Dict[str, Dict[str, Any]]:
         completed_shard_keys: Dict[str, Dict[str, Any]] = {}
         if is_resume and resume_from_job_id and resume_mode != "fresh":
             with self.ctx.store.module_db(scope="private") as conn:
@@ -535,53 +763,45 @@ class DataMigratorService:
                 for r in rows:
                     d = dict(r)
                     sk = f"{d['table_key']}::{d['shard_idx']}"
-                    if resume_mode == "failed_only":
-                        if d["status"] == "done":
-                            completed_shard_keys[sk] = d
-                    else:
-                        if d["status"] == "done":
-                            completed_shard_keys[sk] = d
+                    if d["status"] == "done":
+                        completed_shard_keys[sk] = d
+        return completed_shard_keys
 
-        job_id = f"JOB-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
-        title = str(req.get("title") or "").strip() or (
-            f"{plan['source_summary'].get('name', '')} → {plan['target_summary'].get('name', '')}"
-        )
+    def _populate_job_plan_state(
+        self,
+        *,
+        job_id: str,
+        plan: Dict[str, Any],
+        req: Dict[str, Any],
+        live: _LiveJobState,
+        completed_shard_keys: Dict[str, Dict[str, Any]],
+    ) -> None:
+        tables = plan["tables"]
         engine_used = tables[0]["highway"]["highway"] if tables else "builtin"
         total_shards = sum(len(t["shards"]) for t in tables)
         now_s = _now_str()
+        title = str(req.get("title") or "").strip() or (
+            f"{plan['source_summary'].get('name', '')} → {plan['target_summary'].get('name', '')}"
+        )
 
-        # 初始化作业主表与全部分片断点行
         with self.ctx.store.module_db(scope="private") as conn:
             conn.execute(
                 """
-                INSERT INTO plg_data_migrator_jobs (
-                    job_id, fingerprint, plan_id, title, job_mode,
-                    src_conn_id, src_label, tgt_conn_id, tgt_label,
-                    write_mode, perf_preset, engine_used, status, is_resume,
-                    total_tables, done_tables, total_shards, done_shards, failed_shards,
-                    total_rows, total_bytes, avg_mb_per_sec, elapsed_ms,
-                    config_json, summary_json, reconcile_json, error_msg, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, 0, ?, ?, 0, 0, 0, 0.0, 0, ?, '{}', '{}', '', ?, '')
+                UPDATE plg_data_migrator_jobs
+                SET fingerprint = ?, title = ?, src_label = ?, tgt_label = ?,
+                    engine_used = ?, total_tables = ?, total_shards = ?, done_shards = ?
+                WHERE job_id = ?
                 """,
                 (
-                    job_id,
                     plan["fingerprint"],
-                    str(req.get("plan_id") or ""),
                     title,
-                    job_mode,
-                    src_conn_id,
                     plan["source_summary"].get("name", ""),
-                    tgt_conn_id,
                     plan["target_summary"].get("name", ""),
-                    write_mode,
-                    perf_preset,
                     engine_used,
-                    1 if is_resume else 0,
                     len(tables),
                     total_shards,
                     len(completed_shard_keys),
-                    json.dumps(req, ensure_ascii=False),
-                    now_s,
+                    job_id,
                 ),
             )
             for t in tables:
@@ -604,9 +824,9 @@ class DataMigratorService:
                         """
                         INSERT INTO plg_data_migrator_shards (
                             shard_id, job_id, fingerprint, table_key, shard_idx,
-                            shard_label, predicate_sql, status, rows_done, bytes_done,
+                            shard_label, predicate_sql, partition_name, status, rows_done, bytes_done,
                             elapsed_ms, error_msg, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?)
                         """,
                         (
                             sid,
@@ -616,6 +836,7 @@ class DataMigratorService:
                             int(sh["shard_idx"]),
                             str(sh.get("label") or ""),
                             str(sh.get("predicate_sql") or ""),
+                            str(sh.get("partition_name") or ""),
                             sh["status"],
                             sh["rows_done"],
                             sh["bytes_done"],
@@ -623,57 +844,247 @@ class DataMigratorService:
                         ),
                     )
 
-        live = _LiveJobState(job_id, len(tables), total_shards, engine_used)
-        live.done_shards = len(completed_shard_keys)
-        live.rows_done = sum(int(p.get("rows_done") or 0) for p in completed_shard_keys.values())
-        live.bytes_done = sum(int(p.get("bytes_done") or 0) for p in completed_shard_keys.values())
+        with live.lock:
+            live.engine_used = engine_used
+            live.active_highway = engine_used
+            live.total_tables = len(tables)
+            live.total_shards = max(1, total_shards)
+            live.total_estimated_rows = int(plan.get("total_estimated_rows") or 0)
+            live.mem_budget_mb = int(plan.get("perf_config", {}).get("memory_budget_mb") or 1024)
+            live.done_shards = len(completed_shard_keys)
+            live.rows_done = sum(int(p.get("rows_done") or 0) for p in completed_shard_keys.values())
+            live.bytes_done = sum(int(p.get("bytes_done") or 0) for p in completed_shard_keys.values())
+            live.table_states = [
+                {
+                    "table_key": t["table_key"],
+                    "tgt_key": f"{t['tgt_schema']}.{t['tgt_table']}",
+                    "status": "pending",
+                    "rows_done": sum(int(s.get("rows_done") or 0) for s in t["shards"] if s.get("status") == "done"),
+                    "highway": t["highway"]["highway"],
+                    "shard_strategy": t["shard_strategy_label"],
+                    "index_backup_id": "",
+                    "sql_proofs": [],
+                    "errors": [],
+                }
+                for t in tables
+            ]
+            live.shards = [
+                {
+                    "shard_id": sh["shard_id"],
+                    "table_key": t["table_key"],
+                    "shard_idx": sh["shard_idx"],
+                    "label": sh.get("label", ""),
+                    "partition_name": str(sh.get("partition_name") or ""),
+                    "status": sh["status"],
+                    "rows_done": sh["rows_done"],
+                }
+                for t in tables
+                for sh in t["shards"]
+            ]
+
+    def start_job(
+        self,
+        req: Dict[str, Any],
+        *,
+        is_resume: bool = False,
+        resume_from_job_id: str = "",
+        resume_mode: str = "unfinished",
+    ) -> Dict[str, Any]:
+        job_mode = str(req.get("job_mode") or "db2db").strip().lower()
+        src_conn_id = str(req.get("src_conn_id") or "").strip()
+        tgt_conn_id = str(req.get("tgt_conn_id") or "").strip()
+        archive_path = str(req.get("archive_path") or "").strip()
+        archive_comp = str(req.get("archive_compression") or "gzip").strip().lower()
+        write_mode = str(req.get("write_mode") or "append").strip().lower()
+        perf_preset = str(req.get("perf_preset") or "balanced").strip().lower()
+        variables = dict(req.get("variables") or {})
+        raw_tables = list(req.get("tables") or [])
+
+        if job_mode == "export" and not archive_path:
+            raise ValueError("导出本地归档模式必须指定归档目录路径")
+        if job_mode != "restore" and not raw_tables:
+            raise ValueError("请至少选择 1 张需要迁移或归档的表")
+
+        src_prof = self.ctx.connection_hub.require_profile(src_conn_id) if job_mode != "restore" and src_conn_id else None
+        tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id) if job_mode != "export" and tgt_conn_id else None
+
+        # 内核级写入安全护栏检查（纯 SQLite <5ms，未解锁目标库立即同步返回 403 并写不可篡改拦截日志）
+        tgt_guard = None
+        if job_mode != "export":
+            target_objs = [
+                f"{t.get('tgt_schema') or getattr(tgt_prof, 'default_schema', '') or 'main'}.{t.get('tgt_table') or t.get('src_table') or ''}"
+                for t in raw_tables
+            ] or [archive_path]
+            tgt_guard = assert_write_allowed(
+                self.ctx,
+                tgt_conn_id,
+                action=f"{job_mode}:{write_mode}",
+                target_objects=target_objs,
+                source_label=getattr(src_prof, "name", "") if src_prof else archive_path,
+            )
+
+        if src_conn_id:
+            self.ctx.store.save_meta("data_migrator_last_src_conn_id", src_conn_id)
+        if tgt_conn_id:
+            self.ctx.store.save_meta("data_migrator_last_tgt_conn_id", tgt_conn_id)
+
+        completed_shard_keys = self._load_completed_shards(
+            is_resume=is_resume,
+            resume_from_job_id=resume_from_job_id,
+            resume_mode=resume_mode,
+        )
+
+        job_id = f"JOB-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
+        src_label = getattr(src_prof, "name", "") if src_prof else archive_path
+        tgt_label = getattr(tgt_prof, "name", "") if tgt_prof else archive_path
+        title = str(req.get("title") or "").strip() or f"{src_label} → {tgt_label}"
+        now_s = _now_str()
+        env_tier = str(tgt_guard.get("env_tier", "")) if tgt_guard else "LOCAL"
+        perf_preview = resolve_perf_config(perf_preset, req.get("advanced") or {})
+
+        with self.ctx.store.module_db(scope="private") as conn:
+            conn.execute(
+                """
+                INSERT INTO plg_data_migrator_jobs (
+                    job_id, fingerprint, plan_id, title, job_mode,
+                    src_conn_id, src_label, tgt_conn_id, tgt_label,
+                    write_mode, perf_preset, engine_used, status, is_resume,
+                    total_tables, done_tables, total_shards, done_shards, failed_shards,
+                    total_rows, total_bytes, avg_mb_per_sec, elapsed_ms,
+                    config_json, summary_json, reconcile_json, error_msg, started_at, finished_at
+                ) VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'preparing', 'running', ?, ?, 0, 1, ?, 0, 0, 0, 0.0, 0, ?, '{}', '{}', '', ?, '')
+                """,
+                (
+                    job_id,
+                    str(req.get("plan_id") or ""),
+                    title,
+                    job_mode,
+                    src_conn_id,
+                    src_label,
+                    tgt_conn_id,
+                    tgt_label,
+                    write_mode,
+                    perf_preset,
+                    1 if is_resume else 0,
+                    max(1, len(raw_tables)),
+                    len(completed_shard_keys),
+                    json.dumps(req, ensure_ascii=False),
+                    now_s,
+                ),
+            )
+
+        live = _LiveJobState(
+            job_id,
+            max(1, len(raw_tables)),
+            1,
+            "准备通道中...",
+            job_mode=job_mode,
+            src_label=src_label,
+            tgt_label=tgt_label,
+            is_resume=bool(is_resume),
+            mem_budget_mb=int(perf_preview.get("memory_budget_mb") or 1024),
+            phase="preparing",
+            phase_detail="正在分析表结构、规划分片并唤醒高速引擎...",
+        )
         live.table_states = [
             {
-                "table_key": t["table_key"],
-                "tgt_key": f"{t['tgt_schema']}.{t['tgt_table']}",
+                "table_key": f"{t.get('src_schema') or 'main'}.{t.get('src_table') or ''}",
+                "tgt_key": f"{t.get('tgt_schema') or ''}.{t.get('tgt_table') or t.get('src_table') or ''}",
                 "status": "pending",
-                "rows_done": sum(int(s.get("rows_done") or 0) for s in t["shards"] if s.get("status") == "done"),
-                "highway": t["highway"]["highway"],
-                "shard_strategy": t["shard_strategy_label"],
+                "rows_done": 0,
+                "highway": "准备中...",
+                "shard_strategy": "",
                 "index_backup_id": "",
                 "sql_proofs": [],
                 "errors": [],
             }
-            for t in tables
+            for t in raw_tables
         ]
-        live.shards = [
-            {
-                "shard_id": sh["shard_id"],
-                "table_key": t["table_key"],
-                "shard_idx": sh["shard_idx"],
-                "label": sh.get("label", ""),
-                "status": sh["status"],
-                "rows_done": sh["rows_done"],
-            }
-            for t in tables
-            for sh in t["shards"]
-        ]
-
         with _LIVE_JOBS_LOCK:
             _LIVE_JOBS[job_id] = live
+            # 清理已完成的历史内存态防止长时间运行积累内存
+            if len(_LIVE_JOBS) > 64:
+                finished_ids = [jid for jid, st in _LIVE_JOBS.items() if st.status != "running" and jid != job_id]
+                for jid in finished_ids[: max(0, len(_LIVE_JOBS) - 48)]:
+                    _LIVE_JOBS.pop(jid, None)
 
-        runner_args = (
-            job_id,
-            plan,
-            req,
-            live,
-            bool(is_resume),
-            str(tgt_guard.get("env_tier", "")) if tgt_guard else "LOCAL",
-            archive_path,
-            archive_comp,
-            variables,
-        )
-
+        # 同步模式（单元测试用）：同步执行体检与任务
         if req.get("run_sync"):
-            self._execute_job_worker(*runner_args)
+            plan = self.preflight(req)
+            self._populate_job_plan_state(
+                job_id=job_id,
+                plan=plan,
+                req=req,
+                live=live,
+                completed_shard_keys=completed_shard_keys,
+            )
+            self._execute_job_worker(
+                job_id,
+                plan,
+                req,
+                live,
+                bool(is_resume),
+                env_tier,
+                archive_path,
+                archive_comp,
+                variables,
+            )
             return {"ok": True, "job": self.get_job_detail(job_id)}
 
-        th = threading.Thread(target=self._execute_job_worker, args=runner_args, daemon=True)
+        # 异步零阻塞模式（桌面前端用）：立即 <25ms 返回，体检/分片/建表/搬运全部在后台线程实时推进！
+        def _async_bootstrap_and_run() -> None:
+            try:
+                live.set_phase("preparing", "正在体检表结构、计算零重叠分片并建立通道...")
+                plan = self.preflight(req)
+                self._populate_job_plan_state(
+                    job_id=job_id,
+                    plan=plan,
+                    req=req,
+                    live=live,
+                    completed_shard_keys=completed_shard_keys,
+                )
+            except Exception as exc:
+                plan_id = str(req.get("plan_id") or "")
+                if plan_id:
+                    LOCAL_SCHEDULER.release_plan_run(plan_id)
+                snap = live.snapshot()
+                # 先落盘 SQLite 终态与审计回执，再切换 live.status 防止 SSE 读到未提交的旧态或空回执！
+                with self.ctx.store.module_db(scope="private") as conn:
+                    conn.execute(
+                        "UPDATE plg_data_migrator_jobs SET status = 'failed', error_msg = ?, elapsed_ms = ?, finished_at = ? WHERE job_id = ?",
+                        (str(exc), snap["elapsed_ms"], _now_str(), job_id),
+                    )
+                record_receipt(
+                    self.ctx.store,
+                    action_type="migration" if job_mode == "db2db" else f"archive_{job_mode}",
+                    status="failed",
+                    job_id=job_id,
+                    env_tier=env_tier,
+                    engine_used="preparing",
+                    source_label=src_label,
+                    target_label=tgt_label,
+                    elapsed_ms=snap["elapsed_ms"],
+                    summary={"errors": [str(exc)], "total_rows": 0},
+                )
+                with live.lock:
+                    live.status = "failed"
+                    live.phase = "failed"
+                    live.error_msg = str(exc)
+                return
+
+            self._execute_job_worker(
+                job_id,
+                plan,
+                req,
+                live,
+                bool(is_resume),
+                env_tier,
+                archive_path,
+                archive_comp,
+                variables,
+            )
+
+        th = threading.Thread(target=_async_bootstrap_and_run, daemon=True)
         th.start()
         return {"ok": True, "job_id": job_id, "job": live.snapshot()}
 
@@ -727,11 +1138,187 @@ class DataMigratorService:
                 for item in live.shards:
                     if item["shard_id"] == sh_upd.get("shard_id"):
                         item["status"] = sh_upd.get("status", item["status"])
-                        item["rows_done"] = int(sh_upd.get("rows_done") or item["rows_done"])
+                        if sh_upd.get("rows_done") is not None:
+                            item["rows_done"] = int(sh_upd["rows_done"])
                         break
                 live.done_shards = sum(1 for s in live.shards if s["status"] == "done")
                 live.failed_shards = sum(1 for s in live.shards if s["status"] == "failed")
 
+        sidecar_bin = resolve_active_sidecar_binary(self.ctx.store)
+
+        def _run_table_via_rust_sidecar(
+            *,
+            t_idx: int,
+            tplan: Dict[str, Any],
+            select_exprs: List[str],
+            target_cols: List[str],
+            rendered_del_where: str,
+        ) -> Dict[str, Any]:
+            assert sidecar_bin is not None
+            src_ep = (
+                build_endpoint_credentials(self.ctx.connection_hub.require_profile(src_conn_id))
+                if job_mode != "restore" and src_conn_id
+                else None
+            )
+            tgt_ep = (
+                build_endpoint_credentials(self.ctx.connection_hub.require_profile(tgt_conn_id))
+                if job_mode != "export" and tgt_conn_id
+                else None
+            )
+            with live.lock:
+                base_rows = int(live.rows_done)
+                base_bytes = int(live.bytes_done)
+                table_base_rows = int(live.table_states[t_idx].get("rows_done") or 0)
+
+            envelope: Dict[str, Any] = {
+                "protocol_version": 1,
+                "job_id": job_id,
+                "job_mode": job_mode,
+                "table_key": tplan["table_key"],
+                "table_slug": _safe_slug(tplan["table_key"]),
+                "source": src_ep,
+                "target": tgt_ep,
+                "src_schema": tplan["src_schema"],
+                "src_table": tplan["src_table"],
+                "tgt_schema": tplan["tgt_schema"],
+                "tgt_table": tplan["tgt_table"],
+                "select_exprs": select_exprs,
+                "target_cols": target_cols,
+                "column_mappings": tplan["column_mappings"],
+                "mask_salt": mask_salt,
+                "write_mode": tplan["write_mode"],
+                "create_ddl": tplan["create_ddl"],
+                "delete_where_sql": rendered_del_where,
+                "key_columns": tplan["key_columns"],
+                "auto_create_target": bool(tplan.get("auto_create_target", True)),
+                "is_resume": bool(is_resume),
+                "shards": tplan["shards"],
+                "perf": {
+                    "reader_concurrency": int(perf_cfg.get("reader_concurrency") or 4),
+                    "writer_concurrency": int(perf_cfg.get("writer_concurrency") or 8),
+                    "batch_size": int(perf_cfg.get("batch_size") or 20000),
+                    "memory_budget_mb": int(perf_cfg.get("memory_budget_mb") or 1024),
+                    "chunk_bytes_mb": int(perf_cfg.get("chunk_bytes_mb") or 8),
+                    "commit_bytes_mb": int(perf_cfg.get("commit_bytes_mb") or 64),
+                    "lag_limit_ms": int(perf_cfg.get("lag_limit_ms") or 0),
+                    "shard_sleep_ms": int(perf_cfg.get("shard_sleep_ms") or 0),
+                },
+                "archive_path": archive_path,
+                "archive_compression": archive_comp,
+            }
+
+            def _handle_evt(evt: Dict[str, Any]) -> None:
+                kind = str(evt.get("event") or "")
+                if kind == "phase":
+                    live.set_phase(str(evt.get("phase") or ""), str(evt.get("detail") or ""))
+                elif kind == "progress":
+                    live.apply_sidecar_progress(
+                        evt,
+                        base_rows=base_rows,
+                        base_bytes=base_bytes,
+                        t_idx=t_idx,
+                        table_base_rows=table_base_rows,
+                    )
+                elif kind == "shard_update":
+                    _on_shard_update(evt)
+
+            def _cancel_poll() -> str:
+                if live.cancel_token.abort_requested:
+                    return "abort"
+                if live.cancel_token.pause_requested:
+                    return "graceful"
+                return ""
+
+            try:
+                done = run_sidecar_ipc_job(
+                    sidecar_bin,
+                    envelope,
+                    on_event=_handle_evt,
+                    cancel_check=_cancel_poll,
+                )
+            except Exception as sc_exc:
+                with live.lock:
+                    cur_rows = int(live.rows_done) - base_rows
+                if cur_rows <= 0:
+                    return {
+                        "rows_done": 0,
+                        "bytes_done": 0,
+                        "done_shards": 0,
+                        "failed_shards": 1,
+                        "sql_proofs": [],
+                        "errors": [str(sc_exc)],
+                        "archive_shards": [],
+                    }
+                raise
+            final_rows = int(done.get("rows_done") or 0)
+            final_bytes = int(done.get("bytes_done") or 0)
+            with live.lock:
+                live.rows_done = base_rows + final_rows
+                live.bytes_done = base_bytes + final_bytes
+                live.table_states[t_idx]["rows_done"] = table_base_rows + final_rows
+            return {
+                "rows_done": final_rows,
+                "bytes_done": final_bytes,
+                "done_shards": int(done.get("done_shards") or 0),
+                "failed_shards": int(done.get("failed_shards") or 0),
+                "sql_proofs": list(done.get("sql_proofs") or []),
+                "errors": list(done.get("errors") or []),
+                "archive_shards": list(done.get("archive_shards") or []),
+            }
+
+        def _should_fallback_to_builtin(sc_res: Dict[str, Any]) -> bool:
+            if live.cancel_token.abort_requested or live.cancel_token.pause_requested:
+                return False
+            if int(sc_res.get("rows_done") or 0) != 0 or int(sc_res.get("done_shards") or 0) != 0:
+                return False
+            errs = sc_res.get("errors") or []
+            if not errs:
+                return False
+            return _is_sidecar_prestream_fallback_error(" ; ".join(str(e) for e in errs))
+
+        def _reset_table_for_builtin_fallback(t_idx: int, tplan: Dict[str, Any], fallback_highway: str) -> None:
+            for sh in tplan["shards"]:
+                if sh.get("status") != "done":
+                    sh["status"] = "pending"
+                    sh["rows_done"] = 0
+                    sh["bytes_done"] = 0
+                    sh["error_msg"] = ""
+                    _on_shard_update(
+                        {
+                            **sh,
+                            "status": "pending",
+                            "rows_done": 0,
+                            "bytes_done": 0,
+                            "elapsed_ms": 0,
+                            "error_msg": "",
+                        }
+                    )
+            with live.lock:
+                live.engine_used = fallback_highway
+                live.active_highway = fallback_highway
+                live.active_readers = 0
+                live.active_writers = 0
+                live.queue_depth = 0
+                live.rows_read = live.rows_done
+                live.bytes_read = live.bytes_done
+                live.mb_per_sec = 0.0
+                live.rows_per_sec = 0
+                if 0 <= t_idx < len(live.table_states):
+                    live.table_states[t_idx]["highway"] = fallback_highway
+                    live.table_states[t_idx]["errors"] = []
+                live._last_sidecar_ts = 0.0
+            live.set_phase(
+                "streaming",
+                f"Rust 引擎连接/认证握手不兼容，已无缝回退至 {fallback_highway} · {tplan['table_key']}",
+            )
+            with self.ctx.store.module_db(scope="private") as pconn:
+                pconn.execute(
+                    "UPDATE plg_data_migrator_jobs SET engine_used = ? WHERE job_id = ?",
+                    (fallback_highway, job_id),
+                )
+
+        final_status = "done"
+        final_err_msg = ""
         try:
             for t_idx, tplan in enumerate(tables):
                 if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
@@ -741,6 +1328,9 @@ class DataMigratorService:
                     live.current_table = tplan["table_key"]
                     live.active_highway = tplan["highway"]["highway"]
                     live.table_states[t_idx]["status"] = "running"
+                    table_base_rows = int(live.table_states[t_idx].get("rows_done") or 0)
+                    table_base_job_rows = int(live.rows_done)
+                    table_base_job_bytes = int(live.bytes_done)
 
                 select_exprs, target_cols = build_select_expressions(
                     tplan["column_mappings"],
@@ -756,6 +1346,8 @@ class DataMigratorService:
                     ),
                 )
                 rendered_del_where = render_sql_variables(tplan.get("delete_where_sql") or "", variables)
+                use_rust = bool(sidecar_bin) and tplan["highway"].get("engine") == "rust_sidecar"
+                did_fallback = False
 
                 # --- 模式 A：导出本地 .dogarc 归档 ---
                 if job_mode == "export":
@@ -763,64 +1355,99 @@ class DataMigratorService:
                     t_rows = 0
                     t_bytes = 0
                     t_errors: List[str] = []
+                    t_sql_proofs: List[str] = []
                     slug = _safe_slug(tplan["table_key"])
-                    for sh in tplan["shards"]:
-                        if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
-                            break
-                        if sh.get("status") == "done":
-                            continue
-                        t0 = time.perf_counter()
-                        _on_shard_update({**sh, "status": "running", "rows_done": 0, "bytes_done": 0})
-                        sel_sql = src_adapter.build_select_sql(
-                            tplan["src_schema"],
-                            tplan["src_table"],
-                            select_exprs,
-                            str(sh.get("predicate_sql") or ""),
-                        )
-                        try:
-                            def _iter_transformed_batches():
-                                with open_readonly_conn(self.ctx, src_conn_id, timeout_sec=300) as rconn:
-                                    hkey = live.cancel_token.register_handle(rconn, src_adapter.dialect_name)
-                                    try:
-                                        for batch in src_adapter.iter_read_batches(
-                                            rconn, sel_sql, int(perf_cfg["batch_size"]), live.cancel_token
-                                        ):
-                                            out_b = [row_transformer(r) for r in batch] if row_transformer else batch
-                                            live.add_progress(len(out_b), len(out_b) * 48, len(out_b) * 48)
-                                            yield out_b
-                                    finally:
-                                        live.cancel_token.unregister_handle(hkey)
+                    eff_comp_used = resolve_builtin_compression(archive_comp)
 
-                            sh_meta = write_csv_shard_atomic(
-                                archive_path,
-                                slug,
-                                int(sh["shard_idx"]),
-                                target_cols,
-                                _iter_transformed_batches(),
-                                compression=archive_comp,
+                    if use_rust:
+                        live.set_phase("streaming", f"Rust 并发归档 {tplan['table_key']}...")
+                        rres = _run_table_via_rust_sidecar(
+                            t_idx=t_idx,
+                            tplan=tplan,
+                            select_exprs=select_exprs,
+                            target_cols=target_cols,
+                            rendered_del_where=rendered_del_where,
+                        )
+                        if _should_fallback_to_builtin(rres):
+                            _reset_table_for_builtin_fallback(
+                                t_idx,
+                                tplan,
+                                f"内置 {eff_comp_used.upper()} 流式归档 (Rust 握手降级)",
                             )
-                            exported_shards.append(sh_meta)
-                            t_rows += int(sh_meta["rows"])
-                            t_bytes += int(sh_meta["bytes"])
-                            _on_shard_update(
-                                {
-                                    **sh,
-                                    "status": "done",
-                                    "rows_done": sh_meta["rows"],
-                                    "bytes_done": sh_meta["bytes"],
-                                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
-                                }
+                            use_rust = False
+                            did_fallback = True
+                        else:
+                            exported_shards = rres["archive_shards"]
+                            t_rows = rres["rows_done"]
+                            t_bytes = rres["bytes_done"]
+                            t_errors = rres["errors"]
+                            t_sql_proofs = rres["sql_proofs"]
+                            if exported_shards and exported_shards[0].get("compression"):
+                                eff_comp_used = str(exported_shards[0]["compression"])
+                            if t_errors:
+                                overall_errors.extend(t_errors)
+                    if not use_rust:
+                        if not did_fallback:
+                            live.set_phase("streaming", f"内置流式归档 {tplan['table_key']}...")
+                        for sh in tplan["shards"]:
+                            if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
+                                break
+                            if sh.get("status") == "done":
+                                continue
+                            t0 = time.perf_counter()
+                            _on_shard_update({**sh, "status": "running", "rows_done": 0, "bytes_done": 0})
+                            sel_sql = src_adapter.build_select_sql(
+                                tplan["src_schema"],
+                                tplan["src_table"],
+                                select_exprs,
+                                str(sh.get("predicate_sql") or ""),
+                                partition_name=str(sh.get("partition_name") or ""),
                             )
-                        except Exception as exc:
-                            t_errors.append(str(exc))
-                            overall_errors.append(f"{tplan['table_key']}: {exc}")
-                            _on_shard_update(
-                                {
-                                    **sh,
-                                    "status": "pending" if live.cancel_token.abort_requested else "failed",
-                                    "error_msg": "" if live.cancel_token.abort_requested else str(exc),
-                                }
-                            )
+                            t_sql_proofs.append(sel_sql)
+                            try:
+                                def _iter_transformed_batches():
+                                    with open_readonly_conn(self.ctx, src_conn_id, timeout_sec=300) as rconn:
+                                        hkey = live.cancel_token.register_handle(rconn, src_adapter.dialect_name)
+                                        try:
+                                            for batch in src_adapter.iter_read_batches(
+                                                rconn, sel_sql, int(perf_cfg["batch_size"]), live.cancel_token
+                                            ):
+                                                out_b = [row_transformer(r) for r in batch] if row_transformer else batch
+                                                live.add_progress(len(out_b), len(out_b) * 48, len(out_b) * 48, t_idx=t_idx)
+                                                yield out_b
+                                        finally:
+                                            live.cancel_token.unregister_handle(hkey)
+
+                                sh_meta = write_csv_shard_atomic(
+                                    archive_path,
+                                    slug,
+                                    int(sh["shard_idx"]),
+                                    target_cols,
+                                    _iter_transformed_batches(),
+                                    compression=archive_comp,
+                                )
+                                exported_shards.append(sh_meta)
+                                t_rows += int(sh_meta["rows"])
+                                t_bytes += int(sh_meta["bytes"])
+                                _on_shard_update(
+                                    {
+                                        **sh,
+                                        "status": "done",
+                                        "rows_done": sh_meta["rows"],
+                                        "bytes_done": sh_meta["bytes"],
+                                        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                                    }
+                                )
+                            except Exception as exc:
+                                t_errors.append(str(exc))
+                                overall_errors.append(f"{tplan['table_key']}: {exc}")
+                                _on_shard_update(
+                                    {
+                                        **sh,
+                                        "status": "pending" if live.cancel_token.abort_requested else "failed",
+                                        "error_msg": "" if live.cancel_token.abort_requested else str(exc),
+                                    }
+                                )
 
                     archive_tables_manifest.append(
                         {
@@ -841,11 +1468,14 @@ class DataMigratorService:
                             "shards": exported_shards,
                             "total_rows": t_rows,
                             "total_bytes": t_bytes,
-                            "compression": resolve_builtin_compression(archive_comp),
+                            "compression": eff_comp_used,
                         }
                     )
                     with live.lock:
-                        live.table_states[t_idx]["rows_done"] += t_rows
+                        live.rows_done = table_base_job_rows + t_rows
+                        live.bytes_done = table_base_job_bytes + t_bytes
+                        live.table_states[t_idx]["rows_done"] = table_base_rows + t_rows
+                        live.table_states[t_idx]["sql_proofs"] = t_sql_proofs
                         live.table_states[t_idx]["status"] = "failed" if t_errors else "done"
                         live.table_states[t_idx]["errors"] = t_errors
                         if not t_errors:
@@ -855,6 +1485,7 @@ class DataMigratorService:
                 # --- 目标表索引合并备份与临时卸载（仅当开启卸索引加速） ---
                 idx_backup_id = ""
                 if perf_cfg.get("drop_indexes") and tplan["write_mode"] != "recreate":
+                    live.set_phase("indexing", f"正在备份并临时卸载 {tplan['tgt_table']} 二级索引...")
                     try:
                         bk = backup_and_drop_secondary_indexes(
                             self.ctx,
@@ -875,78 +1506,126 @@ class DataMigratorService:
                     t_bytes = 0
                     t_errors = []
                     sql_proofs: List[str] = []
-                    tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id)
-                    with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=120) as tconn:
-                        sql_proofs.extend(
-                            tgt_adapter.prepare_target_table(
-                                tconn,
-                                schema_name=tplan["tgt_schema"],
-                                table_name=tplan["tgt_table"],
-                                create_ddl=tplan["create_ddl"],
-                                write_mode=tplan["write_mode"],
-                                delete_where_sql=rendered_del_where,
-                                auto_create=bool(tplan.get("auto_create_target", True)),
-                                is_resume=is_resume,
-                            )
+
+                    if use_rust:
+                        live.set_phase("streaming", f"Rust 归档并发还原 {tplan['tgt_table']}...")
+                        rres = _run_table_via_rust_sidecar(
+                            t_idx=t_idx,
+                            tplan=tplan,
+                            select_exprs=select_exprs,
+                            target_cols=target_cols,
+                            rendered_del_where=rendered_del_where,
                         )
-                    for sh in tplan["shards"]:
-                        if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
-                            break
-                        if sh.get("status") == "done":
-                            continue
-                        t0 = time.perf_counter()
-                        _on_shard_update({**sh, "status": "running", "rows_done": 0, "bytes_done": 0})
-                        sh_rows = 0
-                        try:
-                            with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=300) as wconn:
-                                hkey = live.cancel_token.register_handle(wconn, tgt_adapter.dialect_name)
-                                try:
-                                    for headers, batch in iter_archive_shard_batches(
-                                        archive_path,
-                                        sh.get("archive_shard") or {},
-                                        batch_size=int(perf_cfg["batch_size"]),
-                                    ):
-                                        if live.cancel_token.abort_requested:
-                                            raise RuntimeError("任务已强行中止")
-                                        out_b = [row_transformer(r) for r in batch] if row_transformer else batch
-                                        written = tgt_adapter.write_batch(
-                                            wconn,
-                                            tplan["tgt_schema"],
-                                            tplan["tgt_table"],
-                                            headers,
-                                            out_b,
-                                            profile=tgt_prof,
-                                        )
-                                        sh_rows += written
-                                        b_est = written * 48
-                                        t_bytes += b_est
-                                        live.add_progress(written, b_est, b_est)
-                                finally:
-                                    live.cancel_token.unregister_handle(hkey)
-                            t_rows += sh_rows
-                            _on_shard_update(
-                                {
-                                    **sh,
-                                    "status": "done",
-                                    "rows_done": sh_rows,
-                                    "bytes_done": sh_rows * 48,
-                                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
-                                }
+                        if _should_fallback_to_builtin(rres):
+                            _reset_table_for_builtin_fallback(
+                                t_idx,
+                                tplan,
+                                f"内置批量还原 ({plan['tgt_db_type']} · Rust 握手降级)",
                             )
-                        except Exception as exc:
-                            t_errors.append(str(exc))
-                            overall_errors.append(f"{tplan['table_key']}: {exc}")
-                            _on_shard_update(
-                                {
-                                    **sh,
-                                    "status": "pending" if live.cancel_token.abort_requested else "failed",
-                                    "error_msg": "" if live.cancel_token.abort_requested else str(exc),
-                                }
+                            use_rust = False
+                            did_fallback = True
+                        else:
+                            t_rows = rres["rows_done"]
+                            t_bytes = rres["bytes_done"]
+                            t_errors = rres["errors"]
+                            sql_proofs = rres["sql_proofs"]
+                            if t_errors:
+                                overall_errors.extend(t_errors)
+                    if not use_rust:
+                        if not did_fallback:
+                            live.set_phase("streaming", f"内置归档批量还原 {tplan['tgt_table']}...")
+                        tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id)
+                        with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=120) as tconn:
+                            sql_proofs.extend(
+                                tgt_adapter.prepare_target_table(
+                                    tconn,
+                                    schema_name=tplan["tgt_schema"],
+                                    table_name=tplan["tgt_table"],
+                                    create_ddl=tplan["create_ddl"],
+                                    write_mode=tplan["write_mode"],
+                                    delete_where_sql=rendered_del_where,
+                                    auto_create=bool(tplan.get("auto_create_target", True)),
+                                    is_resume=is_resume,
+                                )
                             )
+                        for sh in tplan["shards"]:
+                            if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
+                                break
+                            if sh.get("status") == "done":
+                                continue
+                            t0 = time.perf_counter()
+                            _on_shard_update({**sh, "status": "running", "rows_done": 0, "bytes_done": 0})
+                            sh_rows = 0
+                            try:
+                                with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=300) as wconn:
+                                    hkey = live.cancel_token.register_handle(wconn, tgt_adapter.dialect_name)
+                                    try:
+                                        for headers, batch in iter_archive_shard_batches(
+                                            archive_path,
+                                            sh.get("archive_shard") or {},
+                                            batch_size=int(perf_cfg["batch_size"]),
+                                        ):
+                                            if live.cancel_token.abort_requested:
+                                                raise RuntimeError("任务已强行中止")
+                                            # 按用户勾选与重命名后的 column_mappings 精确投影列
+                                            kept_maps = [c for c in (tplan.get("column_mappings") or []) if c.get("keep", True)]
+                                            if kept_maps:
+                                                hdr_idx = {h: idx for idx, h in enumerate(headers)}
+                                                hdr_idx_ci = {h.lower(): idx for idx, h in enumerate(headers)}
+                                                proj_indices = [
+                                                    hdr_idx.get(str(c.get("source_column") or ""), hdr_idx_ci.get(str(c.get("source_column") or "").lower()))
+                                                    for c in kept_maps
+                                                ]
+                                                eff_cols = [str(c.get("target_column") or c.get("source_column") or "") for c in kept_maps]
+                                                proj_b = [
+                                                    [r[pi] if (pi is not None and pi < len(r)) else None for pi in proj_indices]
+                                                    for r in batch
+                                                ]
+                                            else:
+                                                eff_cols = list(headers)
+                                                proj_b = batch
+                                            out_b = [row_transformer(r) for r in proj_b] if row_transformer else proj_b
+                                            written = tgt_adapter.write_batch(
+                                                wconn,
+                                                tplan["tgt_schema"],
+                                                tplan["tgt_table"],
+                                                eff_cols,
+                                                out_b,
+                                                profile=tgt_prof,
+                                            )
+                                            sh_rows += written
+                                            b_est = written * 48
+                                            t_bytes += b_est
+                                            live.add_progress(written, b_est, b_est, t_idx=t_idx)
+                                    finally:
+                                        live.cancel_token.unregister_handle(hkey)
+                                t_rows += sh_rows
+                                _on_shard_update(
+                                    {
+                                        **sh,
+                                        "status": "done",
+                                        "rows_done": sh_rows,
+                                        "bytes_done": sh_rows * 48,
+                                        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                                    }
+                                )
+                            except Exception as exc:
+                                t_errors.append(str(exc))
+                                overall_errors.append(f"{tplan['table_key']}: {exc}")
+                                _on_shard_update(
+                                    {
+                                        **sh,
+                                        "status": "pending" if live.cancel_token.abort_requested else "failed",
+                                        "error_msg": "" if live.cancel_token.abort_requested else str(exc),
+                                    }
+                                )
                     if idx_backup_id and not t_errors and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
+                        live.set_phase("indexing", f"正在恢复 {tplan['tgt_table']} 二级索引...")
                         restore_index_backup(self.ctx, idx_backup_id)
                     with live.lock:
-                        live.table_states[t_idx]["rows_done"] += t_rows
+                        live.rows_done = table_base_job_rows + t_rows
+                        live.bytes_done = table_base_job_bytes + t_bytes
+                        live.table_states[t_idx]["rows_done"] = table_base_rows + t_rows
                         live.table_states[t_idx]["sql_proofs"] = sql_proofs
                         live.table_states[t_idx]["errors"] = t_errors
                         live.table_states[t_idx]["status"] = "failed" if t_errors else "done"
@@ -954,41 +1633,72 @@ class DataMigratorService:
                             live.done_tables += 1
                     continue
 
-                # --- 模式 C：库到库高速迁移 ---
-                res = run_decoupled_db2db_table(
-                    self.ctx,
-                    src_conn_id=src_conn_id,
-                    tgt_conn_id=tgt_conn_id,
-                    src_adapter=src_adapter,
-                    tgt_adapter=tgt_adapter,
-                    src_schema=tplan["src_schema"],
-                    src_table=tplan["src_table"],
-                    tgt_schema=tplan["tgt_schema"],
-                    tgt_table=tplan["tgt_table"],
-                    select_exprs=select_exprs,
-                    target_cols=target_cols,
-                    create_ddl=tplan["create_ddl"],
-                    write_mode=tplan["write_mode"],
-                    delete_where_sql=rendered_del_where,
-                    key_cols=tplan["key_columns"],
-                    shards=tplan["shards"],
-                    perf_cfg=perf_cfg,
-                    row_transformer=row_transformer,
-                    cancel_token=live.cancel_token,
-                    is_resume=is_resume,
-                    auto_create=bool(tplan.get("auto_create_target", True)),
-                    on_shard_update=_on_shard_update,
-                    on_progress=live.add_progress,
-                )
+                # --- 模式 C：库到库高速迁移（优先 Rust Sidecar 极速通道，否则走增强内置协议通道） ---
+                res: Dict[str, Any] = {}
+                if use_rust:
+                    live.set_phase("streaming", f"Rust 极速管道搬运 {tplan['table_key']}...")
+                    res = _run_table_via_rust_sidecar(
+                        t_idx=t_idx,
+                        tplan=tplan,
+                        select_exprs=select_exprs,
+                        target_cols=target_cols,
+                        rendered_del_where=rendered_del_where,
+                    )
+                    if _should_fallback_to_builtin(res):
+                        fb_hw = (
+                            "Tier 3 · 内置 psycopg2 COPY 流直通 (Rust 握手降级)"
+                            if plan["src_db_type"] in ("DWS", "PGSQL", "KINGBASE")
+                            and plan["tgt_db_type"] in ("DWS", "PGSQL", "KINGBASE")
+                            and row_transformer is None
+                            else f"Tier 3 · 内置高速通道 ({plan['src_db_type']}→{plan['tgt_db_type']} · Rust 握手降级)"
+                        )
+                        _reset_table_for_builtin_fallback(t_idx, tplan, fb_hw)
+                        use_rust = False
+                        did_fallback = True
+                if not use_rust:
+                    if not did_fallback:
+                        live.set_phase("streaming", f"{tplan['highway']['highway']} · {tplan['table_key']}")
+                    res = run_decoupled_db2db_table(
+                        self.ctx,
+                        src_conn_id=src_conn_id,
+                        tgt_conn_id=tgt_conn_id,
+                        src_adapter=src_adapter,
+                        tgt_adapter=tgt_adapter,
+                        src_schema=tplan["src_schema"],
+                        src_table=tplan["src_table"],
+                        tgt_schema=tplan["tgt_schema"],
+                        tgt_table=tplan["tgt_table"],
+                        select_exprs=select_exprs,
+                        target_cols=target_cols,
+                        create_ddl=tplan["create_ddl"],
+                        write_mode=tplan["write_mode"],
+                        delete_where_sql=rendered_del_where,
+                        key_cols=tplan["key_columns"],
+                        shards=tplan["shards"],
+                        perf_cfg=perf_cfg,
+                        row_transformer=row_transformer,
+                        cancel_token=live.cancel_token,
+                        is_resume=is_resume,
+                        auto_create=bool(tplan.get("auto_create_target", True)),
+                        on_shard_update=_on_shard_update,
+                        on_progress=lambda r, b, m, _ti=t_idx: live.add_progress(r, b, m, t_idx=_ti),
+                        on_read_progress=lambda r, b, m: live.add_read_progress(r, b, m),
+                    )
 
                 if idx_backup_id and not res["errors"] and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
+                    live.set_phase("indexing", f"正在恢复 {tplan['tgt_table']} 二级索引...")
                     restore_index_backup(self.ctx, idx_backup_id)
 
                 if res["errors"]:
                     overall_errors.extend(res["errors"])
 
                 with live.lock:
-                    live.table_states[t_idx]["rows_done"] += int(res["rows_done"] or 0)
+                    committed_rows = int(res.get("rows_done") or 0)
+                    committed_bytes = int(res.get("bytes_done") or 0)
+                    # 按真实已提交行数/字节数校正任务总账，杜绝流式回滚后虚报写入行数写入 SQLite 与审计回执
+                    live.rows_done = table_base_job_rows + committed_rows
+                    live.bytes_done = table_base_job_bytes + committed_bytes
+                    live.table_states[t_idx]["rows_done"] = table_base_rows + committed_rows
                     live.table_states[t_idx]["sql_proofs"] = res["sql_proofs"]
                     live.table_states[t_idx]["errors"] = res["errors"]
                     if live.cancel_token.abort_requested:
@@ -1003,6 +1713,7 @@ class DataMigratorService:
 
             # 归档模式最终原子写入 manifest.json
             if job_mode == "export" and archive_tables_manifest and not live.cancel_token.abort_requested:
+                live.set_phase("finalizing", "正在原子写入归档 manifest.json...")
                 write_archive_manifest(
                     archive_path,
                     source_db_type=plan["src_db_type"],
@@ -1010,22 +1721,22 @@ class DataMigratorService:
                     tables_meta=archive_tables_manifest,
                 )
 
-            with live.lock:
-                if live.cancel_token.abort_requested:
-                    live.status = "aborted"
-                elif live.cancel_token.pause_requested:
-                    live.status = "paused"
-                elif overall_errors:
-                    live.status = "partial" if live.done_shards > 0 else "failed"
-                    live.error_msg = "; ".join(overall_errors[:3])
-                else:
-                    live.status = "done"
+            if live.cancel_token.abort_requested:
+                final_status = "aborted"
+            elif live.cancel_token.pause_requested:
+                final_status = "paused"
+            elif overall_errors:
+                with live.lock:
+                    has_done = live.done_shards > 0
+                final_status = "partial" if has_done else "failed"
+                final_err_msg = "; ".join(overall_errors[:3])
+            else:
+                final_status = "done"
 
         except Exception as exc:
             overall_errors.append(str(exc))
-            with live.lock:
-                live.status = "aborted" if live.cancel_token.abort_requested else "failed"
-                live.error_msg = str(exc)
+            final_status = "aborted" if live.cancel_token.abort_requested else "failed"
+            final_err_msg = str(exc)
         finally:
             if plan_id:
                 LOCAL_SCHEDULER.release_plan_run(plan_id)
@@ -1046,6 +1757,8 @@ class DataMigratorService:
                 "tables": snap["table_states"],
                 "errors": overall_errors[:10],
             }
+            # 原子化落盘顺序：必须先完成 SQLite 任务终态更新与 SHA-256 审计回执落盘，再切换 live.status，
+            # 彻底杜绝 SSE 消费者在竞态窗口读到 status=running 或 receipt=None 的问题！
             with self.ctx.store.module_db(scope="private") as conn:
                 conn.execute(
                     """
@@ -1056,7 +1769,7 @@ class DataMigratorService:
                     WHERE job_id = ?
                     """,
                     (
-                        snap["status"],
+                        final_status,
                         snap["done_tables"],
                         snap["done_shards"],
                         snap["failed_shards"],
@@ -1065,7 +1778,7 @@ class DataMigratorService:
                         snap["avg_mb_per_sec"],
                         snap["elapsed_ms"],
                         json.dumps(summary_payload, ensure_ascii=False),
-                        snap["error_msg"],
+                        final_err_msg,
                         finished_at,
                         job_id,
                     ),
@@ -1079,7 +1792,7 @@ class DataMigratorService:
             record_receipt(
                 self.ctx.store,
                 action_type=action_type,
-                status=snap["status"],
+                status=final_status,
                 job_id=job_id,
                 env_tier=env_tier,
                 engine_used=snap["engine_used"],
@@ -1089,12 +1802,21 @@ class DataMigratorService:
                 summary=summary_payload,
             )
 
+            with live.lock:
+                live.status = final_status
+                live.phase = final_status
+                live.error_msg = final_err_msg
+
     def stop_job(self, job_id: str, mode: str = "graceful") -> Dict[str, Any]:
         with _LIVE_JOBS_LOCK:
             live = _LIVE_JOBS.get(job_id)
         if not live:
             return {"ok": False, "message": "未找到正在运行的目标任务"}
         m = str(mode or "graceful").strip().lower()
+        with live.lock:
+            cur_status = live.status
+        if cur_status != "running":
+            return {"ok": True, "mode": m, "message": "任务已结束"}
         if m == "abort":
             live.cancel_token.request_force_abort()
             return {"ok": True, "mode": "abort", "message": "已下发秒级强停与服务端取消查询指令"}
@@ -1113,12 +1835,9 @@ class DataMigratorService:
         return self.start_job(orig_cfg, is_resume=is_resume, resume_from_job_id=job_id, resume_mode=mode)
 
     def get_job_detail(self, job_id: str) -> Dict[str, Any]:
-        with _LIVE_JOBS_LOCK:
-            live = _LIVE_JOBS.get(job_id)
-        if live is not None and live.status == "running":
-            snap = live.snapshot()
-            snap["receipt"] = None
-            return snap
+        live_snap = get_live_job_snapshot(job_id)
+        if live_snap is not None:
+            return live_snap
 
         with self.ctx.store.module_db(scope="private") as conn:
             row = conn.execute("SELECT * FROM plg_data_migrator_jobs WHERE job_id = ?", (job_id,)).fetchone()
