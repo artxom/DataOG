@@ -10,20 +10,26 @@
 //!                        and injecting credentials via DATAOG_SRC_* / DATAOG_TGT_* env vars
 
 mod archive;
+mod inceptor_wire;
 mod masking;
 mod mysql_wire;
 mod pg_wire;
 mod pipeline;
 mod protocol;
+mod sm3;
 mod sqlite_engine;
 mod telemetry;
 
+use crate::inceptor_wire::InceptorConn;
 use crate::masking::{mask_id_or_bank_card, mask_name, mask_phone, CsvChunkSplitter};
+use crate::mysql_wire::open_mysql_conn;
+use crate::pg_wire::PgConn;
 use crate::pipeline::execute_job_envelope;
 use crate::protocol::{
     CancelCoordinator, ColumnMappingSpec, Emitter, EndpointConfig, JobEnvelope, PerfConfig,
     ShardSpec, PROTOCOL_VERSION, SIDECAR_VERSION,
 };
+use crate::sqlite_engine::open_sqlite_readonly;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
@@ -60,7 +66,7 @@ fn main() {
                 "arch": env::consts::ARCH,
                 "cpu_cores": cpus,
                 "supported_dialects": [
-                    "DWS", "PGSQL", "KINGBASE",
+                    "DWS", "PGSQL", "KINGBASE", "INCEPTOR",
                     "MYSQL", "OCEANBASE", "TIDB", "GBASE",
                     "DORIS", "STARROCKS", "SQLITE"
                 ],
@@ -68,18 +74,24 @@ fn main() {
                 "features": [
                     "pg_dws_zero_parse_copy_pipe",
                     "pg_dws_persistent_multi_mb_copy_commit",
-                    "pg_dws_scram_md5_opengauss_sha256_auth",
+                    "pg_dws_dual_stack_tls_native_rustls",
+                    "pg_dws_scram_plus_md5_opengauss_sha256_sm3_auth",
                     "pg_dws_out_of_band_cancel_request",
+                    "inceptor_thrift_paginated_streaming",
                     "multicore_streaming_masking",
                     "doris_http_stream_load",
                     "dogarc_multithread_zstd_atomic",
-                    "sqlite_wal_bundled"
+                    "sqlite_wal_bundled",
+                    "connection_handshake_probe"
                 ]
             });
             println!("{}", payload);
         }
         "selftest" => {
             run_selftest();
+        }
+        "probe-conn" => {
+            run_probe_conn();
         }
         "serve-ipc" => {
             if let Err(e) = run_serve_ipc() {
@@ -107,6 +119,7 @@ fn print_usage() {
            data-migrator-worker --version\n  \
            data-migrator-worker --capabilities\n  \
            data-migrator-worker selftest\n  \
+           data-migrator-worker probe-conn\n  \
            data-migrator-worker serve-ipc\n  \
            data-migrator-worker run --plan <plan.json> [--var k=v ...]",
         SIDECAR_VERSION
@@ -164,6 +177,148 @@ fn run_selftest() {
         "elapsed_ms": elapsed_ms,
     });
     println!("{}", res);
+}
+
+fn run_probe_conn() {
+    let t0 = Instant::now();
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin);
+    let mut line = String::new();
+    let read_res = reader.read_line(&mut line);
+    let ep: EndpointConfig = match read_res {
+        Ok(n) if n > 0 && !line.trim().is_empty() => match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": format!("解析 EndpointConfig JSON 失败: {}", e),
+                        "elapsed_ms": t0.elapsed().as_millis() as u64,
+                    })
+                );
+                return;
+            }
+        },
+        _ => {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "error": "stdin 未收到有效的 EndpointConfig JSON",
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                })
+            );
+            return;
+        }
+    };
+
+    let dt = ep.db_type.trim().to_uppercase();
+    let outcome = if dt.contains("DWS") || dt.contains("GAUSS") || dt == "PGSQL" || dt.contains("POSTGRES") || dt.contains("OPENGAUSS") || dt.contains("KINGBASE") {
+        match PgConn::connect(&ep, 12, true) {
+            Ok(mut conn) => {
+                let ver = conn
+                    .exec_simple("SELECT VERSION()")
+                    .ok()
+                    .and_then(|rows| rows.into_iter().next())
+                    .and_then(|row| row.into_iter().next())
+                    .flatten()
+                    .map(|s| s.lines().next().unwrap_or("").chars().take(120).collect::<String>())
+                    .unwrap_or_default();
+                json!({
+                    "ok": true,
+                    "dialect": conn.dialect,
+                    "transport": conn.transport_used,
+                    "auth_mechanism": conn.auth_used,
+                    "protocol_version": conn.protocol_used,
+                    "server_version": ver,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "dialect": dt,
+                "error": e,
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+            }),
+        }
+    } else if dt == "INCEPTOR" || dt.contains("ARGODB") || dt == "HIVE" {
+        match InceptorConn::connect(&ep, 12) {
+            Ok(mut conn) => {
+                let ver = conn.query_sample_version();
+                json!({
+                    "ok": true,
+                    "dialect": "INCEPTOR",
+                    "transport": conn.transport_used,
+                    "auth_mechanism": conn.auth_used,
+                    "protocol_version": conn.protocol_used,
+                    "server_version": ver,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "dialect": "INCEPTOR",
+                "error": e,
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+            }),
+        }
+    } else if matches!(dt.as_str(), "MYSQL" | "MARIADB" | "OCEANBASE" | "TIDB" | "GBASE" | "DORIS" | "STARROCKS") {
+        match open_mysql_conn(&ep, true) {
+            Ok(mut conn) => {
+                let ver: String = mysql::prelude::Queryable::query_first::<String, _>(&mut conn, "SELECT VERSION()")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                json!({
+                    "ok": true,
+                    "dialect": dt,
+                    "transport": "mysql-wire",
+                    "auth_mechanism": "mysql-native",
+                    "protocol_version": "mysql",
+                    "server_version": ver,
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "dialect": dt,
+                "error": e,
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+            }),
+        }
+    } else if dt == "SQLITE" {
+        match open_sqlite_readonly(&ep) {
+            Ok(conn) => {
+                let ver: String = conn
+                    .query_row("SELECT sqlite_version()", [], |r| r.get(0))
+                    .unwrap_or_default();
+                json!({
+                    "ok": true,
+                    "dialect": "SQLITE",
+                    "transport": "local-file",
+                    "auth_mechanism": "none",
+                    "protocol_version": "sqlite3",
+                    "server_version": format!("SQLite {}", ver),
+                    "elapsed_ms": t0.elapsed().as_millis() as u64,
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "dialect": "SQLITE",
+                "error": e,
+                "elapsed_ms": t0.elapsed().as_millis() as u64,
+            }),
+        }
+    } else {
+        json!({
+            "ok": false,
+            "dialect": dt,
+            "error": format!("Rust Sidecar 暂不支持方言: {}", dt),
+            "elapsed_ms": t0.elapsed().as_millis() as u64,
+        })
+    };
+    println!("{}", outcome);
 }
 
 fn run_serve_ipc() -> Result<(), String> {
@@ -281,6 +436,11 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
                 .get("sslmode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("prefer")
+                .to_string(),
+            auth_mode: obj
+                .get("auth_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("LDAP")
                 .to_string(),
             sqlite_path: obj
                 .get("sqlite_path")
@@ -425,7 +585,7 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             .unwrap_or_default();
         let is_mysql_src = matches!(
             src_dt.as_str(),
-            "MYSQL" | "OCEANBASE" | "TIDB" | "GBASE" | "DORIS" | "STARROCKS"
+            "MYSQL" | "OCEANBASE" | "TIDB" | "GBASE" | "DORIS" | "STARROCKS" | "INCEPTOR"
         );
         let mut select_exprs = Vec::new();
         let mut target_cols = Vec::new();

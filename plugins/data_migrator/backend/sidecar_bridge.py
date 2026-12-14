@@ -328,7 +328,7 @@ def probe_sidecar_status(store: Any, *, force_refresh: bool = False) -> Dict[str
         "version": "",
         "sha256": "",
         "protocol_version": "1.0",
-        "supported_dialects": ["DWS", "PGSQL", "KINGBASE", "MYSQL", "OCEANBASE", "TIDB", "GBASE", "DORIS", "STARROCKS", "SQLITE"],
+        "supported_dialects": ["DWS", "PGSQL", "KINGBASE", "INCEPTOR", "MYSQL", "OCEANBASE", "TIDB", "GBASE", "DORIS", "STARROCKS", "SQLITE"],
         "builtin_dialects": ["DWS", "PGSQL", "MYSQL", "DORIS", "DM8", "ORACLE", "DB2", "INCEPTOR", "SQLITE", "CUSTOM_JDBC"],
         "capabilities": {},
         "can_local_build": _can_local_cargo_build(),
@@ -357,7 +357,7 @@ def probe_sidecar_status(store: Any, *, force_refresh: bool = False) -> Dict[str
                 status["supported_dialects"] = [str(x) for x in caps["supported_dialects"]]
             status["available"] = bool(enabled)
             status["note"] = (
-                f"Rust 极速引擎已就绪 ({ver}) · {disp_label} · DWS/PG COPY 零解析直通、多核并发写与 Zstd 归档已启用。"
+                f"Rust 极速引擎已就绪 ({ver}) · {disp_label} · DWS/PG 双栈 TLS 与 COPY 零解析直通、Inceptor 分页流式引擎与 Zstd 归档已启用。"
                 if enabled
                 else f"已检测到 Rust 极速引擎 ({ver})，当前已手动切换为内置通道。"
             )
@@ -529,6 +529,54 @@ def run_sidecar_selftest(store: Any) -> Dict[str, Any]:
     return data
 
 
+def probe_sidecar_connection(ctx: Any, connection_id: str) -> Dict[str, Any]:
+    """使用 Rust Sidecar 对指定数据源执行真实连接与认证握手诊断（密码经 stdin 内存一次性投递，绝不落盘或入参）."""
+    binary = resolve_active_sidecar_binary(ctx.store)
+    if not binary:
+        raise ValueError("当前未检测到可用的 Rust Sidecar 可执行引擎")
+    profile = ctx.connection_hub.require_profile(connection_id)
+    track = str(getattr(profile, "driver_track", "NATIVE") or "NATIVE").strip().upper()
+    if track == "JDBC":
+        return {
+            "ok": False,
+            "connection_id": connection_id,
+            "connection_name": str(getattr(profile, "name", "") or connection_id),
+            "dialect": normalize_dialect(getattr(profile, "db_type", "")),
+            "error": "该连接为自定义 JDBC 驱动轨道，迁移时自动走内置 JDBC Batch 通道（不经由 Rust 原生线协议）",
+            "elapsed_ms": 0,
+        }
+    ep = build_endpoint_credentials(profile)
+    proc = subprocess.run(
+        [binary, "probe-conn"],
+        input=json.dumps(ep, ensure_ascii=False) + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        check=False,
+        creationflags=_subprocess_creationflags(),
+    )
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        err_tail = (proc.stderr or "").strip()[:300]
+        return {
+            "ok": False,
+            "connection_id": connection_id,
+            "connection_name": str(getattr(profile, "name", "") or connection_id),
+            "dialect": ep.get("db_type", ""),
+            "error": f"Rust Sidecar 握手探测无输出 (code={proc.returncode}): {err_tail}",
+            "elapsed_ms": 0,
+        }
+    try:
+        res = json.loads(raw_out.splitlines()[-1])
+    except Exception:
+        res = {"ok": False, "error": raw_out[:300], "elapsed_ms": 0}
+    res["connection_id"] = connection_id
+    res["connection_name"] = str(getattr(profile, "name", "") or connection_id)
+    res.setdefault("dialect", ep.get("db_type", ""))
+    return res
+
+
 def build_endpoint_credentials(profile: Any) -> Dict[str, Any]:
     """为 Rust Sidecar 构造仅存在于内存 IPC 中的连接配置（严禁落盘或记入日志）."""
     if profile is None:
@@ -543,6 +591,7 @@ def build_endpoint_credentials(profile: Any) -> Dict[str, Any]:
         "user": str(getattr(profile, "user", "") or "").strip(),
         "password": str(getattr(profile, "password", "") or ""),
         "sslmode": str(getattr(profile, "sslmode", "prefer") or "prefer").strip(),
+        "auth_mode": str(getattr(profile, "auth_mode", "LDAP") or "LDAP").strip().upper(),
         "sqlite_path": str(getattr(profile, "sqlite_path", "") or "").strip(),
         "extra_props": dict(getattr(profile, "extra_props", None) or {}),
     }
@@ -688,6 +737,7 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
             "dbname": getattr(prof, "dbname", ""),
             "default_schema": sm["default_schema"],
             "sslmode": getattr(prof, "sslmode", "prefer"),
+            "auth_mode": getattr(prof, "auth_mode", "LDAP"),
             "sqlite_path": getattr(prof, "sqlite_path", "") if dt == "SQLITE" else "",
             "user_env": f"DATAOG_{role}_USER",
             "password_env": f"DATAOG_{role}_PASSWORD",

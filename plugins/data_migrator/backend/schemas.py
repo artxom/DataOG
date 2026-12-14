@@ -21,6 +21,10 @@ class SidecarSettingsPayload(BaseModel):
     default_archive_dir: Optional[str] = None
 
 
+class SidecarProbeConnPayload(BaseModel):
+    connection_id: str = Field(..., min_length=1, max_length=120)
+
+
 class ColumnMappingItem(BaseModel):
     source_column: str
     source_type: str = ""

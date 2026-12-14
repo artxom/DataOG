@@ -46,6 +46,11 @@ export const migratorApi = {
     requestJson(`${BASE}/sidecar/selftest`, {
       method: "POST",
     }),
+  probeSidecarConnection: (connectionId) =>
+    requestJson(`${BASE}/sidecar/probe-connection`, {
+      method: "POST",
+      body: { connection_id: connectionId },
+    }),
 
   inspectArchive: (archivePath, verifyChecksums = false, opts = {}) =>
     requestJson(

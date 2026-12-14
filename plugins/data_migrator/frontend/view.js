@@ -186,6 +186,7 @@ export class PluginView {
   _openSidecar() {
     openSidecarSheet({
       sidecar: this.sidecar,
+      connections: this.connections,
       onUpdated: (nextSidecar) => {
         this.sidecar = nextSidecar;
         if (this.wizardView.step !== 3) this.wizardView.render();

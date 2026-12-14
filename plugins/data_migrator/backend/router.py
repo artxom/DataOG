@@ -30,6 +30,7 @@ from .schemas import (
     PreflightPayload,
     ReconcilePayload,
     ScheduleUpdatePayload,
+    SidecarProbeConnPayload,
     SidecarSettingsPayload,
 )
 from .service import DataMigratorService, get_live_job_snapshot
@@ -37,6 +38,7 @@ from .sidecar_bridge import (
     MAX_SIDECAR_UPLOAD_BYTES,
     get_local_build_status,
     install_sidecar_binary,
+    probe_sidecar_connection,
     probe_sidecar_status,
     run_sidecar_selftest,
     start_local_sidecar_build,
@@ -147,6 +149,19 @@ def api_selftest_sidecar(ctx: PlatformContext = Depends(get_platform_context)) -
         DataMigratorService(ctx)
         res = run_sidecar_selftest(ctx.store)
         return {"ok": True, "selftest": res}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/sidecar/probe-connection")
+def api_probe_sidecar_connection(
+    payload: SidecarProbeConnPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        res = probe_sidecar_connection(ctx, payload.connection_id)
+        return {"ok": True, "probe": res}
     except Exception as exc:
         return json_error(str(exc), 400)
 

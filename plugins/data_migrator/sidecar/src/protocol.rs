@@ -28,6 +28,8 @@ pub struct EndpointConfig {
     pub password: String,
     #[serde(default = "default_sslmode")]
     pub sslmode: String,
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
     #[serde(default)]
     pub sqlite_path: String,
     #[serde(default)]
@@ -36,6 +38,10 @@ pub struct EndpointConfig {
 
 fn default_sslmode() -> String {
     "prefer".to_string()
+}
+
+fn default_auth_mode() -> String {
+    "LDAP".to_string()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

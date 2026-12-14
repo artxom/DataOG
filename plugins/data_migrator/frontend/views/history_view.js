@@ -9,8 +9,10 @@ import { migratorApi } from "../api.js";
 function shortEngineLabel(raw) {
   const txt = String(raw || "");
   if (!txt) return "-";
+  if (txt.includes("降级")) return "内置降级";
   if (txt.includes("Tier 0") || txt.includes("库内直传")) return "库内直传";
   if (txt.includes("Rust") && txt.includes("COPY")) return "Rust COPY";
+  if (txt.includes("Rust") && txt.includes("Inceptor")) return "Rust Inceptor";
   if (txt.includes("Rust")) return "Rust 极速";
   if (txt === "reconciler") return "并发轧差";
   if (txt === "guard") return "安全护栏";
