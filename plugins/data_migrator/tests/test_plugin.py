@@ -411,6 +411,3009 @@ class TestDataMigratorPlugin(unittest.TestCase):
             self.assertTrue(cron_matches("30 2 * * *", datetime.datetime(2026, 12, 11, 2, 30)))
             self.assertFalse(cron_matches("30 2 * * *", datetime.datetime(2026, 12, 11, 2, 31)))
 
+    def _asgi_multipart_post(self, app, path: str, field_name: str, filename: str, content: bytes):
+        import asyncio
+
+        boundary = "----DataOGTestBoundary7MA4YWxkTrZu0gW"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("utf-8"),
+            "query_string": b"",
+            "headers": [
+                (b"host", b"127.0.0.1:18090"),
+                (b"sec-fetch-site", b"same-origin"),
+                (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+            "client": ("127.0.0.1", 54321),
+            "server": ("127.0.0.1", 18090),
+        }
+
+        async def _call():
+            sent = False
+            done = asyncio.Event()
+            st = 500
+            rh = []
+            chunks = []
+
+            async def receive():
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                await done.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(msg):
+                nonlocal st, rh
+                if msg["type"] == "http.response.start":
+                    st = msg["status"]
+                    rh = msg.get("headers") or []
+                elif msg["type"] == "http.response.body":
+                    chunks.append(msg.get("body") or b"")
+                    if not msg.get("more_body", False):
+                        done.set()
+
+            await app(scope, receive, send)
+            return dev_host._DevAsgiResponse(st, rh, b"".join(chunks))
+
+        return asyncio.run(_call())
+
+    def test_07_rust_sidecar_auto_discovery_selftest_and_managed_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+
+            sc = client.get("/api/modules/data_migrator/sidecar")
+            self.assertEqual(sc.status_code, 200)
+            info = sc.json()["sidecar"]
+            self.assertNotIn(tmp, json.dumps(info, ensure_ascii=False))
+
+            # 非可执行伪文件上传在任何环境下都必须被拒绝
+            bad = self._asgi_multipart_post(
+                app,
+                "/api/modules/data_migrator/sidecar/upload",
+                "file",
+                "fake.bin",
+                b"not-an-executable-binary",
+            )
+            self.assertEqual(bad.status_code, 400)
+
+            if not info["binary_found"]:
+                self.skipTest("当前纯 Python CI 环境未预编译 Rust Sidecar 二进制，跳过二进制自检与托管上传断言")
+
+            self.assertTrue(info["available"])
+            self.assertIn("data-migrator-worker", info["version"])
+            self.assertEqual(len(info["sha256"]), 64)
+            self.assertIn("pg_dws_zero_parse_copy_pipe", info["capabilities"].get("features", []))
+
+            st = client.post("/api/modules/data_migrator/sidecar/selftest")
+            self.assertEqual(st.status_code, 200)
+            bench = st.json()["selftest"]
+            self.assertTrue(bench["ok"])
+            self.assertEqual(bench["rows_verified"], 60000)
+            self.assertGreater(bench["csv_scan_mb_per_sec"], 10.0)
+
+            # 上传真实编译产物到 Layer 2 托管目录并校验路径严格脱敏
+            from dataog_plugins.data_migrator.sidecar_bridge import resolve_active_sidecar_binary
+
+            real_bin = resolve_active_sidecar_binary(app.state.platform_ctx.store)
+            self.assertTrue(real_bin and os.path.isfile(real_bin))
+            with open(real_bin, "rb") as fh:
+                bin_bytes = fh.read()
+            up = self._asgi_multipart_post(
+                app,
+                "/api/modules/data_migrator/sidecar/upload",
+                "file",
+                "data-migrator-worker",
+                bin_bytes,
+            )
+            self.assertEqual(up.status_code, 200)
+            up_info = up.json()["sidecar"]
+            self.assertTrue(up_info["available"])
+            self.assertEqual(up_info["source"], "managed")
+            self.assertNotIn(tmp, json.dumps(up_info, ensure_ascii=False))
+
+    def test_08_rust_sidecar_cross_db_masking_upsert_and_resume_no_truncate(self) -> None:
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+
+            # 创建独立源/目标 SQLite 数据库以强制走跨库 Rust Sidecar 通道（而非 Tier 0 同库内推）
+            src_db = os.path.join(tmp, "src_big.sqlite3")
+            tgt_db = os.path.join(tmp, "tgt_big.sqlite3")
+            with contextlib.closing(sqlite3.connect(src_db)) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE big_orders (
+                        id INTEGER PRIMARY KEY,
+                        cust_name TEXT,
+                        phone TEXT,
+                        id_no TEXT,
+                        note TEXT,
+                        amt REAL
+                    )
+                    """
+                )
+                rows_seed = [
+                    (
+                        i,
+                        "张三" if i % 2 == 0 else "欧阳修",
+                        f"138{i:08d}",
+                        f"11010119900101{i:04d}",
+                        f'line1\nline2,"quoted-{i}"' if i % 50 == 0 else (None if i % 17 == 0 else f"ok-{i}"),
+                        round(i * 1.25, 2),
+                    )
+                    for i in range(1, 2001)
+                ]
+                conn.executemany("INSERT INTO big_orders VALUES (?, ?, ?, ?, ?, ?)", rows_seed)
+                conn.commit()
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                conn.execute("CREATE TABLE _init (x INT)")
+                conn.commit()
+
+            # 在离线 ConnectionHub 中注册源/目标独立连接，并按 sqlite_path 打开只读会话
+            src_p = types.SimpleNamespace(
+                connection_id="conn_src_big",
+                name="源SQLite大表",
+                db_type="SQLITE",
+                host="",
+                port=0,
+                sqlite_path=src_db,
+                dbname=src_db,
+                default_schema="main",
+                standard_format="AUTO",
+            )
+            tgt_p = types.SimpleNamespace(
+                connection_id="conn_tgt_big",
+                name="目标SQLite大表",
+                db_type="SQLITE",
+                host="",
+                port=0,
+                sqlite_path=tgt_db,
+                dbname=tgt_db,
+                default_schema="main",
+                standard_format="AUTO",
+            )
+            ctx.connection_hub._profiles["conn_src_big"] = src_p
+            ctx.connection_hub._profiles["conn_tgt_big"] = tgt_p
+
+            @contextlib.contextmanager
+            def _multi_readonly(connection_id: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                prof = ctx.connection_hub.require_profile(connection_id)
+                conn = sqlite3.connect(f"file:{prof.sqlite_path}?mode=ro", uri=True, timeout=10.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON;")
+                try:
+                    yield conn
+                finally:
+                    conn.close()
+
+            ctx.connection_hub.readonly_session = _multi_readonly
+
+            client.put(
+                "/api/modules/data_migrator/guards/conn_tgt_big",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+
+            # 1) 2000 行跨库 Rust Sidecar 并发脱敏迁移（含多行引号、NULL 与派生列）
+            run = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_src_big",
+                    "tgt_conn_id": "conn_tgt_big",
+                    "write_mode": "recreate",
+                    "perf_preset": "balanced",
+                    "run_sync": True,
+                    "variables": {"biz_date": "20261212"},
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "big_orders",
+                            "tgt_table": "big_orders_out",
+                            "key_columns": ["id"],
+                            "column_mappings": [
+                                {"source_column": "id", "target_column": "id", "target_type": "INTEGER", "keep": True, "mask_rule": "none"},
+                                {"source_column": "cust_name", "target_column": "cust_name", "target_type": "TEXT", "keep": True, "mask_rule": "name"},
+                                {"source_column": "phone", "target_column": "phone", "target_type": "TEXT", "keep": True, "mask_rule": "phone"},
+                                {"source_column": "id_no", "target_column": "id_no", "target_type": "TEXT", "keep": True, "mask_rule": "id_card"},
+                                {"source_column": "note", "target_column": "note", "target_type": "TEXT", "keep": True, "mask_rule": "none"},
+                                {"source_column": "amt", "target_column": "amt", "target_type": "REAL", "keep": True, "mask_rule": "none"},
+                            ],
+                            "derived_columns": [
+                                {"expr": "'${biz_date}'", "target_column": "etl_dt", "target_type": "TEXT", "keep": True}
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(run.status_code, 200)
+            job = run.json()["job"]
+            self.assertEqual(job["status"], "done")
+            sc_status = client.get("/api/modules/data_migrator/sidecar").json()["sidecar"]
+            if sc_status.get("available"):
+                self.assertIn("Rust", job["engine_used"])
+            self.assertEqual(job["rows_done"], 2000)
+
+            from dataog_plugins.data_migrator.masking import mask_id_card, mask_name, mask_phone
+
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                cnt = conn.execute("SELECT COUNT(*) FROM big_orders_out").fetchone()[0]
+                r50 = conn.execute(
+                    "SELECT cust_name, phone, id_no, note, etl_dt FROM big_orders_out WHERE id = 50"
+                ).fetchone()
+                r17 = conn.execute("SELECT note FROM big_orders_out WHERE id = 17").fetchone()
+            self.assertEqual(cnt, 2000)
+            self.assertEqual(r50[0], mask_name("张三"))
+            self.assertEqual(r50[1], mask_phone("13800000050"))
+            self.assertEqual(r50[2], mask_id_card("110101199001010050"))
+            self.assertEqual(r50[3], 'line1\nline2,"quoted-50"')
+            self.assertEqual(r50[4], "20261212")
+            self.assertIsNone(r17[0])
+
+            # 2) Rust Sidecar 跨库 STAGE_UPSERT（修改一条并重灌）
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                conn.execute("UPDATE big_orders_out SET amt = -999.0 WHERE id = 1")
+                conn.commit()
+            up_res = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_src_big",
+                    "tgt_conn_id": "conn_tgt_big",
+                    "write_mode": "upsert",
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "big_orders",
+                            "tgt_table": "big_orders_out",
+                            "key_columns": ["id"],
+                            "where_sql": "id <= 5",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(up_res.status_code, 200)
+            self.assertEqual(up_res.json()["job"]["status"], "done")
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                amt1 = conn.execute("SELECT amt FROM big_orders_out WHERE id = 1").fetchone()[0]
+                stgs = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '_dog_stg_%'"
+                ).fetchall()
+            self.assertAlmostEqual(float(amt1), 1.25, places=2)
+            self.assertEqual(stgs, [])
+
+            # 3) Rust Sidecar 断点续跑禁清表红线
+            res_run = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_src_big",
+                    "tgt_conn_id": "conn_tgt_big",
+                    "write_mode": "truncate",
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "big_orders",
+                            "tgt_table": "big_orders_resume",
+                            "shard_strategy": "custom",
+                            "custom_predicates": ["id <= 10", "id > 10 AND id <= 20"],
+                        }
+                    ],
+                },
+            ).json()["job"]
+            orig_id = res_run["job_id"]
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                conn.execute("DELETE FROM big_orders_resume WHERE id > 10")
+                conn.commit()
+            with ctx.store.module_db(scope="private") as pconn:
+                pconn.execute("UPDATE plg_data_migrator_jobs SET status = 'paused' WHERE job_id = ?", (orig_id,))
+                pconn.execute(
+                    "UPDATE plg_data_migrator_shards SET status = 'pending', rows_done = 0 WHERE job_id = ? AND shard_idx = 1",
+                    (orig_id,),
+                )
+            resumed = client.post(
+                f"/api/modules/data_migrator/jobs/{orig_id}/resume",
+                json={"mode": "unfinished", "run_sync": True},
+            )
+            self.assertEqual(resumed.status_code, 200)
+            self.assertEqual(resumed.json()["job"]["status"], "done")
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM big_orders_resume").fetchone()[0], 20)
+
+    def test_09_rust_sidecar_zstd_dogarc_export_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            client.put(
+                "/api/modules/data_migrator/guards/conn_demo_sqlite",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+
+            sc_status = client.get("/api/modules/data_migrator/sidecar").json()["sidecar"]
+            if not sc_status.get("available"):
+                self.skipTest("当前纯 Python CI 环境未预编译 Rust Sidecar，跳过原生 Zstd .dogarc 压解校验")
+            arc_dir = os.path.join(tmp, "zstd_pack.dogarc")
+            exp = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "export",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "archive_path": arc_dir,
+                    "archive_compression": "zstd",
+                    "run_sync": True,
+                    "tables": [{"src_schema": "main", "src_table": "fact_transactions"}],
+                },
+            )
+            self.assertEqual(exp.status_code, 200)
+            job = exp.json()["job"]
+            self.assertEqual(job["status"], "done")
+            self.assertIn("Rust", job["engine_used"])
+            zst_files = [f for f in os.listdir(arc_dir) if f.endswith(".csv.zst")]
+            self.assertEqual(len(zst_files), 1)
+            self.assertFalse(any(f.endswith(".tmp") for f in os.listdir(arc_dir)))
+
+            insp = client.post(
+                "/api/modules/data_migrator/archive/inspect",
+                json={"archive_path": arc_dir, "verify_checksums": True},
+            )
+            self.assertEqual(insp.status_code, 200)
+            self.assertTrue(insp.json()["archive"]["checksum_ok"])
+
+            rst = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "restore",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "archive_path": arc_dir,
+                    "write_mode": "recreate",
+                    "run_sync": True,
+                    "tables": [{"src_schema": "main", "src_table": "fact_transactions", "tgt_table": "fact_tx_zstd"}],
+                },
+            )
+            self.assertEqual(rst.status_code, 200)
+            self.assertEqual(rst.json()["job"]["status"], "done")
+            self.assertEqual(rst.json()["job"]["rows_done"], 3)
+
+    def test_10_async_nonblocking_start_and_sse_progress_stream(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            client.put(
+                "/api/modules/data_migrator/guards/conn_demo_sqlite",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+
+            t0 = time.perf_counter()
+            started = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "recreate",
+                    "run_sync": False,
+                    "tables": [{"src_schema": "main", "src_table": "fact_transactions", "tgt_table": "fact_async_copy"}],
+                },
+            )
+            start_ms = (time.perf_counter() - t0) * 1000
+            self.assertEqual(started.status_code, 200)
+            self.assertLess(start_ms, 1500.0)
+            job_id = started.json()["job_id"]
+
+            # 消费 SSE 实时事件流直到 done
+            sse_resp = client.get(f"/api/modules/data_migrator/jobs/{job_id}/events")
+            self.assertEqual(sse_resp.status_code, 200)
+            self.assertIn("text/event-stream", sse_resp.headers.get("content-type", ""))
+            self.assertIn("event: progress", sse_resp.text)
+            self.assertIn("event: done", sse_resp.text)
+
+            detail = client.get(f"/api/modules/data_migrator/jobs/{job_id}").json()["job"]
+            self.assertEqual(detail["status"], "done")
+            self.assertEqual(detail["rows_done"], 3)
+
+    def test_11_rust_sidecar_real_tcp_dws_copy_pipe_e2e(self) -> None:
+        """在 localhost 启动真实 PostgreSQL/DWS v3 协议模拟服务端，端到端验证 Rust Sidecar
+        Tier 1 COPY TO STDOUT -> 有界内存块环形管道 -> 多路并发 COPY FROM STDIN 零解析直通与实时遥测."""
+        import hashlib
+        import socket
+        import struct
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            from dataog_plugins.data_migrator.sidecar_bridge import resolve_active_sidecar_binary, run_sidecar_ipc_job
+
+            binary = resolve_active_sidecar_binary(app.state.platform_ctx.store)
+            if not binary:
+                self.skipTest("当前纯 Python CI 环境未预编译 Rust Sidecar，跳过本地 TCP DWS COPY 压测")
+
+            total_seed_rows = 12000
+            received_lock = threading.Lock()
+            received_chunks: list[bytes] = []
+            writer_conns_used = [0]
+
+            def _send_be(sock: socket.socket, tag: bytes, payload: bytes) -> None:
+                sock.sendall(tag + struct.pack("!I", len(payload) + 4) + payload)
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = sock.recv(n - len(buf))
+                    if not chunk:
+                        raise EOFError("eof")
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            def _recv_fe(sock: socket.socket) -> tuple[bytes, bytes]:
+                hdr = _recv_exact(sock, 5)
+                mlen = struct.unpack("!I", hdr[1:5])[0]
+                body = _recv_exact(sock, mlen - 4) if mlen > 4 else b""
+                return hdr[:1], body
+
+            def _serve_client(conn: socket.socket, role: str) -> None:
+                try:
+                    # SSLRequest + Startup
+                    raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                    body = _recv_exact(conn, raw_len - 4)
+                    if raw_len == 8 and body == b"\x04\xd2\x16\x2f":
+                        conn.sendall(b"N")
+                        raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                        _recv_exact(conn, raw_len - 4)
+
+                    # MD5 Auth
+                    salt = b"\x01\x02\x03\x04"
+                    _send_be(conn, b"R", struct.pack("!i", 5) + salt)
+                    ptag, pbody = _recv_fe(conn)
+                    assert ptag == b"p"
+                    got_pwd = pbody.rstrip(b"\x00").decode("ascii")
+                    inner = hashlib.md5(b"dws_passdws_user").hexdigest().encode("ascii")
+                    exp_pwd = "md5" + hashlib.md5(inner + salt).hexdigest()
+                    assert got_pwd == exp_pwd
+
+                    _send_be(conn, b"R", struct.pack("!i", 0))
+                    _send_be(conn, b"K", struct.pack("!ii", 1001, 2002))
+                    _send_be(conn, b"Z", b"I")
+
+                    while True:
+                        tag, payload = _recv_fe(conn)
+                        if tag == b"X":
+                            break
+                        sql = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                        if sql.upper().startswith(("SET ", "BEGIN", "COMMIT", "CREATE ", "DROP ", "TRUNCATE ")):
+                            _send_be(conn, b"C", b"OK\x00")
+                            _send_be(conn, b"Z", b"I")
+                        elif role == "src" and sql.upper().startswith("COPY (SELECT"):
+                            _send_be(conn, b"H", struct.pack("!BHHH", 0, 2, 0, 0))
+                            # 分块发送 12000 行含引号换行与 \N 空值的真实 CSV 线协议包
+                            batch_lines = []
+                            for i in range(1, total_seed_rows + 1):
+                                if i % 1000 == 0:
+                                    batch_lines.append(f'{i},"multi\nline""{i}"\n'.encode("utf-8"))
+                                elif i % 100 == 0:
+                                    batch_lines.append(f"{i},\\N\n".encode("utf-8"))
+                                else:
+                                    batch_lines.append(f"{i},dws_payload_row_{i:06d}_abcdefghijklmnopqrstuvwxyz\n".encode("utf-8"))
+                                if len(batch_lines) >= 200:
+                                    _send_be(conn, b"d", b"".join(batch_lines))
+                                    batch_lines.clear()
+                            if batch_lines:
+                                _send_be(conn, b"d", b"".join(batch_lines))
+                            _send_be(conn, b"c", b"")
+                            _send_be(conn, b"C", f"COPY {total_seed_rows}\x00".encode("ascii"))
+                            _send_be(conn, b"Z", b"I")
+                        elif role == "tgt" and "FROM STDIN" in sql.upper():
+                            with received_lock:
+                                writer_conns_used[0] += 1
+                            _send_be(conn, b"G", struct.pack("!BHHH", 0, 2, 0, 0))
+                            local_buf = bytearray()
+                            while True:
+                                ctag, cdata = _recv_fe(conn)
+                                if ctag == b"d":
+                                    local_buf.extend(cdata)
+                                elif ctag == b"c":
+                                    break
+                            with received_lock:
+                                received_chunks.append(bytes(local_buf))
+                            _send_be(conn, b"C", b"COPY 0\x00")
+                            _send_be(conn, b"Z", b"T")
+                        else:
+                            _send_be(conn, b"C", b"OK\x00")
+                            _send_be(conn, b"Z", b"I")
+                except EOFError:
+                    pass
+                finally:
+                    conn.close()
+
+            stop_srv = threading.Event()
+
+            def _start_mock_server(role: str) -> tuple[socket.socket, int, threading.Thread]:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(32)
+                srv.settimeout(0.2)
+                port = srv.getsockname()[1]
+
+                def _accept_loop() -> None:
+                    while not stop_srv.is_set():
+                        try:
+                            c, _ = srv.accept()
+                            threading.Thread(target=_serve_client, args=(c, role), daemon=True).start()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+
+                th = threading.Thread(target=_accept_loop, daemon=True)
+                th.start()
+                return srv, port, th
+
+            s_srv, s_port, s_th = _start_mock_server("src")
+            t_srv, t_port, t_th = _start_mock_server("tgt")
+            try:
+                events: list[dict] = []
+                envelope = {
+                    "protocol_version": 1,
+                    "job_id": "TEST-DWS-PIPE",
+                    "job_mode": "db2db",
+                    "table_key": "public.dws_fact",
+                    "table_slug": "public_dws_fact",
+                    "source": {
+                        "db_type": "DWS",
+                        "host": "127.0.0.1",
+                        "port": s_port,
+                        "dbname": "gaussdb",
+                        "user": "dws_user",
+                        "password": "dws_pass",
+                        "sslmode": "prefer",
+                    },
+                    "target": {
+                        "db_type": "DWS",
+                        "host": "127.0.0.1",
+                        "port": t_port,
+                        "dbname": "gaussdb",
+                        "user": "dws_user",
+                        "password": "dws_pass",
+                        "sslmode": "prefer",
+                    },
+                    "src_schema": "public",
+                    "src_table": "dws_fact",
+                    "tgt_schema": "public",
+                    "tgt_table": "dws_fact_tgt",
+                    "select_exprs": ['"id"', '"val"'],
+                    "target_cols": ["id", "val"],
+                    "column_mappings": [
+                        {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                        {"source_column": "val", "target_column": "val", "keep": True, "mask_rule": "none"},
+                    ],
+                    "mask_salt": "dataog-migrator",
+                    "write_mode": "append",
+                    "create_ddl": "",
+                    "delete_where_sql": "",
+                    "key_columns": [],
+                    "auto_create_target": False,
+                    "is_resume": False,
+                    "shards": [
+                        {"shard_id": "s0", "shard_idx": 0, "label": "全表流", "predicate_sql": "", "status": "pending"}
+                    ],
+                    "perf": {
+                        "reader_concurrency": 1,
+                        "writer_concurrency": 4,
+                        "chunk_bytes_mb": 1,
+                        "commit_bytes_mb": 8,
+                        "memory_budget_mb": 256,
+                        "lag_limit_ms": 0,
+                        "shard_sleep_ms": 0,
+                    },
+                    "archive_path": "",
+                    "archive_compression": "zstd",
+                }
+                done = run_sidecar_ipc_job(binary, envelope, on_event=events.append)
+                self.assertTrue(done["ok"])
+                self.assertEqual(done["rows_done"], total_seed_rows)
+                self.assertEqual(done["done_shards"], 1)
+                self.assertGreaterEqual(writer_conns_used[0], 1)
+
+                # 解析目标端收到的所有 COPY IN CSV 记录，校验 12000 行（含跨行引号与 \N）零丢失！
+                import csv
+                import io
+
+                all_csv = b"".join(received_chunks).decode("utf-8")
+                parsed_rows = list(csv.reader(io.StringIO(all_csv)))
+                self.assertEqual(len(parsed_rows), total_seed_rows)
+                by_id = {int(r[0]): r[1] for r in parsed_rows}
+                self.assertEqual(by_id[1000], 'multi\nline"1000')
+                self.assertEqual(by_id[100], r"\N")
+            finally:
+                stop_srv.set()
+                s_srv.close()
+                t_srv.close()
+                s_th.join(timeout=2)
+                t_th.join(timeout=2)
+
+    def test_12_builtin_pg_dws_quote_aware_copy_pipe_unit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            from dataog_plugins.data_migrator.engines.base import CancelToken
+            from dataog_plugins.data_migrator.engines.pg_dws import _MultiChunkCopyReader, _QuoteAwareCsvPipeSink
+
+            chunks: list[tuple[bytes, int]] = []
+            sink = _QuoteAwareCsvPipeSink(
+                target_chunk_bytes=256 * 1024,
+                on_chunk=lambda b, r: chunks.append((b, r)),
+                cancel_token=CancelToken(),
+            )
+            payload = (
+                b'1,"lineA\nlineB","a""b"\n'
+                b"2,plain,val\n"
+                b'3,"x\ny\nz",\\N\n'
+            )
+            # 模拟任意字节边界拆分写入
+            sink.write(payload[:11])
+            sink.write(payload[11:27])
+            sink.write(payload[27:])
+            sink.flush()
+
+            self.assertEqual(sum(r for _, r in chunks), 3)
+            reader = _MultiChunkCopyReader([b for b, _ in chunks])
+            reconstructed = bytearray()
+            while True:
+                part = reader.read(7)
+                if not part:
+                    break
+                reconstructed.extend(part)
+            self.assertEqual(bytes(reconstructed), payload)
+
+    def test_13_sidecar_toggle_fallback_and_empty_table_edge_case(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            client.put(
+                "/api/modules/data_migrator/guards/conn_demo_sqlite",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+
+            # 创建 0 行空表验证 Rust 与内置双引擎均能平滑处理
+            db_path = os.path.join(tmp, "demo_warehouse.sqlite3")
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("CREATE TABLE empty_src (id INTEGER PRIMARY KEY, name TEXT)")
+                conn.commit()
+
+            # 1) 启用 Sidecar 时导出空表
+            arc_dir = os.path.join(tmp, "empty_arc.dogarc")
+            r1 = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "export",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "archive_path": arc_dir,
+                    "archive_compression": "gzip",
+                    "run_sync": True,
+                    "tables": [{"src_schema": "main", "src_table": "empty_src"}],
+                },
+            )
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r1.json()["job"]["status"], "done")
+            self.assertEqual(r1.json()["job"]["rows_done"], 0)
+
+            # 2) 手动关闭 Sidecar 后优雅回退内置引擎仍 100% 正常工作
+            off = client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+            self.assertEqual(off.status_code, 200)
+            self.assertFalse(off.json()["sidecar"]["available"])
+
+            arc_dir2 = os.path.join(tmp, "builtin_arc.dogarc")
+            r2 = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "export",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "archive_path": arc_dir2,
+                    "archive_compression": "gzip",
+                    "run_sync": True,
+                    "tables": [{"src_schema": "main", "src_table": "fact_transactions"}],
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.json()["job"]["status"], "done")
+            self.assertIn("内置", r2.json()["job"]["engine_used"])
+            self.assertEqual(r2.json()["job"]["rows_done"], 3)
+
+    def test_14_numeric_range_sharding_zero_gap_and_jdbc_routing_guard(self) -> None:
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.planner import plan_table_shards, select_adaptive_highway
+
+            # 1) 验证 JDBC 轨道的 KINGBASE / GBASE 绝不误路由至 Rust Sidecar
+            kb_jdbc = types.SimpleNamespace(
+                connection_id="kb_j",
+                db_type="KINGBASE",
+                driver_track="JDBC",
+                host="",
+                port=0,
+                dbname="",
+                jdbc_url="jdbc:kingbase8://10.0.0.1:54321/prod",
+            )
+            dws_native = types.SimpleNamespace(
+                connection_id="dws_n",
+                db_type="DWS",
+                driver_track="NATIVE",
+                host="10.0.0.2",
+                port=8000,
+                dbname="gaussdb",
+            )
+            hw_jdbc = select_adaptive_highway(
+                job_mode="db2db",
+                src_profile=kb_jdbc,
+                tgt_profile=dws_native,
+                column_mappings=[],
+                rust_sidecar_ready=True,
+            )
+            self.assertEqual(hw_jdbc["engine"], "builtin")
+
+            hw_dws = select_adaptive_highway(
+                job_mode="db2db",
+                src_profile=dws_native,
+                tgt_profile=types.SimpleNamespace(
+                    connection_id="dws_n2",
+                    db_type="DWS",
+                    driver_track="NATIVE",
+                    host="10.0.0.3",
+                    port=8000,
+                    dbname="gaussdb",
+                ),
+                column_mappings=[],
+                rust_sidecar_ready=True,
+            )
+            self.assertEqual(hw_dws["engine"], "rust_sidecar")
+            self.assertEqual(hw_dws["tier"], 1)
+
+            # 2) 验证 pg_stats 直方图滞后时，开区间两端 + 半开中段 100% 覆盖低于下界、高于上界、小数及 NULL 行
+            class _FakePgCursor:
+                def __init__(self) -> None:
+                    self._res = None
+
+                def execute(self, sql: str, params=None) -> None:
+                    _ = params
+                    s = sql.lower()
+                    if "pg_class" in s:
+                        self._res = (50000,)
+                    elif "pg_stats" in s:
+                        # 模拟 ANALYZE 滞后：直方图只覆盖 [100, 200, 300, 400]，表内实际有 10、250.5、99999 和 NULL
+                        self._res = ("{100,200,300,400}",)
+                    else:
+                        self._res = None
+
+                def fetchone(self):
+                    return self._res
+
+                def close(self) -> None:
+                    pass
+
+            class _FakePgConn:
+                def cursor(self):
+                    return _FakePgCursor()
+
+                def rollback(self) -> None:
+                    pass
+
+            ctx.connection_hub._profiles["fake_dws"] = dws_native
+            orig_ro = ctx.connection_hub.readonly_session
+
+            @contextlib.contextmanager
+            def _fake_ro(cid: str, timeout_sec: int = 12):
+                _ = (cid, timeout_sec)
+                yield _FakePgConn()
+
+            ctx.connection_hub.readonly_session = _fake_ro
+            try:
+                plan = plan_table_shards(
+                    ctx,
+                    src_conn_id="fake_dws",
+                    schema_name="public",
+                    table_name="orders",
+                    columns=[{"column_name": "id", "data_type": "NUMERIC(18,2)", "is_primary_key": True}],
+                    highway=hw_dws,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8, "null_fallback_shard": True},
+                )
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+            self.assertEqual(plan["strategy_used"], "range_numeric")
+            preds = [sh["predicate_sql"] for sh in plan["shards"]]
+            # 验证真实 SQL 语义覆盖 10 (<100)、100、250.5 (小数)、99999 (>400)、NULL 且每行恰好命中 1 片！
+            with contextlib.closing(sqlite3.connect(":memory:")) as mem:
+                mem.execute('CREATE TABLE t ("id" REAL)')
+                sample_vals = [10, 100, 150, 200, 250.5, 300, 400, 99999, None]
+                mem.executemany('INSERT INTO t VALUES (?)', [(v,) for v in sample_vals])
+                hits = []
+                for p in preds:
+                    rows = [r[0] for r in mem.execute(f"SELECT \"id\" FROM t WHERE {p}").fetchall()]
+                    hits.extend(rows)
+            self.assertEqual(len(hits), len(sample_vals))
+            self.assertEqual(sorted(x for x in hits if x is not None), sorted(x for x in sample_vals if x is not None))
+            self.assertEqual(sum(1 for x in hits if x is None), 1)
+
+    def test_15_quote_aware_pipe_sink_no_split_inside_historical_quoted_newline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            from dataog_plugins.data_migrator.engines.base import CancelToken
+            from dataog_plugins.data_migrator.engines.pg_dws import _QuoteAwareCsvPipeSink
+
+            chunks: list[tuple[bytes, int]] = []
+            sink = _QuoteAwareCsvPipeSink(
+                target_chunk_bytes=256 * 1024,
+                on_chunk=lambda b, r: chunks.append((b, r)),
+                cancel_token=CancelToken(),
+            )
+            # 构造临界输入：第 1 批恰好包含多列且最后一个已闭合跨行引号字段使总长度接近 target_bytes，无未加引号换行；
+            # 第 2 批不含双引号且不含换行使总长度超过 target_bytes —— 绝不可在历史引号内换行处劈断！
+            pad_a = b"a" * (64 * 1024)
+            part1 = b'1,' + pad_a + b',' + pad_a + b',' + pad_a + b',"' + (b"b" * (64 * 1024 - 16)) + b'\nline2"'
+            part2 = b",tail_col_no_quote_no_nl"
+            part3 = b"\n2,c1,c2,c3,second_row,ok\n"
+            sink.write(part1)
+            sink.write(part2)
+            # part2 到达后仍无引号外换行，绝不可误切出残缺块！
+            self.assertEqual(len(chunks), 0)
+            sink.write(part3)
+            sink.flush()
+
+            import csv
+            import io
+
+            self.assertGreaterEqual(len(chunks), 1)
+            for ch_bytes, ch_rows in chunks:
+                parsed = list(csv.reader(io.StringIO(ch_bytes.decode("utf-8"))))
+                self.assertEqual(len(parsed), ch_rows)
+            all_rows = []
+            for ch_bytes, _ in chunks:
+                all_rows.extend(csv.reader(io.StringIO(ch_bytes.decode("utf-8"))))
+            self.assertEqual(len(all_rows), 2)
+            self.assertTrue(all_rows[0][4].endswith("\nline2"))
+            self.assertEqual(all_rows[0][5], "tail_col_no_quote_no_nl")
+            self.assertEqual(all_rows[1], ["2", "c1", "c2", "c3", "second_row", "ok"])
+
+    def test_16_dogarc_restore_column_drop_and_rename_projection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            client.put(
+                "/api/modules/data_migrator/guards/conn_demo_sqlite",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+            db_path = os.path.join(tmp, "demo_warehouse.sqlite3")
+            sc_status = client.get("/api/modules/data_migrator/sidecar").json()["sidecar"]
+
+            # 分别测试 Rust Sidecar (若可用) 与内置引擎，验证归档还原丢列+重命名 100% 准确
+            modes_to_test = [("builtin", False, "gzip")]
+            if sc_status.get("binary_found"):
+                modes_to_test.insert(0, ("rust", True, "zstd"))
+
+            for tag, enable_rust, comp in modes_to_test:
+                client.put("/api/modules/data_migrator/sidecar", json={"enabled": enable_rust})
+                arc_dir = os.path.join(tmp, f"proj_{tag}.dogarc")
+                exp = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "export",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "archive_path": arc_dir,
+                        "archive_compression": comp,
+                        "run_sync": True,
+                        "tables": [{"src_schema": "main", "src_table": "fact_transactions"}],
+                    },
+                )
+                self.assertEqual(exp.status_code, 200)
+                self.assertEqual(exp.json()["job"]["status"], "done")
+
+                tgt_tbl = f"fact_proj_{tag}"
+                rst = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "restore",
+                        "tgt_conn_id": "conn_demo_sqlite",
+                        "archive_path": arc_dir,
+                        "write_mode": "recreate",
+                        "run_sync": True,
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "fact_transactions",
+                                "tgt_table": tgt_tbl,
+                                "column_mappings": [
+                                    {"source_column": "tx_id", "target_column": "tx_id", "target_type": "TEXT", "keep": True},
+                                    {"source_column": "cust_id", "target_column": "cust_id", "target_type": "TEXT", "keep": False},
+                                    {"source_column": "tx_amt", "target_column": "amount_val", "target_type": "NUMERIC(18,2)", "keep": True},
+                                    {"source_column": "ccy_code", "target_column": "ccy_code", "target_type": "TEXT", "keep": False},
+                                    {"source_column": "tx_time", "target_column": "tx_time", "target_type": "TEXT", "keep": True},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(rst.status_code, 200)
+                self.assertEqual(rst.json()["job"]["status"], "done")
+                self.assertEqual(rst.json()["job"]["rows_done"], 3)
+
+                with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tgt_tbl})").fetchall()]
+                    row = conn.execute(f"SELECT tx_id, amount_val, tx_time FROM {tgt_tbl} WHERE tx_id = 'TX1001'").fetchone()
+                self.assertEqual(cols, ["tx_id", "amount_val", "tx_time"])
+                self.assertAlmostEqual(float(row[1]), 12800.50, places=2)
+
+    def test_17_rust_sidecar_midflight_abort_and_writer_error_fast_stop(self) -> None:
+        """端到端验证 Rust Sidecar 在慢速流式 DWS 传输中的秒级强停 (CancelRequest) 与目标写失败即时止损."""
+        import socket
+        import struct
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            from dataog_plugins.data_migrator.sidecar_bridge import resolve_active_sidecar_binary, run_sidecar_ipc_job
+
+            binary = resolve_active_sidecar_binary(app.state.platform_ctx.store)
+            if not binary:
+                self.skipTest("当前纯 Python CI 环境未预编译 Rust Sidecar，跳过秒级强停与写失败止损压测")
+
+            def _send_be(sock: socket.socket, tag: bytes, payload: bytes) -> None:
+                sock.sendall(tag + struct.pack("!I", len(payload) + 4) + payload)
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = sock.recv(n - len(buf))
+                    if not chunk:
+                        raise EOFError("eof")
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            def _recv_fe(sock: socket.socket) -> tuple[bytes, bytes]:
+                hdr = _recv_exact(sock, 5)
+                mlen = struct.unpack("!I", hdr[1:5])[0]
+                body = _recv_exact(sock, mlen - 4) if mlen > 4 else b""
+                return hdr[:1], body
+
+            cancel_received = threading.Event()
+            src_batches_sent = [0]
+            mode_flag = ["slow_abort"]  # slow_abort | writer_fail
+            stop_srv = threading.Event()
+
+            def _serve(conn: socket.socket, role: str) -> None:
+                try:
+                    raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                    body = _recv_exact(conn, raw_len - 4)
+                    # CancelRequest?
+                    if raw_len == 16 and body[:4] == struct.pack("!I", 80877102):
+                        cancel_received.set()
+                        return
+                    if raw_len == 8 and body == b"\x04\xd2\x16\x2f":
+                        conn.sendall(b"N")
+                        raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                        _recv_exact(conn, raw_len - 4)
+
+                    _send_be(conn, b"R", struct.pack("!i", 0))
+                    _send_be(conn, b"K", struct.pack("!ii", 7777, 8888))
+                    _send_be(conn, b"Z", b"I")
+
+                    while not stop_srv.is_set():
+                        tag, payload = _recv_fe(conn)
+                        if tag == b"X":
+                            break
+                        sql = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                        if sql.upper().startswith(("SET ", "BEGIN", "COMMIT", "ROLLBACK")):
+                            _send_be(conn, b"C", b"OK\x00")
+                            _send_be(conn, b"Z", b"I")
+                        elif role == "src" and sql.upper().startswith("COPY (SELECT"):
+                            _send_be(conn, b"H", struct.pack("!BHHH", 0, 2, 0, 0))
+                            row_blk = b"".join(f"{i},payload_{'x' * 80}\n".encode("ascii") for i in range(500))
+                            for _ in range(400):
+                                if stop_srv.is_set() or cancel_received.is_set():
+                                    break
+                                src_batches_sent[0] += 1
+                                try:
+                                    _send_be(conn, b"d", row_blk)
+                                except OSError:
+                                    break
+                                if mode_flag[0] == "slow_abort":
+                                    time.sleep(0.05)
+                            try:
+                                _send_be(conn, b"c", b"")
+                                _send_be(conn, b"C", b"COPY 0\x00")
+                                _send_be(conn, b"Z", b"I")
+                            except OSError:
+                                pass
+                        elif role == "tgt" and "FROM STDIN" in sql.upper():
+                            if mode_flag[0] == "writer_fail":
+                                _send_be(conn, b"E", b"C23505\x00Mduplicate key value violates unique constraint\x00\x00")
+                                _send_be(conn, b"Z", b"E")
+                            else:
+                                _send_be(conn, b"G", struct.pack("!BHHH", 0, 2, 0, 0))
+                                while True:
+                                    ct, _ = _recv_fe(conn)
+                                    if ct in (b"c", b"f"):
+                                        break
+                                _send_be(conn, b"C", b"COPY 0\x00")
+                                _send_be(conn, b"Z", b"T")
+                        else:
+                            _send_be(conn, b"C", b"OK\x00")
+                            _send_be(conn, b"Z", b"I")
+                except (EOFError, OSError):
+                    pass
+                finally:
+                    conn.close()
+
+            def _start_srv(role: str):
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(32)
+                srv.settimeout(0.2)
+                port = srv.getsockname()[1]
+
+                def _loop():
+                    while not stop_srv.is_set():
+                        try:
+                            c, _ = srv.accept()
+                            threading.Thread(target=_serve, args=(c, role), daemon=True).start()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+
+                th = threading.Thread(target=_loop, daemon=True)
+                th.start()
+                return srv, port, th
+
+            s_srv, s_port, s_th = _start_srv("src")
+            t_srv, t_port, t_th = _start_srv("tgt")
+            try:
+                base_env = {
+                    "protocol_version": 1,
+                    "job_id": "TEST-ABORT",
+                    "job_mode": "db2db",
+                    "table_key": "public.slow_tbl",
+                    "table_slug": "public_slow_tbl",
+                    "source": {"db_type": "DWS", "host": "127.0.0.1", "port": s_port, "dbname": "db", "user": "u", "password": "p", "sslmode": "disable"},
+                    "target": {"db_type": "DWS", "host": "127.0.0.1", "port": t_port, "dbname": "db", "user": "u", "password": "p", "sslmode": "disable"},
+                    "src_schema": "public",
+                    "src_table": "slow_tbl",
+                    "tgt_schema": "public",
+                    "tgt_table": "slow_tbl_tgt",
+                    "select_exprs": ['"id"', '"v"'],
+                    "target_cols": ["id", "v"],
+                    "column_mappings": [{"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"}],
+                    "write_mode": "append",
+                    "auto_create_target": False,
+                    "shards": [{"shard_id": "s0", "shard_idx": 0, "label": "s0", "predicate_sql": "", "status": "pending"}],
+                    "perf": {"reader_concurrency": 1, "writer_concurrency": 2, "chunk_bytes_mb": 1, "commit_bytes_mb": 8, "memory_budget_mb": 64},
+                }
+
+                # 子测试 A：运行 0.35s 后触发 force_abort，应在 <2.5s 内发出真实 PG CancelRequest 并退出！
+                mode_flag[0] = "slow_abort"
+                t0 = time.perf_counter()
+                abort_now = [False]
+
+                def _trigger():
+                    time.sleep(0.35)
+                    abort_now[0] = True
+
+                threading.Thread(target=_trigger, daemon=True).start()
+                run_sidecar_ipc_job(binary, base_env, cancel_check=lambda: "abort" if abort_now[0] else "")
+                elapsed = time.perf_counter() - t0
+                self.assertTrue(cancel_received.is_set(), "强停必须向 DWS 发送原生 CancelRequest")
+                self.assertLess(elapsed, 3.0)
+
+                # 子测试 B：目标端 COPY IN 报错后，源端读取器必须立即止损（绝不跑完 400 批！）
+                mode_flag[0] = "writer_fail"
+                cancel_received.clear()
+                src_batches_sent[0] = 0
+                done_fail = run_sidecar_ipc_job(binary, base_env)
+                self.assertFalse(done_fail["ok"])
+                self.assertIn("23505", json.dumps(done_fail.get("errors") or []))
+                self.assertLess(src_batches_sent[0], 200)
+            finally:
+                stop_srv.set()
+                s_srv.close()
+                t_srv.close()
+                s_th.join(timeout=2)
+                t_th.join(timeout=2)
+
+    def test_18_headless_cli_plan_execution_and_frontend_contract(self) -> None:
+        """验证无密码 CLI 清单端到端执行与前端平台 API 签名契约对齐."""
+        import subprocess
+
+        # 1) 验证前端关键平台 API 调用契约（防回归：SSE onEvent 位置参数、pickLocalFile 字符串参数、downloadApiFile 对象参数）
+        with open(os.path.join(_ROOT, "frontend", "views", "wizard_view.js"), "r", encoding="utf-8") as fh:
+            wjs = fh.read()
+        self.assertIn("onEvent: (event, data) =>", wjs)
+        self.assertNotIn("onEvent: ({ event, data })", wjs)
+
+        with open(os.path.join(_ROOT, "frontend", "views", "sheets.js"), "r", encoding="utf-8") as fh:
+            sjs = fh.read()
+        self.assertNotIn("pickLocalFile({", sjs)
+        self.assertIn('pickLocalFile("")', sjs)
+
+        with open(os.path.join(_ROOT, "frontend", "api.js"), "r", encoding="utf-8") as fh:
+            ajs = fh.read()
+        self.assertIn("fallbackName:", ajs)
+
+        # 2) 验证 Rust Sidecar 独立无界面 CLI (`data-migrator-worker run --plan ...`) 真实搬运
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            from dataog_plugins.data_migrator.sidecar_bridge import resolve_active_sidecar_binary
+
+            binary = resolve_active_sidecar_binary(app.state.platform_ctx.store)
+            if not binary:
+                return
+            src_db = os.path.join(tmp, "cli_src.sqlite3")
+            tgt_db = os.path.join(tmp, "cli_tgt.sqlite3")
+            with contextlib.closing(sqlite3.connect(src_db)) as conn:
+                conn.execute("CREATE TABLE cli_t (id INTEGER PRIMARY KEY, phone TEXT)")
+                conn.executemany("INSERT INTO cli_t VALUES (?, ?)", [(1, "13812348899"), (2, "13900001111")])
+                conn.commit()
+            plan_path = os.path.join(tmp, "headless.plan.json")
+            plan_doc = {
+                "schema_version": 1,
+                "plan_id": "PLN-CLI",
+                "name": "CLI Test",
+                "job_mode": "db2db",
+                "write_mode": "recreate",
+                "perf_preset": "gentle",
+                "variables": {"biz_date": "20261212"},
+                "source": {"db_type": "SQLITE", "sqlite_path": src_db},
+                "target": {"db_type": "SQLITE", "sqlite_path": tgt_db},
+                "tables": [
+                    {
+                        "src_schema": "main",
+                        "src_table": "cli_t",
+                        "tgt_schema": "main",
+                        "tgt_table": "cli_t_out",
+                        "create_ddl": 'CREATE TABLE IF NOT EXISTS "cli_t_out" ("id" INTEGER, "phone" TEXT, "batch_dt" TEXT)',
+                        "column_mappings": [
+                            {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                            {"source_column": "phone", "target_column": "phone", "keep": True, "mask_rule": "phone"},
+                        ],
+                        "derived_columns": [
+                            {"expr": "'${biz_date}'", "target_column": "batch_dt", "target_type": "TEXT", "keep": True}
+                        ],
+                    }
+                ],
+            }
+            with open(plan_path, "w", encoding="utf-8") as fh:
+                json.dump(plan_doc, fh)
+
+            proc = subprocess.run([binary, "run", "--plan", plan_path], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                rows = conn.execute("SELECT id, phone, batch_dt FROM cli_t_out ORDER BY id").fetchall()
+            self.assertEqual(rows, [(1, "138****8899", "20261212"), (2, "139****1111", "20261212")])
+
+    def test_19_schema_memoization_and_live_job_get_short_circuit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.service import DataMigratorService, _LIVE_JOBS, _LIVE_JOBS_LOCK, _LiveJobState
+
+            reg_calls = [0]
+            orig_reg = ctx.store.register_table_schema
+
+            def _counting_reg(*args, **kwargs):
+                reg_calls[0] += 1
+                return orig_reg(*args, **kwargs)
+
+            ctx.store.register_table_schema = _counting_reg
+            try:
+                # 1) 稳态 API 请求与 Service 初始化：已按 (id(store), private_db_path, workspace_db_path) 记忆化，0 次 DDL 锁争用！
+                DataMigratorService(ctx)
+                DataMigratorService(ctx)
+                self.assertEqual(client.get("/api/modules/data_migrator/overview").status_code, 200)
+                self.assertEqual(client.get("/api/modules/data_migrator/plans").status_code, 200)
+                self.assertEqual(reg_calls[0], 0)
+
+                # 2) 热切换工作区 DB 路径后必须自动失效缓存并重建 9 张表，随后再次稳态 0 次 DDL！
+                new_ws_db = os.path.join(tmp, "switched_workspace.db")
+                with contextlib.closing(sqlite3.connect(new_ws_db)) as conn:
+                    conn.execute("CREATE TABLE IF NOT EXISTS workspace_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                    conn.commit()
+                ctx.store.workspace_db_path = new_ws_db
+                DataMigratorService(ctx)
+                self.assertEqual(reg_calls[0], 9)
+                DataMigratorService(ctx)
+                self.assertEqual(reg_calls[0], 9)
+            finally:
+                ctx.store.register_table_schema = orig_reg
+
+            # 3) 运行中作业 GET /jobs/{job_id} 必须直读内存快照、零 SQLite 锁访问！
+            live_id = "JOB-LIVE-SHORTCIRCUIT"
+            live_state = _LiveJobState(live_id, 1, 4, "Rust COPY", mem_budget_mb=1024)
+            live_state.add_progress(1234, 65536, 1024 * 1024)
+            with _LIVE_JOBS_LOCK:
+                _LIVE_JOBS[live_id] = live_state
+            orig_mod_db = ctx.store.module_db
+            try:
+                def _forbid_sqlite(*args, **kwargs):
+                    raise AssertionError("运行中任务 GET /jobs/{job_id} 不应触碰 SQLite！")
+
+                ctx.store.module_db = _forbid_sqlite
+                resp = client.get(f"/api/modules/data_migrator/jobs/{live_id}")
+                self.assertEqual(resp.status_code, 200)
+                body = resp.json()
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["job"]["rows_done"], 1234)
+                self.assertEqual(body["job"]["status"], "running")
+            finally:
+                ctx.store.module_db = orig_mod_db
+                with _LIVE_JOBS_LOCK:
+                    _LIVE_JOBS.pop(live_id, None)
+
+    def test_20_sidecar_prestream_auth_fallback_vs_target_sql_error(self) -> None:
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+            import dataog_plugins.data_migrator.service as svc_mod
+
+            # 1) 错误分类器红线：仅连接/TLS/认证握手故障允许降级，目标 SQL/约束/DDL 错误严禁吞错降级
+            self.assertTrue(svc_mod._is_sidecar_prestream_fallback_error("[28P01] Invalid username/password, login denied"))
+            self.assertTrue(svc_mod._is_sidecar_prestream_fallback_error("不支持的 PG/DWS 认证机制 (code=10, method=3, len=80)"))
+            self.assertTrue(svc_mod._is_sidecar_prestream_fallback_error("建立 TLS 会话失败: unexpected eof"))
+            self.assertTrue(svc_mod._is_sidecar_prestream_fallback_error("Rust Sidecar 异常退出 (code=1): handshake failed"))
+            self.assertFalse(svc_mod._is_sidecar_prestream_fallback_error("[23505] duplicate key value violates unique constraint"))
+            self.assertFalse(svc_mod._is_sidecar_prestream_fallback_error('[42P01] relation "dw.missing" does not exist'))
+            self.assertFalse(svc_mod._is_sidecar_prestream_fallback_error("[42601] syntax error at or near WITH"))
+            self.assertFalse(svc_mod._is_sidecar_prestream_fallback_error("[22P02] invalid input syntax for type integer"))
+
+            src_db = os.path.join(tmp, "fb_src.sqlite3")
+            tgt_db = os.path.join(tmp, "fb_tgt.sqlite3")
+            with contextlib.closing(sqlite3.connect(src_db)) as conn:
+                conn.execute("CREATE TABLE fb_orders (id INTEGER PRIMARY KEY, val TEXT)")
+                conn.executemany("INSERT INTO fb_orders VALUES (?, ?)", [(i, f"row-{i}") for i in range(1, 21)])
+                conn.commit()
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                conn.execute("CREATE TABLE _init (x INT)")
+                conn.commit()
+
+            ctx.connection_hub._profiles["fb_src"] = types.SimpleNamespace(
+                connection_id="fb_src",
+                name="源库",
+                db_type="SQLITE",
+                driver_track="NATIVE",
+                host="",
+                port=0,
+                sqlite_path=src_db,
+                dbname=src_db,
+                default_schema="main",
+            )
+            ctx.connection_hub._profiles["fb_tgt"] = types.SimpleNamespace(
+                connection_id="fb_tgt",
+                name="目标库",
+                db_type="SQLITE",
+                driver_track="NATIVE",
+                host="",
+                port=0,
+                sqlite_path=tgt_db,
+                dbname=tgt_db,
+                default_schema="main",
+            )
+
+            @contextlib.contextmanager
+            def _ro_sess(cid: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                prof = ctx.connection_hub.require_profile(cid)
+                c = sqlite3.connect(f"file:{prof.sqlite_path}?mode=ro", uri=True, timeout=10.0)
+                c.row_factory = sqlite3.Row
+                try:
+                    yield c
+                finally:
+                    c.close()
+
+            orig_ro = ctx.connection_hub.readonly_session
+            ctx.connection_hub.readonly_session = _ro_sess
+            try:
+                client.put(
+                    "/api/modules/data_migrator/guards/fb_tgt",
+                    json={"env_tier": "DEV", "write_locked": False},
+                )
+
+                # Case A: 0 行握手认证失败 -> 自动重置分片并无缝回退至内置通道，20 行 100% 落库成功！
+                def _fake_auth_fail(binary_path, envelope, *, on_event=None, cancel_check=None):
+                    _ = (binary_path, cancel_check)
+                    if on_event and envelope.get("shards"):
+                        on_event({**envelope["shards"][0], "event": "shard_update", "status": "failed", "error_msg": "[28P01] login denied"})
+                    return {
+                        "event": "done",
+                        "ok": False,
+                        "rows_done": 0,
+                        "bytes_done": 0,
+                        "done_shards": 0,
+                        "failed_shards": 1,
+                        "sql_proofs": [],
+                        "errors": ["[28P01] Invalid username/password, login denied"],
+                        "archive_shards": [],
+                    }
+
+                with mock.patch.object(svc_mod, "resolve_active_sidecar_binary", return_value="/fake/sidecar"), \
+                     mock.patch.object(svc_mod, "probe_sidecar_status", return_value={"available": True, "binary_found": True}), \
+                     mock.patch.object(svc_mod, "run_sidecar_ipc_job", side_effect=_fake_auth_fail):
+                    r_ok = client.post(
+                        "/api/modules/data_migrator/jobs/start",
+                        json={
+                            "job_mode": "db2db",
+                            "src_conn_id": "fb_src",
+                            "tgt_conn_id": "fb_tgt",
+                            "write_mode": "recreate",
+                            "run_sync": True,
+                            "tables": [{"src_schema": "main", "src_table": "fb_orders", "tgt_table": "fb_out_ok"}],
+                        },
+                    )
+                self.assertEqual(r_ok.status_code, 200)
+                j_ok = r_ok.json()["job"]
+                self.assertEqual(j_ok["status"], "done")
+                self.assertEqual(j_ok["failed_shards"], 0)
+                self.assertEqual(j_ok["rows_done"], 20)
+                self.assertIn("降级", j_ok["engine_used"])
+                with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM fb_out_ok").fetchone()[0], 20)
+
+                # Case B: 目标约束冲突 (23505) -> 绝不降级，原样暴露业务错误！
+                def _fake_sql_err(binary_path, envelope, *, on_event=None, cancel_check=None):
+                    _ = (binary_path, envelope, on_event, cancel_check)
+                    return {
+                        "event": "done",
+                        "ok": False,
+                        "rows_done": 0,
+                        "bytes_done": 0,
+                        "done_shards": 0,
+                        "failed_shards": 1,
+                        "sql_proofs": [],
+                        "errors": ["[23505] duplicate key value violates unique constraint"],
+                        "archive_shards": [],
+                    }
+
+                with mock.patch.object(svc_mod, "resolve_active_sidecar_binary", return_value="/fake/sidecar"), \
+                     mock.patch.object(svc_mod, "probe_sidecar_status", return_value={"available": True, "binary_found": True}), \
+                     mock.patch.object(svc_mod, "run_sidecar_ipc_job", side_effect=_fake_sql_err):
+                    r_fail = client.post(
+                        "/api/modules/data_migrator/jobs/start",
+                        json={
+                            "job_mode": "db2db",
+                            "src_conn_id": "fb_src",
+                            "tgt_conn_id": "fb_tgt",
+                            "write_mode": "recreate",
+                            "run_sync": True,
+                            "tables": [{"src_schema": "main", "src_table": "fb_orders", "tgt_table": "fb_out_err"}],
+                        },
+                    )
+                self.assertEqual(r_fail.status_code, 200)
+                j_fail = r_fail.json()["job"]
+                self.assertEqual(j_fail["status"], "failed")
+                self.assertIn("23505", j_fail["error_msg"])
+
+                # Case C: 已写出部分行后断线 (rows_done > 0) -> 严禁降级重跑以防重复写入！
+                def _fake_midstream_err(binary_path, envelope, *, on_event=None, cancel_check=None):
+                    _ = (binary_path, envelope, on_event, cancel_check)
+                    return {
+                        "event": "done",
+                        "ok": False,
+                        "rows_done": 10,
+                        "bytes_done": 1024,
+                        "done_shards": 0,
+                        "failed_shards": 1,
+                        "sql_proofs": [],
+                        "errors": ["握手读取失败: connection reset"],
+                        "archive_shards": [],
+                    }
+
+                with mock.patch.object(svc_mod, "resolve_active_sidecar_binary", return_value="/fake/sidecar"), \
+                     mock.patch.object(svc_mod, "probe_sidecar_status", return_value={"available": True, "binary_found": True}), \
+                     mock.patch.object(svc_mod, "run_sidecar_ipc_job", side_effect=_fake_midstream_err):
+                    r_mid = client.post(
+                        "/api/modules/data_migrator/jobs/start",
+                        json={
+                            "job_mode": "db2db",
+                            "src_conn_id": "fb_src",
+                            "tgt_conn_id": "fb_tgt",
+                            "write_mode": "recreate",
+                            "run_sync": True,
+                            "tables": [{"src_schema": "main", "src_table": "fb_orders", "tgt_table": "fb_out_mid"}],
+                        },
+                    )
+                self.assertEqual(r_mid.status_code, 200)
+                self.assertEqual(r_mid.json()["job"]["status"], "failed")
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+    def test_21_dws_partition_sharding_and_sql_generation(self) -> None:
+        import socket
+        import struct
+        import threading
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.engines.pg_dws import PgDwsAdapter
+            from dataog_plugins.data_migrator.planner import plan_table_shards
+            from dataog_plugins.data_migrator.sidecar_bridge import resolve_active_sidecar_binary, run_sidecar_ipc_job
+
+            dws_prof = types.SimpleNamespace(
+                connection_id="dws_part_src",
+                db_type="DWS",
+                driver_track="NATIVE",
+                host="10.0.0.10",
+                port=8000,
+                dbname="gaussdb",
+            )
+            ctx.connection_hub._profiles["dws_part_src"] = dws_prof
+
+            part_mode = ["three"]  # three | error | overflow
+
+            class _FakeDwsCur:
+                def __init__(self) -> None:
+                    self._one = None
+                    self._all = []
+
+                def execute(self, sql: str, params=None) -> None:
+                    _ = params
+                    s = sql.lower()
+                    if "set local statement_timeout" in s:
+                        self._one = None
+                        self._all = []
+                    elif "from pg_class" in s:
+                        self._one = (200000,)
+                    elif "from pg_partition" in s:
+                        if part_mode[0] == "error":
+                            raise RuntimeError("permission denied for relation pg_partition")
+                        if part_mode[0] == "overflow":
+                            self._all = [(f"p_{i:04d}",) for i in range(513)]
+                        else:
+                            self._all = [("p_202610",), ("p_202611",), ("p_202612",)]
+
+                def fetchone(self):
+                    return self._one
+
+                def fetchall(self):
+                    return self._all
+
+                def close(self) -> None:
+                    pass
+
+            class _FakeDwsConn:
+                def cursor(self):
+                    return _FakeDwsCur()
+
+                def rollback(self) -> None:
+                    pass
+
+            orig_ro = ctx.connection_hub.readonly_session
+
+            @contextlib.contextmanager
+            def _fake_dws_ro(cid: str, timeout_sec: int = 12):
+                _ = (cid, timeout_sec)
+                yield _FakeDwsConn()
+
+            ctx.connection_hub.readonly_session = _fake_dws_ro
+            try:
+                hw = {"engine": "rust_sidecar", "tier": 1, "highway": "Tier 1 · Rust COPY 零解析直通"}
+                # 无数值主键（VARCHAR 主键）的 DWS 分区表应自动按 pg_partition 切分为 3 个无重复分区切片！
+                cols_no_num_pk = [{"column_name": "order_no", "data_type": "VARCHAR(32)", "is_primary_key": True}]
+                plan = plan_table_shards(
+                    ctx,
+                    src_conn_id="dws_part_src",
+                    schema_name="dw",
+                    table_name="fact_orders",
+                    columns=cols_no_num_pk,
+                    highway=hw,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                    base_where="biz_date >= '20261001'",
+                )
+                self.assertEqual(plan["strategy_used"], "partition")
+                self.assertEqual([s["partition_name"] for s in plan["shards"]], ["p_202610", "p_202611", "p_202612"])
+
+                # Python PgDwsAdapter SQL 构造校验
+                adapter = PgDwsAdapter("DWS")
+                sql_part = adapter.build_select_sql(
+                    "dw", "fact_orders", ['"order_no"'], "biz_date >= '20261001'", partition_name="p_202610"
+                )
+                self.assertEqual(
+                    sql_part,
+                    'SELECT "order_no" FROM "dw"."fact_orders" PARTITION ("p_202610") WHERE biz_date >= \'20261001\'',
+                )
+
+                # pg_partition 查询失败或超过 512 分区时必须安全降级为单流扇出，绝不报错或静默漏分区！
+                for mode_val in ("error", "overflow"):
+                    part_mode[0] = mode_val
+                    fb_plan = plan_table_shards(
+                        ctx,
+                        src_conn_id="dws_part_src",
+                        schema_name="dw",
+                        table_name="fact_orders",
+                        columns=cols_no_num_pk,
+                        highway=hw,
+                        perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                    )
+                    self.assertEqual(fb_plan["strategy_used"], "single_stream_fanout")
+                    self.assertEqual(len(fb_plan["shards"]), 1)
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+            # 若 Rust Sidecar 二进制存在，验证真实 TCP COPY OUT SQL 包含 PARTITION ("p_202612")
+            binary = resolve_active_sidecar_binary(ctx.store)
+            if not binary:
+                return
+
+            seen_copy_sqls: list[str] = []
+            stop_srv = threading.Event()
+
+            def _send_be(sock: socket.socket, tag: bytes, payload: bytes) -> None:
+                sock.sendall(tag + struct.pack("!I", len(payload) + 4) + payload)
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    ch = sock.recv(n - len(buf))
+                    if not ch:
+                        raise EOFError("eof")
+                    buf.extend(ch)
+                return bytes(buf)
+
+            def _recv_fe(sock: socket.socket) -> tuple[bytes, bytes]:
+                hdr = _recv_exact(sock, 5)
+                mlen = struct.unpack("!I", hdr[1:5])[0]
+                return hdr[:1], (_recv_exact(sock, mlen - 4) if mlen > 4 else b"")
+
+            def _serve(conn: socket.socket) -> None:
+                try:
+                    raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                    body = _recv_exact(conn, raw_len - 4)
+                    if raw_len == 8 and body == b"\x04\xd2\x16\x2f":
+                        conn.sendall(b"N")
+                        raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                        _recv_exact(conn, raw_len - 4)
+                    _send_be(conn, b"R", struct.pack("!i", 0))
+                    _send_be(conn, b"Z", b"I")
+                    while not stop_srv.is_set():
+                        tag, payload = _recv_fe(conn)
+                        if tag == b"X":
+                            break
+                        sql = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                        if sql.upper().startswith("COPY (SELECT"):
+                            seen_copy_sqls.append(sql)
+                            _send_be(conn, b"H", struct.pack("!BHHH", 0, 1, 0, 0))
+                            _send_be(conn, b"d", b"ORD01\n")
+                            _send_be(conn, b"c", b"")
+                            _send_be(conn, b"C", b"COPY 1\x00")
+                            _send_be(conn, b"Z", b"I")
+                        elif "FROM STDIN" in sql.upper():
+                            _send_be(conn, b"G", struct.pack("!BHHH", 0, 1, 0, 0))
+                            while True:
+                                ct, _ = _recv_fe(conn)
+                                if ct in (b"c", b"f"):
+                                    break
+                            _send_be(conn, b"C", b"COPY 1\x00")
+                            _send_be(conn, b"Z", b"T")
+                        else:
+                            _send_be(conn, b"C", b"OK\x00")
+                            _send_be(conn, b"Z", b"I")
+                except (EOFError, OSError):
+                    pass
+                finally:
+                    conn.close()
+
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(16)
+            srv.settimeout(0.2)
+            port = srv.getsockname()[1]
+
+            def _loop():
+                while not stop_srv.is_set():
+                    try:
+                        c, _ = srv.accept()
+                        threading.Thread(target=_serve, args=(c,), daemon=True).start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            th = threading.Thread(target=_loop, daemon=True)
+            th.start()
+            try:
+                env = {
+                    "protocol_version": 1,
+                    "job_id": "TEST-DWS-PART",
+                    "job_mode": "db2db",
+                    "table_key": "dw.fact_orders",
+                    "source": {"db_type": "DWS", "host": "127.0.0.1", "port": port, "dbname": "gaussdb", "user": "u", "password": "p", "sslmode": "disable"},
+                    "target": {"db_type": "DWS", "host": "127.0.0.1", "port": port, "dbname": "gaussdb", "user": "u", "password": "p", "sslmode": "disable"},
+                    "src_schema": "dw",
+                    "src_table": "fact_orders",
+                    "tgt_schema": "dw",
+                    "tgt_table": "fact_orders_tgt",
+                    "select_exprs": ['"order_no"'],
+                    "target_cols": ["order_no"],
+                    "column_mappings": [{"source_column": "order_no", "target_column": "order_no", "keep": True, "mask_rule": "none"}],
+                    "write_mode": "append",
+                    "auto_create_target": False,
+                    "shards": [
+                        {"shard_id": "p0", "shard_idx": 0, "label": "分区 p_202612", "partition_name": "p_202612", "predicate_sql": "biz_date='20261201'", "status": "pending"}
+                    ],
+                    "perf": {"reader_concurrency": 1, "writer_concurrency": 1, "chunk_bytes_mb": 1, "commit_bytes_mb": 8, "memory_budget_mb": 64},
+                }
+                done = run_sidecar_ipc_job(binary, env)
+                self.assertTrue(done["ok"])
+                self.assertEqual(done["rows_done"], 1)
+                self.assertTrue(any('PARTITION ("p_202612") WHERE biz_date=\'20261201\'' in s for s in seen_copy_sqls), msg=seen_copy_sqls)
+            finally:
+                stop_srv.set()
+                srv.close()
+                th.join(timeout=2)
+
+    def test_22_builtin_copy_pipe_2mb_warmup_streaming_and_frontend_contracts(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.engines.base import CancelToken
+            import dataog_plugins.data_migrator.engines.pg_dws as pg_mod
+            from dataog_plugins.data_migrator.sidecar_bridge import _discover_sidecar_candidates
+
+            # 1) 验证内置 PgDwsAdapter.stream_copy_pipe_shard：2MB buffer size、首段预热切块与流式实时遥测（不等 64MB COMMIT）
+            seed_rows = 8000
+            seed_payload = b"".join(
+                (f'{i},"line1\nline2_{i}"\n' if i % 400 == 0 else f"{i},payload_{'x' * 120}_{i}\n").encode("utf-8")
+                for i in range(1, seed_rows + 1)
+            )
+            seen_sizes: list[int] = []
+            written_payloads: list[bytes] = []
+            commits = [0]
+            progress_events: list[tuple[int, int, int]] = []
+            read_events: list[tuple[int, int, int]] = []
+
+            class _MockCopyCur:
+                def __init__(self, role: str) -> None:
+                    self._role = role
+
+                def copy_expert(self, sql: str, file_obj, size: int = 8192) -> None:
+                    seen_sizes.append(size)
+                    if self._role == "src":
+                        # 按 64KB 切片推送模拟 COPY TO STDOUT
+                        for off in range(0, len(seed_payload), 65536):
+                            file_obj.write(seed_payload[off : off + 65536])
+                    else:
+                        buf = bytearray()
+                        while True:
+                            part = file_obj.read(size)
+                            if not part:
+                                break
+                            buf.extend(part)
+                        written_payloads.append(bytes(buf))
+
+                def close(self) -> None:
+                    pass
+
+            class _MockCopyConn:
+                def __init__(self, role: str) -> None:
+                    self._role = role
+
+                def cursor(self):
+                    return _MockCopyCur(self._role)
+
+                def commit(self) -> None:
+                    commits[0] += 1
+
+                def rollback(self) -> None:
+                    pass
+
+            @contextlib.contextmanager
+            def _ro_mock(*args, **kwargs):
+                yield _MockCopyConn("src")
+
+            @contextlib.contextmanager
+            def _rw_mock(*args, **kwargs):
+                yield _MockCopyConn("tgt")
+
+            adapter = pg_mod.PgDwsAdapter("DWS")
+            with mock.patch.object(pg_mod, "open_readonly_conn", side_effect=_ro_mock), \
+                 mock.patch.object(pg_mod, "open_writable_conn", side_effect=_rw_mock):
+                tot_rows, tot_bytes = adapter.stream_copy_pipe_shard(
+                    ctx,
+                    src_conn_id="s",
+                    tgt_conn_id="t",
+                    select_sql='SELECT "id", "v" FROM "public"."demo"',
+                    tgt_schema="public",
+                    write_table="demo_tgt",
+                    target_cols=["id", "v"],
+                    fanout_writers=2,
+                    chunk_bytes=8 * 1024 * 1024,
+                    commit_bytes=64 * 1024 * 1024,
+                    mem_budget_bytes=1024 * 1024 * 1024,
+                    cancel_token=CancelToken(),
+                    on_progress=lambda r, b, m: progress_events.append((r, b, m)),
+                    on_read_progress=lambda r, b, m: read_events.append((r, b, m)),
+                )
+
+            self.assertEqual(tot_rows, seed_rows)
+            self.assertEqual(tot_bytes, len(seed_payload))
+            self.assertEqual(sum(r for r, _, _ in progress_events), seed_rows)
+            self.assertEqual(sum(b for _, b, _ in progress_events), len(seed_payload))
+            # 1 MB 数据在 8 MB chunk_bytes + 64 MB commit_bytes 下应由预热切块触发多次进度回调！
+            self.assertGreaterEqual(len(progress_events), 2)
+            self.assertGreaterEqual(len(read_events), 2)
+            self.assertTrue(all(s == 2 * 1024 * 1024 for s in seen_sizes), msg=seen_sizes)
+            self.assertGreaterEqual(commits[0], 1)
+
+            # 2) 验证 sidecar_bridge 自动发现包含 exe_dir/plugins/data_migrator/sidecar/bin/
+            cands = _discover_sidecar_candidates(ctx.store)
+            self.assertTrue(
+                any("plugins/data_migrator/sidecar/bin/" in disp for _, _, disp in cands),
+                msg=cands,
+            )
+
+            # 3) 验证前端低速可读性、no-store 轮询防缓存与按钮防连点/忙碌态契约
+            with open(os.path.join(_ROOT, "frontend", "api.js"), "r", encoding="utf-8") as fh:
+                api_js = fh.read()
+            self.assertIn('cache: "no-store"', api_js)
+
+            with open(os.path.join(_ROOT, "frontend", "views", "wizard_view.js"), "r", encoding="utf-8") as fh:
+                wiz_js = fh.read()
+            self.assertIn("function fmtSpeed(", wiz_js)
+            self.assertIn("KB/s", wiz_js)
+            self.assertIn("Math.max(...pts, 0.05)", wiz_js)
+            self.assertIn('btn.textContent = "保存中..."', wiz_js)
+
+            with open(os.path.join(_ROOT, "frontend", "views", "history_view.js"), "r", encoding="utf-8") as fh:
+                hist_js = fh.read()
+            self.assertIn('btn.textContent = "导出中..."', hist_js)
+            self.assertIn('btn.textContent = "恢复中..."', hist_js)
+            self.assertIn('btn.textContent = "续跑启动中..."', hist_js)
+
+            with open(os.path.join(_ROOT, "frontend", "views", "plans_view.js"), "r", encoding="utf-8") as fh:
+                plans_js = fh.read()
+            self.assertIn('btn.textContent = "导出中..."', plans_js)
+            self.assertIn('btn.textContent = "删除中..."', plans_js)
+            self.assertIn('btn.textContent = "保存中..."', plans_js)
+
+            with open(os.path.join(_ROOT, "frontend", "views", "sheets.js"), "r", encoding="utf-8") as fh:
+                sheets_js = fh.read()
+            self.assertIn('btn.textContent = "保存探测中..."', sheets_js)
+
+    def test_23_rollback_accounting_live_race_low_speed_and_workspace_drop(self) -> None:
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+            import dataog_plugins.data_migrator.service as svc_mod
+            from dataog_plugins.data_migrator.engines.pg_dws import PgDwsAdapter, _format_pg_csv_cell
+            from dataog_plugins.data_migrator.planner import probe_source_table_stats
+            from dataog_plugins.data_migrator.storage_schema import ensure_migrator_schema
+
+            # 1) 工作区表被卸载清理后，ensure_migrator_schema 必须自动失效记忆化缓存并重建工作区表
+            for attr in ("_plugin_workspace_tables", "_workspace_tables"):
+                tbls = getattr(ctx.store, attr, None)
+                if isinstance(tbls, set):
+                    tbls.discard("plg_data_migrator_plans")
+            with ctx.store.module_db(scope="workspace") as c:
+                c.execute("DROP TABLE IF EXISTS plg_data_migrator_plans")
+            ensure_migrator_schema(ctx.store)
+            with ctx.store.module_db(scope="workspace") as c:
+                exists = c.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plg_data_migrator_plans'"
+                ).fetchone()
+            self.assertIsNotNone(exists)
+
+            # 2) OS 二进制启动/架构不兼容/openGauss 混合认证错误允许 0 行安全回退；目标 SQL/表权限错误严禁回退
+            self.assertTrue(svc_mod._is_sidecar_prestream_fallback_error("[Errno 8] Exec format error"))
+            self.assertTrue(svc_mod._is_sidecar_prestream_fallback_error("[WinError 193] %1 is not a valid Win32 application"))
+            self.assertTrue(svc_mod._is_sidecar_prestream_fallback_error("不支持的 GaussDB/openGauss 混合认证 (AUTH_REQ_MD5SHA256, code=11)"))
+            self.assertFalse(svc_mod._is_sidecar_prestream_fallback_error("ERROR: permission denied for table dw.orders"))
+
+            # 3) 低速 4 KB/s 保留 4 位小数（0.0039 MB/s），绝不被截断成 0.0 MB/s
+            st = svc_mod._LiveJobState("J-LOW", 1, 1, "builtin")
+            st.started_ts -= 1.0
+            st._window[0] = (st.started_ts, 0, 0)
+            st.add_progress(40, 4096, 4096)
+            self.assertGreater(st.mb_per_sec, 0.001)
+            self.assertLess(st.mb_per_sec, 0.01)
+
+            # 4) get_live_job_snapshot 仅在 status == 'running' 时返回内存快照，防止终态丢 receipt
+            with svc_mod._LIVE_JOBS_LOCK:
+                svc_mod._LIVE_JOBS["J-LOW"] = st
+            try:
+                self.assertIsNotNone(svc_mod.get_live_job_snapshot("J-LOW"))
+                with st.lock:
+                    st.status = "done"
+                self.assertIsNone(svc_mod.get_live_job_snapshot("J-LOW"))
+            finally:
+                with svc_mod._LIVE_JOBS_LOCK:
+                    svc_mod._LIVE_JOBS.pop("J-LOW", None)
+
+            # 5) PgDwsAdapter.write_batch 精确区分 SQL NULL (\N) 与字面文本 "\\N" ("\\N")
+            self.assertEqual(_format_pg_csv_cell(None), r"\N")
+            self.assertEqual(_format_pg_csv_cell(r"\N"), r'"\N"')
+            self.assertEqual(_format_pg_csv_cell('a,"b"'), '"a,""b"""')
+            captured_csv: list[str] = []
+
+            class _CapCur:
+                def copy_expert(self, sql: str, fobj, size: int = 8192) -> None:
+                    _ = (sql, size)
+                    captured_csv.append(fobj.read())
+
+                def close(self) -> None:
+                    pass
+
+            class _CapConn:
+                def cursor(self):
+                    return _CapCur()
+
+                def commit(self) -> None:
+                    pass
+
+                def rollback(self) -> None:
+                    pass
+
+            adp = PgDwsAdapter("DWS")
+            self.assertEqual(adp.write_batch(_CapConn(), "public", "t", ["c1", "c2"], [[None, r"\N"]]), 1)
+            self.assertEqual(captured_csv[0], '\\N,"\\N"\n')
+
+            # 6) 内置流式 COPY 推送进度后发生回滚：落盘 job.rows_done 与 SHA-256 审计回执必须精确归零（严禁虚报！）
+            src_db = os.path.join(tmp, "rb_src.db")
+            tgt_db = os.path.join(tmp, "rb_tgt.db")
+            with contextlib.closing(sqlite3.connect(src_db)) as c:
+                c.execute("CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT)")
+                c.execute("INSERT INTO t1 VALUES (1, 'a')")
+                c.commit()
+            with contextlib.closing(sqlite3.connect(tgt_db)) as c:
+                c.execute("CREATE TABLE _x (a INT)")
+                c.commit()
+            ctx.connection_hub._profiles["rb_s"] = types.SimpleNamespace(
+                connection_id="rb_s", name="S", db_type="SQLITE", driver_track="NATIVE",
+                host="", port=0, sqlite_path=src_db, dbname=src_db, default_schema="main",
+            )
+            ctx.connection_hub._profiles["rb_t"] = types.SimpleNamespace(
+                connection_id="rb_t", name="T", db_type="SQLITE", driver_track="NATIVE",
+                host="", port=0, sqlite_path=tgt_db, dbname=tgt_db, default_schema="main",
+            )
+            client.put("/api/modules/data_migrator/guards/rb_t", json={"env_tier": "DEV", "write_locked": False})
+
+            @contextlib.contextmanager
+            def _ro_s(cid: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                p = ctx.connection_hub.require_profile(cid)
+                c = sqlite3.connect(f"file:{p.sqlite_path}?mode=ro", uri=True)
+                c.row_factory = sqlite3.Row
+                try:
+                    yield c
+                finally:
+                    c.close()
+
+            def _fake_rollback_decoupled(*args, **kwargs):
+                _ = args
+                kwargs["on_progress"](5000, 500000, 0)
+                return {
+                    "rows_done": 0,
+                    "bytes_done": 0,
+                    "done_shards": 0,
+                    "failed_shards": 1,
+                    "sql_proofs": [],
+                    "errors": ["[23505] unique constraint violation"],
+                }
+
+            orig_ro = ctx.connection_hub.readonly_session
+            ctx.connection_hub.readonly_session = _ro_s
+            try:
+                with mock.patch.object(svc_mod, "resolve_active_sidecar_binary", return_value=None), \
+                     mock.patch.object(svc_mod, "probe_sidecar_status", return_value={"available": False, "binary_found": False}), \
+                     mock.patch.object(svc_mod, "run_decoupled_db2db_table", side_effect=_fake_rollback_decoupled):
+                    resp = client.post(
+                        "/api/modules/data_migrator/jobs/start",
+                        json={
+                            "job_mode": "db2db",
+                            "src_conn_id": "rb_s",
+                            "tgt_conn_id": "rb_t",
+                            "write_mode": "append",
+                            "run_sync": True,
+                            "tables": [{"src_schema": "main", "src_table": "t1", "tgt_table": "t1_out"}],
+                        },
+                    )
+                self.assertEqual(resp.status_code, 200)
+                job = resp.json()["job"]
+                self.assertEqual(job["status"], "failed")
+                self.assertEqual(job["rows_done"], 0)
+                self.assertEqual(job["bytes_done"], 0)
+                self.assertEqual(job["receipt"]["summary"]["total_rows"], 0)
+
+                # 7) DWS 分区表父表 pg_class.reltuples=0 时，必须自动汇总 pg_partition.reltuples 补全预估行数
+                ctx.connection_hub._profiles["dws_zero_parent"] = types.SimpleNamespace(
+                    connection_id="dws_zero_parent", db_type="DWS", driver_track="NATIVE", host="10.0.0.1", port=8000, dbname="db",
+                )
+
+                class _PartCur:
+                    def __init__(self) -> None:
+                        self._one = None
+                        self._all = []
+
+                    def execute(self, sql: str, params=None) -> None:
+                        _ = params
+                        s = sql.lower()
+                        if "from pg_class" in s:
+                            self._one = (0,)
+                        elif "from pg_partition" in s:
+                            self._all = [("p1", 40000), ("p2", 45000)]
+
+                    def fetchone(self):
+                        return self._one
+
+                    def fetchall(self):
+                        return self._all
+
+                    def close(self) -> None:
+                        pass
+
+                class _PartConn:
+                    def cursor(self):
+                        return _PartCur()
+
+                @contextlib.contextmanager
+                def _dws_zero_ro(cid: str, timeout_sec: int = 12):
+                    _ = (cid, timeout_sec)
+                    yield _PartConn()
+
+                ctx.connection_hub.readonly_session = _dws_zero_ro
+                st_part = probe_source_table_stats(ctx, "dws_zero_parent", "dw", "fact_part")
+                self.assertEqual(st_part["estimated_rows"], 85000)
+                self.assertEqual(st_part["partitions"], ["p1", "p2"])
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+            # 8) 前端防卡死/防永驻禁用契约检查
+            with open(os.path.join(_ROOT, "frontend", "views", "wizard_view.js"), "r", encoding="utf-8") as fh:
+                wjs = fh.read()
+            self.assertIn("this.loadingPreflightVisible", wjs)
+            self.assertIn("if (this.step !== 3) this.render();", wjs)
+            with open(os.path.join(_ROOT, "frontend", "views", "sheets.js"), "r", encoding="utf-8") as fh:
+                sjs = fh.read()
+            self.assertIn('sel.value = c.env_tier || "UNCLASSIFIED"', sjs)
+
+    def test_24_real_psycopg2_copy_expert_e2e_and_midstream_rollback(self) -> None:
+        """使用真实 psycopg2 C 扩展直连 localhost mock PG v3 服务，验证 2MB copy_expert 流式管道与目标报错回滚."""
+        import socket
+        import struct
+        import threading
+        from unittest import mock
+
+        try:
+            import psycopg2
+        except ImportError:
+            self.skipTest("psycopg2 not installed")
+
+        if "dataog_plugins.data_migrator.engines.pg_dws" not in sys.modules:
+            with tempfile.TemporaryDirectory() as _boot_tmp:
+                dev_host.create_dev_app(_ROOT, data_dir=_boot_tmp)
+
+        import dataog_plugins.data_migrator.engines.pg_dws as pg_mod
+        from dataog_plugins.data_migrator.engines.base import CancelToken
+
+        def _send_be(sock: socket.socket, tag: bytes, payload: bytes) -> None:
+            sock.sendall(tag + struct.pack("!I", len(payload) + 4) + payload)
+
+        def _recv_exact(sock: socket.socket, n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                ch = sock.recv(n - len(buf))
+                if not ch:
+                    raise EOFError("eof")
+                buf.extend(ch)
+            return bytes(buf)
+
+        def _recv_fe(sock: socket.socket) -> tuple[bytes, bytes]:
+            hdr = _recv_exact(sock, 5)
+            mlen = struct.unpack("!I", hdr[1:5])[0]
+            return hdr[:1], (_recv_exact(sock, mlen - 4) if mlen > 4 else b"")
+
+        seed_rows = 12000
+        seed_payload = b"".join(
+            (f'{i},"line1\nline2_{i}"\n' if i % 400 == 0 else f"{i},payload_{'x' * 90}_{i}\n").encode("utf-8")
+            for i in range(1, seed_rows + 1)
+        )
+        received = bytearray()
+        recv_lock = threading.Lock()
+        stop_srv = threading.Event()
+        fail_tgt = [False]
+
+        def _serve(conn: socket.socket, role: str) -> None:
+            try:
+                raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                body = _recv_exact(conn, raw_len - 4)
+                if raw_len == 8 and body == b"\x04\xd2\x16\x2f":
+                    conn.sendall(b"N")
+                    raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                    _recv_exact(conn, raw_len - 4)
+                _send_be(conn, b"R", struct.pack("!i", 0))
+                _send_be(conn, b"S", b"server_encoding\x00UTF8\x00")
+                _send_be(conn, b"S", b"client_encoding\x00UTF8\x00")
+                _send_be(conn, b"S", b"standard_conforming_strings\x00on\x00")
+                _send_be(conn, b"K", struct.pack("!ii", 2222, 3333))
+                _send_be(conn, b"Z", b"I")
+                tx = b"I"
+                while not stop_srv.is_set():
+                    tag, payload = _recv_fe(conn)
+                    if tag == b"X":
+                        break
+                    sql = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                    up = sql.upper()
+                    if up.startswith("BEGIN"):
+                        tx = b"T"
+                        _send_be(conn, b"C", b"BEGIN\x00")
+                        _send_be(conn, b"Z", tx)
+                    elif up.startswith("COMMIT"):
+                        tx = b"I"
+                        _send_be(conn, b"C", b"COMMIT\x00")
+                        _send_be(conn, b"Z", tx)
+                    elif up.startswith("ROLLBACK"):
+                        tx = b"I"
+                        _send_be(conn, b"C", b"ROLLBACK\x00")
+                        _send_be(conn, b"Z", tx)
+                    elif up.startswith(("SET ", "SHOW ")):
+                        _send_be(conn, b"C", b"SET\x00")
+                        _send_be(conn, b"Z", tx)
+                    elif role == "src" and up.startswith("COPY (SELECT"):
+                        _send_be(conn, b"H", struct.pack("!BHHH", 0, 2, 0, 0))
+                        for off in range(0, len(seed_payload), 32768):
+                            _send_be(conn, b"d", seed_payload[off : off + 32768])
+                        _send_be(conn, b"c", b"")
+                        _send_be(conn, b"C", f"COPY {seed_rows}\x00".encode("ascii"))
+                        _send_be(conn, b"Z", tx)
+                    elif role == "tgt" and "FROM STDIN" in up:
+                        _send_be(conn, b"G", struct.pack("!BHHH", 0, 2, 0, 0))
+                        local_buf = bytearray()
+                        while True:
+                            ct, cd = _recv_fe(conn)
+                            if ct == b"d":
+                                local_buf.extend(cd)
+                            elif ct in (b"c", b"f"):
+                                break
+                        if fail_tgt[0]:
+                            tx = b"E"
+                            _send_be(conn, b"E", b"SERROR\x00C23505\x00Mduplicate key value violates unique constraint\x00\x00")
+                            _send_be(conn, b"Z", tx)
+                        else:
+                            with recv_lock:
+                                received.extend(local_buf)
+                            _send_be(conn, b"C", b"COPY 1\x00")
+                            _send_be(conn, b"Z", tx)
+                    else:
+                        _send_be(conn, b"C", b"OK\x00")
+                        _send_be(conn, b"Z", tx)
+            except (EOFError, OSError):
+                pass
+            finally:
+                conn.close()
+
+        def _start_srv(role: str):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(16)
+            srv.settimeout(0.2)
+            port = srv.getsockname()[1]
+
+            def _loop():
+                while not stop_srv.is_set():
+                    try:
+                        c, _ = srv.accept()
+                        threading.Thread(target=_serve, args=(c, role), daemon=True).start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            th = threading.Thread(target=_loop, daemon=True)
+            th.start()
+            return srv, port, th
+
+        s_srv, s_port, s_th = _start_srv("src")
+        t_srv, t_port, t_th = _start_srv("tgt")
+        try:
+            @contextlib.contextmanager
+            def _ro_conn(ctx, cid, timeout_sec=300):
+                _ = (ctx, cid, timeout_sec)
+                c = psycopg2.connect(host="127.0.0.1", port=s_port, dbname="db", user="u", password="p", sslmode="disable")
+                try:
+                    yield c
+                finally:
+                    c.close()
+
+            @contextlib.contextmanager
+            def _rw_conn(ctx, cid, timeout_sec=300):
+                _ = (ctx, cid, timeout_sec)
+                c = psycopg2.connect(host="127.0.0.1", port=t_port, dbname="db", user="u", password="p", sslmode="disable")
+                try:
+                    yield c
+                finally:
+                    c.close()
+
+            adp = pg_mod.PgDwsAdapter("DWS")
+            prog: list[tuple[int, int, int]] = []
+            rprog: list[tuple[int, int, int]] = []
+            with mock.patch.object(pg_mod, "open_readonly_conn", side_effect=_ro_conn), \
+                 mock.patch.object(pg_mod, "open_writable_conn", side_effect=_rw_conn):
+                rows, nbytes = adp.stream_copy_pipe_shard(
+                    None,
+                    src_conn_id="s",
+                    tgt_conn_id="t",
+                    select_sql='SELECT "id", "v" FROM "public"."demo"',
+                    tgt_schema="public",
+                    write_table="demo_tgt",
+                    target_cols=["id", "v"],
+                    fanout_writers=2,
+                    chunk_bytes=2 * 1024 * 1024,
+                    commit_bytes=64 * 1024 * 1024,
+                    mem_budget_bytes=256 * 1024 * 1024,
+                    cancel_token=CancelToken(),
+                    on_progress=lambda r, b, m: prog.append((r, b, m)),
+                    on_read_progress=lambda r, b, m: rprog.append((r, b, m)),
+                )
+                self.assertEqual(rows, seed_rows)
+                self.assertEqual(nbytes, len(seed_payload))
+                self.assertEqual(len(received), len(seed_payload))
+                self.assertGreaterEqual(len(prog), 2)
+                self.assertGreaterEqual(len(rprog), 2)
+
+                # 目标 COPY IN 报错 23505 时必须干净回滚并透出根因错误
+                fail_tgt[0] = True
+                with self.assertRaises(Exception) as cm:
+                    adp.stream_copy_pipe_shard(
+                        None,
+                        src_conn_id="s",
+                        tgt_conn_id="t",
+                        select_sql='SELECT "id", "v" FROM "public"."demo"',
+                        tgt_schema="public",
+                        write_table="demo_tgt",
+                        target_cols=["id", "v"],
+                        fanout_writers=2,
+                        chunk_bytes=2 * 1024 * 1024,
+                        commit_bytes=64 * 1024 * 1024,
+                        mem_budget_bytes=256 * 1024 * 1024,
+                        cancel_token=CancelToken(),
+                    )
+                self.assertIn("duplicate key", str(cm.exception).lower())
+        finally:
+            stop_srv.set()
+            s_srv.close()
+            t_srv.close()
+            s_th.join(timeout=2)
+            t_th.join(timeout=2)
+
+    def test_25_streaming_copy_reader_eof_no_sentinel_steal_and_slow_commit_join(self) -> None:
+        """确定性回归：验证 _StreamingCopyCommitReader EOF 绝不窃取兄弟哨兵，且队列满/慢提交时不丢哨兵、不丢行."""
+        import queue as _queue
+        import time as _time
+        from unittest import mock
+
+        if "dataog_plugins.data_migrator.engines.pg_dws" not in sys.modules:
+            with tempfile.TemporaryDirectory() as _boot_tmp:
+                dev_host.create_dev_app(_ROOT, data_dir=_boot_tmp)
+
+        import dataog_plugins.data_migrator.engines.base as base_mod
+        import dataog_plugins.data_migrator.engines.pg_dws as pg_mod
+        from dataog_plugins.data_migrator.engines.base import BaseProtocolAdapter, CancelToken
+
+        # 1) _StreamingCopyCommitReader: 首块 < 2MB 且队列中已存在 2 个 None 哨兵（双写场景）
+        cq: "_queue.Queue[object]" = _queue.Queue(maxsize=4)
+        cq.put((b"1,alpha\n2,beta\n", 2))
+        first = cq.get_nowait()
+        cq.put(None)  # Writer A 的 EOF 哨兵
+        cq.put(None)  # Writer B 的 EOF 哨兵（绝不能被 Writer A 窃取！）
+
+        done_events: list[tuple[int, int, int]] = []
+        reader = pg_mod._StreamingCopyCommitReader(
+            first_item=first,
+            chunk_q=cq,
+            commit_bytes=64 * 1024 * 1024,
+            cancel_token=CancelToken(),
+            writer_err=[],
+            on_chunk_done=lambda r, rem, tot: done_events.append((r, rem, tot)),
+        )
+        # 第一次 read() 返回完整首块，并在同次循环中消费 1 个 None 将 eof 置 True
+        first_out = reader.read(2 * 1024 * 1024)
+        self.assertEqual(first_out, b"1,alpha\n2,beta\n")
+        self.assertTrue(reader.eof)
+        self.assertEqual(cq.qsize(), 1)  # Writer B 的 None 哨兵必须仍在队列中
+
+        # 第二次 read()（psycopg2 copy_expert 的 EOF 探针）必须立即返回 b"" 且绝不触碰队列
+        second_out = reader.read(2 * 1024 * 1024)
+        self.assertEqual(second_out, b"")
+        self.assertEqual(cq.qsize(), 1)  # 兄弟哨兵毫发无损！
+        # 再调用一次依然幂等返回 b""
+        self.assertEqual(reader.read(2 * 1024 * 1024), b"")
+        self.assertEqual(cq.qsize(), 1)
+        self.assertEqual(done_events, [(2, len(b"1,alpha\n2,beta\n"), len(b"1,alpha\n2,beta\n"))])
+        # 验证单写场景（队列中无剩余哨兵）也不会阻塞
+        self.assertIsNone(cq.get_nowait())
+        cq.task_done()
+        self.assertEqual(cq.qsize(), 0)
+        self.assertEqual(reader.read(2 * 1024 * 1024), b"")
+
+        # 2) stream_copy_pipe_shard: 满队列 + 目标慢提交(>0.7s，超过旧 0.5s 哨兵超时) + 单写/双写/空表
+        for fanout in (1, 2):
+            for total_rows in (0, 2000):
+                payload = b"".join(f"{i},{'z' * 800}\n".encode("utf-8") for i in range(1, total_rows + 1))
+                written_buf = bytearray()
+                buf_lock = __import__("threading").Lock()
+
+                class _FakeCur:
+                    def __init__(self, role: str) -> None:
+                        self.role = role
+
+                    def copy_expert(self, sql: str, fobj: object, size: int = 8192) -> None:
+                        _ = sql
+                        if self.role == "src":
+                            if payload:
+                                for off in range(0, len(payload), 65536):
+                                    fobj.write(payload[off : off + 65536])  # type: ignore[attr-defined]
+                        else:
+                            local = bytearray()
+                            while True:
+                                part = fobj.read(size)  # type: ignore[attr-defined]
+                                if not part:
+                                    break
+                                local.extend(part)
+                            with buf_lock:
+                                written_buf.extend(local)
+
+                    def close(self) -> None:
+                        pass
+
+                class _FakeConn:
+                    def __init__(self, role: str) -> None:
+                        self.role = role
+
+                    def cursor(self) -> _FakeCur:
+                        return _FakeCur(self.role)
+
+                    def commit(self) -> None:
+                        if self.role == "tgt" and total_rows > 0:
+                            # 模拟 DWS 慢 COMMIT，确保队列持续满载超过旧 0.5s 超时窗口
+                            _time.sleep(0.75)
+
+                    def rollback(self) -> None:
+                        pass
+
+                @contextlib.contextmanager
+                def _ro(_ctx, _cid, timeout_sec=300):
+                    _ = timeout_sec
+                    yield _FakeConn("src")
+
+                @contextlib.contextmanager
+                def _rw(_ctx, _cid, timeout_sec=300):
+                    _ = timeout_sec
+                    yield _FakeConn("tgt")
+
+                adp = pg_mod.PgDwsAdapter("DWS")
+                with mock.patch.object(pg_mod, "open_readonly_conn", side_effect=_ro), \
+                     mock.patch.object(pg_mod, "open_writable_conn", side_effect=_rw):
+                    r_cnt, b_cnt = adp.stream_copy_pipe_shard(
+                        None,
+                        src_conn_id="s",
+                        tgt_conn_id="t",
+                        select_sql='SELECT "id", "v" FROM "public"."t"',
+                        tgt_schema="public",
+                        write_table="t_out",
+                        target_cols=["id", "v"],
+                        fanout_writers=fanout,
+                        chunk_bytes=256 * 1024,
+                        commit_bytes=256 * 1024,
+                        mem_budget_bytes=1024 * 1024,  # max_q = 4，必然触发满队列与慢提交竞争
+                        cancel_token=CancelToken(),
+                    )
+                self.assertEqual(r_cnt, total_rows)
+                self.assertEqual(b_cnt, len(payload))
+                self.assertEqual(len(written_buf), len(payload))
+
+        # 3) base.py run_decoupled_db2db_table: 满队列 + 慢写批(>0.7s) 时绝不丢哨兵，且单分片失败不泄漏背压配额
+        class _SlowMemAdapter(BaseProtocolAdapter):
+            dialect_name = "GENERIC"
+            max_writer_concurrency = 4
+            supports_native_copy_pipe = False
+
+            def __init__(self, *, fail_shard_val: int = -1) -> None:
+                self.fail_shard_val = fail_shard_val
+                self.written: list[list[object]] = []
+                self._lock = __import__("threading").Lock()
+
+            def prepare_target_table(self, raw_conn, **kwargs):
+                _ = (raw_conn, kwargs)
+                return []
+
+            def iter_read_batches(self, raw_conn, select_sql, batch_size, cancel_token):
+                _ = (raw_conn, batch_size, cancel_token)
+                # 通过 WHERE 区分分片
+                base_val = 1000 if "shard_b" in select_sql else 0
+                for b in range(6):
+                    yield [[base_val + b * 10 + i, "v" * 64] for i in range(10)]
+
+            def write_batch(self, raw_conn, schema_name, table_name, target_cols, rows, *, profile=None):
+                _ = (raw_conn, schema_name, table_name, target_cols, profile)
+                if self.fail_shard_val >= 0 and rows and int(rows[0][0]) >= self.fail_shard_val:
+                    raise RuntimeError("injected target write failure")
+                _time.sleep(0.18)  # 6 批总写耗时 > 0.7s，使有界队列满载
+                with self._lock:
+                    self.written.extend(rows)
+                return len(rows)
+
+        class _DummyCtx:
+            class _Hub:
+                def require_profile(self, cid: str):
+                    return type("P", (), {"id": cid, "db_type": "GENERIC"})()
+
+            connection_hub = _Hub()
+
+        @contextlib.contextmanager
+        def _dummy_conn(_ctx, _cid, timeout_sec=300):
+            _ = timeout_sec
+            yield object()
+
+        ok_adp = _SlowMemAdapter()
+        with mock.patch.object(base_mod, "open_readonly_conn", side_effect=_dummy_conn), \
+             mock.patch.object(base_mod, "open_writable_conn", side_effect=_dummy_conn):
+            res_ok = base_mod.run_decoupled_db2db_table(
+                _DummyCtx(),
+                src_conn_id="s",
+                tgt_conn_id="t",
+                src_adapter=ok_adp,
+                tgt_adapter=ok_adp,
+                src_schema="public",
+                src_table="src_t",
+                tgt_schema="public",
+                tgt_table="tgt_t",
+                select_exprs=['"id"', '"v"'],
+                target_cols=["id", "v"],
+                create_ddl="CREATE TABLE tgt_t (id INT, v TEXT)",
+                write_mode="append",
+                delete_where_sql="",
+                key_cols=[],
+                shards=[{"shard_id": "s1", "label": "shard_a", "predicate_sql": "1=1", "status": "pending"}],
+                perf_cfg={
+                    "batch_size": 10,
+                    "memory_budget_mb": 32,
+                    "reader_concurrency": 1,
+                    "writer_concurrency": 2,
+                },
+                row_transformer=None,
+                cancel_token=CancelToken(),
+            )
+        self.assertEqual(res_ok["failed_shards"], 0)
+        self.assertEqual(res_ok["rows_done"], 60)
+        self.assertEqual(len(ok_adp.written), 60)
+
+        # 验证多片中一片报错时，另一片不会被泄漏的 in_flight_bytes 卡死
+        fail_adp = _SlowMemAdapter(fail_shard_val=1000)
+        with mock.patch.object(base_mod, "open_readonly_conn", side_effect=_dummy_conn), \
+             mock.patch.object(base_mod, "open_writable_conn", side_effect=_dummy_conn):
+            res_partial = base_mod.run_decoupled_db2db_table(
+                _DummyCtx(),
+                src_conn_id="s",
+                tgt_conn_id="t",
+                src_adapter=fail_adp,
+                tgt_adapter=fail_adp,
+                src_schema="public",
+                src_table="src_t",
+                tgt_schema="public",
+                tgt_table="tgt_t",
+                select_exprs=['"id"', '"v"'],
+                target_cols=["id", "v"],
+                create_ddl="CREATE TABLE tgt_t (id INT, v TEXT)",
+                write_mode="append",
+                delete_where_sql="",
+                key_cols=[],
+                shards=[
+                    {"shard_id": "s_fail", "label": "shard_b", "predicate_sql": "'shard_b'='shard_b'", "status": "pending"},
+                    {"shard_id": "s_ok", "label": "shard_a", "predicate_sql": "'shard_a'='shard_a'", "status": "pending"},
+                ],
+                perf_cfg={
+                    "batch_size": 10,
+                    "memory_budget_mb": 32,
+                    "reader_concurrency": 2,
+                    "writer_concurrency": 2,
+                },
+                row_transformer=None,
+                cancel_token=CancelToken(),
+            )
+        self.assertEqual(res_partial["failed_shards"], 1)
+        self.assertEqual(res_partial["done_shards"], 1)
+        self.assertEqual(res_partial["rows_done"], 60)
+
+    def test_26_source_error_rollback_fast_cancel_ipc_race_and_midcommit_abort(self) -> None:
+        """深度回归：源端中途报错严禁提交部分数据（Python & Rust）、写错秒撤慢源、IPC首行无竞态、非阻塞强停与真 psycopg2 提交中强停."""
+        import socket
+        import struct
+        import threading
+        import time as _time
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            import dataog_plugins.data_migrator.engines.pg_dws as pg_mod
+            from dataog_plugins.data_migrator.engines.base import CancelToken, JobAbortedError
+            from dataog_plugins.data_migrator.sidecar_bridge import resolve_active_sidecar_binary, run_sidecar_ipc_job
+
+            # 1) Python PgDwsAdapter: 源端中途报错必须回滚目标在途 COPY（commits == 0）且透出真实源端错误
+            commits = [0]
+            rollbacks = [0]
+            writer_started = threading.Event()
+
+            class _SrcFailCur:
+                def __init__(self, role: str) -> None:
+                    self.role = role
+
+                def copy_expert(self, sql: str, fobj: object, size: int = 8192) -> None:
+                    _ = sql
+                    if self.role == "src":
+                        fobj.write(b"1,hello_world\n" * 30000)  # type: ignore[attr-defined]
+                        writer_started.wait(timeout=3.0)
+                        _time.sleep(0.05)
+                        raise RuntimeError("simulated source TCP reset mid-stream")
+                    writer_started.set()
+                    while True:
+                        part = fobj.read(size)  # type: ignore[attr-defined]
+                        if not part:
+                            break
+
+                def close(self) -> None:
+                    pass
+
+            class _SrcFailConn:
+                def __init__(self, role: str) -> None:
+                    self.role = role
+
+                def cursor(self) -> _SrcFailCur:
+                    return _SrcFailCur(self.role)
+
+                def commit(self) -> None:
+                    if self.role == "tgt":
+                        commits[0] += 1
+
+                def rollback(self) -> None:
+                    if self.role == "tgt":
+                        rollbacks[0] += 1
+
+            @contextlib.contextmanager
+            def _ro_sf(_ctx, _cid, timeout_sec=300):
+                _ = timeout_sec
+                yield _SrcFailConn("src")
+
+            @contextlib.contextmanager
+            def _rw_sf(_ctx, _cid, timeout_sec=300):
+                _ = timeout_sec
+                yield _SrcFailConn("tgt")
+
+            adp = pg_mod.PgDwsAdapter("DWS")
+            with mock.patch.object(pg_mod, "open_readonly_conn", side_effect=_ro_sf), \
+                 mock.patch.object(pg_mod, "open_writable_conn", side_effect=_rw_sf):
+                with self.assertRaises(RuntimeError) as cm:
+                    adp.stream_copy_pipe_shard(
+                        None,
+                        src_conn_id="s",
+                        tgt_conn_id="t",
+                        select_sql='SELECT "a", "b" FROM "public"."t"',
+                        tgt_schema="public",
+                        write_table="t_out",
+                        target_cols=["a", "b"],
+                        fanout_writers=1,
+                        chunk_bytes=2 * 1024 * 1024,
+                        commit_bytes=64 * 1024 * 1024,
+                        mem_budget_bytes=32 * 1024 * 1024,
+                        cancel_token=CancelToken(),
+                    )
+            self.assertIn("source tcp reset", str(cm.exception).lower())
+            self.assertEqual(commits[0], 0)
+            self.assertGreaterEqual(rollbacks[0], 1)
+
+            # 2) Python PgDwsAdapter: 目标写失败时立即并发取消慢源查询 (rconn.cancel)，绝不干等源表扫完
+            src_cancelled = threading.Event()
+
+            class _SlowSrcCur:
+                def copy_expert(self, sql: str, fobj: object, size: int = 8192) -> None:
+                    _ = (sql, size)
+                    fobj.write(b"1,hello\n" * 45000)  # type: ignore[attr-defined]
+                    if src_cancelled.wait(timeout=3.0):
+                        raise RuntimeError("canceling statement due to user request")
+
+                def close(self) -> None:
+                    pass
+
+            class _FailTgtCur:
+                def copy_expert(self, sql: str, fobj: object, size: int = 8192) -> None:
+                    _ = sql
+                    fobj.read(size)  # type: ignore[attr-defined]
+                    raise RuntimeError("[23505] duplicate key value violates unique constraint")
+
+                def close(self) -> None:
+                    pass
+
+            class _SlowSrcConn:
+                def cursor(self) -> _SlowSrcCur:
+                    return _SlowSrcCur()
+
+                def cancel(self) -> None:
+                    src_cancelled.set()
+
+                def rollback(self) -> None:
+                    pass
+
+            class _FailTgtConn:
+                def cursor(self) -> _FailTgtCur:
+                    return _FailTgtCur()
+
+                def commit(self) -> None:
+                    pass
+
+                def rollback(self) -> None:
+                    pass
+
+            @contextlib.contextmanager
+            def _ro_slow(_ctx, _cid, timeout_sec=300):
+                _ = timeout_sec
+                yield _SlowSrcConn()
+
+            @contextlib.contextmanager
+            def _rw_fail(_ctx, _cid, timeout_sec=300):
+                _ = timeout_sec
+                yield _FailTgtConn()
+
+            t0 = _time.monotonic()
+            with mock.patch.object(pg_mod, "open_readonly_conn", side_effect=_ro_slow), \
+                 mock.patch.object(pg_mod, "open_writable_conn", side_effect=_rw_fail):
+                with self.assertRaises(RuntimeError) as cm_w:
+                    adp.stream_copy_pipe_shard(
+                        None,
+                        src_conn_id="s",
+                        tgt_conn_id="t",
+                        select_sql='SELECT "a", "b" FROM "public"."t"',
+                        tgt_schema="public",
+                        write_table="t_out",
+                        target_cols=["a", "b"],
+                        fanout_writers=1,
+                        chunk_bytes=2 * 1024 * 1024,
+                        commit_bytes=64 * 1024 * 1024,
+                        mem_budget_bytes=32 * 1024 * 1024,
+                        cancel_token=CancelToken(),
+                    )
+            self.assertIn("23505", str(cm_w.exception))
+            self.assertTrue(src_cancelled.is_set())
+            self.assertLess(_time.monotonic() - t0, 1.0)
+
+            # 3) CancelToken.request_force_abort 非阻塞并发取消 + 迟到 register_handle 立即补发取消
+            tok = CancelToken()
+            cancelled_ids: list[int] = []
+            c_lock = threading.Lock()
+            all_done = threading.Event()
+
+            class _SlowCancelConn:
+                def __init__(self, cid: int) -> None:
+                    self.cid = cid
+
+                def cancel(self) -> None:
+                    _time.sleep(0.25)
+                    with c_lock:
+                        cancelled_ids.append(self.cid)
+                        if len(cancelled_ids) >= 4:
+                            all_done.set()
+
+            for i in range(4):
+                tok.register_handle(_SlowCancelConn(i), "DWS")
+            t_ab = _time.monotonic()
+            tok.request_force_abort()
+            # 绝不串行阻塞 HTTP 强停端点 (4 * 0.25s = 1.0s，并发下调用线程必须 < 0.1s 立刻返回)
+            self.assertLess(_time.monotonic() - t_ab, 0.15)
+            self.assertTrue(all_done.wait(timeout=1.5))
+            late_fired = threading.Event()
+
+            class _LateConn:
+                def cancel(self) -> None:
+                    late_fired.set()
+
+            tok.register_handle(_LateConn(), "DWS")
+            self.assertTrue(late_fired.wait(timeout=1.0))
+
+            # 4) 真实 psycopg2 mid-COMMIT 强停集成测试：Writer A 阻塞在 COMMIT，Writer B 处于 COPY IN，强停必须立刻解除并抛 JobAbortedError
+            try:
+                import psycopg2
+            except ImportError:
+                psycopg2 = None  # type: ignore[assignment]
+
+            if psycopg2 is not None:
+                def _send_be(sock: socket.socket, tag: bytes, payload: bytes) -> None:
+                    sock.sendall(tag + struct.pack("!I", len(payload) + 4) + payload)
+
+                def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                    buf = bytearray()
+                    while len(buf) < n:
+                        ch = sock.recv(n - len(buf))
+                        if not ch:
+                            raise EOFError("eof")
+                        buf.extend(ch)
+                    return bytes(buf)
+
+                def _recv_fe(sock: socket.socket) -> tuple[bytes, bytes]:
+                    hdr = _recv_exact(sock, 5)
+                    mlen = struct.unpack("!I", hdr[1:5])[0]
+                    return hdr[:1], (_recv_exact(sock, mlen - 4) if mlen > 4 else b"")
+
+                stop_mc = threading.Event()
+                in_commit_evt = threading.Event()
+                cancel_req_evt = threading.Event()
+                mc_commits_succeeded = [0]
+                mc_lock = threading.Lock()
+                mc_payload = b"".join(f"{i},{'x' * 300}\n".encode("utf-8") for i in range(1, 3501))
+
+                def _serve_mc(conn: socket.socket, role: str) -> None:
+                    try:
+                        raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                        body = _recv_exact(conn, raw_len - 4)
+                        if raw_len == 16 and len(body) == 12 and struct.unpack("!I", body[:4])[0] == 80877102:
+                            cancel_req_evt.set()
+                            return
+                        if raw_len == 8 and body == b"\x04\xd2\x16\x2f":
+                            conn.sendall(b"N")
+                            raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                            _recv_exact(conn, raw_len - 4)
+                        _send_be(conn, b"R", struct.pack("!i", 0))
+                        _send_be(conn, b"S", b"server_encoding\x00UTF8\x00")
+                        _send_be(conn, b"S", b"client_encoding\x00UTF8\x00")
+                        _send_be(conn, b"S", b"standard_conforming_strings\x00on\x00")
+                        _send_be(conn, b"K", struct.pack("!ii", 7777, 8888))
+                        _send_be(conn, b"Z", b"I")
+                        tx = b"I"
+                        while not stop_mc.is_set():
+                            tag, payload = _recv_fe(conn)
+                            if tag == b"X":
+                                break
+                            sql = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip().upper()
+                            if sql.startswith("BEGIN"):
+                                tx = b"T"
+                                _send_be(conn, b"C", b"BEGIN\x00")
+                                _send_be(conn, b"Z", tx)
+                            elif sql.startswith("COMMIT"):
+                                in_commit_evt.set()
+                                if cancel_req_evt.wait(timeout=3.0):
+                                    tx = b"I"
+                                    _send_be(conn, b"E", b"SERROR\x00C57014\x00Mcanceling statement due to user request\x00\x00")
+                                    _send_be(conn, b"Z", tx)
+                                else:
+                                    with mc_lock:
+                                        mc_commits_succeeded[0] += 1
+                                    tx = b"I"
+                                    _send_be(conn, b"C", b"COMMIT\x00")
+                                    _send_be(conn, b"Z", tx)
+                            elif sql.startswith("ROLLBACK"):
+                                tx = b"I"
+                                _send_be(conn, b"C", b"ROLLBACK\x00")
+                                _send_be(conn, b"Z", tx)
+                            elif role == "src" and sql.startswith("COPY (SELECT"):
+                                _send_be(conn, b"H", struct.pack("!BHHH", 0, 2, 0, 0))
+                                for off in range(0, len(mc_payload), 65536):
+                                    _send_be(conn, b"d", mc_payload[off : off + 65536])
+                                _send_be(conn, b"c", b"")
+                                _send_be(conn, b"C", b"COPY 3500\x00")
+                                _send_be(conn, b"Z", tx)
+                            elif role == "tgt" and "FROM STDIN" in sql:
+                                _send_be(conn, b"G", struct.pack("!BHHH", 0, 2, 0, 0))
+                                saw_f = False
+                                while True:
+                                    ct, _ = _recv_fe(conn)
+                                    if ct == b"c":
+                                        break
+                                    if ct == b"f":
+                                        saw_f = True
+                                        break
+                                if saw_f:
+                                    tx = b"E"
+                                    _send_be(conn, b"E", b"SERROR\x00C57014\x00Mcopy aborted\x00\x00")
+                                    _send_be(conn, b"Z", tx)
+                                else:
+                                    _send_be(conn, b"C", b"COPY 1\x00")
+                                    _send_be(conn, b"Z", tx)
+                            else:
+                                _send_be(conn, b"C", b"OK\x00")
+                                _send_be(conn, b"Z", tx)
+                    except (EOFError, OSError):
+                        pass
+                    finally:
+                        conn.close()
+
+                def _mk_srv(role: str):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.bind(("127.0.0.1", 0))
+                    s.listen(16)
+                    s.settimeout(0.2)
+                    p = s.getsockname()[1]
+
+                    def _lp():
+                        while not stop_mc.is_set():
+                            try:
+                                c, _ = s.accept()
+                                threading.Thread(target=_serve_mc, args=(c, role), daemon=True).start()
+                            except socket.timeout:
+                                continue
+                            except OSError:
+                                break
+
+                    th = threading.Thread(target=_lp, daemon=True)
+                    th.start()
+                    return s, p, th
+
+                ms_s, ms_p, ms_th = _mk_srv("src")
+                mt_s, mt_p, mt_th = _mk_srv("tgt")
+                try:
+                    mc_tok = CancelToken()
+
+                    def _trigger_abort() -> None:
+                        if in_commit_evt.wait(timeout=3.0):
+                            mc_tok.request_force_abort()
+
+                    ab_th = threading.Thread(target=_trigger_abort, daemon=True)
+                    ab_th.start()
+
+                    @contextlib.contextmanager
+                    def _ro_mc(_ctx, _cid, timeout_sec=300):
+                        _ = timeout_sec
+                        c = psycopg2.connect(host="127.0.0.1", port=ms_p, dbname="db", user="u", password="p", sslmode="disable")
+                        try:
+                            yield c
+                        finally:
+                            c.close()
+
+                    @contextlib.contextmanager
+                    def _rw_mc(_ctx, _cid, timeout_sec=300):
+                        _ = timeout_sec
+                        c = psycopg2.connect(host="127.0.0.1", port=mt_p, dbname="db", user="u", password="p", sslmode="disable")
+                        try:
+                            yield c
+                        finally:
+                            c.close()
+
+                    with mock.patch.object(pg_mod, "open_readonly_conn", side_effect=_ro_mc), \
+                         mock.patch.object(pg_mod, "open_writable_conn", side_effect=_rw_mc):
+                        with self.assertRaises(Exception):
+                            adp.stream_copy_pipe_shard(
+                                None,
+                                src_conn_id="s",
+                                tgt_conn_id="t",
+                                select_sql='SELECT "id", "v" FROM "public"."demo"',
+                                tgt_schema="public",
+                                write_table="demo_tgt",
+                                target_cols=["id", "v"],
+                                fanout_writers=2,
+                                chunk_bytes=256 * 1024,
+                                commit_bytes=256 * 1024,
+                                mem_budget_bytes=8 * 1024 * 1024,
+                                cancel_token=mc_tok,
+                            )
+                    ab_th.join(timeout=2.0)
+                    self.assertTrue(in_commit_evt.is_set())
+                    self.assertTrue(cancel_req_evt.is_set())
+                    self.assertEqual(mc_commits_succeeded[0], 0)
+                finally:
+                    stop_mc.set()
+                    ms_s.close()
+                    mt_s.close()
+                    ms_th.join(timeout=2)
+                    mt_th.join(timeout=2)
+
+            # 5) Rust Sidecar: 源端中途 ErrorResponse 必须撤销在途 COPY（tgt_commits == 0, tgt_rollbacks >= 1），且 IPC 启动取消零竞态
+            binary = resolve_active_sidecar_binary(ctx.store)
+            if binary:
+                # 5a) IPC 首行竞态验证（连续 20 次在 cancel_check 立即返回 abort 下调用，绝不把 {"cmd":"abort"} 当成空 JobEnvelope）
+                for idx_r in range(20):
+                    env_r = {
+                        "protocol_version": 1,
+                        "job_id": f"IPC-RACE-{idx_r}",
+                        "job_mode": "db2db",
+                        "table_key": "main.t",
+                        "source": {"db_type": "SQLITE", "sqlite_path": os.path.join(tmp, "missing_src.db")},
+                        "target": {"db_type": "SQLITE", "sqlite_path": os.path.join(tmp, "missing_tgt.db")},
+                        "src_schema": "main",
+                        "src_table": "t",
+                        "tgt_schema": "main",
+                        "tgt_table": "t",
+                        "select_exprs": ['"id"'],
+                        "target_cols": ["id"],
+                        "column_mappings": [],
+                        "write_mode": "append",
+                        "auto_create_target": False,
+                        "shards": [],
+                    }
+                    r_race = run_sidecar_ipc_job(binary, env_r, cancel_check=lambda: "abort")
+                    err_joined = " ".join(str(x) for x in (r_race.get("errors") or []))
+                    self.assertNotIn("缺少源端配置", err_joined)
+
+                # 5b) Rust Sidecar 真实 TCP 源端中途报错回滚验证
+                stop_rs = threading.Event()
+                rs_commits = [0]
+                rs_rollbacks = [0]
+                rs_tgt_started = threading.Event()
+                rs_lock = threading.Lock()
+
+                def _rs_send_be(sock: socket.socket, tag: bytes, payload: bytes) -> None:
+                    sock.sendall(tag + struct.pack("!I", len(payload) + 4) + payload)
+
+                def _rs_recv_exact(sock: socket.socket, n: int) -> bytes:
+                    buf = bytearray()
+                    while len(buf) < n:
+                        ch = sock.recv(n - len(buf))
+                        if not ch:
+                            raise EOFError("eof")
+                        buf.extend(ch)
+                    return bytes(buf)
+
+                def _rs_recv_fe(sock: socket.socket) -> tuple[bytes, bytes]:
+                    hdr = _rs_recv_exact(sock, 5)
+                    mlen = struct.unpack("!I", hdr[1:5])[0]
+                    return hdr[:1], (_rs_recv_exact(sock, mlen - 4) if mlen > 4 else b"")
+
+                def _serve_rs(conn: socket.socket, role: str) -> None:
+                    try:
+                        raw_len = struct.unpack("!I", _rs_recv_exact(conn, 4))[0]
+                        body = _rs_recv_exact(conn, raw_len - 4)
+                        if raw_len == 8 and body == b"\x04\xd2\x16\x2f":
+                            conn.sendall(b"N")
+                            raw_len = struct.unpack("!I", _rs_recv_exact(conn, 4))[0]
+                            _rs_recv_exact(conn, raw_len - 4)
+                        _rs_send_be(conn, b"R", struct.pack("!i", 0))
+                        _rs_send_be(conn, b"K", struct.pack("!ii", 311, 422))
+                        _rs_send_be(conn, b"Z", b"I")
+                        while not stop_rs.is_set():
+                            tag, payload = _rs_recv_fe(conn)
+                            if tag == b"X":
+                                break
+                            sql = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip().upper()
+                            if role == "src" and sql.startswith("COPY (SELECT"):
+                                _rs_send_be(conn, b"H", struct.pack("!BHHH", 0, 2, 0, 0))
+                                _rs_send_be(conn, b"d", b"1,hello_world_payload_1234567890\n" * 12000)
+                                rs_tgt_started.wait(timeout=3.0)
+                                _time.sleep(0.05)
+                                _rs_send_be(conn, b"E", b"SERROR\x00C57P01\x00Msource node crashed mid-stream\x00\x00")
+                                _rs_send_be(conn, b"Z", b"I")
+                            elif role == "tgt" and "FROM STDIN" in sql:
+                                rs_tgt_started.set()
+                                _rs_send_be(conn, b"G", struct.pack("!BHHH", 0, 2, 0, 0))
+                                saw_f = False
+                                while True:
+                                    ct, _ = _rs_recv_fe(conn)
+                                    if ct == b"c":
+                                        break
+                                    if ct == b"f":
+                                        saw_f = True
+                                        break
+                                if saw_f:
+                                    _rs_send_be(conn, b"E", b"SERROR\x00C57014\x00Mcopy aborted\x00\x00")
+                                    _rs_send_be(conn, b"Z", b"E")
+                                else:
+                                    _rs_send_be(conn, b"C", b"COPY 12000\x00")
+                                    _rs_send_be(conn, b"Z", b"T")
+                            elif sql == "COMMIT":
+                                with rs_lock:
+                                    rs_commits[0] += 1
+                                _rs_send_be(conn, b"C", b"COMMIT\x00")
+                                _rs_send_be(conn, b"Z", b"I")
+                            elif sql == "ROLLBACK":
+                                with rs_lock:
+                                    rs_rollbacks[0] += 1
+                                _rs_send_be(conn, b"C", b"ROLLBACK\x00")
+                                _rs_send_be(conn, b"Z", b"I")
+                            else:
+                                _rs_send_be(conn, b"C", b"OK\x00")
+                                _rs_send_be(conn, b"Z", b"I")
+                    except (EOFError, OSError):
+                        pass
+                    finally:
+                        conn.close()
+
+                def _mk_rs_srv(role: str):
+                    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.bind(("127.0.0.1", 0))
+                    s.listen(16)
+                    s.settimeout(0.2)
+                    p = s.getsockname()[1]
+
+                    def _lp():
+                        while not stop_rs.is_set():
+                            try:
+                                c, _ = s.accept()
+                                threading.Thread(target=_serve_rs, args=(c, role), daemon=True).start()
+                            except socket.timeout:
+                                continue
+                            except OSError:
+                                break
+
+                    th = threading.Thread(target=_lp, daemon=True)
+                    th.start()
+                    return s, p, th
+
+                rss, rsp, rsth = _mk_rs_srv("src")
+                rts, rtp, rtth = _mk_rs_srv("tgt")
+                try:
+                    env_rs = {
+                        "protocol_version": 1,
+                        "job_id": "RUST-SRC-FAIL-RB",
+                        "job_mode": "db2db",
+                        "table_key": "public.demo",
+                        "source": {"db_type": "DWS", "host": "127.0.0.1", "port": rsp, "dbname": "db", "user": "u", "password": "p", "sslmode": "disable"},
+                        "target": {"db_type": "DWS", "host": "127.0.0.1", "port": rtp, "dbname": "db", "user": "u", "password": "p", "sslmode": "disable"},
+                        "src_schema": "public",
+                        "src_table": "demo",
+                        "tgt_schema": "public",
+                        "tgt_table": "demo_tgt",
+                        "select_exprs": ['"id"', '"v"'],
+                        "target_cols": ["id", "v"],
+                        "column_mappings": [
+                            {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                            {"source_column": "v", "target_column": "v", "keep": True, "mask_rule": "none"},
+                        ],
+                        "write_mode": "append",
+                        "auto_create_target": False,
+                        "shards": [{"shard_id": "s0", "shard_idx": 0, "label": "all", "predicate_sql": "", "status": "pending"}],
+                        "perf": {"reader_concurrency": 1, "writer_concurrency": 1, "chunk_bytes_mb": 2, "commit_bytes_mb": 64, "memory_budget_mb": 64},
+                    }
+                    rs_res = run_sidecar_ipc_job(binary, env_rs)
+                    self.assertFalse(rs_res.get("ok"))
+                    self.assertEqual(rs_res.get("rows_done"), 0)
+                    self.assertEqual(rs_commits[0], 0)
+                    self.assertGreaterEqual(rs_rollbacks[0], 1)
+                finally:
+                    stop_rs.set()
+                    rss.close()
+                    rts.close()
+                    rsth.join(timeout=2)
+                    rtth.join(timeout=2)
+
+            # 6) 前端 SSE 断流看门狗与侧边弹窗关闭防泄漏契约校验
+            with open(os.path.join(_ROOT, "frontend", "views", "wizard_view.js"), "r", encoding="utf-8") as fh:
+                wjs = fh.read()
+            self.assertIn("armStallWatchdog", wjs)
+            with open(os.path.join(_ROOT, "frontend", "views", "sheets.js"), "r", encoding="utf-8") as fh:
+                sjs = fh.read()
+            self.assertIn("stopBuildPoll(true)", sjs)
+
 
 if __name__ == "__main__":
     unittest.main()

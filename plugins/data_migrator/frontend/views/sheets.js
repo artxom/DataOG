@@ -3,7 +3,7 @@
  * 严格使用 /js/core/dom.js (el / clearEl) 与 /js/ui/modal.js (Modal)，零 innerHTML。
  */
 
-import { clearEl, copyText, el } from "/js/core/dom.js";
+import { clearEl, copyText, el, pickLocalFile } from "/js/core/dom.js";
 import { Modal } from "/js/ui/modal.js";
 import { Toast } from "/js/ui/toast.js";
 import { migratorApi } from "../api.js";
@@ -43,8 +43,10 @@ export function openGuardSheet({ connections, focusConnId = "", onUpdated }) {
           className: "mac-input",
           style: { width: "126px", padding: "4px 8px", fontSize: "12px" },
           onChange: async (e) => {
-            const nextTier = e.target.value;
+            const sel = e.currentTarget;
+            const nextTier = sel.value;
             const nextLocked = nextTier === "PROD" || nextTier === "UNCLASSIFIED" ? true : c.write_locked;
+            sel.disabled = true;
             try {
               const res = await migratorApi.updateGuard(c.connection_id, {
                 env_tier: nextTier,
@@ -57,6 +59,8 @@ export function openGuardSheet({ connections, focusConnId = "", onUpdated }) {
               Toast.success(`已更新 [${c.name}] 环境等级为 ${nextTier}`);
             } catch (err) {
               Toast.error(err.message || "更新环境分级失败");
+              sel.value = c.env_tier || "UNCLASSIFIED";
+              sel.disabled = false;
             }
           },
         },
@@ -70,9 +74,14 @@ export function openGuardSheet({ connections, focusConnId = "", onUpdated }) {
         className: c.write_locked ? "mac-btn btn-danger" : "mac-btn",
         style: { padding: "4px 10px", fontSize: "12px" },
         text: c.write_locked ? "🔒 已锁定（点击解锁）" : "🔓 允许写入（点击锁定）",
-        onClick: async () => {
+        onClick: async (e) => {
+          const btn = e.currentTarget;
+          if (btn.disabled) return;
+          const origText = btn.textContent;
           const nextLocked = !c.write_locked;
           const nextTier = !nextLocked && c.env_tier === "UNCLASSIFIED" ? "DEV" : c.env_tier || "DEV";
+          btn.disabled = true;
+          btn.textContent = "更新中...";
           try {
             const res = await migratorApi.updateGuard(c.connection_id, {
               env_tier: nextTier,
@@ -91,6 +100,8 @@ export function openGuardSheet({ connections, focusConnId = "", onUpdated }) {
             );
           } catch (err) {
             Toast.error(err.message || "切换写锁失败");
+            btn.disabled = false;
+            btn.textContent = origText;
           }
         },
       });
@@ -152,10 +163,23 @@ export function openGuardSheet({ connections, focusConnId = "", onUpdated }) {
 
 export function openSidecarSheet({ sidecar, onUpdated }) {
   let cur = { ...(sidecar || {}) };
+  let enabled = cur.enabled !== false;
+  let buildPollTimer = null;
+  let busyAction = false;
+  let closed = false;
+
+  const stopBuildPoll = (markClosed = false) => {
+    if (markClosed) closed = true;
+    if (buildPollTimer) {
+      clearTimeout(buildPollTimer);
+      buildPollTimer = null;
+    }
+  };
+
   const pathInput = el("input", {
     type: "text",
     className: "mac-input mono",
-    placeholder: "可选：本机 data-migrator-worker 可执行文件绝对路径",
+    placeholder: "留空自动探测（支持内置托管、插件集成与 PATH）",
     value: cur.configured_path || "",
     style: { width: "100%" },
   });
@@ -166,7 +190,6 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
     value: cur.default_archive_dir || "",
     style: { width: "100%" },
   });
-  let enabled = cur.enabled !== false;
   const sw = el("button", {
     type: "button",
     className: `dm-switch ${enabled ? "is-on" : ""}`,
@@ -175,14 +198,171 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
       sw.classList.toggle("is-on", enabled);
     },
   });
-  const statusLine = el("div", {
-    className: "dm-muted",
-    text: cur.note || "内置纯 Python 协议引擎已就绪",
+
+  const statusBadge = el("span", { className: "dm-tag" });
+  const versionLine = el("div", { className: "dm-title-sm mono" });
+  const detailLine = el("div", { className: "dm-muted" });
+  const benchLine = el("div", { className: "dm-muted mono tnum", style: { display: "none" } });
+
+  const uploadBtn = el("button", { type: "button", className: "mac-btn", text: "导入引擎二进制" });
+  const buildBtn = el("button", { type: "button", className: "mac-btn", text: "本地编译引擎" });
+  const selftestBtn = el("button", { type: "button", className: "mac-btn", text: "性能自检" });
+  const saveSidecarBtn = el("button", {
+    type: "button",
+    className: "mac-btn mac-btn-primary",
+    text: "保存并重新探测",
+    onClick: async (e) => {
+      const btn = e.currentTarget;
+      if (btn.disabled || busyAction) return;
+      btn.disabled = true;
+      btn.textContent = "保存探测中...";
+      try {
+        const res = await migratorApi.updateSidecar({
+          sidecar_path: pathInput.value.trim(),
+          enabled,
+          default_archive_dir: archiveInput.value.trim(),
+        });
+        stopBuildPoll(true);
+        onUpdated?.(res.sidecar);
+        Toast.success(res.sidecar?.available ? "Rust Sidecar 已就绪" : "引擎配置已保存");
+        Modal.close("saved");
+      } catch (err) {
+        Toast.error(err.message || "保存失败");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "保存并重新探测";
+      }
+    },
   });
+
+  const syncStatusUi = () => {
+    const ready = Boolean(cur.available);
+    const found = Boolean(cur.binary_found);
+    statusBadge.className = ready ? "dm-tag dm-tag-ok" : found ? "dm-tag dm-tag-uat" : "dm-tag dm-tag-info";
+    statusBadge.textContent = ready ? "Rust 极速就绪" : found ? "已暂停（走内置）" : "内置高速通道";
+    versionLine.textContent = cur.version
+      ? `${cur.version}`
+      : `本机 ${cur.local_cpu_count || 4} 核 · 内置 COPY 流通道已就绪`;
+    const metaParts = [cur.display_path, cur.sha256 ? `SHA-256 ${cur.sha256.slice(0, 12)}…` : ""].filter(Boolean);
+    detailLine.textContent = metaParts.length ? `${metaParts.join(" · ")} — ${cur.note || ""}` : cur.note || "";
+    buildBtn.style.display = cur.can_local_build ? "" : "none";
+    selftestBtn.disabled = busyAction || !ready;
+    uploadBtn.disabled = busyAction;
+    saveSidecarBtn.disabled = busyAction;
+    buildBtn.disabled = busyAction || cur.build_state?.status === "building";
+    if (cur.build_state?.status === "building") {
+      buildBtn.textContent = "编译中...";
+    } else {
+      buildBtn.textContent = found ? "重新编译引擎" : "一键编译引擎";
+    }
+  };
+
+  uploadBtn.addEventListener("click", async () => {
+    if (busyAction) return;
+    const file = await pickLocalFile("");
+    if (!file) return;
+    busyAction = true;
+    uploadBtn.textContent = "上传校验中 0%";
+    syncStatusUi();
+    try {
+      const res = await migratorApi.uploadSidecar(file, (ratio) => {
+        uploadBtn.textContent = `上传校验中 ${Math.round(ratio * 100)}%`;
+      });
+      cur = res.sidecar || cur;
+      enabled = cur.enabled !== false;
+      sw.classList.toggle("is-on", enabled);
+      pathInput.value = cur.configured_path || "";
+      onUpdated?.(cur);
+      Toast.success("Rust Sidecar 已验证并托管安装就绪");
+    } catch (err) {
+      Toast.error(err.message || "上传 Rust Sidecar 失败");
+    } finally {
+      busyAction = false;
+      uploadBtn.textContent = "导入引擎二进制";
+      syncStatusUi();
+    }
+  });
+
+  const pollBuild = async () => {
+    if (closed) return;
+    try {
+      const res = await migratorApi.getSidecarBuildStatus();
+      if (closed) return;
+      cur = res.sidecar || cur;
+      cur.build_state = res.build_state || cur.build_state;
+      syncStatusUi();
+      if (res.build_state?.status === "building") {
+        detailLine.textContent = res.build_state.message || "正在后台编译 Rust Sidecar...";
+        if (!closed) {
+          buildPollTimer = setTimeout(pollBuild, 1200);
+        }
+        return;
+      }
+      stopBuildPoll();
+      onUpdated?.(cur);
+      if (res.build_state?.status === "done") {
+        Toast.success(res.build_state.message || "Rust Sidecar 编译就绪");
+      } else if (res.build_state?.status === "failed") {
+        Toast.error(res.build_state.message || "编译失败");
+      }
+    } catch (_err) {
+      stopBuildPoll();
+    }
+  };
+
+  buildBtn.addEventListener("click", async () => {
+    if (busyAction) return;
+    busyAction = true;
+    syncStatusUi();
+    try {
+      const res = await migratorApi.buildSidecar();
+      cur.build_state = res.build_state;
+      Toast.info("已启动后台 Release 编译，界面可照常操作");
+      pollBuild();
+    } catch (err) {
+      Toast.error(err.message || "启动本地编译失败");
+    } finally {
+      busyAction = false;
+      syncStatusUi();
+    }
+  });
+
+  selftestBtn.addEventListener("click", async () => {
+    if (busyAction) return;
+    busyAction = true;
+    selftestBtn.textContent = "压测中...";
+    syncStatusUi();
+    try {
+      const res = await migratorApi.selftestSidecar();
+      const s = res.selftest || {};
+      benchLine.style.display = "";
+      benchLine.textContent = `自检通过 · CSV 零解析扫描 ${s.csv_scan_mb_per_sec || 0} MB/s · Zstd 压缩比 ${s.zstd_ratio || 0}x · RSS ${s.rss_mb || 0} MB · ${s.elapsed_ms || 0} ms`;
+      Toast.success(`Rust 引擎自检通过 (${s.csv_scan_mb_per_sec || 0} MB/s)`);
+    } catch (err) {
+      Toast.error(err.message || "引擎自检失败");
+    } finally {
+      busyAction = false;
+      selftestBtn.textContent = "性能自检";
+      syncStatusUi();
+    }
+  });
+
+  syncStatusUi();
+  if (cur.build_state?.status === "building") {
+    pollBuild();
+  }
 
   const body = el(
     "div",
     { style: { display: "flex", flexDirection: "column", gap: "14px" } },
+    el(
+      "div",
+      { className: "dm-card dm-card-pad", style: { display: "flex", flexDirection: "column", gap: "8px" } },
+      el("div", { className: "dm-flex-between" }, versionLine, statusBadge),
+      detailLine,
+      benchLine,
+      el("div", { className: "dm-flex-row", style: { paddingTop: "4px" } }, uploadBtn, buildBtn, selftestBtn)
+    ),
     el(
       "div",
       { className: "dm-card dm-list" },
@@ -195,7 +375,7 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
           el("div", { className: "dm-title-sm", text: "优先路由至 Rust Sidecar 极速引擎" }),
           el("div", {
             className: "dm-muted",
-            text: "仅覆盖 PG/DWS/MySQL/Doris/SQLite 与 .dogarc；DM8/Oracle/DB2/Inceptor 自动走内置通道",
+            text: "PG/DWS/MySQL/Doris/SQLite 与 .dogarc 走 Rust；DM8/Oracle/DB2/Inceptor 自动走内置通道",
           })
         ),
         sw
@@ -203,9 +383,8 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
       el(
         "div",
         { className: "dm-row", style: { flexDirection: "column", alignItems: "stretch" } },
-        el("div", { className: "dm-title-sm", text: "Rust Sidecar 可执行文件路径" }),
-        pathInput,
-        statusLine
+        el("div", { className: "dm-title-sm", text: "自定义 Sidecar 路径（可选，留空自动发现）" }),
+        pathInput
       ),
       el(
         "div",
@@ -218,29 +397,20 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
 
   Modal.open({
     title: "执行引擎与 Rust Sidecar",
-    width: "min(580px, 92vw)",
+    width: "min(620px, 92vw)",
     body,
+    onClose: () => stopBuildPoll(true),
     footer: [
-      el("button", { type: "button", className: "mac-btn", text: "取消", onClick: () => Modal.close("cancel") }),
       el("button", {
         type: "button",
-        className: "mac-btn mac-btn-primary",
-        text: "保存并探测",
-        onClick: async () => {
-          try {
-            const res = await migratorApi.updateSidecar({
-              sidecar_path: pathInput.value.trim(),
-              enabled,
-              default_archive_dir: archiveInput.value.trim(),
-            });
-            onUpdated?.(res.sidecar);
-            Toast.success(res.sidecar?.available ? "Rust Sidecar 已连接就绪" : "引擎配置已保存");
-            Modal.close("saved");
-          } catch (err) {
-            Toast.error(err.message || "保存失败");
-          }
+        className: "mac-btn",
+        text: "关闭",
+        onClick: () => {
+          stopBuildPoll(true);
+          Modal.close("cancel");
         },
       }),
+      saveSidecarBtn,
     ],
   });
 }
@@ -421,11 +591,13 @@ export function openAdvancedSheet({ advanced, onSave }) {
   const cur = {
     reader_concurrency: advanced?.reader_concurrency ?? 4,
     writer_concurrency: advanced?.writer_concurrency ?? 8,
-    batch_size: advanced?.batch_size ?? 5000,
+    batch_size: advanced?.batch_size ?? 20000,
+    chunk_bytes_mb: advanced?.chunk_bytes_mb ?? 8,
+    commit_bytes_mb: advanced?.commit_bytes_mb ?? 64,
     memory_budget_mb: advanced?.memory_budget_mb ?? 1024,
     drop_indexes: advanced?.drop_indexes !== false,
     null_fallback_shard: advanced?.null_fallback_shard !== false,
-    lag_limit_ms: advanced?.lag_limit_ms ?? 3000,
+    lag_limit_ms: advanced?.lag_limit_ms ?? 5000,
   };
 
   const makeNumRow = (label, key, min, max, step = 1, unit = "") => {
@@ -461,8 +633,10 @@ export function openAdvancedSheet({ advanced, onSave }) {
     { className: "dm-card dm-list" },
     makeNumRow("源端读取并发 (R)", "reader_concurrency", 1, 16, 1, " 路"),
     makeNumRow("目标写入并发 (W)", "writer_concurrency", 1, 24, 1, " 路"),
-    makeNumRow("单批读写行数", "batch_size", 500, 20000, 500, " 行"),
-    makeNumRow("本机内存配额上限", "memory_budget_mb", 128, 4096, 128, " MB"),
+    makeNumRow("单块传输大小", "chunk_bytes_mb", 1, 32, 1, " MB"),
+    makeNumRow("持久化提交窗口 (DWS/PG)", "commit_bytes_mb", 8, 256, 8, " MB"),
+    makeNumRow("本机内存配额上限", "memory_budget_mb", 128, 6144, 128, " MB"),
+    makeNumRow("非 COPY 模式批大小", "batch_size", 1000, 50000, 1000, " 行"),
     makeToggleRow("导入前合并备份并临时卸载二级索引", "drop_indexes"),
     makeToggleRow("默认开启空值兜底分片 (IS NULL 防漏数)", "null_fallback_shard")
   );

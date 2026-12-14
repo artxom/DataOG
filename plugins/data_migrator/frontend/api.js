@@ -3,12 +3,21 @@
  * 仅从平台底座 /js/core/http.js 导入通信原语。
  */
 
-import { downloadApiFile, requestJson } from "/js/core/http.js";
+import {
+  downloadApiFile,
+  isAbortError,
+  requestJson,
+  streamSseGet,
+  uploadFormData,
+  withRequestOpts,
+} from "/js/core/http.js";
 
 const BASE = "/api/modules/data_migrator";
 
+export { isAbortError };
+
 export const migratorApi = {
-  overview: () => requestJson(`${BASE}/overview`),
+  overview: (opts = {}) => requestJson(`${BASE}/overview`, withRequestOpts({}, opts)),
   listGuards: () => requestJson(`${BASE}/guards`),
   updateGuard: (connectionId, payload) =>
     requestJson(`${BASE}/guards/${encodeURIComponent(connectionId)}`, {
@@ -22,26 +31,70 @@ export const migratorApi = {
       method: "PUT",
       body: payload,
     }),
-
-  inspectArchive: (archivePath, verifyChecksums = false) =>
-    requestJson(`${BASE}/archive/inspect`, {
+  uploadSidecar: (file, onUploadProgress = null) => {
+    const fd = new FormData();
+    fd.append("file", file, file?.name || "data-migrator-worker");
+    return uploadFormData(`${BASE}/sidecar/upload`, fd, { onUploadProgress });
+  },
+  buildSidecar: () =>
+    requestJson(`${BASE}/sidecar/build`, {
       method: "POST",
-      body: { archive_path: archivePath, verify_checksums: verifyChecksums },
+    }),
+  getSidecarBuildStatus: (opts = {}) =>
+    requestJson(`${BASE}/sidecar/build-status`, withRequestOpts({ trackInRing: false }, opts)),
+  selftestSidecar: () =>
+    requestJson(`${BASE}/sidecar/selftest`, {
+      method: "POST",
     }),
 
-  preflight: (payload) =>
-    requestJson(`${BASE}/preflight`, {
-      method: "POST",
-      body: payload,
-    }),
+  inspectArchive: (archivePath, verifyChecksums = false, opts = {}) =>
+    requestJson(
+      `${BASE}/archive/inspect`,
+      withRequestOpts(
+        {
+          method: "POST",
+          body: { archive_path: archivePath, verify_checksums: verifyChecksums },
+        },
+        opts
+      )
+    ),
 
-  startJob: (payload) =>
-    requestJson(`${BASE}/jobs/start`, {
-      method: "POST",
-      body: payload,
-    }),
+  preflight: (payload, opts = {}) =>
+    requestJson(
+      `${BASE}/preflight`,
+      withRequestOpts(
+        {
+          method: "POST",
+          body: payload,
+        },
+        opts
+      )
+    ),
 
-  getJob: (jobId) => requestJson(`${BASE}/jobs/${encodeURIComponent(jobId)}`),
+  startJob: (payload, opts = {}) =>
+    requestJson(
+      `${BASE}/jobs/start`,
+      withRequestOpts(
+        {
+          method: "POST",
+          body: payload,
+        },
+        opts
+      )
+    ),
+
+  getJob: (jobId, opts = {}) =>
+    requestJson(
+      `${BASE}/jobs/${encodeURIComponent(jobId)}`,
+      withRequestOpts({ trackInRing: false, cache: "no-store" }, opts)
+    ),
+
+  streamJobEvents: (jobId, { signal = undefined, onEvent = null } = {}) =>
+    streamSseGet(`${BASE}/jobs/${encodeURIComponent(jobId)}/events`, {
+      signal,
+      onEvent,
+      trackInRing: false,
+    }),
 
   stopJob: (jobId, mode = "graceful") =>
     requestJson(`${BASE}/jobs/${encodeURIComponent(jobId)}/stop`, {
@@ -91,7 +144,7 @@ export const migratorApi = {
   downloadReceipt: (receiptId, fmt = "html") =>
     downloadApiFile(
       `${BASE}/receipts/${encodeURIComponent(receiptId)}/download?fmt=${encodeURIComponent(fmt)}`,
-      `${receiptId}.${fmt}`
+      { fallbackName: `${receiptId}.${fmt}` }
     ),
 
   listIndexBackups: (pendingOnly = false) =>

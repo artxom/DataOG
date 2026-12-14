@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       plugin_id:
-        description: "目标插件 ID（填 all 表示全部官方插件，或填具体插件如 cbhb）"
+        description: "目标插件 ID（填 all 表示全部官方插件，或填具体插件如 data_migrator）"
         type: string
         default: "all"
       create_release:
@@ -51,6 +51,8 @@ jobs:
     outputs:
       plugins_json: ${{ steps.detect.outputs.plugins_json }}
       has_plugins: ${{ steps.detect.outputs.has_plugins }}
+      sidecar_matrix_json: ${{ steps.sidecar_detect.outputs.sidecar_matrix_json }}
+      has_sidecars: ${{ steps.sidecar_detect.outputs.has_sidecars }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -73,6 +75,50 @@ jobs:
             --head-sha "${{ github.sha }}" \
             --input-plugin "${{ inputs.plugin_id || 'all' }}" \
             --github-output "$GITHUB_OUTPUT"
+
+      - name: Detect Rust Sidecar build matrix
+        id: sidecar_detect
+        env:
+          PLUGINS_JSON: ${{ steps.detect.outputs.plugins_json }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          plugins = json.loads(os.environ.get("PLUGINS_JSON") or "[]")
+          targets = [
+              ("windows-latest", "windows-x64", ".exe"),
+              ("macos-latest", "macos-arm64", ""),
+              ("ubuntu-latest", "linux-x64", ""),
+          ]
+          matrix = []
+          for pid in plugins:
+              cargo_toml = os.path.join("plugins", pid, "sidecar", "Cargo.toml")
+              if not os.path.isfile(cargo_toml):
+                  continue
+              bin_name = "data-migrator-worker"
+              try:
+                  txt = open(cargo_toml, "r", encoding="utf-8").read()
+                  m = re.search(r'(?ms)\[\[bin\]\].*?^\s*name\s*=\s*"([^"]+)"', txt)
+                  if m:
+                      bin_name = m.group(1).strip()
+              except Exception:
+                  pass
+              for runner_os, plat, ext in targets:
+                  matrix.append({
+                      "plugin": pid,
+                      "os": runner_os,
+                      "platform": plat,
+                      "bin_src": f"{bin_name}{ext}",
+                      "bin_dst": f"{bin_name}-{plat}{ext}",
+                  })
+
+          has_sidecars = "true" if matrix else "false"
+          payload = json.dumps(matrix, ensure_ascii=False)
+          print(f"[SIDECAR-DETECT] count={len(matrix)} has_sidecars={has_sidecars}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"sidecar_matrix_json={payload}\n")
+              out.write(f"has_sidecars={has_sidecars}\n")
+          PY
 
   validate-and-test:
     name: Validate & Test (${{ matrix.plugin }})
@@ -97,7 +143,41 @@ jobs:
       - name: Install plugin SDK & test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install fastapi openpyxl python-multipart pydantic
+          pip install fastapi openpyxl python-multipart pydantic psycopg2-binary
+
+      - name: Check if plugin includes Rust Sidecar
+        id: sidecar_check
+        run: |
+          if [ -f "plugins/${{ matrix.plugin }}/sidecar/Cargo.toml" ]; then
+            echo "has_sidecar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_sidecar=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Rust toolchain for Sidecar verification
+        if: steps.sidecar_check.outputs.has_sidecar == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        if: steps.sidecar_check.outputs.has_sidecar == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/${{ matrix.plugin }}/sidecar -> target
+
+      - name: Lint, test & build Rust Sidecar for Linux E2E verification
+        if: steps.sidecar_check.outputs.has_sidecar == 'true'
+        run: |
+          cd "plugins/${{ matrix.plugin }}/sidecar"
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+          mkdir -p bin
+          cp target/release/data-migrator-worker bin/data-migrator-worker
+          chmod +x bin/data-migrator-worker
+          ./bin/data-migrator-worker --version
+          ./bin/data-migrator-worker selftest
 
       - name: Verify plugin contract, syntax & unit tests
         run: |
@@ -107,12 +187,69 @@ jobs:
             python3 tools/ci_plugin_runner.py verify "${{ matrix.plugin }}"
           fi
 
+  build-sidecar:
+    name: Build Sidecar (${{ matrix.item.plugin }} / ${{ matrix.item.platform }})
+    needs: detect
+    if: needs.detect.outputs.has_sidecars == 'true'
+    runs-on: ${{ matrix.item.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJson(needs.detect.outputs.sidecar_matrix_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/${{ matrix.item.plugin }}/sidecar -> target
+          key: sidecar-${{ matrix.item.plugin }}-${{ matrix.item.platform }}
+
+      - name: Build & smoke-test native Rust Sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "plugins/${{ matrix.item.plugin }}/sidecar"
+          cargo test --release
+          cargo build --release
+          mkdir -p dist_sidecar
+          cp "target/release/${{ matrix.item.bin_src }}" "dist_sidecar/${{ matrix.item.bin_dst }}"
+          if [ "${{ matrix.item.os }}" != "windows-latest" ]; then
+            chmod +x "dist_sidecar/${{ matrix.item.bin_dst }}"
+          fi
+          "./dist_sidecar/${{ matrix.item.bin_dst }}" --version
+          "./dist_sidecar/${{ matrix.item.bin_dst }}" --capabilities
+          "./dist_sidecar/${{ matrix.item.bin_dst }}" selftest
+          ls -lh "dist_sidecar/${{ matrix.item.bin_dst }}"
+
+      - name: Upload compiled Sidecar binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-${{ matrix.item.plugin }}-${{ matrix.item.platform }}
+          path: plugins/${{ matrix.item.plugin }}/sidecar/dist_sidecar/${{ matrix.item.bin_dst }}
+          if-no-files-found: error
+          retention-days: 30
+
   pack-and-release:
     name: Pack & Release (${{ matrix.plugin }})
     needs:
       - detect
       - validate-and-test
-    if: github.event_name != 'pull_request' && needs.detect.outputs.has_plugins == 'true'
+      - build-sidecar
+    if: >-
+      always() &&
+      !cancelled() &&
+      needs.detect.result == 'success' &&
+      needs.validate-and-test.result == 'success' &&
+      (needs.build-sidecar.result == 'success' || needs.build-sidecar.result == 'skipped') &&
+      github.event_name != 'pull_request' &&
+      needs.detect.outputs.has_plugins == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -145,11 +282,13 @@ jobs:
           ver = str(m["version"]).strip()
           name = str(m.get("name") or pid).strip()
           tag = f"plugin/{pid}/v{ver}"
+          has_sidecar = "true" if os.path.isfile(f"plugins/{pid}/sidecar/Cargo.toml") else "false"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"plugin_id={pid}\n")
               out.write(f"plugin_name={name}\n")
               out.write(f"version={ver}\n")
               out.write(f"tag_name={tag}\n")
+              out.write(f"has_sidecar={has_sidecar}\n")
           PY
 
       - name: Check signing secret availability
@@ -180,6 +319,52 @@ jobs:
             --skip-verify
           ls -lh "dist_plugins/${{ matrix.plugin }}"
 
+      - name: Download compiled Rust Sidecar binaries
+        if: steps.sign_check.outputs.can_pack == 'true' && steps.meta.outputs.has_sidecar == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sidecar-${{ matrix.plugin }}-*
+          path: dist_plugins/${{ matrix.plugin }}
+          merge-multiple: true
+
+      - name: Update SHA256SUMS.txt with Sidecar binaries
+        if: steps.sign_check.outputs.can_pack == 'true' && steps.meta.outputs.has_sidecar == 'true'
+        run: |
+          python3 - <<'PY'
+          import hashlib, os
+
+          out_dir = os.path.join("dist_plugins", "${{ matrix.plugin }}")
+          sum_path = os.path.join(out_dir, "SHA256SUMS.txt")
+          existing = []
+          seen = set()
+          if os.path.isfile(sum_path):
+              for ln in open(sum_path, "r", encoding="utf-8"):
+                  s = ln.strip()
+                  if s:
+                      existing.append(s)
+                      parts = s.split()
+                      if len(parts) >= 2:
+                          seen.add(parts[-1])
+
+          for fname in sorted(os.listdir(out_dir)):
+              if fname in seen or fname == "SHA256SUMS.txt":
+                  continue
+              fpath = os.path.join(out_dir, fname)
+              if not os.path.isfile(fpath):
+                  continue
+              h = hashlib.sha256()
+              with open(fpath, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(65536), b""):
+                      h.update(chunk)
+              existing.append(f"{h.hexdigest()}  {fname}")
+
+          with open(sum_path, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(existing) + "\n")
+          print("Updated SHA256SUMS.txt:")
+          print("\n".join(existing))
+          PY
+          ls -lh "dist_plugins/${{ matrix.plugin }}"
+
       - name: Write build summary
         if: steps.sign_check.outputs.can_pack == 'true'
         run: |
@@ -200,10 +385,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DataOG-Plugin-${{ steps.meta.outputs.plugin_id }}-v${{ steps.meta.outputs.version }}
-          path: |
-            dist_plugins/${{ matrix.plugin }}/DataOG-Plugin-*.zip
-            dist_plugins/${{ matrix.plugin }}/DataOG-Plugin-*.dogapp
-            dist_plugins/${{ matrix.plugin }}/SHA256SUMS.txt
+          path: dist_plugins/${{ matrix.plugin }}/*
           if-no-files-found: error
           retention-days: 30
 
@@ -214,20 +396,52 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           PID="${{ steps.meta.outputs.plugin_id }}"
           PNAME="${{ steps.meta.outputs.plugin_name }}"
           VER="${{ steps.meta.outputs.version }}"
           TAG="${{ steps.meta.outputs.tag_name }}"
+          HAS_SIDECAR="${{ steps.meta.outputs.has_sidecar }}"
           OUT="dist_plugins/${PID}"
-          ZIP_FILE="${OUT}/DataOG-Plugin-${PID}-v${VER}.zip"
-          DOGAPP_FILE="${OUT}/DataOG-Plugin-${PID}-v${VER}.dogapp"
-          SUM_FILE="${OUT}/SHA256SUMS.txt"
+
+          ASSETS=()
+          for f in "${OUT}"/*; do
+            if [ -f "$f" ]; then
+              ASSETS+=("$f")
+            fi
+          done
+          echo "Release assets (${#ASSETS[@]}): ${ASSETS[*]}"
+
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## ${PNAME} (\`${PID}\`) v${VER}"
+            echo ""
+            echo "### 产物清单"
+            echo "- **插件安装包**：\`DataOG-Plugin-${PID}-v${VER}.dogapp\` / \`DataOG-Plugin-${PID}-v${VER}.zip\`（通过 Data.O.G 插件管理上传安装或放入 \`plugins/\` 目录自动吸纳）"
+            if [ "${HAS_SIDECAR}" = "true" ]; then
+              echo "- **Rust Sidecar 原生极速执行器（可选但强烈推荐）**："
+              echo "  - Windows x64：\`data-migrator-worker-windows-x64.exe\`"
+              echo "  - macOS Apple Silicon：\`data-migrator-worker-macos-arm64\`"
+              echo "  - Linux x64：\`data-migrator-worker-linux-x64\`"
+              echo ""
+              echo "### 启用 Rust Sidecar 方式（二选一，零配置）"
+              echo "1. 在「数据迁移」插件右上角点击 **「内置通道 / Rust 极速」→「导入引擎二进制」** 上传对应平台可执行文件，自动校验并托管安装；"
+              echo "2. 或直接将 \`data-migrator-worker-windows-x64.exe\` 放到 \`DataOG.exe\` 同级目录或 \`plugins/\` 目录下，插件自动发现启用。"
+            fi
+            echo ""
+            echo "### SHA-256 校验摘要"
+            echo '```text'
+            cat "${OUT}/SHA256SUMS.txt"
+            echo '```'
+          } > "${NOTES_FILE}"
+
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" "${ZIP_FILE}" "${DOGAPP_FILE}" "${SUM_FILE}" --clobber
+            gh release edit "${TAG}" --title "Plugin: ${PNAME} (${PID}) v${VER}" --notes-file "${NOTES_FILE}"
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
           else
             gh release create "${TAG}" \
-              "${ZIP_FILE}" "${DOGAPP_FILE}" "${SUM_FILE}" \
+              "${ASSETS[@]}" \
               --target "${{ github.sha }}" \
               --title "Plugin: ${PNAME} (${PID}) v${VER}" \
-              --generate-notes
+              --notes-file "${NOTES_FILE}"
           fi

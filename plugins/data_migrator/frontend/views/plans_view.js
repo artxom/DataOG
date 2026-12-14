@@ -89,7 +89,11 @@ export class PlansView {
           type: "button",
           className: "mac-btn mac-btn-primary",
           text: "保存定时",
-          onClick: async () => {
+          onClick: async (e) => {
+            const btn = e.currentTarget;
+            if (btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = "保存中...";
             try {
               await migratorApi.updateSchedule(plan.plan_id, {
                 cron_expr: cronInp.value.trim(),
@@ -99,9 +103,12 @@ export class PlansView {
               });
               Toast.success("定时配置已更新");
               Modal.close("saved");
-              this.load();
+              await this.load();
             } catch (err) {
               Toast.error(err.message || "保存定时失败");
+            } finally {
+              btn.disabled = false;
+              btn.textContent = "保存定时";
             }
           },
         }),
@@ -157,7 +164,10 @@ export class PlansView {
         type: "button",
         className: `dm-switch ${sched?.enabled ? "is-on" : ""}`,
         title: "快速开关轻定时",
-        onClick: async () => {
+        onClick: async (e) => {
+          const btn = e.currentTarget;
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await migratorApi.updateSchedule(plan.plan_id, {
               cron_expr: sched?.cron_expr || "30 2 * * *",
@@ -166,9 +176,11 @@ export class PlansView {
               variables: plan.variables || {},
             });
             Toast.success(!sched?.enabled ? "已开启本地轻定时" : "已关闭本地轻定时");
-            this.load();
+            await this.load();
           } catch (err) {
             Toast.error(err.message || "切换定时失败");
+          } finally {
+            btn.disabled = false;
           }
         },
       });
@@ -208,12 +220,19 @@ export class PlansView {
               className: "mac-btn",
               style: { padding: "4px 10px", fontSize: "12px" },
               text: "导出 CLI",
-              onClick: async () => {
+              onClick: async (e) => {
+                const btn = e.currentTarget;
+                if (btn.disabled) return;
+                btn.disabled = true;
+                btn.textContent = "导出中...";
                 try {
                   const res = await migratorApi.exportPlanCli(plan.plan_id);
                   openCliExportSheet({ bundle: res.bundle });
                 } catch (err) {
                   Toast.error(err.message || "导出 CLI 失败");
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = "导出 CLI";
                 }
               },
             }),
@@ -222,12 +241,19 @@ export class PlansView {
               className: "mac-btn mac-btn-primary",
               style: { padding: "4px 12px", fontSize: "12px" },
               text: "一键运行",
-              onClick: async () => {
+              onClick: async (e) => {
+                const btn = e.currentTarget;
+                if (btn.disabled) return;
+                btn.disabled = true;
+                btn.textContent = "启动中...";
                 try {
                   const res = await migratorApi.runPlan(plan.plan_id, plan.variables || {});
                   this.hooks.onAttachJob?.(res.job_id || res.job?.job_id, res.job);
                 } catch (err) {
                   Toast.error(err.message || "运行方案失败");
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = "一键运行";
                 }
               },
             }),
@@ -237,7 +263,9 @@ export class PlansView {
               style: { padding: "4px 8px", fontSize: "12px" },
               title: "删除方案",
               text: "删除",
-              onClick: async () => {
+              onClick: async (e) => {
+                const btn = e.currentTarget;
+                if (btn.disabled) return;
                 const ok = await Modal.confirm({
                   title: "删除方案",
                   message: `确定删除迁移方案「${plan.name}」吗？`,
@@ -245,9 +273,18 @@ export class PlansView {
                   danger: true,
                 });
                 if (!ok) return;
-                await migratorApi.deletePlan(plan.plan_id);
-                Toast.success("方案已删除");
-                this.load();
+                btn.disabled = true;
+                btn.textContent = "删除中...";
+                try {
+                  await migratorApi.deletePlan(plan.plan_id);
+                  Toast.success("方案已删除");
+                  await this.load();
+                } catch (err) {
+                  Toast.error(err.message || "删除方案失败");
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = "删除";
+                }
               },
             })
           )

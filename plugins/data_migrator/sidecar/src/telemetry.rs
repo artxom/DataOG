@@ -1,0 +1,355 @@
+//! Real-time atomic telemetry counters, 2-second rolling throughput calculator,
+//! real OS RSS memory sampling, and 200ms background progress ticker.
+
+use crate::protocol::Emitter;
+use serde_json::json;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+pub struct Telemetry {
+    started: Instant,
+    rows_read: Arc<AtomicU64>,
+    rows_written: Arc<AtomicU64>,
+    bytes_read: Arc<AtomicU64>,
+    bytes_written: Arc<AtomicU64>,
+    in_flight_bytes: Arc<AtomicI64>,
+    active_readers: Arc<AtomicUsize>,
+    active_writers: Arc<AtomicUsize>,
+    queue_depth: Arc<AtomicUsize>,
+    phase: Arc<Mutex<String>>,
+    phase_detail: Arc<Mutex<String>>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Telemetry {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            rows_read: Arc::new(AtomicU64::new(0)),
+            rows_written: Arc::new(AtomicU64::new(0)),
+            bytes_read: Arc::new(AtomicU64::new(0)),
+            bytes_written: Arc::new(AtomicU64::new(0)),
+            in_flight_bytes: Arc::new(AtomicI64::new(0)),
+            active_readers: Arc::new(AtomicUsize::new(0)),
+            active_writers: Arc::new(AtomicUsize::new(0)),
+            queue_depth: Arc::new(AtomicUsize::new(0)),
+            phase: Arc::new(Mutex::new("preparing".to_string())),
+            phase_detail: Arc::new(Mutex::new("正在初始化 Rust 极速引擎...".to_string())),
+            stopped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn set_phase(&self, phase: &str, detail: &str) {
+        if let Ok(mut p) = self.phase.lock() {
+            *p = phase.to_string();
+        }
+        if let Ok(mut d) = self.phase_detail.lock() {
+            *d = detail.to_string();
+        }
+    }
+
+    #[inline]
+    pub fn add_read(&self, rows: u64, bytes: u64) {
+        self.rows_read.fetch_add(rows, Ordering::Relaxed);
+        self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_read_bytes(&self, bytes: u64) {
+        self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_read_rows(&self, rows: u64) {
+        self.rows_read.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_written(&self, rows: u64, bytes: u64) {
+        self.rows_written.fetch_add(rows, Ordering::Relaxed);
+        self.bytes_written.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_written_bytes(&self, bytes: u64) {
+        self.bytes_written.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_written_rows(&self, rows: u64) {
+        self.rows_written.fetch_add(rows, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn add_in_flight(&self, delta: i64) -> i64 {
+        let prev = self.in_flight_bytes.fetch_add(delta, Ordering::Relaxed);
+        let next = prev + delta;
+        if next < 0 {
+            self.in_flight_bytes.store(0, Ordering::Relaxed);
+            0
+        } else {
+            next
+        }
+    }
+
+    #[inline]
+    pub fn in_flight(&self) -> u64 {
+        self.in_flight_bytes.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    #[inline]
+    pub fn inc_readers(&self) {
+        self.active_readers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dec_readers(&self) {
+        let mut cur = self.active_readers.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.active_readers.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn inc_writers(&self) {
+        self.active_writers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn dec_writers(&self) {
+        let mut cur = self.active_writers.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.active_writers.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn set_queue_depth(&self, depth: usize) {
+        self.queue_depth.store(depth, Ordering::Relaxed);
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    #[allow(dead_code)]
+    pub fn rows_written(&self) -> u64 {
+        self.rows_written.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Spawn a dedicated 200ms telemetry emitter thread that NEVER stalls even during commits/waits.
+    pub fn spawn_emitter(&self, emitter: Emitter) -> thread::JoinHandle<()> {
+        let t = self.clone();
+        thread::spawn(move || {
+            let mut write_window: VecDeque<(Instant, u64, u64)> = VecDeque::with_capacity(24);
+            let mut read_window: VecDeque<(Instant, u64, u64)> = VecDeque::with_capacity(24);
+            let t0 = Instant::now();
+            write_window.push_back((t0, 0, 0));
+            read_window.push_back((t0, 0, 0));
+
+            let sample_rate = |win: &mut VecDeque<(Instant, u64, u64)>, now: Instant, bytes: u64, rows: u64| -> (f64, f64) {
+                win.push_back((now, bytes, rows));
+                while win.len() > 2 {
+                    if let Some((front_ts, _, _)) = win.front() {
+                        if now.duration_since(*front_ts) > Duration::from_millis(2000) {
+                            win.pop_front();
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if let Some((old_ts, old_b, old_r)) = win.front() {
+                    let dt = now.duration_since(*old_ts).as_secs_f64();
+                    if dt >= 0.15 {
+                        let db = bytes.saturating_sub(*old_b) as f64;
+                        let dr = rows.saturating_sub(*old_r) as f64;
+                        return ((db / (1024.0 * 1024.0)) / dt, dr / dt);
+                    }
+                }
+                (0.0, 0.0)
+            };
+
+            while !t.stopped.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(200));
+                if t.stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now = Instant::now();
+                let r_written = t.rows_written.load(Ordering::Relaxed);
+                let b_written = t.bytes_written.load(Ordering::Relaxed);
+                let r_read = t.rows_read.load(Ordering::Relaxed);
+                let b_read = t.bytes_read.load(Ordering::Relaxed);
+                let in_flight = t.in_flight();
+
+                // Maintain independent monotonic write & read rolling windows (never drops to 0 on transition!)
+                let (w_mb_s, w_rows_s) = sample_rate(&mut write_window, now, b_written, r_written);
+                let (r_mb_s, r_rows_s) = sample_rate(&mut read_window, now, b_read, r_read);
+                let (mb_per_sec, rows_per_sec) = if b_written > 0 {
+                    (w_mb_s, if w_rows_s > 0.0 { w_rows_s } else { r_rows_s })
+                } else {
+                    (r_mb_s, r_rows_s)
+                };
+
+                let eff_bytes = if b_written > 0 { b_written } else { b_read };
+                let elapsed_ms = t.elapsed_ms();
+                let avg_mb_s = (eff_bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms.max(50) as f64 / 1000.0);
+                let rss_mb = current_process_rss_mb();
+                let buf_mb = in_flight as f64 / (1024.0 * 1024.0);
+                let mem_mb = rss_mb.max(buf_mb);
+
+                let phase = t.phase.lock().map(|g| g.clone()).unwrap_or_default();
+                let phase_detail = t.phase_detail.lock().map(|g| g.clone()).unwrap_or_default();
+
+                emitter.emit(&json!({
+                    "event": "progress",
+                    "rows_done": r_written,
+                    "rows_read": r_read,
+                    "bytes_done": b_written,
+                    "bytes_read": b_read,
+                    "mb_per_sec": (mb_per_sec * 10000.0).round() / 10000.0,
+                    "rows_per_sec": rows_per_sec.round() as u64,
+                    "avg_mb_per_sec": (avg_mb_s * 10000.0).round() / 10000.0,
+                    "mem_mb": (mem_mb * 10.0).round() / 10.0,
+                    "buffer_mb": (buf_mb * 10.0).round() / 10.0,
+                    "rss_mb": (rss_mb * 10.0).round() / 10.0,
+                    "active_readers": t.active_readers.load(Ordering::Relaxed),
+                    "active_writers": t.active_writers.load(Ordering::Relaxed),
+                    "queue_depth": t.queue_depth.load(Ordering::Relaxed),
+                    "elapsed_ms": elapsed_ms,
+                    "phase": phase,
+                    "phase_detail": phase_detail,
+                }));
+            }
+        })
+    }
+}
+
+/// Sample actual current process Resident Set Size (RSS) in MB without heavy external crates.
+pub fn current_process_rss_mb() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        // Use mach_task_info (MACH_TASK_BASIC_INFO) on macOS for exact current RSS (not peak!).
+        #[repr(C)]
+        struct MachTaskBasicInfo {
+            virtual_size: u64,
+            resident_size: u64,
+            resident_size_max: u64,
+            user_time: [i32; 2],
+            system_time: [i32; 2],
+            policy: i32,
+            suspend_count: i32,
+        }
+        extern "C" {
+            fn mach_task_self() -> u32;
+            fn task_info(
+                target_task: u32,
+                flavor: u32,
+                task_info_out: *mut MachTaskBasicInfo,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+        }
+        const MACH_TASK_BASIC_INFO: u32 = 20;
+        let mut info = MachTaskBasicInfo {
+            virtual_size: 0,
+            resident_size: 0,
+            resident_size_max: 0,
+            user_time: [0, 0],
+            system_time: [0, 0],
+            policy: 0,
+            suspend_count: 0,
+        };
+        let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+        let kr = unsafe { task_info(mach_task_self(), MACH_TASK_BASIC_INFO, &mut info, &mut count) };
+        if kr == 0 && info.resident_size > 0 {
+            return info.resident_size as f64 / (1024.0 * 1024.0);
+        }
+        0.0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(s) = std::fs::read_to_string("/proc/self/statm") {
+            let mut parts = s.split_whitespace();
+            let _total = parts.next();
+            if let Some(rss_pages) = parts.next().and_then(|v| v.parse::<u64>().ok()) {
+                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+                return (rss_pages * page_size) as f64 / (1024.0 * 1024.0);
+            }
+        }
+        0.0
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(
+                process: isize,
+                ppsmemcounters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+        if ok != 0 && pmc.working_set_size > 0 {
+            return pmc.working_set_size as f64 / (1024.0 * 1024.0);
+        }
+        0.0
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        0.0
+    }
+}

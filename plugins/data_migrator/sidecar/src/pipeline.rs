@@ -1,0 +1,1743 @@
+//! Bounded byte-budget concurrent migration pipeline (db2db / export / restore)
+//! with zero-parse PG/DWS COPY pipe, multi-core masking pool, persistent multi-MB COPY commits,
+//! and atomic crash-safe shard checkpoints.
+
+use crate::archive::{stream_archive_shard_to_pg_csv, AtomicArchiveShardWriter};
+use crate::masking::{CsvChunkSplitter, RowMasker};
+use crate::mysql_wire::{
+    drop_mysql_table_if_exists, merge_mysql_staging_to_target, open_mysql_conn,
+    prepare_mysql_target_table, qualify_mysql_table, register_mysql_cancel, stream_load_doris_csv,
+    stream_mysql_to_csv, write_csv_chunk_to_mysql,
+};
+use crate::pg_wire::{
+    merge_pg_staging_to_target, normalize_pg_dialect, prepare_pg_target_table, qualify_pg_table,
+    quote_pg_ident, PgConn,
+};
+use crate::protocol::{ArchiveShardSpec, CancelCoordinator, Emitter, EndpointConfig, JobEnvelope, ShardSpec};
+use crate::sqlite_engine::{
+    drop_sqlite_table_if_exists, merge_sqlite_staging_to_target, open_sqlite_readonly,
+    open_sqlite_writable, prepare_sqlite_target_table, qualify_sqlite_table, quote_sqlite_ident,
+    register_sqlite_cancel, stream_sqlite_to_csv, write_csv_chunk_to_sqlite,
+};
+use crate::telemetry::Telemetry;
+use crossbeam_channel::{bounded, Receiver, Sender};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct RawChunk {
+    bytes: Vec<u8>,
+    rows: u64,
+    tracked_bytes: usize,
+    telemetry: Telemetry,
+}
+
+impl RawChunk {
+    fn new(bytes: Vec<u8>, rows: u64, telemetry: &Telemetry) -> Self {
+        let tracked_bytes = bytes.len();
+        telemetry.add_in_flight(tracked_bytes as i64);
+        Self {
+            bytes,
+            rows,
+            tracked_bytes,
+            telemetry: telemetry.clone(),
+        }
+    }
+
+    fn release_in_flight(&mut self) {
+        if self.tracked_bytes > 0 {
+            let n = self.tracked_bytes as i64;
+            self.tracked_bytes = 0;
+            self.telemetry.add_in_flight(-n);
+        }
+    }
+}
+
+impl Drop for RawChunk {
+    fn drop(&mut self) {
+        self.release_in_flight();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DialectFamily {
+    PgDws(String), // DWS | PGSQL | KINGBASE
+    Mysql,         // MYSQL | OCEANBASE | TIDB | GBASE
+    Doris,         // DORIS | STARROCKS
+    Sqlite,
+}
+
+fn classify_dialect(raw: &str) -> Result<DialectFamily, String> {
+    let u = raw.trim().to_uppercase();
+    if u.contains("DWS") || u.contains("GAUSS") {
+        Ok(DialectFamily::PgDws("DWS".to_string()))
+    } else if u == "PGSQL" || u.contains("POSTGRES") || u.contains("OPENGAUSS") {
+        Ok(DialectFamily::PgDws("PGSQL".to_string()))
+    } else if u.contains("KINGBASE") {
+        Ok(DialectFamily::PgDws("KINGBASE".to_string()))
+    } else if u == "DORIS" || u == "STARROCKS" {
+        Ok(DialectFamily::Doris)
+    } else if u == "MYSQL" || u == "MARIADB" || u == "OCEANBASE" || u == "TIDB" || u == "GBASE" {
+        Ok(DialectFamily::Mysql)
+    } else if u == "SQLITE" {
+        Ok(DialectFamily::Sqlite)
+    } else {
+        Err(format!("Rust Sidecar 暂不支持方言: {}", raw))
+    }
+}
+
+fn build_select_sql(
+    family: &DialectFamily,
+    schema_name: &str,
+    table_name: &str,
+    select_exprs: &[String],
+    predicate_sql: &str,
+    partition_name: &str,
+) -> String {
+    let fq = match family {
+        DialectFamily::PgDws(_) => qualify_pg_table(schema_name, table_name),
+        DialectFamily::Mysql | DialectFamily::Doris => qualify_mysql_table(schema_name, table_name),
+        DialectFamily::Sqlite => qualify_sqlite_table(schema_name, table_name),
+    };
+    let part_clause = match family {
+        DialectFamily::PgDws(_) if !partition_name.trim().is_empty() => {
+            format!(" PARTITION ({})", quote_pg_ident(partition_name))
+        }
+        _ => String::new(),
+    };
+    let cols = select_exprs.join(", ");
+    let pred = predicate_sql.trim();
+    if pred.is_empty() {
+        format!("SELECT {} FROM {}{}", cols, fq, part_clause)
+    } else {
+        format!("SELECT {} FROM {}{} WHERE {}", cols, fq, part_clause, pred)
+    }
+}
+
+fn make_staging_table_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("_dog_stg_{:08x}", (nanos & 0xFFFF_FFFF) as u32)
+}
+
+fn make_staging_ddl(
+    family: &DialectFamily,
+    schema_name: &str,
+    target_table: &str,
+    staging_table: &str,
+    create_ddl: &str,
+    target_cols: &[String],
+) -> String {
+    let (fq_tgt, fq_stg) = match family {
+        DialectFamily::PgDws(_) => (
+            qualify_pg_table(schema_name, target_table),
+            qualify_pg_table(schema_name, staging_table),
+        ),
+        DialectFamily::Mysql | DialectFamily::Doris => (
+            qualify_mysql_table(schema_name, target_table),
+            qualify_mysql_table(schema_name, staging_table),
+        ),
+        DialectFamily::Sqlite => (
+            qualify_sqlite_table(schema_name, target_table),
+            qualify_sqlite_table(schema_name, staging_table),
+        ),
+    };
+    let replaced = create_ddl.replacen(&fq_tgt, &fq_stg, 1);
+    if !create_ddl.trim().is_empty() && replaced != create_ddl {
+        return replaced;
+    }
+    if !create_ddl.trim().is_empty() {
+        let unquoted_fq = if schema_name.trim().is_empty() {
+            target_table.trim().to_string()
+        } else {
+            format!("{}.{}", schema_name.trim(), target_table.trim())
+        };
+        let replaced2 = create_ddl.replacen(&unquoted_fq, &fq_stg, 1);
+        if replaced2 != create_ddl {
+            return replaced2;
+        }
+    }
+    let cols_ddl = target_cols
+        .iter()
+        .map(|c| match family {
+            DialectFamily::PgDws(_) => format!("{} TEXT", quote_pg_ident(c)),
+            DialectFamily::Mysql | DialectFamily::Doris => {
+                format!("`{}` TEXT", c.trim().replace('`', "``"))
+            }
+            DialectFamily::Sqlite => format!("{} TEXT", quote_sqlite_ident(c)),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("CREATE TABLE {} ({})", fq_stg, cols_ddl)
+}
+
+pub fn execute_job_envelope(
+    env: &JobEnvelope,
+    emitter: &Emitter,
+    cancel: &CancelCoordinator,
+) -> Value {
+    let telemetry = Telemetry::new();
+    let ticker = telemetry.spawn_emitter(emitter.clone());
+
+    let result = match env.job_mode.trim().to_lowercase().as_str() {
+        "export" => run_export_job(env, emitter, cancel, &telemetry),
+        "restore" => run_restore_job(env, emitter, cancel, &telemetry),
+        _ => run_db2db_job(env, emitter, cancel, &telemetry),
+    };
+
+    telemetry.stop();
+    let _ = ticker.join();
+
+    match result {
+        Ok(val) => val,
+        Err(err) => json!({
+            "event": "done",
+            "ok": false,
+            "rows_done": 0,
+            "bytes_done": 0,
+            "done_shards": 0,
+            "failed_shards": 1,
+            "sql_proofs": [],
+            "errors": [err],
+            "archive_shards": [],
+            "elapsed_ms": telemetry.elapsed_ms(),
+        }),
+    }
+}
+
+fn prepare_target_and_staging(
+    tgt_ep: &EndpointConfig,
+    tgt_fam: &DialectFamily,
+    env: &JobEnvelope,
+    use_staging: bool,
+    write_table: &str,
+    cancel: &CancelCoordinator,
+) -> Result<Vec<String>, String> {
+    if cancel.is_aborted() {
+        return Err("任务已强行中止".to_string());
+    }
+    let eff_mode = if use_staging {
+        "append"
+    } else {
+        env.write_mode.as_str()
+    };
+    let mut proofs = Vec::new();
+    match tgt_fam {
+        DialectFamily::PgDws(_) => {
+            let mut conn = PgConn::connect(tgt_ep, 30, false)?;
+            let hook_id = conn.register_cancel(cancel);
+            let prep_res = (|| -> Result<(), String> {
+                proofs.extend(prepare_pg_target_table(
+                    &mut conn,
+                    &env.tgt_schema,
+                    &env.tgt_table,
+                    &env.create_ddl,
+                    eff_mode,
+                    &env.delete_where_sql,
+                    env.auto_create_target,
+                    env.is_resume,
+                )?);
+                if use_staging {
+                    let stg_ddl = make_staging_ddl(
+                        tgt_fam,
+                        &env.tgt_schema,
+                        &env.tgt_table,
+                        write_table,
+                        &env.create_ddl,
+                        &env.target_cols,
+                    );
+                    let fq_stg = qualify_pg_table(&env.tgt_schema, write_table);
+                    let _ = conn.exec_simple(&format!("DROP TABLE IF EXISTS {}", fq_stg));
+                    conn.exec_simple(&stg_ddl)?;
+                    proofs.push(format!("-- Rust 创建高速临时表 {}", write_table));
+                }
+                Ok(())
+            })();
+            cancel.unregister_hook(hook_id);
+            prep_res?;
+        }
+        DialectFamily::Mysql | DialectFamily::Doris => {
+            let mut conn = open_mysql_conn(tgt_ep, false)?;
+            let hook_id = register_mysql_cancel(&conn, tgt_ep, cancel);
+            let prep_res = (|| -> Result<(), String> {
+                proofs.extend(prepare_mysql_target_table(
+                    &mut conn,
+                    &env.tgt_schema,
+                    &env.tgt_table,
+                    &env.create_ddl,
+                    eff_mode,
+                    &env.delete_where_sql,
+                    env.auto_create_target,
+                    env.is_resume,
+                )?);
+                if use_staging {
+                    let stg_ddl = make_staging_ddl(
+                        tgt_fam,
+                        &env.tgt_schema,
+                        &env.tgt_table,
+                        write_table,
+                        &env.create_ddl,
+                        &env.target_cols,
+                    );
+                    drop_mysql_table_if_exists(&mut conn, &env.tgt_schema, write_table);
+                    mysql::prelude::Queryable::query_drop(&mut conn, &stg_ddl)
+                        .map_err(|e| format!("创建临时表失败: {}", e))?;
+                    proofs.push(format!("-- Rust 创建高速临时表 {}", write_table));
+                }
+                Ok(())
+            })();
+            cancel.unregister_hook(hook_id);
+            prep_res?;
+        }
+        DialectFamily::Sqlite => {
+            let conn = open_sqlite_writable(tgt_ep)?;
+            let hook_id = register_sqlite_cancel(&conn, cancel);
+            let prep_res = (|| -> Result<(), String> {
+                proofs.extend(prepare_sqlite_target_table(
+                    &conn,
+                    &env.tgt_schema,
+                    &env.tgt_table,
+                    &env.create_ddl,
+                    eff_mode,
+                    &env.delete_where_sql,
+                    env.auto_create_target,
+                    env.is_resume,
+                )?);
+                if use_staging {
+                    let stg_ddl = make_staging_ddl(
+                        tgt_fam,
+                        &env.tgt_schema,
+                        &env.tgt_table,
+                        write_table,
+                        &env.create_ddl,
+                        &env.target_cols,
+                    );
+                    drop_sqlite_table_if_exists(&conn, &env.tgt_schema, write_table);
+                    conn.execute_batch(&stg_ddl)
+                        .map_err(|e| format!("创建 SQLite 临时表失败: {}", e))?;
+                    proofs.push(format!("-- Rust 创建高速临时表 {}", write_table));
+                }
+                Ok(())
+            })();
+            cancel.unregister_hook(hook_id);
+            prep_res?;
+        }
+    }
+    Ok(proofs)
+}
+
+fn finalize_staging_merge(
+    tgt_ep: &EndpointConfig,
+    tgt_fam: &DialectFamily,
+    env: &JobEnvelope,
+    write_table: &str,
+    do_merge: bool,
+    cancel: &CancelCoordinator,
+) -> Result<Option<String>, String> {
+    let mut merge_sql = None;
+    let merge_res: Result<(), String> = if do_merge {
+        match tgt_fam {
+            DialectFamily::PgDws(dialect) => {
+                let mut conn = PgConn::connect(tgt_ep, 60, false)?;
+                let hook_id = conn.register_cancel(cancel);
+                let res = merge_pg_staging_to_target(
+                    &mut conn,
+                    dialect,
+                    &env.tgt_schema,
+                    write_table,
+                    &env.tgt_table,
+                    &env.target_cols,
+                    &env.key_columns,
+                );
+                cancel.unregister_hook(hook_id);
+                let sql = res?;
+                merge_sql = Some(sql);
+                Ok(())
+            }
+            DialectFamily::Mysql | DialectFamily::Doris => {
+                let mut conn = open_mysql_conn(tgt_ep, false)?;
+                let hook_id = register_mysql_cancel(&conn, tgt_ep, cancel);
+                let res = merge_mysql_staging_to_target(
+                    &mut conn,
+                    &env.tgt_schema,
+                    write_table,
+                    &env.tgt_table,
+                    &env.target_cols,
+                    &env.key_columns,
+                );
+                cancel.unregister_hook(hook_id);
+                let sql = res?;
+                merge_sql = Some(sql);
+                Ok(())
+            }
+            DialectFamily::Sqlite => {
+                let conn = open_sqlite_writable(tgt_ep)?;
+                let hook_id = register_sqlite_cancel(&conn, cancel);
+                let res = merge_sqlite_staging_to_target(
+                    &conn,
+                    &env.tgt_schema,
+                    write_table,
+                    &env.tgt_table,
+                    &env.target_cols,
+                    &env.key_columns,
+                );
+                cancel.unregister_hook(hook_id);
+                let sql = res?;
+                merge_sql = Some(sql);
+                Ok(())
+            }
+        }
+    } else {
+        Ok(())
+    };
+
+    // Always clean up staging table even if merge failed
+    match tgt_fam {
+        DialectFamily::PgDws(_) => {
+            if let Ok(mut conn) = PgConn::connect(tgt_ep, 30, false) {
+                let fq = qualify_pg_table(&env.tgt_schema, write_table);
+                let _ = conn.exec_simple(&format!("DROP TABLE IF EXISTS {}", fq));
+            }
+        }
+        DialectFamily::Mysql | DialectFamily::Doris => {
+            if let Ok(mut conn) = open_mysql_conn(tgt_ep, false) {
+                drop_mysql_table_if_exists(&mut conn, &env.tgt_schema, write_table);
+            }
+        }
+        DialectFamily::Sqlite => {
+            if let Ok(conn) = open_sqlite_writable(tgt_ep) {
+                drop_sqlite_table_if_exists(&conn, &env.tgt_schema, write_table);
+            }
+        }
+    }
+
+    merge_res?;
+    Ok(merge_sql)
+}
+
+/// Core bounded byte-budget streaming pipeline for a single shard:
+/// Reader -> Q1 -> (Optional C masking threads) -> Q2 -> W persistent parallel Writers.
+#[allow(clippy::too_many_arguments)]
+fn run_chunk_fanout_to_target<R>(
+    tgt_ep: &EndpointConfig,
+    tgt_fam: &DialectFamily,
+    tgt_schema: &str,
+    write_table: &str,
+    target_cols: &[String],
+    masker: Option<RowMasker>,
+    fanout_writers: usize,
+    chunk_bytes: usize,
+    commit_bytes: usize,
+    mem_budget_bytes: usize,
+    lag_limit_ms: u64,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+    produce_chunks: R,
+) -> Result<(u64, u64), String>
+where
+    R: FnOnce(
+        &Sender<RawChunk>,
+        &CancelCoordinator,
+        &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String>,
+{
+    let effective_writers = match tgt_fam {
+        DialectFamily::Sqlite => 1,
+        _ => fanout_writers.clamp(1, 32),
+    };
+    let q_cap = (mem_budget_bytes / chunk_bytes.max(64 * 1024)).clamp(4, 1024);
+    let (q1_tx, q1_rx): (Sender<RawChunk>, Receiver<RawChunk>) = bounded(q_cap);
+
+    let shard_rows = Arc::new(AtomicU64::new(0));
+    let shard_bytes = Arc::new(AtomicU64::new(0));
+    let writer_failed = Arc::new(AtomicBool::new(false));
+    let reader_failed = Arc::new(AtomicBool::new(false));
+    let shard_src_cancel = CancelCoordinator::new();
+    let lag_probe_supported = Arc::new(AtomicBool::new(lag_limit_ms > 0));
+
+    let (write_rx, mask_handles): (Receiver<RawChunk>, Vec<thread::JoinHandle<Result<(), String>>>) =
+        if let Some(m) = masker {
+            let (q2_tx, q2_rx): (Sender<RawChunk>, Receiver<RawChunk>) = bounded(q_cap);
+            let cpu_cnt = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let mask_workers = cpu_cnt.clamp(2, 8);
+            let mut handles = Vec::with_capacity(mask_workers);
+            for _ in 0..mask_workers {
+                let rx = q1_rx.clone();
+                let tx = q2_tx.clone();
+                let m_clone = m.clone();
+                let c_clone = cancel.clone();
+                let sc_clone = shard_src_cancel.clone();
+                let t_clone = telemetry.clone();
+                let wf_clone = writer_failed.clone();
+                let rf_clone = reader_failed.clone();
+                handles.push(thread::spawn(move || -> Result<(), String> {
+                    while let Ok(mut chunk) = rx.recv() {
+                        if c_clone.is_aborted() {
+                            return Err("任务已强行中止".to_string());
+                        }
+                        if wf_clone.load(Ordering::SeqCst) || rf_clone.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
+                        let (new_bytes, rows) = match m_clone.transform_pg_csv_chunk(&chunk.bytes) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                wf_clone.store(true, Ordering::SeqCst);
+                                sc_clone.request_abort();
+                                return Err(e);
+                            }
+                        };
+                        chunk.release_in_flight();
+                        drop(chunk);
+                        let out_chunk = RawChunk::new(new_bytes, rows, &t_clone);
+                        if tx.send(out_chunk).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            drop(q2_tx);
+            (q2_rx, handles)
+        } else {
+            (q1_rx, Vec::new())
+        };
+
+    let mut writer_handles = Vec::with_capacity(effective_writers);
+    let first_writer_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    for _ in 0..effective_writers {
+        let rx = write_rx.clone();
+        let ep = tgt_ep.clone();
+        let fam = tgt_fam.clone();
+        let schema = tgt_schema.to_string();
+        let tbl = write_table.to_string();
+        let cols = target_cols.to_vec();
+        let cancel_w = cancel.clone();
+        let src_cancel_w = shard_src_cancel.clone();
+        let tele_w = telemetry.clone();
+        let s_rows = shard_rows.clone();
+        let s_bytes = shard_bytes.clone();
+        let w_failed = writer_failed.clone();
+        let r_failed = reader_failed.clone();
+        let fw_err = first_writer_err.clone();
+        let lag_ok = lag_probe_supported.clone();
+
+        writer_handles.push(thread::spawn(move || -> Result<(), String> {
+            tele_w.inc_writers();
+            let res = match fam {
+                DialectFamily::PgDws(_) => pg_persistent_copy_writer(
+                    &ep,
+                    &schema,
+                    &tbl,
+                    &cols,
+                    commit_bytes,
+                    lag_limit_ms,
+                    &lag_ok,
+                    &w_failed,
+                    &r_failed,
+                    &rx,
+                    &cancel_w,
+                    &tele_w,
+                    &s_rows,
+                    &s_bytes,
+                ),
+                DialectFamily::Doris => doris_stream_load_writer(
+                    &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
+                ),
+                DialectFamily::Mysql => mysql_batch_writer(
+                    &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
+                ),
+                DialectFamily::Sqlite => sqlite_batch_writer(
+                    &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
+                ),
+            };
+            tele_w.dec_writers();
+            if let Err(ref e) = res {
+                if let Ok(mut slot) = fw_err.lock() {
+                    if slot.is_none() {
+                        *slot = Some(e.clone());
+                    }
+                }
+                w_failed.store(true, Ordering::SeqCst);
+                src_cancel_w.request_abort();
+            }
+            res
+        }));
+    }
+    drop(write_rx);
+
+    // Byte-budget backpressure gate + immediate abort when any writer has fatally failed
+    let mem_budget_u64 = mem_budget_bytes as u64;
+    let backpressure_wait = || -> Result<(), String> {
+        if cancel.is_aborted() {
+            return Err("任务已强行中止".to_string());
+        }
+        if writer_failed.load(Ordering::SeqCst) {
+            return Err("目标写入通道发生异常，已中止读取".to_string());
+        }
+        while telemetry.in_flight() > mem_budget_u64
+            && !cancel.is_aborted()
+            && !writer_failed.load(Ordering::SeqCst)
+        {
+            thread::sleep(Duration::from_millis(8));
+        }
+        if cancel.is_aborted() {
+            return Err("任务已强行中止".to_string());
+        }
+        if writer_failed.load(Ordering::SeqCst) {
+            return Err("目标写入通道发生异常，已中止读取".to_string());
+        }
+        telemetry.set_queue_depth(q1_tx.len());
+        Ok(())
+    };
+
+    telemetry.inc_readers();
+    let read_res = produce_chunks(&q1_tx, &shard_src_cancel, &backpressure_wait);
+    telemetry.dec_readers();
+    if read_res.is_err() {
+        // Must signal reader failure BEFORE closing q1_tx so active PG/DWS COPY writers rollback instead of committing partial data!
+        reader_failed.store(true, Ordering::SeqCst);
+    }
+    drop(q1_tx);
+
+    let read_err: Option<String> = read_res.err();
+    let mut mask_err: Option<String> = None;
+    let mut writer_err: Option<String> = None;
+
+    for mh in mask_handles {
+        match mh.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if mask_err.is_none() {
+                    mask_err = Some(e);
+                }
+            }
+            Err(_) => {
+                if mask_err.is_none() {
+                    mask_err = Some("脱敏处理线程异常崩溃".to_string());
+                }
+            }
+        }
+    }
+
+    for wh in writer_handles {
+        match wh.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                if writer_err.is_none() {
+                    writer_err = Some(e);
+                }
+            }
+            Err(_) => {
+                if writer_err.is_none() {
+                    writer_err = Some("目标写入线程异常崩溃".to_string());
+                }
+            }
+        }
+    }
+
+    // Prefer root-cause target DB writer error over secondary reader channel-closed / abort message!
+    let root_writer_err = first_writer_err
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .or(writer_err);
+    let final_err = if writer_failed.load(Ordering::Relaxed) {
+        root_writer_err.or(mask_err).or(read_err)
+    } else {
+        read_err.or(mask_err).or(root_writer_err)
+    };
+    if let Some(err) = final_err {
+        return Err(err);
+    }
+    Ok((
+        shard_rows.load(Ordering::Relaxed),
+        shard_bytes.load(Ordering::Relaxed),
+    ))
+}
+
+/// Persistent high-speed PostgreSQL / Huawei DWS COPY FROM STDIN writer.
+/// Keeps a single COPY stream open across multiple chunks until `commit_bytes` (e.g. 64-128 MB)
+/// so Huawei DWS column-store builds full 60,000+ row CUs with minimal 2PC GTM commits!
+#[allow(clippy::too_many_arguments)]
+fn pg_persistent_copy_writer(
+    ep: &EndpointConfig,
+    schema: &str,
+    table: &str,
+    target_cols: &[String],
+    commit_bytes: usize,
+    lag_limit_ms: u64,
+    lag_supported: &AtomicBool,
+    writer_failed: &AtomicBool,
+    reader_failed: &AtomicBool,
+    rx: &Receiver<RawChunk>,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+    shard_rows: &AtomicU64,
+    shard_bytes: &AtomicU64,
+) -> Result<(), String> {
+    // Wait for first chunk before even opening an extra writer connection (avoids idle connections on tiny tables)
+    let first = match rx.recv() {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+    if cancel.is_aborted() {
+        return Err("任务已强行中止".to_string());
+    }
+    if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+
+    let mut conn = PgConn::connect(ep, 60, false)?;
+    let hook_id = conn.register_cancel(cancel);
+    let mut last_lag_check = Instant::now();
+    let mut in_copy = false;
+    let mut pending_bytes: usize = 0;
+    let mut pending_rows: u64 = 0;
+
+    let mut run_res: Result<(), String> = Ok(());
+    for mut chunk in std::iter::once(first).chain(rx.iter()) {
+        let byte_len = chunk.bytes.len();
+        let row_cnt = chunk.rows;
+        if cancel.is_aborted() {
+            run_res = Err("任务已强行中止".to_string());
+            break;
+        }
+        if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+            break;
+        }
+        if !in_copy {
+            // Optional throttled replication lag check ONLY between transactions (never inside COPY, max every 5s)
+            if lag_limit_ms > 0
+                && lag_supported.load(Ordering::Relaxed)
+                && last_lag_check.elapsed() >= Duration::from_secs(5)
+            {
+                last_lag_check = Instant::now();
+                match conn.probe_replication_lag_ms() {
+                    Some(lag) if lag > lag_limit_ms => {
+                        thread::sleep(Duration::from_millis(lag.min(2000)));
+                    }
+                    None => {
+                        lag_supported.store(false, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            if let Err(e) = conn.begin_copy_in(schema, table, target_cols) {
+                run_res = Err(e);
+                break;
+            }
+            in_copy = true;
+            pending_bytes = 0;
+            pending_rows = 0;
+        }
+
+        if let Err(e) = conn.write_copy_in_bytes_with_progress(&chunk.bytes, |frame_len| {
+            telemetry.add_written_bytes(frame_len as u64);
+        }) {
+            run_res = Err(e);
+            break;
+        }
+        chunk.release_in_flight();
+        telemetry.set_queue_depth(rx.len());
+        telemetry.add_written_rows(row_cnt);
+        pending_rows += row_cnt;
+        pending_bytes += byte_len;
+
+        if pending_bytes >= commit_bytes {
+            if cancel.is_aborted() {
+                run_res = Err("任务已强行中止".to_string());
+                break;
+            }
+            if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(e) = conn.finish_copy_in_commit() {
+                in_copy = false;
+                run_res = Err(e);
+                break;
+            }
+            shard_rows.fetch_add(pending_rows, Ordering::Relaxed);
+            shard_bytes.fetch_add(pending_bytes as u64, Ordering::Relaxed);
+            in_copy = false;
+            pending_rows = 0;
+            pending_bytes = 0;
+        }
+    }
+
+    let aborted_or_failed = run_res.is_err()
+        || cancel.is_aborted()
+        || writer_failed.load(Ordering::SeqCst)
+        || reader_failed.load(Ordering::SeqCst);
+
+    if !aborted_or_failed && in_copy {
+        match conn.finish_copy_in_commit() {
+            Ok(_) => {
+                shard_rows.fetch_add(pending_rows, Ordering::Relaxed);
+                shard_bytes.fetch_add(pending_bytes as u64, Ordering::Relaxed);
+            }
+            Err(e) => {
+                run_res = Err(e);
+            }
+        }
+        in_copy = false;
+    }
+
+    if aborted_or_failed && in_copy {
+        let reason = if cancel.is_aborted() {
+            "aborted by data-migrator-worker"
+        } else if reader_failed.load(Ordering::SeqCst) {
+            "source reader failed"
+        } else {
+            "writer failed"
+        };
+        conn.abort_copy_in(reason);
+    }
+    cancel.unregister_hook(hook_id);
+    if run_res.is_ok() && cancel.is_aborted() {
+        return Err("任务已强行中止".to_string());
+    }
+    run_res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn doris_stream_load_writer(
+    ep: &EndpointConfig,
+    schema: &str,
+    table: &str,
+    target_cols: &[String],
+    writer_failed: &AtomicBool,
+    reader_failed: &AtomicBool,
+    rx: &Receiver<RawChunk>,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+    shard_rows: &AtomicU64,
+    shard_bytes: &AtomicU64,
+) -> Result<(), String> {
+    let mut fallback_mysql: Option<mysql::Conn> = None;
+    let disable_sl = ep
+        .extra_props
+        .get("disable_stream_load")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    while let Ok(mut chunk) = rx.recv() {
+        let blen = chunk.bytes.len();
+        if cancel.is_aborted() {
+            return Err("任务已强行中止".to_string());
+        }
+        if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let written = if !disable_sl {
+            match stream_load_doris_csv(ep, schema, table, target_cols, &chunk.bytes) {
+                Ok(n) => n,
+                Err(_) => {
+                    if fallback_mysql.is_none() {
+                        fallback_mysql = Some(open_mysql_conn(ep, false)?);
+                    }
+                    write_csv_chunk_to_mysql(
+                        fallback_mysql.as_mut().unwrap(),
+                        schema,
+                        table,
+                        target_cols,
+                        &chunk.bytes,
+                    )?
+                }
+            }
+        } else {
+            if fallback_mysql.is_none() {
+                fallback_mysql = Some(open_mysql_conn(ep, false)?);
+            }
+            write_csv_chunk_to_mysql(
+                fallback_mysql.as_mut().unwrap(),
+                schema,
+                table,
+                target_cols,
+                &chunk.bytes,
+            )?
+        };
+        chunk.release_in_flight();
+        telemetry.set_queue_depth(rx.len());
+        telemetry.add_written(written, blen as u64);
+        shard_rows.fetch_add(written, Ordering::Relaxed);
+        shard_bytes.fetch_add(blen as u64, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mysql_batch_writer(
+    ep: &EndpointConfig,
+    schema: &str,
+    table: &str,
+    target_cols: &[String],
+    writer_failed: &AtomicBool,
+    reader_failed: &AtomicBool,
+    rx: &Receiver<RawChunk>,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+    shard_rows: &AtomicU64,
+    shard_bytes: &AtomicU64,
+) -> Result<(), String> {
+    let first = match rx.recv() {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+    if cancel.is_aborted() {
+        return Err("任务已强行中止".to_string());
+    }
+    if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut conn = open_mysql_conn(ep, false)?;
+    let hook_id = register_mysql_cancel(&conn, ep, cancel);
+    let res = (|| -> Result<(), String> {
+        for mut chunk in std::iter::once(first).chain(rx.iter()) {
+            let blen = chunk.bytes.len();
+            if cancel.is_aborted() {
+                return Err("任务已强行中止".to_string());
+            }
+            if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let written = write_csv_chunk_to_mysql(&mut conn, schema, table, target_cols, &chunk.bytes)?;
+            chunk.release_in_flight();
+            telemetry.set_queue_depth(rx.len());
+            telemetry.add_written(written, blen as u64);
+            shard_rows.fetch_add(written, Ordering::Relaxed);
+            shard_bytes.fetch_add(blen as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    })();
+    cancel.unregister_hook(hook_id);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sqlite_batch_writer(
+    ep: &EndpointConfig,
+    schema: &str,
+    table: &str,
+    target_cols: &[String],
+    writer_failed: &AtomicBool,
+    reader_failed: &AtomicBool,
+    rx: &Receiver<RawChunk>,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+    shard_rows: &AtomicU64,
+    shard_bytes: &AtomicU64,
+) -> Result<(), String> {
+    let first = match rx.recv() {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+    if cancel.is_aborted() {
+        return Err("任务已强行中止".to_string());
+    }
+    if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut conn = open_sqlite_writable(ep)?;
+    let hook_id = register_sqlite_cancel(&conn, cancel);
+    let res = (|| -> Result<(), String> {
+        for mut chunk in std::iter::once(first).chain(rx.iter()) {
+            let blen = chunk.bytes.len();
+            if cancel.is_aborted() {
+                return Err("任务已强行中止".to_string());
+            }
+            if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let written = write_csv_chunk_to_sqlite(&mut conn, schema, table, target_cols, &chunk.bytes)?;
+            chunk.release_in_flight();
+            telemetry.set_queue_depth(rx.len());
+            telemetry.add_written(written, blen as u64);
+            shard_rows.fetch_add(written, Ordering::Relaxed);
+            shard_bytes.fetch_add(blen as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    })();
+    cancel.unregister_hook(hook_id);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_source_shard(
+    src_ep: &EndpointConfig,
+    src_fam: &DialectFamily,
+    select_sql: &str,
+    chunk_bytes: usize,
+    fanout_writers: usize,
+    cancel: &CancelCoordinator,
+    shard_cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+    tx: &Sender<RawChunk>,
+    backpressure_wait: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
+    match src_fam {
+        DialectFamily::PgDws(_) => {
+            let mut conn = PgConn::connect(src_ep, 60, true)?;
+            let hook_id = conn.register_cancel(cancel);
+            let shard_hook_id = conn.register_cancel(shard_cancel);
+            // Warmup with smaller chunks (256KB..1MB) so all parallel writers ignite within <200ms even on 80k-row tables,
+            // then ramp automatically to full chunk_bytes (4..16 MB) for sustained multi-GB streaming.
+            let warmup_bytes = (chunk_bytes / 8).clamp(256 * 1024, 1024 * 1024);
+            let warmup_chunks = if fanout_writers > 1 {
+                (fanout_writers * 2).min(32)
+            } else {
+                2
+            };
+            let mut splitter = CsvChunkSplitter::new_with_warmup(chunk_bytes, warmup_bytes, warmup_chunks);
+            let res = conn.stream_copy_out_csv(select_sql, cancel, |raw| {
+                telemetry.add_read_bytes(raw.len() as u64);
+                splitter.push(raw, |bytes, rows| {
+                    telemetry.add_read_rows(rows);
+                    backpressure_wait()?;
+                    let chunk = RawChunk::new(bytes, rows, telemetry);
+                    tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                })
+            });
+            let finish_res = if res.is_ok() {
+                splitter.finish(|bytes, rows| {
+                    telemetry.add_read_rows(rows);
+                    backpressure_wait()?;
+                    let chunk = RawChunk::new(bytes, rows, telemetry);
+                    tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                })
+            } else {
+                Ok(())
+            };
+            shard_cancel.unregister_hook(shard_hook_id);
+            cancel.unregister_hook(hook_id);
+            res.map(|_| ())?;
+            finish_res
+        }
+        DialectFamily::Mysql | DialectFamily::Doris => {
+            let mut conn = open_mysql_conn(src_ep, true)?;
+            let hook_id = register_mysql_cancel(&conn, src_ep, cancel);
+            let shard_hook_id = register_mysql_cancel(&conn, src_ep, shard_cancel);
+            let res = stream_mysql_to_csv(&mut conn, select_sql, chunk_bytes, cancel, |bytes, rows| {
+                telemetry.add_read(rows, bytes.len() as u64);
+                backpressure_wait()?;
+                let chunk = RawChunk::new(bytes, rows, telemetry);
+                tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+            });
+            shard_cancel.unregister_hook(shard_hook_id);
+            cancel.unregister_hook(hook_id);
+            res
+        }
+        DialectFamily::Sqlite => {
+            let conn = open_sqlite_readonly(src_ep)?;
+            let hook_id = register_sqlite_cancel(&conn, cancel);
+            let shard_hook_id = register_sqlite_cancel(&conn, shard_cancel);
+            let res = stream_sqlite_to_csv(&conn, select_sql, chunk_bytes, cancel, |bytes, rows| {
+                telemetry.add_read(rows, bytes.len() as u64);
+                backpressure_wait()?;
+                let chunk = RawChunk::new(bytes, rows, telemetry);
+                tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+            });
+            shard_cancel.unregister_hook(shard_hook_id);
+            cancel.unregister_hook(hook_id);
+            res
+        }
+    }
+}
+
+fn run_db2db_job(
+    env: &JobEnvelope,
+    emitter: &Emitter,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+) -> Result<Value, String> {
+    let src_ep = env
+        .source
+        .as_ref()
+        .ok_or_else(|| "db2db 任务缺少源端配置".to_string())?;
+    let tgt_ep = env
+        .target
+        .as_ref()
+        .ok_or_else(|| "db2db 任务缺少目标端配置".to_string())?;
+    let src_fam = classify_dialect(&src_ep.db_type)?;
+    let tgt_fam = classify_dialect(&tgt_ep.db_type)?;
+    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)?;
+
+    let mode = env.write_mode.trim().to_lowercase();
+    let use_staging = mode == "upsert";
+    let write_table = if use_staging {
+        make_staging_table_name()
+    } else {
+        env.tgt_table.clone()
+    };
+
+    telemetry.set_phase("preparing", "正在准备目标表结构与写入通道...");
+    emitter.emit_phase("preparing", "正在准备目标表结构与写入通道...");
+    let sql_proofs = Arc::new(Mutex::new(prepare_target_and_staging(
+        tgt_ep,
+        &tgt_fam,
+        env,
+        use_staging,
+        &write_table,
+        cancel,
+    )?));
+
+    let pending: Vec<ShardSpec> = env
+        .shards
+        .iter()
+        .filter(|s| s.status != "done")
+        .cloned()
+        .collect();
+
+    let chunk_bytes = env.perf.chunk_bytes_mb.clamp(1, 64) * 1024 * 1024;
+    let commit_bytes = env.perf.commit_bytes_mb.clamp(8, 256) * 1024 * 1024;
+    let mem_budget_bytes = env.perf.memory_budget_mb.clamp(64, 8192) * 1024 * 1024;
+    let eff_readers = env
+        .perf
+        .reader_concurrency
+        .clamp(1, 32)
+        .min(pending.len().max(1));
+    let eff_writers = env.perf.writer_concurrency.clamp(1, 32);
+    let fanout_writers = if pending.len() <= 1 {
+        eff_writers
+    } else {
+        (eff_writers / eff_readers).max(1)
+    };
+    let per_shard_mem = (mem_budget_bytes / eff_readers.max(1)).max(32 * 1024 * 1024);
+
+    let phase_label = match (&src_fam, &tgt_fam, masker.is_some()) {
+        (DialectFamily::PgDws(_), DialectFamily::PgDws(_), false) => {
+            format!(
+                "Rust COPY 零解析直通中 (读 {} 路 · 写 {} 路 · 缓冲上限 {} MB)",
+                eff_readers,
+                if pending.len() <= 1 {
+                    fanout_writers
+                } else {
+                    eff_writers
+                },
+                env.perf.memory_budget_mb
+            )
+        }
+        _ => format!(
+            "Rust 并发管道传输中 (读 {} 路 · 写 {} 路)",
+            eff_readers, eff_writers
+        ),
+    };
+    telemetry.set_phase("streaming", &phase_label);
+    emitter.emit_phase("streaming", &phase_label);
+
+    let total_rows = Arc::new(AtomicU64::new(0));
+    let total_bytes = Arc::new(AtomicU64::new(0));
+    let done_shards = Arc::new(AtomicU64::new(0));
+    let failed_shards = Arc::new(AtomicU64::new(0));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // SQLite target must serialize shard writes (1 writer at a time)
+    let shard_parallel = if matches!(tgt_fam, DialectFamily::Sqlite) {
+        1
+    } else {
+        eff_readers
+    };
+
+    let (shard_tx, shard_rx) = bounded::<ShardSpec>(pending.len().max(1));
+    for sh in pending {
+        let _ = shard_tx.send(sh);
+    }
+    drop(shard_tx);
+
+    let mut worker_handles = Vec::with_capacity(shard_parallel);
+    for _ in 0..shard_parallel {
+        let srx = shard_rx.clone();
+        let src_ep_c = src_ep.clone();
+        let tgt_ep_c = tgt_ep.clone();
+        let src_fam_c = src_fam.clone();
+        let tgt_fam_c = tgt_fam.clone();
+        let src_schema = env.src_schema.clone();
+        let src_table = env.src_table.clone();
+        let tgt_schema = env.tgt_schema.clone();
+        let write_tbl = write_table.clone();
+        let select_exprs = env.select_exprs.clone();
+        let target_cols = env.target_cols.clone();
+        let masker_c = masker.clone();
+        let cancel_c = cancel.clone();
+        let tele_c = telemetry.clone();
+        let emit_c = emitter.clone();
+        let proofs_c = sql_proofs.clone();
+        let t_rows = total_rows.clone();
+        let t_bytes = total_bytes.clone();
+        let d_shards = done_shards.clone();
+        let f_shards = failed_shards.clone();
+        let errs_c = errors.clone();
+        let lag_limit = env.perf.lag_limit_ms;
+        let sleep_ms = env.perf.shard_sleep_ms;
+
+        worker_handles.push(thread::spawn(move || {
+            while let Ok(sh) = srx.recv() {
+                if cancel_c.is_paused() || cancel_c.is_aborted() {
+                    break;
+                }
+                let t0 = Instant::now();
+                let sel_sql = build_select_sql(
+                    &src_fam_c,
+                    &src_schema,
+                    &src_table,
+                    &select_exprs,
+                    &sh.predicate_sql,
+                    &sh.partition_name,
+                );
+                if let Ok(mut ps) = proofs_c.lock() {
+                    if ps.len() < 8 {
+                        ps.push(sel_sql.clone());
+                    }
+                }
+                emit_c.emit_shard_update(&sh, "running", 0, 0, 0, "");
+
+                let res = run_chunk_fanout_to_target(
+                    &tgt_ep_c,
+                    &tgt_fam_c,
+                    &tgt_schema,
+                    &write_tbl,
+                    &target_cols,
+                    masker_c.clone(),
+                    fanout_writers,
+                    chunk_bytes,
+                    commit_bytes,
+                    per_shard_mem,
+                    lag_limit,
+                    &cancel_c,
+                    &tele_c,
+                    |tx, shard_cancel, bp| {
+                        stream_source_shard(
+                            &src_ep_c,
+                            &src_fam_c,
+                            &sel_sql,
+                            chunk_bytes,
+                            fanout_writers,
+                            &cancel_c,
+                            shard_cancel,
+                            &tele_c,
+                            tx,
+                            bp,
+                        )
+                    },
+                );
+
+                let elapsed = t0.elapsed().as_millis() as u64;
+                match res {
+                    Ok((r, b)) => {
+                        t_rows.fetch_add(r, Ordering::Relaxed);
+                        t_bytes.fetch_add(b, Ordering::Relaxed);
+                        d_shards.fetch_add(1, Ordering::Relaxed);
+                        emit_c.emit_shard_update(&sh, "done", r, b, elapsed, "");
+                    }
+                    Err(e) => {
+                        if cancel_c.is_aborted() {
+                            emit_c.emit_shard_update(&sh, "pending", 0, 0, elapsed, "");
+                            break;
+                        }
+                        f_shards.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut es) = errs_c.lock() {
+                            es.push(format!("{}: {}", sh.label, e));
+                        }
+                        emit_c.emit_shard_update(&sh, "failed", 0, 0, elapsed, &e);
+                    }
+                }
+                if sleep_ms > 0 && !cancel_c.is_aborted() {
+                    thread::sleep(Duration::from_millis(sleep_ms));
+                }
+            }
+        }));
+    }
+
+    for h in worker_handles {
+        let _ = h.join();
+    }
+
+    if use_staging {
+        let do_merge = failed_shards.load(Ordering::Relaxed) == 0
+            && !cancel.is_aborted()
+            && !cancel.is_paused();
+        if do_merge {
+            telemetry.set_phase("merging", "正在执行服务端集合级 MERGE 合并并清理临时表...");
+            emitter.emit_phase("merging", "正在执行服务端集合级 MERGE 合并并清理临时表...");
+        }
+        match finalize_staging_merge(tgt_ep, &tgt_fam, env, &write_table, do_merge, cancel) {
+            Ok(Some(msql)) => {
+                if let Ok(mut ps) = sql_proofs.lock() {
+                    ps.push(msql);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                failed_shards.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut es) = errors.lock() {
+                    es.push(e);
+                }
+            }
+        }
+    }
+
+    let final_proofs = sql_proofs.lock().map(|g| g.clone()).unwrap_or_default();
+    let final_errors = errors.lock().map(|g| g.clone()).unwrap_or_default();
+    Ok(json!({
+        "event": "done",
+        "ok": final_errors.is_empty(),
+        "rows_done": total_rows.load(Ordering::Relaxed),
+        "bytes_done": total_bytes.load(Ordering::Relaxed),
+        "done_shards": done_shards.load(Ordering::Relaxed),
+        "failed_shards": failed_shards.load(Ordering::Relaxed),
+        "sql_proofs": final_proofs,
+        "errors": final_errors,
+        "archive_shards": [],
+        "elapsed_ms": telemetry.elapsed_ms(),
+    }))
+}
+
+fn run_export_job(
+    env: &JobEnvelope,
+    emitter: &Emitter,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+) -> Result<Value, String> {
+    let src_ep = env
+        .source
+        .as_ref()
+        .ok_or_else(|| "export 任务缺少源端配置".to_string())?;
+    let src_fam = classify_dialect(&src_ep.db_type)?;
+    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)?;
+    let chunk_bytes = env.perf.chunk_bytes_mb.clamp(1, 32) * 1024 * 1024;
+    let pending: Vec<ShardSpec> = env
+        .shards
+        .iter()
+        .filter(|s| s.status != "done")
+        .cloned()
+        .collect();
+
+    let comp_label = env.archive_compression.to_uppercase();
+    let phase_msg = format!("Rust {} 并发原子归档中...", comp_label);
+    telemetry.set_phase("streaming", &phase_msg);
+    emitter.emit_phase("streaming", &phase_msg);
+
+    let eff_readers = env
+        .perf
+        .reader_concurrency
+        .clamp(1, 16)
+        .min(pending.len().max(1));
+    let (shard_tx, shard_rx) = bounded::<ShardSpec>(pending.len().max(1));
+    for sh in pending {
+        let _ = shard_tx.send(sh);
+    }
+    drop(shard_tx);
+
+    let exported_shards: Arc<Mutex<Vec<ArchiveShardSpec>>> = Arc::new(Mutex::new(Vec::new()));
+    let sql_proofs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let total_rows = Arc::new(AtomicU64::new(0));
+    let total_bytes = Arc::new(AtomicU64::new(0));
+    let done_shards = Arc::new(AtomicU64::new(0));
+    let failed_shards = Arc::new(AtomicU64::new(0));
+
+    let mut handles = Vec::with_capacity(eff_readers);
+    for _ in 0..eff_readers {
+        let srx = shard_rx.clone();
+        let src_ep_c = src_ep.clone();
+        let src_fam_c = src_fam.clone();
+        let src_schema = env.src_schema.clone();
+        let src_table = env.src_table.clone();
+        let select_exprs = env.select_exprs.clone();
+        let target_cols = env.target_cols.clone();
+        let arc_path = env.archive_path.clone();
+        let arc_comp = env.archive_compression.clone();
+        let slug = if env.table_slug.trim().is_empty() {
+            "table".to_string()
+        } else {
+            env.table_slug.clone()
+        };
+        let masker_c = masker.clone();
+        let cancel_c = cancel.clone();
+        let tele_c = telemetry.clone();
+        let emit_c = emitter.clone();
+        let exp_c = exported_shards.clone();
+        let proofs_c = sql_proofs.clone();
+        let errs_c = errors.clone();
+        let t_rows = total_rows.clone();
+        let t_bytes = total_bytes.clone();
+        let d_shards = done_shards.clone();
+        let f_shards = failed_shards.clone();
+
+        handles.push(thread::spawn(move || {
+            while let Ok(sh) = srx.recv() {
+                if cancel_c.is_paused() || cancel_c.is_aborted() {
+                    break;
+                }
+                let t0 = Instant::now();
+                let sel_sql = build_select_sql(
+                    &src_fam_c,
+                    &src_schema,
+                    &src_table,
+                    &select_exprs,
+                    &sh.predicate_sql,
+                    &sh.partition_name,
+                );
+                if let Ok(mut ps) = proofs_c.lock() {
+                    if ps.len() < 8 {
+                        ps.push(sel_sql.clone());
+                    }
+                }
+                emit_c.emit_shard_update(&sh, "running", 0, 0, 0, "");
+
+                let res = (|| -> Result<ArchiveShardSpec, String> {
+                    let mut writer = AtomicArchiveShardWriter::create(
+                        &arc_path,
+                        &slug,
+                        sh.shard_idx,
+                        &target_cols,
+                        &arc_comp,
+                    )?;
+                    let (q_tx, q_rx) = bounded::<RawChunk>(8);
+                    let src_ep_r = src_ep_c.clone();
+                    let src_fam_r = src_fam_c.clone();
+                    let cancel_r = cancel_c.clone();
+                    let shard_cancel_r = CancelCoordinator::new();
+                    let shard_cancel_w = shard_cancel_r.clone();
+                    let tele_r = tele_c.clone();
+                    let sel_r = sel_sql.clone();
+                    let reader_th = thread::spawn(move || {
+                        tele_r.inc_readers();
+                        let r = stream_source_shard(
+                            &src_ep_r,
+                            &src_fam_r,
+                            &sel_r,
+                            chunk_bytes,
+                            1,
+                            &cancel_r,
+                            &shard_cancel_r,
+                            &tele_r,
+                            &q_tx,
+                            &|| {
+                                if cancel_r.is_aborted() {
+                                    return Err("任务已强行中止".to_string());
+                                }
+                                Ok(())
+                            },
+                        );
+                        tele_r.dec_readers();
+                        r
+                    });
+
+                    tele_c.inc_writers();
+                    let mut write_err: Option<String> = None;
+                    while let Ok(mut chunk) = q_rx.recv() {
+                        if cancel_c.is_aborted() {
+                            write_err = Some("任务已强行中止".to_string());
+                            break;
+                        }
+                        let (eff_bytes, eff_rows) = if let Some(ref m) = masker_c {
+                            match m.transform_pg_csv_chunk(&chunk.bytes) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    write_err = Some(e);
+                                    shard_cancel_w.request_abort();
+                                    break;
+                                }
+                            }
+                        } else {
+                            (std::mem::take(&mut chunk.bytes), chunk.rows)
+                        };
+                        match writer.write_pg_csv_chunk(&eff_bytes, eff_rows) {
+                            Ok(n) => {
+                                chunk.release_in_flight();
+                                tele_c.add_written(n, eff_bytes.len() as u64);
+                            }
+                            Err(e) => {
+                                write_err = Some(e);
+                                shard_cancel_w.request_abort();
+                                break;
+                            }
+                        }
+                    }
+                    tele_c.dec_writers();
+                    drop(q_rx);
+                    let read_res = reader_th
+                        .join()
+                        .unwrap_or_else(|_| Err("读取线程崩溃".to_string()));
+                    if let Some(e) = write_err {
+                        return Err(e);
+                    }
+                    read_res?;
+                    writer.commit()
+                })();
+
+                let elapsed = t0.elapsed().as_millis() as u64;
+                match res {
+                    Ok(meta) => {
+                        t_rows.fetch_add(meta.rows, Ordering::Relaxed);
+                        t_bytes.fetch_add(meta.bytes, Ordering::Relaxed);
+                        d_shards.fetch_add(1, Ordering::Relaxed);
+                        emit_c.emit_shard_update(&sh, "done", meta.rows, meta.bytes, elapsed, "");
+                        if let Ok(mut list) = exp_c.lock() {
+                            list.push(meta);
+                        }
+                    }
+                    Err(e) => {
+                        if cancel_c.is_aborted() {
+                            emit_c.emit_shard_update(&sh, "pending", 0, 0, elapsed, "");
+                            break;
+                        }
+                        f_shards.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut es) = errs_c.lock() {
+                            es.push(format!("{}: {}", sh.label, e));
+                        }
+                        emit_c.emit_shard_update(&sh, "failed", 0, 0, elapsed, &e);
+                    }
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut arc_list = exported_shards.lock().map(|g| g.clone()).unwrap_or_default();
+    arc_list.sort_by_key(|a| a.shard_idx);
+    let final_proofs = sql_proofs.lock().map(|g| g.clone()).unwrap_or_default();
+    let final_errors = errors.lock().map(|g| g.clone()).unwrap_or_default();
+
+    Ok(json!({
+        "event": "done",
+        "ok": final_errors.is_empty(),
+        "rows_done": total_rows.load(Ordering::Relaxed),
+        "bytes_done": total_bytes.load(Ordering::Relaxed),
+        "done_shards": done_shards.load(Ordering::Relaxed),
+        "failed_shards": failed_shards.load(Ordering::Relaxed),
+        "sql_proofs": final_proofs,
+        "errors": final_errors,
+        "archive_shards": arc_list,
+        "elapsed_ms": telemetry.elapsed_ms(),
+    }))
+}
+
+fn run_restore_job(
+    env: &JobEnvelope,
+    emitter: &Emitter,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+) -> Result<Value, String> {
+    let tgt_ep = env
+        .target
+        .as_ref()
+        .ok_or_else(|| "restore 任务缺少目标端配置".to_string())?;
+    let tgt_fam = classify_dialect(&tgt_ep.db_type)?;
+    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)?;
+
+    let mode = env.write_mode.trim().to_lowercase();
+    let use_staging = mode == "upsert";
+    let write_table = if use_staging {
+        make_staging_table_name()
+    } else {
+        env.tgt_table.clone()
+    };
+
+    telemetry.set_phase("preparing", "正在准备目标还原表...");
+    emitter.emit_phase("preparing", "正在准备目标还原表...");
+    let sql_proofs = Arc::new(Mutex::new(prepare_target_and_staging(
+        tgt_ep,
+        &tgt_fam,
+        env,
+        use_staging,
+        &write_table,
+        cancel,
+    )?));
+
+    let pending: Vec<ShardSpec> = env
+        .shards
+        .iter()
+        .filter(|s| s.status != "done")
+        .cloned()
+        .collect();
+
+    let chunk_bytes = env.perf.chunk_bytes_mb.clamp(1, 64) * 1024 * 1024;
+    let commit_bytes = env.perf.commit_bytes_mb.clamp(8, 256) * 1024 * 1024;
+    let mem_budget_bytes = env.perf.memory_budget_mb.clamp(64, 8192) * 1024 * 1024;
+    let eff_writers = env.perf.writer_concurrency.clamp(1, 32);
+
+    telemetry.set_phase("streaming", "Rust 归档并行直灌目标库中...");
+    emitter.emit_phase("streaming", "Rust 归档并行直灌目标库中...");
+
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0u64;
+    let mut done_shards = 0u64;
+    let mut failed_shards = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+
+    let restore_source_cols: Vec<String> = env
+        .column_mappings
+        .iter()
+        .filter(|c| c.keep && !c.source_column.trim().is_empty())
+        .map(|c| c.source_column.trim().to_string())
+        .collect();
+
+    for sh in pending {
+        if cancel.is_paused() || cancel.is_aborted() {
+            break;
+        }
+        let arc_sh = match sh.archive_shard.as_ref() {
+            Some(a) => a.clone(),
+            None => {
+                failed_shards += 1;
+                errors.push(format!("{}: 缺少归档分片元数据", sh.label));
+                continue;
+            }
+        };
+        let t0 = Instant::now();
+        emitter.emit_shard_update(&sh, "running", 0, 0, 0, "");
+
+        let res = run_chunk_fanout_to_target(
+            tgt_ep,
+            &tgt_fam,
+            &env.tgt_schema,
+            &write_table,
+            &env.target_cols,
+            masker.clone(),
+            eff_writers,
+            chunk_bytes,
+            commit_bytes,
+            mem_budget_bytes,
+            env.perf.lag_limit_ms,
+            cancel,
+            telemetry,
+            |tx, _shard_cancel, bp| {
+                stream_archive_shard_to_pg_csv(
+                    &env.archive_path,
+                    &arc_sh,
+                    &restore_source_cols,
+                    chunk_bytes,
+                    cancel,
+                    |bytes, rows| {
+                        telemetry.add_read(rows, bytes.len() as u64);
+                        bp()?;
+                        let chunk = RawChunk::new(bytes, rows, telemetry);
+                        tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                    },
+                )
+                .map(|_| ())
+            },
+        );
+
+        let elapsed = t0.elapsed().as_millis() as u64;
+        match res {
+            Ok((r, b)) => {
+                total_rows += r;
+                total_bytes += b;
+                done_shards += 1;
+                emitter.emit_shard_update(&sh, "done", r, b, elapsed, "");
+            }
+            Err(e) => {
+                if cancel.is_aborted() {
+                    emitter.emit_shard_update(&sh, "pending", 0, 0, elapsed, "");
+                    break;
+                }
+                failed_shards += 1;
+                errors.push(format!("{}: {}", sh.label, e));
+                emitter.emit_shard_update(&sh, "failed", 0, 0, elapsed, &e);
+            }
+        }
+    }
+
+    if use_staging {
+        let do_merge = failed_shards == 0 && !cancel.is_aborted() && !cancel.is_paused();
+        match finalize_staging_merge(tgt_ep, &tgt_fam, env, &write_table, do_merge, cancel) {
+            Ok(Some(msql)) => {
+                if let Ok(mut ps) = sql_proofs.lock() {
+                    ps.push(msql);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                failed_shards += 1;
+                errors.push(e);
+            }
+        }
+    }
+
+    let final_proofs = sql_proofs.lock().map(|g| g.clone()).unwrap_or_default();
+    Ok(json!({
+        "event": "done",
+        "ok": errors.is_empty(),
+        "rows_done": total_rows,
+        "bytes_done": total_bytes,
+        "done_shards": done_shards,
+        "failed_shards": failed_shards,
+        "sql_proofs": final_proofs,
+        "errors": errors,
+        "archive_shards": [],
+        "elapsed_ms": telemetry.elapsed_ms(),
+    }))
+}
+
+#[allow(dead_code)]
+fn _keep_pg_norm(_s: &str) -> String {
+    normalize_pg_dialect(_s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_select_sql_with_dws_partition() {
+        let fam = DialectFamily::PgDws("DWS".to_string());
+        let cols = vec!["\"id\"".to_string(), "\"amt\"".to_string()];
+        let s1 = build_select_sql(&fam, "dw", "fact_tx", &cols, "", "p_202612");
+        assert_eq!(
+            s1,
+            "SELECT \"id\", \"amt\" FROM \"dw\".\"fact_tx\" PARTITION (\"p_202612\")"
+        );
+        let s2 = build_select_sql(&fam, "dw", "fact_tx", &cols, "amt > 0", "p_202612");
+        assert_eq!(
+            s2,
+            "SELECT \"id\", \"amt\" FROM \"dw\".\"fact_tx\" PARTITION (\"p_202612\") WHERE amt > 0"
+        );
+        let s3 = build_select_sql(&fam, "dw", "fact_tx", &cols, "amt > 0", "");
+        assert_eq!(
+            s3,
+            "SELECT \"id\", \"amt\" FROM \"dw\".\"fact_tx\" WHERE amt > 0"
+        );
+    }
+
+    #[test]
+    fn test_raw_chunk_raii_releases_in_flight_on_drop_and_cancel_late_hook() {
+        let tele = Telemetry::new();
+        assert_eq!(tele.in_flight(), 0);
+        {
+            let mut c1 = RawChunk::new(vec![0u8; 4096], 10, &tele);
+            let _c2 = RawChunk::new(vec![0u8; 2048], 5, &tele);
+            assert_eq!(tele.in_flight(), 6144);
+            c1.release_in_flight();
+            assert_eq!(tele.in_flight(), 2048);
+        }
+        // Dropping both chunks must return in_flight to exactly 0 (no double-decrement, no leak).
+        assert_eq!(tele.in_flight(), 0);
+
+        let coord = CancelCoordinator::new();
+        coord.request_abort();
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_c = fired.clone();
+        coord.register_hook(Box::new(move || {
+            fired_c.store(true, Ordering::SeqCst);
+        }));
+        for _ in 0..50 {
+            if fired.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fired.load(Ordering::SeqCst));
+    }
+}

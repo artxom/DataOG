@@ -1,0 +1,531 @@
+//! Streaming compliance masking operators (100% parity with backend/masking.py)
+//! and RFC-4180 quote-aware CSV chunk splitter for zero-parse COPY pipelines.
+
+use crate::protocol::ColumnMappingSpec;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaskRule {
+    None,
+    Phone,
+    IdCard,
+    BankCard,
+    Name,
+    HashSalt,
+    CtrlClean,
+}
+
+impl MaskRule {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_lowercase().as_str() {
+            "" | "none" => Ok(MaskRule::None),
+            "phone" => Ok(MaskRule::Phone),
+            "id_card" => Ok(MaskRule::IdCard),
+            "bank_card" => Ok(MaskRule::BankCard),
+            "name" => Ok(MaskRule::Name),
+            "hash_salt" => Ok(MaskRule::HashSalt),
+            "ctrl_clean" => Ok(MaskRule::CtrlClean),
+            other => Err(format!("不支持的脱敏算子: {}", other)),
+        }
+    }
+}
+
+pub fn mask_phone(val: &str) -> String {
+    let s = val.trim();
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n >= 7 {
+        let head: String = chars[..3].iter().collect();
+        let tail: String = chars[n - 4..].iter().collect();
+        let stars = "*".repeat((n - 7).max(4));
+        format!("{}{}{}", head, stars, tail)
+    } else if n >= 3 {
+        let stars = "*".repeat(n - 2);
+        format!("{}{}{}", chars[0], stars, chars[n - 1])
+    } else {
+        "*".repeat(n)
+    }
+}
+
+pub fn mask_id_or_bank_card(val: &str) -> String {
+    let s = val.trim();
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n >= 12 {
+        let head: String = chars[..6].iter().collect();
+        let tail: String = chars[n - 4..].iter().collect();
+        let stars = "*".repeat(n - 10);
+        format!("{}{}{}", head, stars, tail)
+    } else if n >= 6 {
+        let head: String = chars[..2].iter().collect();
+        let tail: String = chars[n - 2..].iter().collect();
+        let stars = "*".repeat(n - 4);
+        format!("{}{}{}", head, stars, tail)
+    } else {
+        "*".repeat(n)
+    }
+}
+
+pub fn mask_name(val: &str) -> String {
+    let s = val.trim();
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    if n == 0 {
+        String::new()
+    } else if n == 1 {
+        "*".to_string()
+    } else {
+        format!("{}{}", chars[0], "*".repeat(n - 1))
+    }
+}
+
+pub fn mask_hash_salt(val: &str, salt: &str) -> String {
+    let eff_salt = if salt.is_empty() {
+        "dataog-migrator"
+    } else {
+        salt
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(eff_salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(val.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(24);
+    for b in &digest[..12] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
+pub fn clean_control_chars(val: &str) -> String {
+    val.chars()
+        .filter(|&c| {
+            let u = c as u32;
+            !((u <= 0x08) || u == 0x0B || u == 0x0C || (0x0E..=0x1F).contains(&u) || u == 0x7F)
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct RowMasker {
+    active_rules: Vec<(usize, MaskRule)>,
+    salt: String,
+    clean_nul: bool,
+}
+
+impl RowMasker {
+    pub fn compile(mappings: &[ColumnMappingSpec], salt: &str) -> Result<Option<Self>, String> {
+        let mut active_rules = Vec::new();
+        let mut idx = 0usize;
+        for c in mappings {
+            if !c.keep {
+                continue;
+            }
+            let rule = MaskRule::parse(&c.mask_rule)?;
+            if rule != MaskRule::None {
+                active_rules.push((idx, rule));
+            }
+            idx += 1;
+        }
+        if active_rules.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            active_rules,
+            salt: salt.to_string(),
+            clean_nul: true,
+        }))
+    }
+
+    pub fn apply_to_row(&self, row: &mut [Option<String>]) {
+        if self.clean_nul {
+            for s in row.iter_mut().flatten() {
+                if s.contains('\0') {
+                    *s = s.replace('\0', "");
+                }
+            }
+        }
+        for (idx, rule) in &self.active_rules {
+            if let Some(Some(s)) = row.get_mut(*idx) {
+                *s = match rule {
+                    MaskRule::None => continue,
+                    MaskRule::Phone => mask_phone(s),
+                    MaskRule::IdCard | MaskRule::BankCard => mask_id_or_bank_card(s),
+                    MaskRule::Name => mask_name(s),
+                    MaskRule::HashSalt => mask_hash_salt(s, &self.salt),
+                    MaskRule::CtrlClean => clean_control_chars(s),
+                };
+            }
+        }
+    }
+
+    /// Transform a PostgreSQL COPY CSV chunk (`NULL '\N'`) in memory, returning transformed COPY CSV bytes & exact row count.
+    /// Preserves distinction between unquoted `\N` (SQL NULL) and quoted `"\N"` (literal string `\N`).
+    pub fn transform_pg_csv_chunk(&self, raw_csv: &[u8]) -> Result<(Vec<u8>, u64), String> {
+        let mut out = Vec::with_capacity(raw_csv.len() + 256);
+        let mut row_count = 0u64;
+        for_each_pg_csv_row(raw_csv, |row| {
+            let mut cells = row;
+            self.apply_to_row(&mut cells);
+            write_pg_csv_row(&mut out, &cells);
+            row_count += 1;
+            Ok(())
+        })?;
+        Ok((out, row_count))
+    }
+}
+
+/// Exact RFC-4180 PostgreSQL `COPY (FORMAT csv, NULL '\N')` parser.
+/// Accurately distinguishes unquoted `\N` (SQL NULL -> `None`) from quoted `"\N"` (literal text -> `Some("\\N")`),
+/// and handles embedded `\n`, `\r\n`, and escaped `""` quotes without corrupting data.
+pub fn for_each_pg_csv_row<F>(data: &[u8], mut on_row: F) -> Result<(), String>
+where
+    F: FnMut(Vec<Option<String>>) -> Result<(), String>,
+{
+    let n = data.len();
+    let mut i = 0usize;
+    let mut field_buf: Vec<u8> = Vec::with_capacity(256);
+
+    while i < n {
+        // Skip empty trailing newline-only lines if any at EOF
+        if data[i] == b'\n' || data[i] == b'\r' {
+            if data[i] == b'\r' && i + 1 < n && data[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let mut row: Vec<Option<String>> = Vec::new();
+        loop {
+            field_buf.clear();
+            let was_quoted = if i < n && data[i] == b'"' {
+                i += 1;
+                while i < n {
+                    if data[i] == b'"' {
+                        if i + 1 < n && data[i + 1] == b'"' {
+                            field_buf.push(b'"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        field_buf.push(data[i]);
+                        i += 1;
+                    }
+                }
+                true
+            } else {
+                while i < n && data[i] != b',' && data[i] != b'\n' && data[i] != b'\r' {
+                    field_buf.push(data[i]);
+                    i += 1;
+                }
+                false
+            };
+
+            if !was_quoted && field_buf.as_slice() == b"\\N" {
+                row.push(None);
+            } else {
+                row.push(Some(String::from_utf8_lossy(&field_buf).into_owned()));
+            }
+
+            if i < n && data[i] == b',' {
+                i += 1;
+                continue;
+            }
+            if i < n && data[i] == b'\r' {
+                i += 1;
+                if i < n && data[i] == b'\n' {
+                    i += 1;
+                }
+            } else if i < n && data[i] == b'\n' {
+                i += 1;
+            }
+            break;
+        }
+        on_row(row)?;
+    }
+    Ok(())
+}
+
+/// High-speed RFC-4180 quote-aware CSV byte accumulator & splitter.
+/// Guarantees chunk splits happen strictly on unquoted `\n` boundaries and counts rows accurately
+/// even when quoted text columns contain embedded newlines or escaped `""` quotes.
+/// Supports progressive warmup chunking so parallel writers wake up immediately on medium tables.
+pub struct CsvChunkSplitter {
+    target_bytes: usize,
+    warmup_bytes: usize,
+    warmup_remaining: usize,
+    buf: Vec<u8>,
+    rows_in_buf: u64,
+    in_quotes: bool,
+}
+
+impl CsvChunkSplitter {
+    pub fn new(target_bytes: usize) -> Self {
+        let cap = target_bytes.max(64 * 1024);
+        Self {
+            target_bytes: cap,
+            warmup_bytes: cap,
+            warmup_remaining: 0,
+            buf: Vec::with_capacity(cap + 64 * 1024),
+            rows_in_buf: 0,
+            in_quotes: false,
+        }
+    }
+
+    pub fn new_with_warmup(target_bytes: usize, warmup_bytes: usize, warmup_chunks: usize) -> Self {
+        let cap = target_bytes.max(64 * 1024);
+        let warm = warmup_bytes.max(64 * 1024).min(cap);
+        Self {
+            target_bytes: cap,
+            warmup_bytes: warm,
+            warmup_remaining: warmup_chunks,
+            buf: Vec::with_capacity(warm + 64 * 1024),
+            rows_in_buf: 0,
+            in_quotes: false,
+        }
+    }
+
+    #[inline]
+    fn current_threshold(&self) -> usize {
+        if self.warmup_remaining > 0 {
+            self.warmup_bytes
+        } else {
+            self.target_bytes
+        }
+    }
+
+    /// Feed raw CSV wire bytes; invokes `emit(chunk_bytes, chunk_rows)` whenever current threshold
+    /// is reached on a clean unquoted row boundary.
+    pub fn push<F>(&mut self, data: &[u8], mut emit: F) -> Result<(), String>
+    where
+        F: FnMut(Vec<u8>, u64) -> Result<(), String>,
+    {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let mut start = 0usize;
+        for (i, &b) in data.iter().enumerate() {
+            if b == b'"' {
+                self.in_quotes = !self.in_quotes;
+            } else if b == b'\n' && !self.in_quotes {
+                self.rows_in_buf += 1;
+                let threshold = self.current_threshold();
+                if self.buf.len() + (i + 1 - start) >= threshold {
+                    self.buf.extend_from_slice(&data[start..=i]);
+                    if self.warmup_remaining > 0 {
+                        self.warmup_remaining -= 1;
+                    }
+                    let next_cap = self.current_threshold() + 64 * 1024;
+                    let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(next_cap));
+                    let rows = self.rows_in_buf;
+                    self.rows_in_buf = 0;
+                    emit(chunk, rows)?;
+                    start = i + 1;
+                }
+            }
+        }
+        if start < data.len() {
+            self.buf.extend_from_slice(&data[start..]);
+        }
+        Ok(())
+    }
+
+    /// Flush any remaining buffered rows at EOF.
+    pub fn finish<F>(mut self, mut emit: F) -> Result<(), String>
+    where
+        F: FnMut(Vec<u8>, u64) -> Result<(), String>,
+    {
+        if !self.buf.is_empty() {
+            // If trailing record lacked final newline and has non-whitespace content, count it too.
+            if !self.buf.ends_with(b"\n") {
+                let tail_start = self
+                    .buf
+                    .iter()
+                    .rposition(|&b| b == b'\n')
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                if !self.buf[tail_start..].iter().all(|b| b.is_ascii_whitespace()) {
+                    self.rows_in_buf += 1;
+                }
+            }
+            if self.rows_in_buf > 0 {
+                let rows = self.rows_in_buf;
+                emit(self.buf, rows)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Encode a single row of optional strings into RFC-4180 CSV line using `\N` for NULL (PG COPY csv format).
+pub fn write_pg_csv_row(out: &mut Vec<u8>, row: &[Option<String>]) {
+    for (i, cell) in row.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        match cell {
+            None => out.extend_from_slice(br"\N"),
+            Some(s) => {
+                // Quote if contains comma, quote, CR, LF, literally equals \N, or is a single-column empty string
+                let needs_quote = (row.len() == 1 && s.is_empty())
+                    || s == r"\N"
+                    || s.as_bytes()
+                        .iter()
+                        .any(|&b| b == b',' || b == b'"' || b == b'\n' || b == b'\r');
+                if !needs_quote {
+                    out.extend_from_slice(s.as_bytes());
+                } else {
+                    out.push(b'"');
+                    for &b in s.as_bytes() {
+                        if b == b'"' {
+                            out.push(b'"');
+                        }
+                        out.push(b);
+                    }
+                    out.push(b'"');
+                }
+            }
+        }
+    }
+    out.push(b'\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_masking_parity() {
+        assert_eq!(mask_phone("13812348899"), "138****8899");
+        assert_eq!(mask_id_or_bank_card("110101199001011234"), "110101********1234");
+        assert_eq!(mask_name("张三"), "张*");
+        assert_eq!(mask_name("欧阳修"), "欧**");
+        let h = mask_hash_salt("hello", "dataog-migrator");
+        assert_eq!(h.len(), 24);
+        assert_eq!(clean_control_chars("ab\x00c\x07d\ne"), "abcd\ne");
+    }
+
+    #[test]
+    fn test_csv_splitter_handles_embedded_newlines_and_quotes() {
+        let data = b"1,\"hello\nworld\",\"a\"\"b\"\n2,normal,val\n3,\"multi\nline\n\ntext\",z\n";
+        let mut splitter = CsvChunkSplitter::new(10);
+        let mut total_rows = 0u64;
+        let mut reconstructed = Vec::new();
+        splitter
+            .push(data, |chunk, rows| {
+                total_rows += rows;
+                reconstructed.extend_from_slice(&chunk);
+                Ok(())
+            })
+            .unwrap();
+        splitter
+            .finish(|chunk, rows| {
+                total_rows += rows;
+                reconstructed.extend_from_slice(&chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(total_rows, 3);
+        assert_eq!(reconstructed, data);
+    }
+
+    #[test]
+    fn test_pg_csv_parser_distinguishes_null_vs_quoted_backslash_n() {
+        let raw = b"1,\\N,\"\\N\",\"a\"\"b\",,13812348899\n";
+        let mut parsed = Vec::new();
+        for_each_pg_csv_row(raw, |r| {
+            parsed.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0],
+            vec![
+                Some("1".to_string()),
+                None,
+                Some(r"\N".to_string()),
+                Some("a\"b".to_string()),
+                Some(String::new()),
+                Some("13812348899".to_string()),
+            ]
+        );
+
+        let mappings = vec![
+            ColumnMappingSpec {
+                source_column: "id".to_string(),
+                target_column: "id".to_string(),
+                source_type: "".to_string(),
+                target_type: "".to_string(),
+                keep: true,
+                mask_rule: "none".to_string(),
+            },
+            ColumnMappingSpec {
+                source_column: "a".to_string(),
+                target_column: "a".to_string(),
+                source_type: "".to_string(),
+                target_type: "".to_string(),
+                keep: true,
+                mask_rule: "none".to_string(),
+            },
+            ColumnMappingSpec {
+                source_column: "b".to_string(),
+                target_column: "b".to_string(),
+                source_type: "".to_string(),
+                target_type: "".to_string(),
+                keep: true,
+                mask_rule: "none".to_string(),
+            },
+            ColumnMappingSpec {
+                source_column: "c".to_string(),
+                target_column: "c".to_string(),
+                source_type: "".to_string(),
+                target_type: "".to_string(),
+                keep: true,
+                mask_rule: "none".to_string(),
+            },
+            ColumnMappingSpec {
+                source_column: "d".to_string(),
+                target_column: "d".to_string(),
+                source_type: "".to_string(),
+                target_type: "".to_string(),
+                keep: true,
+                mask_rule: "none".to_string(),
+            },
+            ColumnMappingSpec {
+                source_column: "phone".to_string(),
+                target_column: "phone".to_string(),
+                source_type: "".to_string(),
+                target_type: "".to_string(),
+                keep: true,
+                mask_rule: "phone".to_string(),
+            },
+        ];
+        let masker = RowMasker::compile(&mappings, "salt").unwrap().unwrap();
+        let (out, cnt) = masker.transform_pg_csv_chunk(raw).unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "1,\\N,\"\\N\",\"a\"\"b\",,138****8899\n"
+        );
+    }
+
+    #[test]
+    fn test_single_column_empty_string_roundtrip() {
+        let mut encoded = Vec::new();
+        write_pg_csv_row(&mut encoded, &[Some(String::new())]);
+        write_pg_csv_row(&mut encoded, &[None]);
+        assert_eq!(String::from_utf8_lossy(&encoded), "\"\"\n\\N\n");
+        let mut parsed = Vec::new();
+        for_each_pg_csv_row(&encoded, |r| {
+            parsed.push(r);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(parsed, vec![vec![Some(String::new())], vec![None]]);
+    }
+}

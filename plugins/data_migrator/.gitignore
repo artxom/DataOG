@@ -6,3 +6,5 @@ dist/
 *.dogapp
 *.xlsx
 .DS_Store
+sidecar/target/
+sidecar/bin/

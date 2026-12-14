@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sqlite3
+import threading
 from typing import Any, Dict, Generator, Optional
 
 from .type_mapper import normalize_dialect
@@ -120,7 +121,142 @@ def open_writable_conn(
     )
 
 
-def cancel_raw_connection(raw_conn: Any, db_type: str, active_stmt: Any = None) -> None:
+_LIBPQ_LOCK = threading.Lock()
+_LIBPQ_LOADED = False
+_LIBPQ_CDLL: Any = None
+
+
+def _get_libpq_cancel_api() -> Any:
+    """懒加载 libpq 的 PQgetCancel/PQcancel/PQfreeCancel（经由 ctypes.CDLL 自动释放 GIL，
+    彻底避免 psycopg2 conn.cancel() 在阻塞 TCP CancelRequest 期间持锁 GIL 冻结整个 FastAPI/SSE 进程）。
+    """
+    global _LIBPQ_LOADED, _LIBPQ_CDLL
+    if _LIBPQ_LOADED:
+        return _LIBPQ_CDLL
+    with _LIBPQ_LOCK:
+        if _LIBPQ_LOADED:
+            return _LIBPQ_CDLL
+        lib = None
+        try:
+            import ctypes
+            import ctypes.util
+            import psycopg2._psycopg as _psy
+
+            cand_paths: list[str] = []
+            psy_file = getattr(_psy, "__file__", "")
+            if psy_file:
+                cand_paths.append(psy_file)
+                psy_dir = os.path.dirname(os.path.abspath(psy_file))
+                for extra in ("libpq.dll", "libpq.5.dylib", "libpq.dylib", "libpq.so.5", "libpq.so"):
+                    p = os.path.join(psy_dir, extra)
+                    if os.path.isfile(p):
+                        cand_paths.append(p)
+            found = ctypes.util.find_library("pq")
+            if found:
+                cand_paths.append(found)
+
+            for path in cand_paths:
+                try:
+                    c = ctypes.CDLL(path)
+                    if all(hasattr(c, fn) for fn in ("PQgetCancel", "PQcancel", "PQfreeCancel")):
+                        c.PQgetCancel.argtypes = [ctypes.c_void_p]
+                        c.PQgetCancel.restype = ctypes.c_void_p
+                        c.PQcancel.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+                        c.PQcancel.restype = ctypes.c_int
+                        c.PQfreeCancel.argtypes = [ctypes.c_void_p]
+                        c.PQfreeCancel.restype = None
+                        lib = c
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            lib = None
+        _LIBPQ_CDLL = lib
+        _LIBPQ_LOADED = True
+        return _LIBPQ_CDLL
+
+
+class _LibpqCancelHandle:
+    """引用计数保护的独立 libpq PGcancel* 句柄：
+    - 在连接活跃期拷贝，与 PGconn 生命周期彻底解耦（绝不触发 UAF）；
+    - cancel() 通过 ctypes.CDLL 调用 PQcancel，全程释放 Python GIL；
+    - release() 与并发 cancel() 共享引用计数，保证 PQfreeCancel 精确释放一次。
+    """
+
+    def __init__(self, lib: Any, cancel_ptr: int) -> None:
+        self._lib = lib
+        self._ptr: int = int(cancel_ptr)
+        self._lock = threading.Lock()
+        self._refs: int = 1
+        self._released: bool = False
+
+    def cancel(self) -> None:
+        import ctypes
+
+        with self._lock:
+            if not self._ptr:
+                return
+            ptr = self._ptr
+            self._refs += 1
+        try:
+            errbuf = ctypes.create_string_buffer(256)
+            self._lib.PQcancel(ctypes.c_void_p(ptr), errbuf, 256)
+        except Exception:
+            pass
+        finally:
+            self._dec_ref()
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._dec_ref()
+
+    def _dec_ref(self) -> None:
+        import ctypes
+
+        to_free = 0
+        with self._lock:
+            self._refs -= 1
+            if self._refs <= 0 and self._ptr:
+                to_free = self._ptr
+                self._ptr = 0
+        if to_free:
+            try:
+                self._lib.PQfreeCancel(ctypes.c_void_p(to_free))
+            except Exception:
+                pass
+
+
+def snapshot_pg_cancel_handle(raw_conn: Any, db_type: str) -> Optional[_LibpqCancelHandle]:
+    """为真实 psycopg2 连接捕获独立 GIL-free PGcancel* 快照；非 psycopg2 或无符号时返回 None 回退默认取消."""
+    if normalize_dialect(db_type) not in ("DWS", "PGSQL", "KINGBASE"):
+        return None
+    pg_ptr = getattr(raw_conn, "pgconn_ptr", None)
+    if not isinstance(pg_ptr, int) or pg_ptr <= 0:
+        return None
+    lib = _get_libpq_cancel_api()
+    if lib is None:
+        return None
+    try:
+        import ctypes
+
+        cptr = lib.PQgetCancel(ctypes.c_void_p(pg_ptr))
+        if cptr:
+            return _LibpqCancelHandle(lib, int(cptr))
+    except Exception:
+        return None
+    return None
+
+
+def cancel_raw_connection(
+    raw_conn: Any,
+    db_type: str,
+    active_stmt: Any = None,
+    *,
+    pg_cancel: Optional[_LibpqCancelHandle] = None,
+) -> None:
     """线程安全秒级向数据库服务端发送原生取消查询指令并主动回滚未提交事务."""
     dt = normalize_dialect(db_type)
     try:
@@ -129,6 +265,9 @@ def cancel_raw_connection(raw_conn: Any, db_type: str, active_stmt: Any = None) 
     except Exception:
         pass
     try:
+        if pg_cancel is not None:
+            pg_cancel.cancel()
+            return
         if isinstance(raw_conn, sqlite3.Connection):
             raw_conn.interrupt()
             return
@@ -149,7 +288,7 @@ def cancel_raw_connection(raw_conn: Any, db_type: str, active_stmt: Any = None) 
 
 
 def probe_replication_lag_ms(raw_conn: Any, db_type: str) -> Optional[int]:
-    """优雅探测目标库主备同步延迟（毫秒）；不支持或无权限时温和降级返回 None."""
+    """优雅探测目标库主备同步延迟（毫秒）；不支持或无权限时温和降级并清理事务态返回 None."""
     dt = normalize_dialect(db_type)
     try:
         if dt in ("PGSQL", "DWS", "KINGBASE"):
@@ -160,6 +299,13 @@ def probe_replication_lag_ms(raw_conn: Any, db_type: str) -> Optional[int]:
                 )
                 row = cur.fetchone()
                 return int(float(row[0] or 0)) if row else 0
+            except Exception:
+                try:
+                    if hasattr(raw_conn, "rollback"):
+                        raw_conn.rollback()
+                except Exception:
+                    pass
+                return None
             finally:
                 cur.close()
         if dt in ("MYSQL", "OCEANBASE", "TIDB", "GBASE"):

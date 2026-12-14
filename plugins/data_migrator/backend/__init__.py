@@ -14,7 +14,7 @@ from .storage_schema import (
 
 
 def _init_plugin(ctx) -> None:
-    ensure_migrator_schema(ctx.store)
+    ensure_migrator_schema(ctx.store, force=True)
 
 
 MODULE_SPEC = ModuleSpec(
