@@ -360,7 +360,9 @@ class PgDwsAdapter(BaseProtocolAdapter):
         select_exprs: Sequence[str],
         predicate_sql: str = "",
         partition_name: str = "",
+        table_sample_sql: str = "",
     ) -> str:
+        _ = table_sample_sql
         fq = qualify_table(schema_name, table_name, self.dialect_name)
         part_clean = str(partition_name or "").strip()
         part_clause = f" PARTITION ({quote_ident(part_clean, self.dialect_name)})" if part_clean else ""
@@ -399,7 +401,8 @@ class PgDwsAdapter(BaseProtocolAdapter):
         *,
         src_conn_id: str,
         tgt_conn_id: str,
-        select_sql: str,
+        select_sql: str = "",
+        select_sqls: Optional[Sequence[str]] = None,
         tgt_schema: str,
         write_table: str,
         target_cols: Sequence[str],
@@ -411,7 +414,10 @@ class PgDwsAdapter(BaseProtocolAdapter):
         on_progress: Optional[Callable[[int, int, int], None]] = None,
         on_read_progress: Optional[Callable[[int, int, int], None]] = None,
     ) -> Tuple[int, int]:
-        """内置兜底真 COPY TO STDOUT -> 多 MB 有界块队列 -> 并发流式 COPY FROM STDIN 零解析直通."""
+        """内置兜底真 COPY TO STDOUT -> 多 MB 有界块队列 -> 并发流式 COPY FROM STDIN 零解析直通（支持分区分组复用单连接）."""
+        eff_sqls = [str(s).strip() for s in (select_sqls or ([select_sql] if select_sql else [])) if str(s or "").strip()]
+        if not eff_sqls:
+            return 0, 0
         fq = qualify_table(tgt_schema, write_table, self.dialect_name)
         cols_sql = ", ".join(quote_ident(c, self.dialect_name) for c in target_cols)
         copy_in_sql = f"COPY {fq} ({cols_sql}) FROM STDIN WITH (FORMAT csv, NULL '\\N')"
@@ -656,29 +662,32 @@ class PgDwsAdapter(BaseProtocolAdapter):
                             warmup_chunks=warmup_chunks,
                             on_raw_read=_on_raw_read,
                         )
-                        copy_out_variants = (
-                            f"COPY ({select_sql}) TO STDOUT WITH (FORMAT csv, NULL '\\N')",
-                            f"COPY ({select_sql}) TO STDOUT CSV NULL '\\N'",
-                        )
                         try:
-                            for idx_v, copy_out_sql in enumerate(copy_out_variants):
-                                try:
-                                    _copy_expert_buffered(cur, copy_out_sql, sink)
-                                    sink.flush()
-                                    break
-                                except (JobAbortedError, CopyPipeUnsupportedError):
-                                    raise
-                                except Exception as copy_exc:
-                                    if idx_v == 0 and sink_emitted[0] == 0 and not writer_err and _is_copy_syntax_error(copy_exc):
-                                        try:
-                                            if hasattr(rconn, "rollback"):
-                                                rconn.rollback()
-                                        except Exception:
-                                            pass
-                                        continue
-                                    if sink_emitted[0] == 0 and not writer_err:
-                                        raise CopyPipeUnsupportedError(str(copy_exc)) from copy_exc
-                                    raise
+                            for cur_sql in eff_sqls:
+                                if cancel_token.abort_requested:
+                                    raise JobAbortedError("任务已强行中止")
+                                copy_out_variants = (
+                                    f"COPY ({cur_sql}) TO STDOUT WITH (FORMAT csv, NULL '\\N')",
+                                    f"COPY ({cur_sql}) TO STDOUT CSV NULL '\\N'",
+                                )
+                                for idx_v, copy_out_sql in enumerate(copy_out_variants):
+                                    try:
+                                        _copy_expert_buffered(cur, copy_out_sql, sink)
+                                        break
+                                    except (JobAbortedError, CopyPipeUnsupportedError):
+                                        raise
+                                    except Exception as copy_exc:
+                                        if idx_v == 0 and sink_emitted[0] == 0 and not writer_err and _is_copy_syntax_error(copy_exc):
+                                            try:
+                                                if hasattr(rconn, "rollback"):
+                                                    rconn.rollback()
+                                            except Exception:
+                                                pass
+                                            continue
+                                        if sink_emitted[0] == 0 and not writer_err:
+                                            raise CopyPipeUnsupportedError(str(copy_exc)) from copy_exc
+                                        raise
+                            sink.flush()
                         except (JobAbortedError, CopyPipeUnsupportedError):
                             raise
                     finally:

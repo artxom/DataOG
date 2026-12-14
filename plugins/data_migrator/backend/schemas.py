@@ -53,7 +53,7 @@ class TableSpecPayload(BaseModel):
     delete_where_sql: str = ""
     shard_strategy: str = "auto"
     shard_column: str = ""
-    shard_count: int = Field(default=0, ge=0, le=32)
+    shard_count: int = Field(default=0, ge=0, le=64)
     custom_predicates: List[str] = Field(default_factory=list)
     key_columns: List[str] = Field(default_factory=list)
     column_mappings: List[ColumnMappingItem] = Field(default_factory=list)

@@ -88,6 +88,23 @@ class InceptorAdapter(BaseProtocolAdapter):
     dialect_name = "INCEPTOR"
     max_writer_concurrency = 4
 
+    def build_select_sql(
+        self,
+        schema_name: str,
+        table_name: str,
+        select_exprs: Sequence[str],
+        predicate_sql: str = "",
+        partition_name: str = "",
+        table_sample_sql: str = "",
+    ) -> str:
+        _ = partition_name
+        fq = qualify_table(schema_name, table_name, "INCEPTOR")
+        cols_sql = ", ".join(select_exprs)
+        sample_clean = str(table_sample_sql or "").strip()
+        sample_clause = f" {sample_clean}" if sample_clean else ""
+        where = f" WHERE {predicate_sql}" if str(predicate_sql or "").strip() else ""
+        return f"SELECT {cols_sql} FROM {fq}{sample_clause}{where}"
+
     def iter_read_batches(
         self,
         raw_conn: Any,

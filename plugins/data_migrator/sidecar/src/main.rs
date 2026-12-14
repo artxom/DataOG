@@ -77,7 +77,10 @@ fn main() {
                     "pg_dws_dual_stack_tls_native_rustls",
                     "pg_dws_scram_plus_md5_opengauss_sha256_sm3_auth",
                     "pg_dws_out_of_band_cancel_request",
+                    "pg_dws_multi_cn_round_robin_and_partition_groups",
                     "inceptor_thrift_paginated_streaming",
+                    "inceptor_tablesample_bucket_parallel",
+                    "zero_duplicate_transient_shard_retry",
                     "multicore_streaming_masking",
                     "doris_http_stream_load",
                     "dogarc_multithread_zstd_atomic",
@@ -630,6 +633,56 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             ));
         }
 
+        let custom_preds: Vec<String> = tbl
+            .get("custom_predicates")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| render_vars(s, &vars).trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cli_shards: Vec<ShardSpec> = if !custom_preds.is_empty() {
+            custom_preds
+                .into_iter()
+                .enumerate()
+                .map(|(sidx, pred)| {
+                    let combined = if where_sql.trim().is_empty() {
+                        pred
+                    } else {
+                        format!("({}) AND ({})", where_sql.trim(), pred)
+                    };
+                    ShardSpec {
+                        shard_id: format!("cli_shard_{}_{}", idx, sidx),
+                        shard_idx: sidx,
+                        label: format!("CLI 自定义分片 #{}", sidx + 1),
+                        predicate_sql: combined,
+                        partition_name: String::new(),
+                        partition_names: Vec::new(),
+                        table_sample_sql: String::new(),
+                        status: "pending".to_string(),
+                        strategy: "custom".to_string(),
+                        archive_shard: None,
+                    }
+                })
+                .collect()
+        } else {
+            vec![ShardSpec {
+                shard_id: format!("cli_shard_{}", idx),
+                shard_idx: 0,
+                label: "CLI 顺序流".to_string(),
+                predicate_sql: where_sql,
+                partition_name: String::new(),
+                partition_names: Vec::new(),
+                table_sample_sql: String::new(),
+                status: "pending".to_string(),
+                strategy: "single_stream_fanout".to_string(),
+                archive_shard: None,
+            }]
+        };
+
         let env_job = JobEnvelope {
             protocol_version: 1,
             job_id: format!("CLI-T{}", idx + 1),
@@ -662,16 +715,7 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
             is_resume: false,
-            shards: vec![ShardSpec {
-                shard_id: format!("cli_shard_{}", idx),
-                shard_idx: 0,
-                label: "CLI 顺序流".to_string(),
-                predicate_sql: where_sql,
-                partition_name: String::new(),
-                status: "pending".to_string(),
-                strategy: "single_stream_fanout".to_string(),
-                archive_shard: None,
-            }],
+            shards: cli_shards,
             perf: perf_cfg.clone(),
             archive_path: archive_path.clone(),
             archive_compression: archive_comp.clone(),

@@ -281,6 +281,10 @@ export class WizardView {
         write_mode: ov.write_mode || this.writeMode,
         where_sql: ov.where_sql || "",
         delete_where_sql: ov.delete_where_sql || ov.where_sql || "",
+        shard_strategy: ov.shard_strategy || "auto",
+        shard_column: ov.shard_column || "",
+        shard_count: Number(ov.shard_count || 0),
+        custom_predicates: Array.isArray(ov.custom_predicates) ? ov.custom_predicates : [],
         column_mappings: ov.column_mappings || [],
         derived_columns: ov.derived_columns || [],
         auto_create_target: true,
@@ -1004,7 +1008,7 @@ export class WizardView {
           type: "button",
           className: "mac-btn",
           style: { padding: "4px 10px", fontSize: "12px" },
-          text: "映射与脱敏 ›",
+          text: "映射与切片 ›",
           onClick: () =>
             openMappingSheet({
               tablePlan: t,
@@ -1037,7 +1041,10 @@ export class WizardView {
                 className: t.highway?.engine === "rust_sidecar" ? "dm-tag dm-tag-ok" : "dm-tag dm-tag-info",
                 text: t.highway?.highway || "内置通道",
               }),
-              el("span", { className: "dm-tag dm-tag-muted", text: t.shard_strategy_label || "单流" })
+              el("span", {
+                className: (t.shards?.length || 0) > 1 ? "dm-tag dm-tag-info" : "dm-tag dm-tag-muted",
+                text: t.shard_strategy_label || "单流",
+              })
             )
           ),
           el("div", { className: "dm-flex-row" }, ...rightParts)
@@ -1128,7 +1135,7 @@ export class WizardView {
           el("div", {
             className: "tnum",
             style: { fontSize: "12px", fontWeight: "600" },
-            text: `读 ${p.reader_concurrency} · 写 ${p.writer_concurrency} · 内存 ${p.memory_budget_mb} MB`,
+            text: `读 ${p.reader_concurrency} · 写 ${p.writer_concurrency} · ${p.table_concurrency || 1} 表并行 · ${p.memory_budget_mb} MB`,
           }),
           el("div", { className: "dm-muted", text: p.desc })
         );
@@ -1216,6 +1223,13 @@ export class WizardView {
                   ...t,
                   tgt_schema: t.tgt_schema || pfT.tgt_schema || "",
                   tgt_table: t.tgt_table || pfT.tgt_table || t.src_table,
+                  shard_strategy: t.shard_strategy || pfT.shard_strategy || "auto",
+                  shard_column: t.shard_column || pfT.shard_column || "",
+                  shard_count: Number(t.shard_count || pfT.shard_count || 0),
+                  custom_predicates:
+                    (t.custom_predicates && t.custom_predicates.length)
+                      ? t.custom_predicates
+                      : (pfT.custom_predicates || []),
                   key_columns: (t.key_columns && t.key_columns.length) ? t.key_columns : (pfT.key_columns || []),
                   reconcile_columns:
                     (t.reconcile_columns && t.reconcile_columns.length)

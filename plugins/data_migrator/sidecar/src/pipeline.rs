@@ -102,6 +102,7 @@ fn build_select_sql(
     select_exprs: &[String],
     predicate_sql: &str,
     partition_name: &str,
+    table_sample_sql: &str,
 ) -> String {
     let fq = match family {
         DialectFamily::PgDws(_) => qualify_pg_table(schema_name, table_name),
@@ -113,6 +114,9 @@ fn build_select_sql(
         DialectFamily::PgDws(_) if !partition_name.trim().is_empty() => {
             format!(" PARTITION ({})", quote_pg_ident(partition_name))
         }
+        DialectFamily::Inceptor if !table_sample_sql.trim().is_empty() => {
+            format!(" {}", table_sample_sql.trim())
+        }
         _ => String::new(),
     };
     let cols = select_exprs.join(", ");
@@ -122,6 +126,66 @@ fn build_select_sql(
     } else {
         format!("SELECT {} FROM {}{} WHERE {}", cols, fq, part_clause, pred)
     }
+}
+
+fn resolve_shard_select_sqls(
+    family: &DialectFamily,
+    schema_name: &str,
+    table_name: &str,
+    select_exprs: &[String],
+    sh: &ShardSpec,
+) -> Vec<String> {
+    if matches!(family, DialectFamily::PgDws(_)) && !sh.partition_names.is_empty() {
+        let mut out = Vec::with_capacity(sh.partition_names.len());
+        for p in &sh.partition_names {
+            let clean = p.trim();
+            if !clean.is_empty() {
+                out.push(build_select_sql(
+                    family,
+                    schema_name,
+                    table_name,
+                    select_exprs,
+                    &sh.predicate_sql,
+                    clean,
+                    "",
+                ));
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    vec![build_select_sql(
+        family,
+        schema_name,
+        table_name,
+        select_exprs,
+        &sh.predicate_sql,
+        &sh.partition_name,
+        &sh.table_sample_sql,
+    )]
+}
+
+fn is_transient_stream_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    // Never retry auth/TLS/handshake errors (those should fail fast for immediate fallback).
+    if low.contains("握手")
+        || low.contains("认证")
+        || low.contains("tls")
+        || low.contains("ssl")
+        || low.contains("pg_hba")
+        || low.contains("28p01")
+        || low.contains("28000")
+    {
+        return false;
+    }
+    low.contains("10060")
+        || low.contains("timed out")
+        || low.contains("timeout")
+        || low.contains("copy to stdout 读取中断")
+        || low.contains("fetchresults 流读取中断")
+        || low.contains("connection reset")
+        || low.contains("broken pipe")
 }
 
 fn make_staging_table_name() -> String {
@@ -212,6 +276,8 @@ pub fn execute_job_envelope(
             "ok": false,
             "rows_done": 0,
             "bytes_done": 0,
+            "rows_read": telemetry.rows_read(),
+            "bytes_read": telemetry.bytes_read(),
             "done_shards": 0,
             "failed_shards": 1,
             "sql_proofs": [],
@@ -496,6 +562,7 @@ fn run_chunk_fanout_to_target<R>(
     target_cols: &[String],
     masker: Option<RowMasker>,
     fanout_writers: usize,
+    writer_slot_base: usize,
     chunk_bytes: usize,
     commit_bytes: usize,
     mem_budget_bytes: usize,
@@ -503,7 +570,7 @@ fn run_chunk_fanout_to_target<R>(
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
     produce_chunks: R,
-) -> Result<(u64, u64), String>
+) -> Result<(u64, u64), (String, u64)>
 where
     R: FnOnce(
         &Sender<RawChunk>,
@@ -578,7 +645,7 @@ where
     let mut writer_handles = Vec::with_capacity(effective_writers);
     let first_writer_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-    for _ in 0..effective_writers {
+    for w_idx in 0..effective_writers {
         let rx = write_rx.clone();
         let ep = tgt_ep.clone();
         let fam = tgt_fam.clone();
@@ -594,6 +661,7 @@ where
         let r_failed = reader_failed.clone();
         let fw_err = first_writer_err.clone();
         let lag_ok = lag_probe_supported.clone();
+        let w_slot = writer_slot_base.saturating_add(w_idx);
 
         writer_handles.push(thread::spawn(move || -> Result<(), String> {
             tele_w.inc_writers();
@@ -605,6 +673,7 @@ where
                     &cols,
                     commit_bytes,
                     lag_limit_ms,
+                    w_slot,
                     &lag_ok,
                     &w_failed,
                     &r_failed,
@@ -621,7 +690,7 @@ where
                     &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
                 ),
                 DialectFamily::Inceptor => inceptor_batch_writer(
-                    &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
+                    &ep, &schema, &tbl, &cols, w_slot, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
                 ),
                 DialectFamily::Sqlite => sqlite_batch_writer(
                     &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
@@ -723,13 +792,11 @@ where
     } else {
         read_err.or(mask_err).or(root_writer_err)
     };
+    let committed_rows = shard_rows.load(Ordering::Relaxed);
     if let Some(err) = final_err {
-        return Err(err);
+        return Err((err, committed_rows));
     }
-    Ok((
-        shard_rows.load(Ordering::Relaxed),
-        shard_bytes.load(Ordering::Relaxed),
-    ))
+    Ok((committed_rows, shard_bytes.load(Ordering::Relaxed)))
 }
 
 /// Persistent high-speed PostgreSQL / Huawei DWS COPY FROM STDIN writer.
@@ -743,6 +810,7 @@ fn pg_persistent_copy_writer(
     target_cols: &[String],
     commit_bytes: usize,
     lag_limit_ms: u64,
+    writer_slot: usize,
     lag_supported: &AtomicBool,
     writer_failed: &AtomicBool,
     reader_failed: &AtomicBool,
@@ -764,7 +832,7 @@ fn pg_persistent_copy_writer(
         return Ok(());
     }
 
-    let mut conn = PgConn::connect(ep, 60, false)?;
+    let mut conn = PgConn::connect_with_slot(ep, 60, false, writer_slot)?;
     let hook_id = conn.register_cancel(cancel);
     let mut last_lag_check = Instant::now();
     let mut in_copy = false;
@@ -996,6 +1064,7 @@ fn inceptor_batch_writer(
     schema: &str,
     table: &str,
     target_cols: &[String],
+    writer_slot: usize,
     writer_failed: &AtomicBool,
     reader_failed: &AtomicBool,
     rx: &Receiver<RawChunk>,
@@ -1014,7 +1083,7 @@ fn inceptor_batch_writer(
     if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let mut conn = InceptorConn::connect(ep, 60)?;
+    let mut conn = InceptorConn::connect_with_slot(ep, 60, writer_slot)?;
     let hook_id = conn.register_cancel(cancel);
     let res = (|| -> Result<(), String> {
         for mut chunk in std::iter::once(first).chain(rx.iter()) {
@@ -1090,10 +1159,11 @@ fn sqlite_batch_writer(
 fn stream_source_shard(
     src_ep: &EndpointConfig,
     src_fam: &DialectFamily,
-    select_sql: &str,
+    select_sqls: &[String],
     batch_size: usize,
     chunk_bytes: usize,
     fanout_writers: usize,
+    slot_idx: usize,
     cancel: &CancelCoordinator,
     shard_cancel: &CancelCoordinator,
     telemetry: &Telemetry,
@@ -1102,7 +1172,7 @@ fn stream_source_shard(
 ) -> Result<(), String> {
     match src_fam {
         DialectFamily::PgDws(_) => {
-            let mut conn = PgConn::connect(src_ep, 60, true)?;
+            let mut conn = PgConn::connect_with_slot(src_ep, 60, true, slot_idx)?;
             let hook_id = conn.register_cancel(cancel);
             let shard_hook_id = conn.register_cancel(shard_cancel);
             // Warmup with smaller chunks (256KB..1MB) so all parallel writers ignite within <200ms even on 80k-row tables,
@@ -1114,16 +1184,29 @@ fn stream_source_shard(
                 2
             };
             let mut splitter = CsvChunkSplitter::new_with_warmup(chunk_bytes, warmup_bytes, warmup_chunks);
-            let res = conn.stream_copy_out_csv(select_sql, cancel, |raw| {
-                telemetry.add_read_bytes(raw.len() as u64);
-                splitter.push(raw, |bytes, rows| {
-                    telemetry.add_read_rows(rows);
-                    backpressure_wait()?;
-                    let chunk = RawChunk::new(bytes, rows, telemetry);
-                    tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
-                })
-            });
-            let finish_res = if res.is_ok() {
+            let mut stream_res: Result<(), String> = Ok(());
+            for sel_sql in select_sqls {
+                if cancel.is_aborted() || shard_cancel.is_aborted() {
+                    stream_res = Err("任务已强行中止".to_string());
+                    break;
+                }
+                match conn.stream_copy_out_csv(sel_sql, cancel, |raw| {
+                    telemetry.add_read_bytes(raw.len() as u64);
+                    splitter.push(raw, |bytes, rows| {
+                        telemetry.add_read_rows(rows);
+                        backpressure_wait()?;
+                        let chunk = RawChunk::new(bytes, rows, telemetry);
+                        tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                    })
+                }) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        stream_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            let finish_res = if stream_res.is_ok() {
                 splitter.finish(|bytes, rows| {
                     telemetry.add_read_rows(rows);
                     backpressure_wait()?;
@@ -1135,40 +1218,52 @@ fn stream_source_shard(
             };
             shard_cancel.unregister_hook(shard_hook_id);
             cancel.unregister_hook(hook_id);
-            res.map(|_| ())?;
+            stream_res?;
             finish_res
         }
         DialectFamily::Mysql | DialectFamily::Doris => {
             let mut conn = open_mysql_conn(src_ep, true)?;
             let hook_id = register_mysql_cancel(&conn, src_ep, cancel);
             let shard_hook_id = register_mysql_cancel(&conn, src_ep, shard_cancel);
-            let res = stream_mysql_to_csv(&mut conn, select_sql, chunk_bytes, cancel, |bytes, rows| {
-                telemetry.add_read(rows, bytes.len() as u64);
-                backpressure_wait()?;
-                let chunk = RawChunk::new(bytes, rows, telemetry);
-                tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
-            });
+            let mut res: Result<(), String> = Ok(());
+            for sel_sql in select_sqls {
+                res = stream_mysql_to_csv(&mut conn, sel_sql, chunk_bytes, cancel, |bytes, rows| {
+                    telemetry.add_read(rows, bytes.len() as u64);
+                    backpressure_wait()?;
+                    let chunk = RawChunk::new(bytes, rows, telemetry);
+                    tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
             shard_cancel.unregister_hook(shard_hook_id);
             cancel.unregister_hook(hook_id);
             res
         }
         DialectFamily::Inceptor => {
-            let mut conn = InceptorConn::connect(src_ep, 60)?;
+            let mut conn = InceptorConn::connect_with_slot(src_ep, 60, slot_idx)?;
             let hook_id = conn.register_cancel(cancel);
             let shard_hook_id = conn.register_cancel(shard_cancel);
-            let res = conn.stream_query_to_csv(
-                select_sql,
-                batch_size,
-                chunk_bytes,
-                fanout_writers,
-                cancel,
-                |bytes, rows| {
-                    telemetry.add_read(rows, bytes.len() as u64);
-                    backpressure_wait()?;
-                    let chunk = RawChunk::new(bytes, rows, telemetry);
-                    tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
-                },
-            );
+            let mut res: Result<(), String> = Ok(());
+            for sel_sql in select_sqls {
+                res = conn.stream_query_to_csv(
+                    sel_sql,
+                    batch_size,
+                    chunk_bytes,
+                    fanout_writers,
+                    cancel,
+                    |bytes, rows| {
+                        telemetry.add_read(rows, bytes.len() as u64);
+                        backpressure_wait()?;
+                        let chunk = RawChunk::new(bytes, rows, telemetry);
+                        tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                    },
+                );
+                if res.is_err() {
+                    break;
+                }
+            }
             shard_cancel.unregister_hook(shard_hook_id);
             cancel.unregister_hook(hook_id);
             res
@@ -1177,12 +1272,18 @@ fn stream_source_shard(
             let conn = open_sqlite_readonly(src_ep)?;
             let hook_id = register_sqlite_cancel(&conn, cancel);
             let shard_hook_id = register_sqlite_cancel(&conn, shard_cancel);
-            let res = stream_sqlite_to_csv(&conn, select_sql, chunk_bytes, cancel, |bytes, rows| {
-                telemetry.add_read(rows, bytes.len() as u64);
-                backpressure_wait()?;
-                let chunk = RawChunk::new(bytes, rows, telemetry);
-                tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
-            });
+            let mut res: Result<(), String> = Ok(());
+            for sel_sql in select_sqls {
+                res = stream_sqlite_to_csv(&conn, sel_sql, chunk_bytes, cancel, |bytes, rows| {
+                    telemetry.add_read(rows, bytes.len() as u64);
+                    backpressure_wait()?;
+                    let chunk = RawChunk::new(bytes, rows, telemetry);
+                    tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
             shard_cancel.unregister_hook(shard_hook_id);
             cancel.unregister_hook(hook_id);
             res
@@ -1323,51 +1424,84 @@ fn run_db2db_job(
                     break;
                 }
                 let t0 = Instant::now();
-                let sel_sql = build_select_sql(
+                let sel_sqls = resolve_shard_select_sqls(
                     &src_fam_c,
                     &src_schema,
                     &src_table,
                     &select_exprs,
-                    &sh.predicate_sql,
-                    &sh.partition_name,
+                    &sh,
                 );
                 if let Ok(mut ps) = proofs_c.lock() {
-                    if ps.len() < 8 {
-                        ps.push(sel_sql.clone());
+                    for s in &sel_sqls {
+                        if ps.len() >= 8 {
+                            break;
+                        }
+                        ps.push(s.clone());
                     }
                 }
                 emit_c.emit_shard_update(&sh, "running", 0, 0, 0, "");
 
-                let res = run_chunk_fanout_to_target(
-                    &tgt_ep_c,
-                    &tgt_fam_c,
-                    &tgt_schema,
-                    &write_tbl,
-                    &target_cols,
-                    masker_c.clone(),
-                    fanout_writers,
-                    chunk_bytes,
-                    commit_bytes,
-                    per_shard_mem,
-                    lag_limit,
-                    &cancel_c,
-                    &tele_c,
-                    |tx, shard_cancel, bp| {
-                        stream_source_shard(
-                            &src_ep_c,
-                            &src_fam_c,
-                            &sel_sql,
-                            batch_size,
-                            chunk_bytes,
-                            fanout_writers,
-                            &cancel_c,
-                            shard_cancel,
-                            &tele_c,
-                            tx,
-                            bp,
-                        )
-                    },
-                );
+                let mut attempt = 0usize;
+                let res = loop {
+                    let slot = sh.shard_idx.saturating_add(attempt);
+                    let w_slot_base = sh.shard_idx.saturating_mul(fanout_writers.max(1)).saturating_add(attempt);
+                    let run_once = run_chunk_fanout_to_target(
+                        &tgt_ep_c,
+                        &tgt_fam_c,
+                        &tgt_schema,
+                        &write_tbl,
+                        &target_cols,
+                        masker_c.clone(),
+                        fanout_writers,
+                        w_slot_base,
+                        chunk_bytes,
+                        commit_bytes,
+                        per_shard_mem,
+                        lag_limit,
+                        &cancel_c,
+                        &tele_c,
+                        |tx, shard_cancel, bp| {
+                            stream_source_shard(
+                                &src_ep_c,
+                                &src_fam_c,
+                                &sel_sqls,
+                                batch_size,
+                                chunk_bytes,
+                                fanout_writers,
+                                slot,
+                                &cancel_c,
+                                shard_cancel,
+                                &tele_c,
+                                tx,
+                                bp,
+                            )
+                        },
+                    );
+                    match run_once {
+                        Ok(ok_v) => break Ok(ok_v),
+                        Err((err_msg, committed_rows)) => {
+                            // Zero-duplicate automatic retry ONLY when 0 rows were committed to target DB!
+                            if attempt == 0
+                                && committed_rows == 0
+                                && !cancel_c.is_aborted()
+                                && !cancel_c.is_paused()
+                                && is_transient_stream_error(&err_msg)
+                            {
+                                attempt += 1;
+                                for _ in 0..15 {
+                                    if cancel_c.is_aborted() || cancel_c.is_paused() {
+                                        break;
+                                    }
+                                    thread::sleep(Duration::from_millis(100));
+                                }
+                                if !cancel_c.is_aborted() && !cancel_c.is_paused() {
+                                    continue;
+                                }
+                            }
+                            break Err(err_msg);
+                        }
+                    }
+                };
 
                 let elapsed = t0.elapsed().as_millis() as u64;
                 match res {
@@ -1431,6 +1565,8 @@ fn run_db2db_job(
         "ok": final_errors.is_empty(),
         "rows_done": total_rows.load(Ordering::Relaxed),
         "bytes_done": total_bytes.load(Ordering::Relaxed),
+        "rows_read": telemetry.rows_read(),
+        "bytes_read": telemetry.bytes_read(),
         "done_shards": done_shards.load(Ordering::Relaxed),
         "failed_shards": failed_shards.load(Ordering::Relaxed),
         "sql_proofs": final_proofs,
@@ -1519,17 +1655,19 @@ fn run_export_job(
                     break;
                 }
                 let t0 = Instant::now();
-                let sel_sql = build_select_sql(
+                let sel_sqls = resolve_shard_select_sqls(
                     &src_fam_c,
                     &src_schema,
                     &src_table,
                     &select_exprs,
-                    &sh.predicate_sql,
-                    &sh.partition_name,
+                    &sh,
                 );
                 if let Ok(mut ps) = proofs_c.lock() {
-                    if ps.len() < 8 {
-                        ps.push(sel_sql.clone());
+                    for s in &sel_sqls {
+                        if ps.len() >= 8 {
+                            break;
+                        }
+                        ps.push(s.clone());
                     }
                 }
                 emit_c.emit_shard_update(&sh, "running", 0, 0, 0, "");
@@ -1549,7 +1687,8 @@ fn run_export_job(
                     let shard_cancel_r = CancelCoordinator::new();
                     let shard_cancel_w = shard_cancel_r.clone();
                     let tele_r = tele_c.clone();
-                    let sel_r = sel_sql.clone();
+                    let sel_r = sel_sqls.clone();
+                    let slot_r = sh.shard_idx;
                     let reader_th = thread::spawn(move || {
                         tele_r.inc_readers();
                         let r = stream_source_shard(
@@ -1559,6 +1698,7 @@ fn run_export_job(
                             batch_size,
                             chunk_bytes,
                             1,
+                            slot_r,
                             &cancel_r,
                             &shard_cancel_r,
                             &tele_r,
@@ -1658,6 +1798,8 @@ fn run_export_job(
         "ok": final_errors.is_empty(),
         "rows_done": total_rows.load(Ordering::Relaxed),
         "bytes_done": total_bytes.load(Ordering::Relaxed),
+        "rows_read": telemetry.rows_read(),
+        "bytes_read": telemetry.bytes_read(),
         "done_shards": done_shards.load(Ordering::Relaxed),
         "failed_shards": failed_shards.load(Ordering::Relaxed),
         "sql_proofs": final_proofs,
@@ -1750,6 +1892,7 @@ fn run_restore_job(
             &env.target_cols,
             masker.clone(),
             eff_writers,
+            sh.shard_idx.saturating_mul(eff_writers.max(1)),
             chunk_bytes,
             commit_bytes,
             mem_budget_bytes,
@@ -1782,7 +1925,7 @@ fn run_restore_job(
                 done_shards += 1;
                 emitter.emit_shard_update(&sh, "done", r, b, elapsed, "");
             }
-            Err(e) => {
+            Err((e, _committed)) => {
                 if cancel.is_aborted() {
                     emitter.emit_shard_update(&sh, "pending", 0, 0, elapsed, "");
                     break;
@@ -1816,6 +1959,8 @@ fn run_restore_job(
         "ok": errors.is_empty(),
         "rows_done": total_rows,
         "bytes_done": total_bytes,
+        "rows_read": telemetry.rows_read(),
+        "bytes_read": telemetry.bytes_read(),
         "done_shards": done_shards,
         "failed_shards": failed_shards,
         "sql_proofs": final_proofs,
@@ -1838,20 +1983,61 @@ mod tests {
     fn test_build_select_sql_with_dws_partition() {
         let fam = DialectFamily::PgDws("DWS".to_string());
         let cols = vec!["\"id\"".to_string(), "\"amt\"".to_string()];
-        let s1 = build_select_sql(&fam, "dw", "fact_tx", &cols, "", "p_202612");
+        let s1 = build_select_sql(&fam, "dw", "fact_tx", &cols, "", "p_202612", "");
         assert_eq!(
             s1,
             "SELECT \"id\", \"amt\" FROM \"dw\".\"fact_tx\" PARTITION (\"p_202612\")"
         );
-        let s2 = build_select_sql(&fam, "dw", "fact_tx", &cols, "amt > 0", "p_202612");
+        let s2 = build_select_sql(&fam, "dw", "fact_tx", &cols, "amt > 0", "p_202612", "");
         assert_eq!(
             s2,
             "SELECT \"id\", \"amt\" FROM \"dw\".\"fact_tx\" PARTITION (\"p_202612\") WHERE amt > 0"
         );
-        let s3 = build_select_sql(&fam, "dw", "fact_tx", &cols, "amt > 0", "");
+        let s3 = build_select_sql(&fam, "dw", "fact_tx", &cols, "amt > 0", "", "");
         assert_eq!(
             s3,
             "SELECT \"id\", \"amt\" FROM \"dw\".\"fact_tx\" WHERE amt > 0"
+        );
+
+        // Inceptor TABLESAMPLE bucket sharding
+        let inc_fam = DialectFamily::Inceptor;
+        let inc_cols = vec!["`id`".to_string(), "`amt`".to_string()];
+        let s_inc = build_select_sql(
+            &inc_fam,
+            "dw_bank",
+            "fact_tx",
+            &inc_cols,
+            "dt = '20261214'",
+            "",
+            "TABLESAMPLE(BUCKET 2 OUT OF 8)",
+        );
+        assert_eq!(
+            s_inc,
+            "SELECT `id`, `amt` FROM `dw_bank`.`fact_tx` TABLESAMPLE(BUCKET 2 OUT OF 8) WHERE dt = '20261214'"
+        );
+
+        // DWS grouped multi-partition shard SQL expansion
+        let sh = ShardSpec {
+            shard_id: "g0".to_string(),
+            shard_idx: 0,
+            label: "分区组 #1".to_string(),
+            predicate_sql: "amt > 0".to_string(),
+            partition_name: String::new(),
+            partition_names: vec!["p_01".to_string(), "p_02".to_string()],
+            table_sample_sql: String::new(),
+            status: "pending".to_string(),
+            strategy: "partition".to_string(),
+            archive_shard: None,
+        };
+        let sqls = resolve_shard_select_sqls(&fam, "dw", "fact_tx", &cols, &sh);
+        assert_eq!(sqls.len(), 2);
+        assert_eq!(
+            sqls[0],
+            "SELECT \"id\", \"amt\" FROM \"dw\".\"fact_tx\" PARTITION (\"p_01\") WHERE amt > 0"
+        );
+        assert_eq!(
+            sqls[1],
+            "SELECT \"id\", \"amt\" FROM \"dw\".\"fact_tx\" PARTITION (\"p_02\") WHERE amt > 0"
         );
     }
 

@@ -162,6 +162,14 @@ impl Telemetry {
         self.bytes_written.load(Ordering::Relaxed)
     }
 
+    pub fn rows_read(&self) -> u64 {
+        self.rows_read.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
     }

@@ -2,22 +2,51 @@
 
 核心目标：
 1. 彻底告别盲目 MOD(hash) 导致的源库 N 倍全表扫描；
-2. 遵循「同实例内推 -> 自定义条件 -> 分区裁剪 -> 物理块(ctid/ROWID/rowid) -> 索引数值/时间分位数(+空值兜底) -> 单流顺序读扇出并发写」决策树；
+2. 遵循「同实例内推 -> 自定义条件 -> 原生分区(支持超多分区均衡分组) -> Inceptor 物理分桶(TABLESAMPLE) -> DWS 物理 DN(xc_node_id) -> 物理块(SQLite rowid / PG ctid) -> 数值与日期时间分位数(+空值兜底) -> 单流顺序读扇出并发写」决策树；
 3. 按源/目标库类型、是否启用脱敏与 Rust Sidecar 就绪态自动择优选择 Tier 0~4 通道。
 """
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
-from typing import Any, Dict, List, Optional, Sequence
+import re
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .db_session import get_endpoint_fingerprint, open_readonly_conn
 from .masking import has_active_masking, render_sql_variables
 from .type_mapper import normalize_dialect, qualify_table, quote_ident
 
 RUST_NATIVE_DIALECTS = frozenset({"DWS", "PGSQL", "KINGBASE", "INCEPTOR", "MYSQL", "OCEANBASE", "TIDB", "GBASE", "DORIS", "STARROCKS", "SQLITE"})
+
+DWS_MAX_PARTITIONS = 10000
+DWS_DIRECT_PARTITIONS_LIMIT = 64
+INCEPTOR_MAX_PARTITIONS = 5000
+INCEPTOR_DIRECT_PARTITIONS_LIMIT = 32
+_HIVE_DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
+
+_PREFERRED_TIME_COL_HINTS = (
+    "biz_date",
+    "data_date",
+    "etl_dt",
+    "etl_date",
+    "stat_date",
+    "tx_date",
+    "tran_date",
+    "trade_date",
+    "acct_date",
+    "busi_date",
+    "dt",
+    "pt",
+    "create_time",
+    "created_at",
+    "update_time",
+    "updated_at",
+    "tx_time",
+    "trans_time",
+)
 
 PERF_PRESETS: Dict[str, Dict[str, Any]] = {
     "gentle": {
@@ -26,6 +55,7 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
         "tag": "生产源库默认",
         "reader_concurrency": 2,
         "writer_concurrency": 4,
+        "table_concurrency": 1,
         "batch_size": 10000,
         "memory_budget_mb": 256,
         "chunk_bytes_mb": 4,
@@ -42,6 +72,7 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
         "tag": "推荐",
         "reader_concurrency": 4,
         "writer_concurrency": 8,
+        "table_concurrency": 2,
         "batch_size": 20000,
         "memory_budget_mb": 1024,
         "chunk_bytes_mb": 8,
@@ -58,6 +89,7 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
         "tag": "应急大表",
         "reader_concurrency": 8,
         "writer_concurrency": 16,
+        "table_concurrency": 4,
         "batch_size": 50000,
         "memory_budget_mb": 3072,
         "chunk_bytes_mb": 16,
@@ -83,6 +115,10 @@ def resolve_perf_config(preset_id: str, advanced: Optional[Dict[str, Any]] = Non
         base["writer_concurrency"] = max(1, min(32, int(adv["writer_concurrency"])))
     else:
         base["writer_concurrency"] = min(base["writer_concurrency"], max(4, cpu_cnt * 2))
+    if "table_concurrency" in adv and adv["table_concurrency"] is not None:
+        base["table_concurrency"] = max(1, min(8, int(adv["table_concurrency"])))
+    else:
+        base["table_concurrency"] = max(1, min(8, int(base.get("table_concurrency", 1))))
     if "batch_size" in adv and adv["batch_size"] is not None:
         base["batch_size"] = max(500, min(100000, int(adv["batch_size"])))
     if "memory_budget_mb" in adv and adv["memory_budget_mb"] is not None:
@@ -251,7 +287,12 @@ def _is_numeric_type(dtype: str) -> bool:
 
 def _is_time_type(dtype: str) -> bool:
     low = str(dtype or "").lower()
-    return any(tok in low for tok in ("date", "time"))
+    return any(tok in low for tok in ("date", "time")) and "varchar" not in low and "char" not in low
+
+
+def _is_string_type(dtype: str) -> bool:
+    low = str(dtype or "").lower()
+    return any(tok in low for tok in ("char", "text", "string", "clob"))
 
 
 def _combine_predicates(base_where: str, shard_pred: str) -> str:
@@ -262,6 +303,284 @@ def _combine_predicates(base_where: str, shard_pred: str) -> str:
     return b or s
 
 
+def _sql_escape_literal(val: str, dt: str) -> str:
+    s = str(val)
+    if dt in ("INCEPTOR", "MYSQL", "OCEANBASE", "TIDB", "GBASE", "DORIS", "STARROCKS"):
+        return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    return "'" + s.replace("'", "''") + "'"
+
+
+def _parse_pg_array_text(raw_text: str) -> List[str]:
+    """解析 PostgreSQL/DWS `histogram_bounds::text`（支持带引号时间戳、转义引号与裸数值）."""
+    s = str(raw_text or "").strip()
+    if s.startswith("{") and s.endswith("}"):
+        s = s[1:-1]
+    if not s:
+        return []
+    out: List[str] = []
+    buf: List[str] = []
+    in_quotes = False
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_quotes:
+            if ch == "\\" and i + 1 < n:
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                if i + 1 < n and s[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                in_quotes = False
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        else:
+            if ch == '"':
+                in_quotes = True
+                i += 1
+            elif ch == ",":
+                tok = "".join(buf).strip()
+                if tok and tok.upper() != "NULL":
+                    out.append(tok)
+                buf = []
+                i += 1
+            else:
+                buf.append(ch)
+                i += 1
+    tail = "".join(buf).strip()
+    if tail and tail.upper() != "NULL":
+        out.append(tail)
+    return out
+
+
+def _parse_temporal_value(val: Any) -> Tuple[Optional[datetime.datetime], str]:
+    """解析 DATE/TIMESTAMP/CHAR(8) 日期值并返回 (datetime, format_kind)."""
+    if isinstance(val, datetime.datetime):
+        return val.replace(tzinfo=None), "datetime"
+    if isinstance(val, datetime.date):
+        return datetime.datetime(val.year, val.month, val.day), "date"
+    s = str(val or "").strip()
+    if not s:
+        return None, ""
+    if re.fullmatch(r"\d{8}", s):
+        try:
+            return datetime.datetime.strptime(s, "%Y%m%d"), "ymd8"
+        except ValueError:
+            return None, ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        try:
+            return datetime.datetime.strptime(s, "%Y-%m-%d"), "date"
+        except ValueError:
+            return None, ""
+    if re.fullmatch(r"\d{4}/\d{2}/\d{2}", s):
+        try:
+            return datetime.datetime.strptime(s, "%Y/%m/%d"), "slash_date"
+        except ValueError:
+            return None, ""
+    clean = s.replace("T", " ").split("+")[0].split(".")[0].strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S", "%Y%m%d%H%M%S"):
+        try:
+            return datetime.datetime.strptime(clean, fmt), "datetime"
+        except ValueError:
+            continue
+    return None, ""
+
+
+def _format_temporal_value(dt_val: datetime.datetime, kind: str) -> str:
+    if kind == "ymd8":
+        return dt_val.strftime("%Y%m%d")
+    if kind == "date":
+        return dt_val.strftime("%Y-%m-%d")
+    if kind == "slash_date":
+        return dt_val.strftime("%Y/%m/%d")
+    return dt_val.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _interpolate_temporal_cuts(lo_raw: Any, hi_raw: Any, target_n: int) -> List[str]:
+    """根据最小/最大时间值生成严格递增的半开区间切点（支持 DATE/TIMESTAMP/CHAR(8)）."""
+    lo_dt, kind_lo = _parse_temporal_value(lo_raw)
+    hi_dt, kind_hi = _parse_temporal_value(hi_raw)
+    if lo_dt is None or hi_dt is None or hi_dt <= lo_dt or target_n <= 1:
+        return []
+    kind = kind_lo or kind_hi or "date"
+    total_sec = (hi_dt - lo_dt).total_seconds()
+    if total_sec <= 0:
+        return []
+    cuts: List[str] = []
+    seen: set[str] = set()
+    lo_str = _format_temporal_value(lo_dt, kind)
+    hi_str = _format_temporal_value(hi_dt, kind)
+    for i in range(1, target_n):
+        offset_sec = total_sec * i / target_n
+        cur_dt = lo_dt + datetime.timedelta(seconds=offset_sec)
+        if kind in ("ymd8", "date", "slash_date"):
+            cur_dt = datetime.datetime(cur_dt.year, cur_dt.month, cur_dt.day)
+        else:
+            cur_dt = cur_dt.replace(microsecond=0)
+        s = _format_temporal_value(cur_dt, kind)
+        if s > lo_str and s <= hi_str and s not in seen:
+            seen.add(s)
+            cuts.append(s)
+    cuts.sort()
+    return cuts
+
+
+def _exec_ro_rows(
+    conn: Any,
+    dt: str,
+    sql: str,
+    params: Optional[Tuple[Any, ...]] = None,
+    *,
+    max_rows: int = 5000,
+) -> List[List[Any]]:
+    """统一只读查询辅助：兼容 InceptorThriftClient (execute_query) 与标准 DB-API (cursor)."""
+    if dt == "INCEPTOR" or not hasattr(conn, "cursor"):
+        if hasattr(conn, "execute_query"):
+            rows = conn.execute_query(sql, max_rows=max_rows) or []
+            return [list(r) for r in rows]
+        return []
+    cur = conn.cursor()
+    try:
+        if params is not None:
+            cur.execute(sql, params)
+        else:
+            cur.execute(sql)
+        if hasattr(cur, "fetchall"):
+            rows = cur.fetchall() or []
+            return [list(r) for r in rows]
+        one = cur.fetchone() if hasattr(cur, "fetchone") else None
+        return [list(one)] if one is not None else []
+    finally:
+        cur.close()
+
+
+def _pack_dws_partition_groups(
+    part_entries: Sequence[Tuple[str, int]],
+    group_count: int,
+) -> List[List[str]]:
+    """按分区估算行数 LPT 贪心均衡分组，确保每个分区恰好归属 1 组（零遗漏、零重叠、防大分区长尾）."""
+    n = len(part_entries)
+    g = max(1, min(int(group_count), n))
+    has_weights = any(w > 0 for _, w in part_entries)
+    if not has_weights:
+        groups: List[List[str]] = [[] for _ in range(g)]
+        for idx, (pname, _) in enumerate(part_entries):
+            groups[(idx * g) // n].append(pname)
+        return [grp for grp in groups if grp]
+
+    sorted_items = sorted(part_entries, key=lambda x: (-x[1], x[0]))
+    bins: List[Tuple[int, List[str]]] = [(0, []) for _ in range(g)]
+    for pname, weight in sorted_items:
+        best_i = min(range(g), key=lambda idx: (bins[idx][0], len(bins[idx][1])))
+        cur_w, cur_list = bins[best_i]
+        cur_list.append(pname)
+        bins[best_i] = (cur_w + max(1, weight), cur_list)
+    return [grp for _, grp in bins if grp]
+
+
+def _pack_inceptor_partition_groups(
+    part_preds: Sequence[Dict[str, Any]],
+    group_count: int,
+) -> List[Dict[str, str]]:
+    """将大量星环 Inceptor 分区合并为均衡分片组，单分区列自动生成简洁 IN (...) 谓词."""
+    n = len(part_preds)
+    g = max(1, min(int(group_count), n))
+    buckets: List[List[Dict[str, Any]]] = [[] for _ in range(g)]
+    for idx, item in enumerate(part_preds):
+        buckets[(idx * g) // n].append(item)
+
+    out: List[Dict[str, str]] = []
+    for bidx, items in enumerate(buckets):
+        if not items:
+            continue
+        single_cols = {
+            str(it.get("single_col") or "")
+            for it in items
+            if it.get("single_col") and it.get("single_val") is not None
+        }
+        all_simple_same_col = (
+            len(single_cols) == 1
+            and all(it.get("single_col") and it.get("single_val") is not None for it in items)
+        )
+        if all_simple_same_col:
+            col_name = next(iter(single_cols))
+            vals_sql = ", ".join(_sql_escape_literal(str(it["single_val"]), "INCEPTOR") for it in items)
+            pred = f"{quote_ident(col_name, 'INCEPTOR')} IN ({vals_sql})"
+        else:
+            pred = " OR ".join(f"({it['predicate']})" for it in items)
+        first_lbl = str(items[0].get("label") or "")
+        last_lbl = str(items[-1].get("label") or "")
+        lbl = (
+            f"分区组 #{bidx + 1} ({len(items)} 分区: {first_lbl}..{last_lbl})"
+            if len(items) > 1
+            else f"分区 {first_lbl}"
+        )
+        out.append({"label": lbl, "predicate": pred})
+    return out
+
+
+def _choose_bucket_divisor(num_buckets: int, target_n: int) -> int:
+    """为 Inceptor/Hive 分桶表选择整除总桶数的 TABLESAMPLE(BUCKET i OUT OF d) 分母 d（零重扫、零漏桶）."""
+    nb = int(num_buckets)
+    if nb < 2:
+        return 1
+    cap = min(nb, 64)
+    divisors = [d for d in range(2, cap + 1) if nb % d == 0]
+    if not divisors:
+        # 质数桶数且 <= 64 时直接按桶数全并行；过大质数桶不强切以防越界
+        return nb if nb <= 64 else 1
+    # 优先选 >= target_n 且 <= target_n * 2 的最小约数，否则选最接近 target_n 的约数
+    goal = max(2, int(target_n))
+    ge_cands = [d for d in divisors if goal <= d <= goal * 2]
+    if ge_cands:
+        return min(ge_cands)
+    return min(divisors, key=lambda d: (abs(d - goal), -d))
+
+
+def _parse_inceptor_describe_formatted(rows: Sequence[Sequence[Any]]) -> Tuple[int, int]:
+    """从 Inceptor `DESCRIBE FORMATTED` 输出提取 (num_buckets, estimated_rows)."""
+    num_buckets = 0
+    est_rows = 0
+    for r in rows:
+        cells = [str(c).strip() if c is not None else "" for c in r]
+        if not any(cells):
+            continue
+        k0 = cells[0].lower().rstrip(":")
+        k1 = cells[1].lower().rstrip(":") if len(cells) > 1 else ""
+        v1 = cells[1] if len(cells) > 1 else ""
+        v2 = cells[2] if len(cells) > 2 else ""
+        if k0 == "num buckets" and v1:
+            try:
+                val = int(v1)
+                if val >= 2:
+                    num_buckets = val
+            except ValueError:
+                pass
+        elif k1 == "num buckets" and v2:
+            try:
+                val = int(v2)
+                if val >= 2:
+                    num_buckets = val
+            except ValueError:
+                pass
+        elif k0 == "numrows" and v1:
+            try:
+                est_rows = max(est_rows, int(v1))
+            except ValueError:
+                pass
+        elif k1 == "numrows" and v2:
+            try:
+                est_rows = max(est_rows, int(v2))
+            except ValueError:
+                pass
+    return num_buckets, est_rows
+
+
 def probe_source_table_stats(
     ctx: Any,
     connection_id: str,
@@ -269,7 +588,7 @@ def probe_source_table_stats(
     table_name: str,
     base_where: str = "",
 ) -> Dict[str, Any]:
-    """轻量探测源表行数估算、SQLite rowid 边界或分区特征（不触发全表扫崩溃）."""
+    """轻量探测源表行数估算、DWS 分区/物理 DN 分布、Inceptor 分区/分桶或 PG/SQLite 物理块特征（绝不触发全表扫崩溃）."""
     prof = ctx.connection_hub.require_profile(connection_id)
     dt = normalize_dialect(getattr(prof, "db_type", ""))
     fq = qualify_table(schema_name, table_name, dt)
@@ -279,23 +598,34 @@ def probe_source_table_stats(
         "rowid_min": None,
         "rowid_max": None,
         "partitions": [],
+        "dws_partition_entries": [],
+        "dws_locator_type": "",
+        "dws_dn_node_ids": [],
+        "inceptor_partitions": [],
+        "inceptor_num_buckets": 0,
+        "relpages": 0,
+        "relkind": "r",
+        "is_cstore": False,
     }
     try:
         with open_readonly_conn(ctx, connection_id, timeout_sec=12) as conn:
             if dt == "INCEPTOR":
                 if hasattr(conn, "execute_query"):
                     try:
-                        prows = conn.execute_query(f"SHOW PARTITIONS {fq}", max_rows=257) or []
-                        if 2 <= len(prows) <= 256:
-                            part_preds: List[Dict[str, str]] = []
+                        prows = conn.execute_query(f"SHOW PARTITIONS {fq}", max_rows=INCEPTOR_MAX_PARTITIONS + 1) or []
+                        if 2 <= len(prows) <= INCEPTOR_MAX_PARTITIONS:
+                            part_preds: List[Dict[str, Any]] = []
                             valid = True
                             for r in prows:
                                 spec = str(r[0] if r else "").strip()
-                                if not spec or "=" not in spec or "__HIVE_DEFAULT_PARTITION__" in spec:
+                                if not spec or "=" not in spec:
                                     valid = False
                                     break
+                                segs = spec.split("/")
                                 clauses: List[str] = []
-                                for seg in spec.split("/"):
+                                single_col = ""
+                                single_val: Optional[str] = None
+                                for seg in segs:
                                     if "=" not in seg:
                                         valid = False
                                         break
@@ -305,14 +635,40 @@ def probe_source_table_stats(
                                     if not pk:
                                         valid = False
                                         break
-                                    pv_esc = pv.replace("\\", "\\\\").replace("'", "\\'")
-                                    clauses.append(f"{quote_ident(pk, 'INCEPTOR')} = '{pv_esc}'")
+                                    q_pk = quote_ident(pk, "INCEPTOR")
+                                    if pv == _HIVE_DEFAULT_PARTITION:
+                                        clauses.append(
+                                            f"({q_pk} IS NULL OR CAST({q_pk} AS STRING) = '' OR CAST({q_pk} AS STRING) = '{_HIVE_DEFAULT_PARTITION}')"
+                                        )
+                                    else:
+                                        clauses.append(f"{q_pk} = {_sql_escape_literal(pv, 'INCEPTOR')}")
+                                        if len(segs) == 1:
+                                            single_col = pk
+                                            single_val = pv
                                 if not valid or not clauses:
                                     valid = False
                                     break
-                                part_preds.append({"label": spec, "predicate": " AND ".join(clauses)})
+                                part_preds.append(
+                                    {
+                                        "label": spec,
+                                        "predicate": " AND ".join(clauses),
+                                        "single_col": single_col,
+                                        "single_val": single_val,
+                                    }
+                                )
                             if valid and len(part_preds) >= 2:
                                 stats["inceptor_partitions"] = part_preds
+                    except Exception:
+                        pass
+
+                    # 轻量读取 DESCRIBE FORMATTED 获取分桶数 (Num Buckets) 与表统计行数 (numRows)
+                    try:
+                        drows = conn.execute_query(f"DESCRIBE FORMATTED {fq}", max_rows=400) or []
+                        nb, est_r = _parse_inceptor_describe_formatted(drows)
+                        if nb >= 2:
+                            stats["inceptor_num_buckets"] = nb
+                        if est_r > stats["estimated_rows"]:
+                            stats["estimated_rows"] = est_r
                     except Exception:
                         pass
                 return stats
@@ -340,7 +696,11 @@ def probe_source_table_stats(
                         pass
                     cur.execute(
                         """
-                        SELECT GREATEST(0, COALESCE(c.reltuples, 0))::bigint
+                        SELECT
+                            GREATEST(0, COALESCE(c.reltuples, 0))::bigint,
+                            GREATEST(0, COALESCE(c.relpages, 0))::bigint,
+                            COALESCE(c.relkind::text, 'r'),
+                            COALESCE(array_to_string(c.reloptions, ','), '')
                         FROM pg_class c
                         JOIN pg_namespace n ON n.oid = c.relnamespace
                         WHERE n.nspname = %s AND c.relname = %s
@@ -350,41 +710,137 @@ def probe_source_table_stats(
                     row = cur.fetchone()
                     if row and row[0] is not None:
                         stats["estimated_rows"] = int(row[0])
-                    # 轻量探测华为 DWS 原生分区表清单（pg_partition, parttype='p'），同时汇总分区 reltuples 补全父表估算行数
+                        if len(row) >= 2 and row[1] is not None:
+                            try:
+                                stats["relpages"] = max(0, int(row[1]))
+                            except (TypeError, ValueError):
+                                pass
+                        if len(row) >= 3 and row[2] is not None:
+                            stats["relkind"] = str(row[2]).strip()
+                        if len(row) >= 4 and row[3] is not None:
+                            opt_low = str(row[3]).lower()
+                            stats["is_cstore"] = any(tok in opt_low for tok in ("orientation=column", "orientation = column", "orc"))
+                    # 华为 DWS：1) 轻量探测原生分区表清单（上限放宽至 10000，支持超多分区自动均衡分组）
                     if dt == "DWS":
                         try:
                             cur.execute(
-                                """
+                                f"""
                                 SELECT p.relname, GREATEST(0, COALESCE(p.reltuples, 0))::bigint
                                 FROM pg_partition p
                                 JOIN pg_class c ON p.parentid = c.oid
                                 JOIN pg_namespace n ON c.relnamespace = n.oid
                                 WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'r' AND p.parttype = 'p'
                                 ORDER BY p.oid
-                                LIMIT 513
+                                LIMIT {DWS_MAX_PARTITIONS + 1}
                                 """,
                                 (schema_name or "public", table_name),
                             )
                             prows = cur.fetchall() or []
-                            # 严禁静默截断分区导致漏数：仅完整返回 <= 512 个分区时采纳分区清单与汇总估算行数
-                            if 1 <= len(prows) <= 512:
-                                part_names = [str(r[0]).strip() for r in prows if r and str(r[0] or "").strip()]
-                                part_rows_sum = sum(
-                                    max(0, int(r[1] or 0))
-                                    for r in prows
-                                    if r and len(r) > 1 and r[1] is not None
-                                )
+                            # 严禁静默截断分区导致漏数：仅完整返回 <= DWS_MAX_PARTITIONS 个分区时采纳
+                            if 1 <= len(prows) <= DWS_MAX_PARTITIONS:
+                                entries: List[Tuple[str, int]] = []
+                                for r in prows:
+                                    if not r:
+                                        continue
+                                    pn = str(r[0] or "").strip()
+                                    if not pn:
+                                        continue
+                                    pr = max(0, int(r[1] or 0)) if (len(r) > 1 and r[1] is not None) else 0
+                                    entries.append((pn, pr))
+                                part_rows_sum = sum(pr for _, pr in entries)
                                 if part_rows_sum > stats["estimated_rows"]:
                                     stats["estimated_rows"] = part_rows_sum
-                                if len(part_names) >= 2:
-                                    stats["partitions"] = part_names
+                                if len(entries) >= 2:
+                                    stats["partitions"] = [pn for pn, _ in entries]
+                                    stats["dws_partition_entries"] = entries
+                        except Exception:
+                            try:
+                                if hasattr(conn, "rollback"):
+                                    conn.rollback()
+                                cur.execute("SET LOCAL statement_timeout = 3000")
+                            except Exception:
+                                pass
+                            stats["partitions"] = []
+                            stats["dws_partition_entries"] = []
+
+                        # 华为 DWS：2) 轻量探测表分布类型与物理 DN 清单（仅非复制表 H/N/G/L/M 允许按 xc_node_id 并行切片）
+                        try:
+                            xc_row = None
+                            try:
+                                cur.execute(
+                                    """
+                                    SELECT xc.pclocatortype::text, COALESCE(g.group_members::text, '')
+                                    FROM pgxc_class xc
+                                    JOIN pg_class c ON xc.pcrelid = c.oid
+                                    JOIN pg_namespace n ON c.relnamespace = n.oid
+                                    LEFT JOIN pgxc_group g ON g.group_name = xc.pgroup
+                                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'r'
+                                    LIMIT 1
+                                    """,
+                                    (schema_name or "public", table_name),
+                                )
+                                xc_row = cur.fetchone()
+                            except Exception:
+                                if hasattr(conn, "rollback"):
+                                    conn.rollback()
+                                try:
+                                    cur.execute("SET LOCAL statement_timeout = 3000")
+                                except Exception:
+                                    pass
+                                cur.execute(
+                                    """
+                                    SELECT xc.pclocatortype::text, ''
+                                    FROM pgxc_class xc
+                                    JOIN pg_class c ON xc.pcrelid = c.oid
+                                    JOIN pg_namespace n ON c.relnamespace = n.oid
+                                    WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'r'
+                                    LIMIT 1
+                                    """,
+                                    (schema_name or "public", table_name),
+                                )
+                                xc_row = cur.fetchone()
+                            loc_type = (
+                                xc_row[0].strip().upper()
+                                if (xc_row and isinstance(xc_row[0], str) and len(xc_row[0].strip()) == 1)
+                                else ""
+                            )
+                            if loc_type in ("H", "N", "G", "L", "M"):
+                                stats["dws_locator_type"] = loc_type
+                                member_oids: set[int] = set()
+                                if len(xc_row) >= 2 and isinstance(xc_row[1], str):
+                                    for tok in xc_row[1].strip().strip("{}").replace(",", " ").split():
+                                        if tok.isdigit():
+                                            member_oids.add(int(tok))
+                                cur.execute(
+                                    "SELECT oid, node_id FROM pgxc_node WHERE node_type = 'D' ORDER BY node_id"
+                                )
+                                nrows = cur.fetchall() or []
+                                matched_ids: List[int] = []
+                                all_dn_ids: List[int] = []
+                                for nr in nrows:
+                                    if not nr or len(nr) < 2:
+                                        continue
+                                    oid_v, nid_v = nr[0], nr[1]
+                                    if isinstance(nid_v, bool) or isinstance(oid_v, bool):
+                                        continue
+                                    try:
+                                        nid_i = int(nid_v)
+                                        oid_i = int(oid_v)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    all_dn_ids.append(nid_i)
+                                    if member_oids and oid_i in member_oids:
+                                        matched_ids.append(nid_i)
+                                chosen_ids = sorted(set(matched_ids if len(matched_ids) >= 2 else all_dn_ids))
+                                if len(chosen_ids) >= 2:
+                                    stats["dws_dn_node_ids"] = chosen_ids
                         except Exception:
                             try:
                                 if hasattr(conn, "rollback"):
                                     conn.rollback()
                             except Exception:
                                 pass
-                            stats["partitions"] = []
+                            stats["dws_dn_node_ids"] = []
                 elif dt in ("MYSQL", "OCEANBASE", "TIDB", "DORIS", "STARROCKS", "GBASE"):
                     cur.execute(
                         "SELECT COALESCE(TABLE_ROWS, 0) FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s",
@@ -398,6 +854,86 @@ def probe_source_table_stats(
     except Exception:
         pass
     return stats
+
+
+def _find_column_meta(columns: Sequence[Dict[str, Any]], col_name: str) -> Optional[Dict[str, Any]]:
+    low = str(col_name or "").strip().lower()
+    if not low:
+        return None
+    for c in columns:
+        cn = str(c.get("column_name") or c.get("source_column") or "").strip()
+        if cn.lower() == low:
+            return c
+    return None
+
+
+def _auto_pick_time_column(columns: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """按常见业务日期/时间戳命名优先级挑选自动范围切片候选列."""
+    time_cols: List[Tuple[int, Dict[str, Any]]] = []
+    for c in columns:
+        cn = str(c.get("column_name") or c.get("source_column") or "").strip()
+        ct = str(c.get("data_type") or c.get("source_type") or "")
+        if not cn:
+            continue
+        low_n = cn.lower()
+        if _is_time_type(ct):
+            prio = 100
+            for idx, hint in enumerate(_PREFERRED_TIME_COL_HINTS):
+                if low_n == hint or low_n.endswith("_" + hint):
+                    prio = idx
+                    break
+            time_cols.append((prio, c))
+        elif _is_string_type(ct):
+            for idx, hint in enumerate(_PREFERRED_TIME_COL_HINTS[:12]):
+                if low_n == hint or low_n.endswith("_" + hint):
+                    time_cols.append((50 + idx, c))
+                    break
+    if not time_cols:
+        return None
+    time_cols.sort(key=lambda x: x[0])
+    return time_cols[0][1]
+
+
+def _build_hash_mod_shards(
+    *,
+    dt: str,
+    col_name: str,
+    target_n: int,
+    rendered_base: str,
+    null_fallback: bool,
+) -> List[Dict[str, Any]]:
+    """构造显式哈希取模并行切片（仅当用户主动选择 hash_mod 策略时启用，含 NULL 兜底片防漏数）."""
+    q_col = quote_ident(col_name, dt)
+    k = max(2, min(64, int(target_n)))
+    shards: List[Dict[str, Any]] = []
+    for i in range(k):
+        if dt == "INCEPTOR":
+            expr = f"PMOD(HASH(CAST({q_col} AS STRING)), {k}) = {i}"
+        elif dt in ("DWS", "PGSQL", "KINGBASE"):
+            expr = f"MOD(ABS(HASHTEXT(CAST({q_col} AS TEXT))), {k}) = {i}"
+        elif dt in ("MYSQL", "OCEANBASE", "TIDB", "GBASE", "DORIS", "STARROCKS"):
+            expr = f"MOD(CRC32(CAST({q_col} AS CHAR)), {k}) = {i}"
+        elif dt in ("ORACLE", "DM8"):
+            expr = f"MOD(ORA_HASH({q_col}), {k}) = {i}"
+        else:
+            expr = f"ABS({q_col}) % {k} = {i}"
+        pred = f"{q_col} IS NOT NULL AND {expr}"
+        shards.append(
+            {
+                "shard_idx": len(shards),
+                "label": f"Hash({col_name}) #{i + 1}/{k}",
+                "predicate_sql": _combine_predicates(rendered_base, pred),
+            }
+        )
+    if null_fallback:
+        shards.append(
+            {
+                "shard_idx": len(shards),
+                "label": f"{col_name} NULL 兜底",
+                "predicate_sql": _combine_predicates(rendered_base, f"{q_col} IS NULL"),
+            }
+        )
+    return shards
 
 
 def plan_table_shards(
@@ -416,10 +952,21 @@ def plan_table_shards(
     custom_predicates: Optional[Sequence[str]] = None,
     variables: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """生成零重叠分片清单，确保绝不退化为 N 倍全表扫描."""
+    """生成零重叠分片清单，确保自动模式下绝不退化为 N 倍全表扫描."""
+    strategy = str(shard_strategy or "auto").strip().lower()
     rendered_base = render_sql_variables(base_where, variables)
     clean_custom = [render_sql_variables(p, variables).strip() for p in (custom_predicates or []) if str(p or "").strip()]
-    if shard_strategy == "custom" and clean_custom:
+
+    if strategy == "single_stream":
+        w_cnt = int(perf_cfg.get("writer_concurrency") or 4)
+        return {
+            "strategy_used": "single_stream_fanout",
+            "strategy_label": f"单流顺序读 + 本机 {w_cnt} 路扇出写",
+            "estimated_rows": 0,
+            "shards": [{"shard_idx": 0, "label": "顺序流(本机扇出)", "predicate_sql": rendered_base}],
+        }
+
+    if strategy == "custom" and clean_custom:
         shards = [
             {
                 "shard_idx": idx,
@@ -462,11 +1009,12 @@ def plan_table_shards(
         else {"estimated_rows": 0, "has_rowid": False}
     )
     est_rows = int(stats.get("estimated_rows") or 0)
-    target_n = max(1, min(32, int(requested_shards or perf_cfg.get("reader_concurrency") or 4)))
+    target_n = max(1, min(64, int(requested_shards or perf_cfg.get("reader_concurrency") or 4)))
     null_fallback = bool(perf_cfg.get("null_fallback_shard", True))
+    explicit_col = str(shard_column or "").strip()
 
-    # 小表（< 5000 行）直接单流直通，避免切片开销
-    if 0 < est_rows < 5000 and shard_strategy == "auto" and requested_shards <= 1:
+    # 小表（< 5000 行）在自动模式且未显式指定分片列时直接单流直通，避免切片开销
+    if 0 < est_rows < 5000 and strategy == "auto" and requested_shards <= 1 and not explicit_col:
         return {
             "strategy_used": "single_stream",
             "strategy_label": "单流顺序直通",
@@ -474,45 +1022,146 @@ def plan_table_shards(
             "shards": [{"shard_idx": 0, "label": "全表顺序流", "predicate_sql": rendered_base}],
         }
 
-    # 1.5 华为 DWS 原生分区表并行切片（PARTITION ("part_name") 零重复扫描，无需数值主键）
-    dws_parts = [str(p).strip() for p in (stats.get("partitions") or []) if str(p or "").strip()]
-    if dt == "DWS" and len(dws_parts) >= 2 and shard_strategy in ("auto", "partition"):
+    # 1.5 华为 DWS 原生分区表并行切片（<=64 逐分区，65..10000 按估算行数均衡打包分组，零截断零重复扫描）
+    dws_part_entries: List[Tuple[str, int]] = list(stats.get("dws_partition_entries") or [])
+    if not dws_part_entries and stats.get("partitions"):
+        dws_part_entries = [(str(p).strip(), 0) for p in stats["partitions"] if str(p or "").strip()]
+    if dt == "DWS" and len(dws_part_entries) >= 2 and strategy in ("auto", "partition") and not explicit_col:
+        if len(dws_part_entries) <= DWS_DIRECT_PARTITIONS_LIMIT:
+            shards = [
+                {
+                    "shard_idx": idx,
+                    "label": f"分区 {part_name}",
+                    "partition_name": part_name,
+                    "partition_names": [],
+                    "predicate_sql": rendered_base,
+                }
+                for idx, (part_name, _) in enumerate(dws_part_entries)
+            ]
+            return {
+                "strategy_used": "partition",
+                "strategy_label": f"DWS 分区并行 ({len(shards)} 分区)",
+                "estimated_rows": est_rows,
+                "shards": shards,
+            }
+        group_cnt = min(len(dws_part_entries), max(target_n * 4, 32))
+        groups = _pack_dws_partition_groups(dws_part_entries, group_cnt)
         shards = [
             {
                 "shard_idx": idx,
-                "label": f"分区 {part_name}",
-                "partition_name": part_name,
+                "label": f"分区组 #{idx + 1} ({len(grp)} 分区)",
+                "partition_name": "",
+                "partition_names": grp,
                 "predicate_sql": rendered_base,
             }
-            for idx, part_name in enumerate(dws_parts)
+            for idx, grp in enumerate(groups)
         ]
         return {
             "strategy_used": "partition",
-            "strategy_label": f"DWS 分区并行 ({len(shards)} 分区)",
+            "strategy_label": f"DWS 分区分组并行 ({len(dws_part_entries)} 分区 → {len(shards)} 组)",
             "estimated_rows": est_rows,
             "shards": shards,
         }
 
-    # 1.6 星环 Inceptor 分区表并行切片（SHOW PARTITIONS 零全扫并发读取）
+    # 1.6 星环 Inceptor 分区表并行切片（支持最多 5000 分区均衡分组与 __HIVE_DEFAULT_PARTITION__ 兜底）
     inc_parts = stats.get("inceptor_partitions") or []
-    if dt == "INCEPTOR" and len(inc_parts) >= 2 and shard_strategy in ("auto", "partition"):
+    if dt == "INCEPTOR" and len(inc_parts) >= 2 and strategy in ("auto", "partition") and not explicit_col:
+        if len(inc_parts) <= INCEPTOR_DIRECT_PARTITIONS_LIMIT:
+            shards = [
+                {
+                    "shard_idx": idx,
+                    "label": f"分区 {p['label']}",
+                    "predicate_sql": _combine_predicates(rendered_base, p["predicate"]),
+                }
+                for idx, p in enumerate(inc_parts)
+            ]
+            return {
+                "strategy_used": "partition",
+                "strategy_label": f"Inceptor 分区并行 ({len(shards)} 分区)",
+                "estimated_rows": est_rows,
+                "shards": shards,
+            }
+        group_cnt = min(len(inc_parts), max(target_n * 4, 32))
+        grouped = _pack_inceptor_partition_groups(inc_parts, group_cnt)
         shards = [
             {
                 "shard_idx": idx,
-                "label": f"分区 {p['label']}",
-                "predicate_sql": _combine_predicates(rendered_base, p["predicate"]),
+                "label": g["label"],
+                "predicate_sql": _combine_predicates(rendered_base, g["predicate"]),
             }
-            for idx, p in enumerate(inc_parts)
+            for idx, g in enumerate(grouped)
         ]
         return {
             "strategy_used": "partition",
-            "strategy_label": f"Inceptor 分区并行 ({len(shards)} 分区)",
+            "strategy_label": f"Inceptor 分区分组并行 ({len(inc_parts)} 分区 → {len(shards)} 组)",
             "estimated_rows": est_rows,
             "shards": shards,
         }
 
-    # 2. 物理块零重叠切片 (SQLite rowid 区间)
-    if dt == "SQLITE" and stats.get("has_rowid") and shard_strategy in ("auto", "physical_block"):
+    # 1.7 星环 Inceptor 原生分桶表并行（TABLESAMPLE(BUCKET i OUT OF d)，直读物理桶文件零重复扫描）
+    inc_buckets = int(stats.get("inceptor_num_buckets") or 0)
+    if dt == "INCEPTOR" and inc_buckets >= 2 and strategy in ("auto", "inceptor_bucket") and not explicit_col:
+        divisor = _choose_bucket_divisor(inc_buckets, target_n)
+        if divisor >= 2:
+            shards = [
+                {
+                    "shard_idx": i,
+                    "label": f"分桶 #{i + 1}/{divisor}",
+                    "predicate_sql": rendered_base,
+                    "table_sample_sql": f"TABLESAMPLE(BUCKET {i + 1} OUT OF {divisor})",
+                }
+                for i in range(divisor)
+            ]
+            return {
+                "strategy_used": "inceptor_bucket",
+                "strategy_label": f"Inceptor 分桶并行 ({inc_buckets} 桶 → {len(shards)} 片)",
+                "estimated_rows": est_rows,
+                "shards": shards,
+            }
+
+    # 1.8 华为 DWS MPP 物理 DN 并行（xc_node_id：仅非复制表 H/N/G/L/M，无需主键与分区即可并行吐流！）
+    dws_dns: List[int] = list(stats.get("dws_dn_node_ids") or [])
+    has_xc_col_collision = any(
+        str(c.get("column_name") or c.get("source_column") or "").strip().lower() == "xc_node_id"
+        for c in columns
+    )
+    if (
+        dt == "DWS"
+        and len(dws_dns) >= 2
+        and not has_xc_col_collision
+        and strategy in ("auto", "dws_dn")
+        and (strategy == "dws_dn" or not explicit_col)
+    ):
+        k = min(len(dws_dns), max(2, target_n))
+        dn_buckets: List[List[int]] = [[] for _ in range(k)]
+        for idx, nid in enumerate(dws_dns):
+            dn_buckets[idx % k].append(nid)
+        shards = []
+        for idx, grp in enumerate(dn_buckets):
+            if not grp:
+                continue
+            pred = (
+                f"xc_node_id = {grp[0]}"
+                if len(grp) == 1
+                else f"xc_node_id IN ({', '.join(str(x) for x in grp)})"
+            )
+            shards.append(
+                {
+                    "shard_idx": len(shards),
+                    "label": f"DN 组 #{len(shards) + 1} ({len(grp)} DN)",
+                    "predicate_sql": _combine_predicates(rendered_base, pred),
+                }
+            )
+        if len(shards) >= 2:
+            return {
+                "strategy_used": "dws_dn",
+                "strategy_label": f"DWS 物理 DN 并行 ({len(dws_dns)} DN → {len(shards)} 片)",
+                "estimated_rows": est_rows,
+                "shards": shards,
+            }
+
+    # 2. SQLite 物理块零重叠切片 (rowid 区间)
+    if dt == "SQLITE" and stats.get("has_rowid") and strategy in ("auto", "physical_block") and not explicit_col:
         rmin = int(stats["rowid_min"])
         rmax = int(stats["rowid_max"])
         span = rmax - rmin + 1
@@ -540,75 +1189,133 @@ def plan_table_shards(
                 "shards": shards,
             }
 
-    # 3. 数值区间分片（自动探测主键或显式指定列 + 默认空值兜底分片）
-    split_col = str(shard_column or "").strip()
-    if not split_col and shard_strategy in ("auto", "range_numeric"):
-        for c in columns:
-            if c.get("is_primary_key") and _is_numeric_type(str(c.get("data_type") or c.get("source_type") or "")):
-                split_col = str(c.get("column_name") or c.get("source_column") or "")
-                break
+    # 2.5 显式哈希取模并行（仅用户主动指定 hash_mod 时触发，绝不在 auto 中盲目扫表）
+    if strategy == "hash_mod":
+        h_col = explicit_col
+        if not h_col:
+            for c in columns:
+                if c.get("is_primary_key"):
+                    h_col = str(c.get("column_name") or c.get("source_column") or "")
+                    break
+        if not h_col and columns:
+            h_col = str(columns[0].get("column_name") or columns[0].get("source_column") or "")
+        if h_col and target_n >= 2:
+            shards = _build_hash_mod_shards(
+                dt=dt,
+                col_name=h_col,
+                target_n=target_n,
+                rendered_base=rendered_base,
+                null_fallback=null_fallback,
+            )
+            return {
+                "strategy_used": "hash_mod",
+                "strategy_label": f"哈希取模({h_col}) · {len(shards)} 片",
+                "estimated_rows": est_rows,
+                "shards": shards,
+            }
 
-    if split_col and src_conn_id and shard_strategy in ("auto", "range_numeric"):
+    # 3. 数值 / 日期时间区间分片（自动探测数值主键、日期列直方图或用户显式指定列 + 空值兜底）
+    split_col = explicit_col
+    split_mode = ""  # "numeric" | "temporal"
+    if split_col:
+        cmeta = _find_column_meta(columns, split_col)
+        ctype = str((cmeta or {}).get("data_type") or (cmeta or {}).get("source_type") or "")
+        if strategy == "range_time" or _is_time_type(ctype) or (_is_string_type(ctype) and strategy != "range_numeric"):
+            split_mode = "temporal"
+        else:
+            split_mode = "numeric"
+    else:
+        if strategy in ("auto", "range_numeric"):
+            for c in columns:
+                if c.get("is_primary_key") and _is_numeric_type(str(c.get("data_type") or c.get("source_type") or "")):
+                    split_col = str(c.get("column_name") or c.get("source_column") or "")
+                    split_mode = "numeric"
+                    break
+        if not split_col and strategy == "range_numeric":
+            for c in columns:
+                if _is_numeric_type(str(c.get("data_type") or c.get("source_type") or "")):
+                    split_col = str(c.get("column_name") or c.get("source_column") or "")
+                    split_mode = "numeric"
+                    break
+        if not split_col and strategy in ("auto", "range_time"):
+            tc = _auto_pick_time_column(columns)
+            if tc is not None:
+                split_col = str(tc.get("column_name") or tc.get("source_column") or "")
+                split_mode = "temporal"
+
+    if split_col and src_conn_id and strategy in ("auto", "range_numeric", "range_time"):
         q_col = quote_ident(split_col, dt)
         fq = qualify_table(schema_name, table_name, dt)
+        stmt_timeout_ms = 8000 if (explicit_col or strategy in ("range_numeric", "range_time")) else 3000
         try:
-            with open_readonly_conn(ctx, src_conn_id, timeout_sec=6) as conn:
-                cur = conn.cursor()
-                try:
-                    # 防止体检阶段在大表上长时间阻塞前端：PG/DWS 强制设置 3s 语句超时并优先读取 pg_stats 直方图
-                    # 铁律：两端使用开区间 (< cut_1 与 >= cut_{k}) + 半开中段 [cut_i, cut_{i+1})，
-                    # 即使 pg_stats 统计滞后、存在新增行或 DECIMAL 小数值，也 100% 零遗漏零重叠！
+            with open_readonly_conn(ctx, src_conn_id, timeout_sec=10) as conn:
+                if split_mode == "numeric":
                     cut_points: List[int] = []
                     if dt in ("PGSQL", "DWS", "KINGBASE"):
+                        cur = conn.cursor()
                         try:
-                            cur.execute("SET LOCAL statement_timeout = 3000")
-                        except Exception:
-                            pass
-                        if not rendered_base:
                             try:
-                                cur.execute(
-                                    """
-                                    SELECT histogram_bounds::text
-                                    FROM pg_stats
-                                    WHERE schemaname = %s AND tablename = %s AND attname = %s
-                                    LIMIT 1
-                                    """,
-                                    (schema_name or "public", table_name, split_col),
-                                )
-                                hrow = cur.fetchone()
-                                if hrow and hrow[0]:
-                                    raw_h = str(hrow[0]).strip().strip("{}")
-                                    vals: List[int] = []
-                                    for p in raw_h.split(","):
-                                        ps = p.strip().strip('"')
-                                        if ps:
-                                            vals.append(int(float(ps)))
-                                    if len(vals) >= 2 and vals[-1] > vals[0] and target_n > 1:
-                                        # 从真实分位数直方图等频抽样切分点，数据倾斜时各片负载依然均衡
-                                        seen_cuts: set[int] = set()
-                                        for i in range(1, target_n):
-                                            pos = int(round(i * (len(vals) - 1) / target_n))
-                                            pos = max(0, min(len(vals) - 1, pos))
-                                            cv = vals[pos]
-                                            if cv not in seen_cuts:
-                                                seen_cuts.add(cv)
-                                                cut_points.append(cv)
-                                        cut_points.sort()
+                                cur.execute(f"SET LOCAL statement_timeout = {stmt_timeout_ms}")
                             except Exception:
+                                pass
+                            if not rendered_base:
                                 try:
-                                    if hasattr(conn, "rollback"):
-                                        conn.rollback()
-                                    # rollback 会重置当前事务的 SET LOCAL statement_timeout，必须在 MIN/MAX 前重新施加防大表卡死
-                                    cur.execute("SET LOCAL statement_timeout = 3000")
+                                    cur.execute(
+                                        """
+                                        SELECT histogram_bounds::text
+                                        FROM pg_stats
+                                        WHERE schemaname = %s AND tablename = %s AND attname = %s
+                                        LIMIT 1
+                                        """,
+                                        (schema_name or "public", table_name, split_col),
+                                    )
+                                    hrow = cur.fetchone()
+                                    if hrow and hrow[0]:
+                                        raw_items = _parse_pg_array_text(str(hrow[0]))
+                                        vals: List[int] = [int(float(p)) for p in raw_items if p]
+                                        if len(vals) >= 2 and vals[-1] > vals[0] and target_n > 1:
+                                            seen_cuts: set[int] = set()
+                                            for i in range(1, target_n):
+                                                pos = max(0, min(len(vals) - 1, int(round(i * (len(vals) - 1) / target_n))))
+                                                cv = vals[pos]
+                                                if cv not in seen_cuts:
+                                                    seen_cuts.add(cv)
+                                                    cut_points.append(cv)
+                                            cut_points.sort()
                                 except Exception:
-                                    pass
-                                cut_points = []
-
-                    if not cut_points and target_n > 1:
+                                    try:
+                                        if hasattr(conn, "rollback"):
+                                            conn.rollback()
+                                        cur.execute(f"SET LOCAL statement_timeout = {stmt_timeout_ms}")
+                                    except Exception:
+                                        pass
+                                    cut_points = []
+                            if not cut_points and target_n > 1:
+                                w_sql = f" WHERE {rendered_base}" if rendered_base else ""
+                                cur.execute(f"SELECT MIN({q_col}), MAX({q_col}) FROM {fq}{w_sql}")
+                                row = cur.fetchone()
+                                if row and row[0] is not None and row[1] is not None:
+                                    lo_v = int(float(row[0]))
+                                    hi_v = int(float(row[1]))
+                                    if hi_v > lo_v:
+                                        span = hi_v - lo_v + 1
+                                        actual_n = min(target_n, span)
+                                        if actual_n > 1:
+                                            step = (span + actual_n - 1) // actual_n
+                                            seen_cuts = set()
+                                            for i in range(1, actual_n):
+                                                cv = lo_v + i * step
+                                                if lo_v < cv <= hi_v and cv not in seen_cuts:
+                                                    seen_cuts.add(cv)
+                                                    cut_points.append(cv)
+                                            cut_points.sort()
+                        finally:
+                            cur.close()
+                    elif target_n > 1:
                         w_sql = f" WHERE {rendered_base}" if rendered_base else ""
-                        cur.execute(f"SELECT MIN({q_col}), MAX({q_col}) FROM {fq}{w_sql}")
-                        row = cur.fetchone()
-                        if row and row[0] is not None and row[1] is not None:
+                        mrows = _exec_ro_rows(conn, dt, f"SELECT MIN({q_col}), MAX({q_col}) FROM {fq}{w_sql}", max_rows=1)
+                        row = mrows[0] if mrows else None
+                        if row and len(row) >= 2 and row[0] is not None and row[1] is not None:
                             lo_v = int(float(row[0]))
                             hi_v = int(float(row[1]))
                             if hi_v > lo_v:
@@ -626,7 +1333,6 @@ def plan_table_shards(
 
                     if cut_points:
                         shards = []
-                        # 第一片：(-∞, cut_0) — 覆盖全部小于首个切点的历史/样本外数据（SQL 比较自动排除 NULL）
                         shards.append(
                             {
                                 "shard_idx": len(shards),
@@ -634,7 +1340,6 @@ def plan_table_shards(
                                 "predicate_sql": _combine_predicates(rendered_base, f"{q_col} < {cut_points[0]}"),
                             }
                         )
-                        # 中间片：[cut_{i-1}, cut_i) — 半开区间对整数与小数均零缝隙零重叠
                         for i in range(1, len(cut_points)):
                             a = cut_points[i - 1]
                             b = cut_points[i]
@@ -645,7 +1350,6 @@ def plan_table_shards(
                                     "predicate_sql": _combine_predicates(rendered_base, f"{q_col} >= {a} AND {q_col} < {b}"),
                                 }
                             )
-                        # 末片：[cut_last, +∞) — 覆盖全部晚于 ANALYZE 的新写入大 ID 行，绝不漏数！
                         shards.append(
                             {
                                 "shard_idx": len(shards),
@@ -667,11 +1371,154 @@ def plan_table_shards(
                             "estimated_rows": est_rows,
                             "shards": shards,
                         }
-                finally:
-                    cur.close()
+                else:
+                    # 日期/时间/字符串日期列区间分片：PG/DWS 优先零扫表读取 pg_stats 直方图，显式模式支持 MIN/MAX 切分
+                    str_cuts: List[str] = []
+                    if dt in ("PGSQL", "DWS", "KINGBASE"):
+                        cur = conn.cursor()
+                        try:
+                            try:
+                                cur.execute(f"SET LOCAL statement_timeout = {stmt_timeout_ms}")
+                            except Exception:
+                                pass
+                            if not rendered_base:
+                                try:
+                                    cur.execute(
+                                        """
+                                        SELECT histogram_bounds::text
+                                        FROM pg_stats
+                                        WHERE schemaname = %s AND tablename = %s AND attname = %s
+                                        LIMIT 1
+                                        """,
+                                        (schema_name or "public", table_name, split_col),
+                                    )
+                                    hrow = cur.fetchone()
+                                    if hrow and hrow[0]:
+                                        vals_s = _parse_pg_array_text(str(hrow[0]))
+                                        if len(vals_s) >= 2 and vals_s[-1] > vals_s[0] and target_n > 1:
+                                            seen_s: set[str] = set()
+                                            for i in range(1, target_n):
+                                                pos = max(0, min(len(vals_s) - 1, int(round(i * (len(vals_s) - 1) / target_n))))
+                                                sv = vals_s[pos]
+                                                if sv not in seen_s:
+                                                    seen_s.add(sv)
+                                                    str_cuts.append(sv)
+                                            str_cuts.sort()
+                                except Exception:
+                                    try:
+                                        if hasattr(conn, "rollback"):
+                                            conn.rollback()
+                                        cur.execute(f"SET LOCAL statement_timeout = {stmt_timeout_ms}")
+                                    except Exception:
+                                        pass
+                                    str_cuts = []
+                            # 仅在显式指定时间切片/切片列时才做 MIN/MAX（auto 模式严防无索引大表扫表卡体检）
+                            if not str_cuts and target_n > 1 and (explicit_col or strategy == "range_time"):
+                                w_sql = f" WHERE {rendered_base}" if rendered_base else ""
+                                cur.execute(f"SELECT MIN({q_col}), MAX({q_col}) FROM {fq}{w_sql}")
+                                row = cur.fetchone()
+                                if row and row[0] is not None and row[1] is not None:
+                                    str_cuts = _interpolate_temporal_cuts(row[0], row[1], target_n)
+                        finally:
+                            cur.close()
+                    elif target_n > 1 and (explicit_col or strategy == "range_time"):
+                        w_sql = f" WHERE {rendered_base}" if rendered_base else ""
+                        mrows = _exec_ro_rows(conn, dt, f"SELECT MIN({q_col}), MAX({q_col}) FROM {fq}{w_sql}", max_rows=1)
+                        row = mrows[0] if mrows else None
+                        if row and len(row) >= 2 and row[0] is not None and row[1] is not None:
+                            str_cuts = _interpolate_temporal_cuts(row[0], row[1], target_n)
+
+                    if str_cuts:
+                        shards = []
+                        lit0 = _sql_escape_literal(str_cuts[0], dt)
+                        shards.append(
+                            {
+                                "shard_idx": len(shards),
+                                "label": f"{split_col} < {str_cuts[0]}",
+                                "predicate_sql": _combine_predicates(rendered_base, f"{q_col} < {lit0}"),
+                            }
+                        )
+                        for i in range(1, len(str_cuts)):
+                            a, b = str_cuts[i - 1], str_cuts[i]
+                            la, lb = _sql_escape_literal(a, dt), _sql_escape_literal(b, dt)
+                            shards.append(
+                                {
+                                    "shard_idx": len(shards),
+                                    "label": f"{split_col} [{a}..{b})",
+                                    "predicate_sql": _combine_predicates(rendered_base, f"{q_col} >= {la} AND {q_col} < {lb}"),
+                                }
+                            )
+                        lit_last = _sql_escape_literal(str_cuts[-1], dt)
+                        shards.append(
+                            {
+                                "shard_idx": len(shards),
+                                "label": f"{split_col} >= {str_cuts[-1]}",
+                                "predicate_sql": _combine_predicates(rendered_base, f"{q_col} >= {lit_last}"),
+                            }
+                        )
+                        if null_fallback:
+                            shards.append(
+                                {
+                                    "shard_idx": len(shards),
+                                    "label": f"{split_col} NULL 兜底",
+                                    "predicate_sql": _combine_predicates(rendered_base, f"{q_col} IS NULL"),
+                                }
+                            )
+                        return {
+                            "strategy_used": "range_time",
+                            "strategy_label": f"日期区间({split_col}) · {len(shards)} 片",
+                            "estimated_rows": est_rows,
+                            "shards": shards,
+                        }
         except Exception:
-            # 非数值或查询超时降级时平滑回落至单流扇出，绝不卡死前端
+            # 非数值/无直方图或查询超时降级时平滑回落，绝不卡死前端
             pass
+
+    # 3.5 PG / Kingbase 行存表 ctid 物理页区间切分（无需索引、每页严格只扫 1 次、开区间末片覆盖新写入页）
+    relpages = int(stats.get("relpages") or 0)
+    if (
+        dt in ("PGSQL", "KINGBASE")
+        and not stats.get("is_cstore")
+        and str(stats.get("relkind") or "r") == "r"
+        and relpages >= 256
+        and target_n >= 2
+        and strategy in ("auto", "ctid")
+    ):
+        actual_n = min(target_n, max(2, relpages // 64))
+        step = max(1, relpages // actual_n)
+        page_cuts = [i * step for i in range(1, actual_n) if 0 < i * step < relpages]
+        if page_cuts:
+            shards = [
+                {
+                    "shard_idx": 0,
+                    "label": f"ctid [0..{page_cuts[0]})",
+                    "predicate_sql": _combine_predicates(rendered_base, f"ctid < '({page_cuts[0]},0)'::tid"),
+                }
+            ]
+            for i in range(1, len(page_cuts)):
+                a, b = page_cuts[i - 1], page_cuts[i]
+                shards.append(
+                    {
+                        "shard_idx": len(shards),
+                        "label": f"ctid [{a}..{b})",
+                        "predicate_sql": _combine_predicates(
+                            rendered_base, f"ctid >= '({a},0)'::tid AND ctid < '({b},0)'::tid"
+                        ),
+                    }
+                )
+            shards.append(
+                {
+                    "shard_idx": len(shards),
+                    "label": f"ctid [{page_cuts[-1]}..+∞)",
+                    "predicate_sql": _combine_predicates(rendered_base, f"ctid >= '({page_cuts[-1]},0)'::tid"),
+                }
+            )
+            return {
+                "strategy_used": "ctid",
+                "strategy_label": f"ctid 物理页区间 ({len(shards)} 片)",
+                "estimated_rows": est_rows,
+                "shards": shards,
+            }
 
     # 4. 无安全切分键时的铁律：源端单流顺序读 + 本机内存扇出并发写（零重复扫描）
     w_cnt = int(perf_cfg.get("writer_concurrency") or 4)
@@ -693,6 +1540,17 @@ def compute_job_fingerprint(
     table_plans: Sequence[Dict[str, Any]],
 ) -> str:
     """计算唯一断点指纹：包含两端真实端点、表名、模式与分片规则，杜绝跨库同名表串用断点."""
+    def _shard_sig(s: Dict[str, Any]) -> str:
+        parts = [
+            str(s.get("partition_name") or ""),
+            ",".join(str(p) for p in (s.get("partition_names") or [])),
+            str(s.get("table_sample_sql") or ""),
+            str(s.get("predicate_sql") or ""),
+        ]
+        if any(parts[:3]):
+            return "|".join(parts)
+        return parts[3]
+
     canonical = {
         "job_mode": str(job_mode or "db2db"),
         "src_fp": src_fp,
@@ -703,12 +1561,7 @@ def compute_job_fingerprint(
             {
                 "src": f"{t.get('src_schema', '')}.{t.get('src_table', '')}",
                 "tgt": f"{t.get('tgt_schema', '')}.{t.get('tgt_table', '')}",
-                "shards": [
-                    f"{s.get('partition_name', '')}|{s.get('predicate_sql', '')}"
-                    if s.get("partition_name")
-                    else s.get("predicate_sql", "")
-                    for s in (t.get("shards") or [])
-                ],
+                "shards": [_shard_sig(s) for s in (t.get("shards") or [])],
             }
             for t in table_plans
         ],

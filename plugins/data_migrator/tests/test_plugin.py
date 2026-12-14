@@ -1896,10 +1896,12 @@ class TestDataMigratorPlugin(unittest.TestCase):
                     elif "from pg_partition" in s:
                         if part_mode[0] == "error":
                             raise RuntimeError("permission denied for relation pg_partition")
-                        if part_mode[0] == "overflow":
-                            self._all = [(f"p_{i:04d}",) for i in range(513)]
+                        if part_mode[0] == "grouped_513":
+                            self._all = [(f"p_{i:04d}", 1000 + (i % 7) * 500) for i in range(513)]
+                        elif part_mode[0] == "overflow":
+                            self._all = [(f"p_{i:05d}", 100) for i in range(10001)]
                         else:
-                            self._all = [("p_202610",), ("p_202611",), ("p_202612",)]
+                            self._all = [("p_202610", 1000), ("p_202611", 2000), ("p_202612", 3000)]
 
                 def fetchone(self):
                     return self._one
@@ -1952,7 +1954,24 @@ class TestDataMigratorPlugin(unittest.TestCase):
                     'SELECT "order_no" FROM "dw"."fact_orders" PARTITION ("p_202610") WHERE biz_date >= \'20261001\'',
                 )
 
-                # pg_partition 查询失败或超过 512 分区时必须安全降级为单流扇出，绝不报错或静默漏分区！
+                # 513 个分区现在应通过 LPT 均衡打包为多路分组分片，全部 513 个分区一个不漏、绝不降级单流！
+                part_mode[0] = "grouped_513"
+                grp_plan = plan_table_shards(
+                    ctx,
+                    src_conn_id="dws_part_src",
+                    schema_name="dw",
+                    table_name="fact_orders",
+                    columns=cols_no_num_pk,
+                    highway=hw,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertEqual(grp_plan["strategy_used"], "partition")
+                self.assertEqual(len(grp_plan["shards"]), 32)
+                all_grouped_parts = [pn for sh in grp_plan["shards"] for pn in (sh.get("partition_names") or [])]
+                self.assertEqual(len(all_grouped_parts), 513)
+                self.assertEqual(len(set(all_grouped_parts)), 513)
+
+                # pg_partition 查询失败或超过 10000 分区上限时必须安全降级为单流扇出，绝不报错或静默漏分区！
                 for mode_val in ("error", "overflow"):
                     part_mode[0] = mode_val
                     fb_plan = plan_table_shards(
@@ -3691,6 +3710,789 @@ class TestDataMigratorPlugin(unittest.TestCase):
                 stop_inc.set()
                 inc_srv.close()
                 ath.join(timeout=2)
+
+    def test_28_dws_dn_sharding_inceptor_buckets_large_partitions_and_temporal_hash(self) -> None:
+        """覆盖 v1.3.0 全部读并发新切片引擎：DWS xc_node_id 物理 DN（严禁复制表）、Inceptor 大分区与分桶 TABLESAMPLE、
+        Inceptor execute_query 数值区间、时间列直方图区间、PG ctid 物理页与显式 hash_mod 切片。"""
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.planner import plan_table_shards
+
+            # 1) DWS xc_node_id 物理 DN 并行切片：Hash 分布表开启，Replication ('R') 复制表与含同名列必须严格拒绝！
+            ctx.connection_hub._profiles["dws_dn_src"] = types.SimpleNamespace(
+                connection_id="dws_dn_src",
+                db_type="DWS",
+                driver_track="NATIVE",
+                host="10.0.0.11,10.0.0.12",
+                port=8000,
+                dbname="gaussdb",
+            )
+            loc_type = ["H"]
+
+            class _FakeDwsDnCur:
+                def __init__(self) -> None:
+                    self._one = None
+                    self._all = []
+
+                def execute(self, sql: str, params=None) -> None:
+                    _ = params
+                    s = sql.lower()
+                    if "set local statement_timeout" in s:
+                        self._one, self._all = None, []
+                    elif "from pg_class" in s and "pgxc_class" not in s:
+                        self._one = (150_000_000,)
+                    elif "from pg_partition" in s:
+                        self._all = []
+                    elif "from pgxc_class" in s:
+                        self._one = (loc_type[0], "1001 1002 1003 1004 1005 1006 1007 1008")
+                    elif "from pgxc_node" in s:
+                        # 真实华为 DWS 中 node_id 为有符号 int4（常见负数哈希），同时校验正/负 node_id
+                        self._all = [
+                            (1001, -1654789213),
+                            (1002, -88123456),
+                            (1003, 10003),
+                            (1004, 10004),
+                            (1005, 10005),
+                            (1006, 10006),
+                            (1007, 10007),
+                            (1008, 10008),
+                        ]
+                    elif "from pg_stats" in s:
+                        self._one = ('{"20260101","20260401","20260701","20261001"}',)
+                    else:
+                        self._one, self._all = None, []
+
+                def fetchone(self):
+                    return self._one
+
+                def fetchall(self):
+                    return self._all
+
+                def close(self) -> None:
+                    pass
+
+            class _FakeDwsDnConn:
+                def cursor(self):
+                    return _FakeDwsDnCur()
+
+                def rollback(self) -> None:
+                    pass
+
+            orig_ro = ctx.connection_hub.readonly_session
+
+            @contextlib.contextmanager
+            def _fake_dws_dn_ro(cid: str, timeout_sec: int = 12):
+                _ = (cid, timeout_sec)
+                yield _FakeDwsDnConn()
+
+            ctx.connection_hub.readonly_session = _fake_dws_dn_ro
+            hw_dws = {"engine": "rust_sidecar", "tier": 1, "highway": "Tier 1 · Rust COPY 零解析直通"}
+            try:
+                cols_str = [{"column_name": "acct_no", "data_type": "VARCHAR(32)", "is_primary_key": True}]
+                # 1a) Hash 分布表 -> 4 个 DN 分片，覆盖全部 8 个 DN，绝无重复
+                p_dn = plan_table_shards(
+                    ctx,
+                    src_conn_id="dws_dn_src",
+                    schema_name="dw",
+                    table_name="fact_huge",
+                    columns=cols_str,
+                    highway=hw_dws,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertEqual(p_dn["strategy_used"], "dws_dn")
+                self.assertEqual(len(p_dn["shards"]), 4)
+                all_dn_sql = " ".join(s["predicate_sql"] for s in p_dn["shards"])
+                for nid in (-1654789213, -88123456, 10003, 10004, 10005, 10006, 10007, 10008):
+                    self.assertIn(str(nid), all_dn_sql)
+
+                # 1b) Replication ('R') 复制表 -> 严禁按 xc_node_id 切片（否则数据膨胀 N 倍）！
+                loc_type[0] = "R"
+                p_rep = plan_table_shards(
+                    ctx,
+                    src_conn_id="dws_dn_src",
+                    schema_name="dw",
+                    table_name="dim_small",
+                    columns=cols_str,
+                    highway=hw_dws,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertEqual(p_rep["strategy_used"], "single_stream_fanout")
+
+                # 1c) 用户表存在同名列 xc_node_id -> 禁止误命中系统隐藏列！
+                loc_type[0] = "H"
+                p_shadow = plan_table_shards(
+                    ctx,
+                    src_conn_id="dws_dn_src",
+                    schema_name="dw",
+                    table_name="weird_tbl",
+                    columns=[{"column_name": "xc_node_id", "data_type": "VARCHAR(16)"}],
+                    highway=hw_dws,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertEqual(p_shadow["strategy_used"], "single_stream_fanout")
+
+                # 1d) DWS/PG 字符串日期列 (CHAR(8) YYYYMMDD) 通过 pg_stats 直方图切分 -> 零重叠、覆盖越界值与 NULL
+                p_time = plan_table_shards(
+                    ctx,
+                    src_conn_id="dws_dn_src",
+                    schema_name="dw",
+                    table_name="fact_dt",
+                    columns=[{"column_name": "biz_date", "data_type": "CHAR(8)"}],
+                    highway=hw_dws,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8, "null_fallback_shard": True},
+                    shard_strategy="range_time",
+                    shard_column="biz_date",
+                )
+                self.assertEqual(p_time["strategy_used"], "range_time")
+                with contextlib.closing(sqlite3.connect(":memory:")) as mem:
+                    mem.execute('CREATE TABLE t ("biz_date" TEXT)')
+                    samples = ["20251231", "20260101", "20260315", "20260401", "20260701", "20261231", None]
+                    mem.executemany("INSERT INTO t VALUES (?)", [(v,) for v in samples])
+                    hits = []
+                    for sh in p_time["shards"]:
+                        hits.extend(r[0] for r in mem.execute(f'SELECT "biz_date" FROM t WHERE {sh["predicate_sql"]}').fetchall())
+                self.assertEqual(len(hits), len(samples))
+                self.assertEqual(sorted(x for x in hits if x is not None), sorted(x for x in samples if x is not None))
+                self.assertEqual(sum(1 for x in hits if x is None), 1)
+
+                # 1e) 显式 hash_mod 切片（仅用户显式指定时生效，自动包含 NULL 兜底）
+                p_hash = plan_table_shards(
+                    ctx,
+                    src_conn_id="dws_dn_src",
+                    schema_name="dw",
+                    table_name="fact_hash",
+                    columns=cols_str,
+                    highway=hw_dws,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8, "null_fallback_shard": True},
+                    shard_strategy="hash_mod",
+                    shard_column="acct_no",
+                    requested_shards=4,
+                )
+                self.assertEqual(p_hash["strategy_used"], "hash_mod")
+                self.assertEqual(len(p_hash["shards"]), 5)  # 4 hash buckets + 1 NULL fallback
+                self.assertIn("HASHTEXT", p_hash["shards"][0]["predicate_sql"])
+                self.assertIn("IS NULL", p_hash["shards"][-1]["predicate_sql"])
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+            # 2) 星环 Inceptor（无 .cursor()，仅暴露 execute_query!）：大分区打包 + __HIVE_DEFAULT_PARTITION__ + 分桶 TABLESAMPLE + 数值区间
+            ctx.connection_hub._profiles["inc_plan_src"] = types.SimpleNamespace(
+                connection_id="inc_plan_src",
+                db_type="INCEPTOR",
+                driver_track="NATIVE",
+                host="10.0.0.21,10.0.0.22",
+                port=10000,
+                dbname="dw_inc",
+            )
+            inc_mode = ["large_parts"]  # large_parts | bucketed | numeric
+
+            class _FakeInceptorConnNoCursor:
+                """严格模拟真实 InceptorThriftClient：只有 execute_query(sql, max_rows=...) -> List[List[Any]]，没有 .cursor()！"""
+
+                def execute_query(self, sql: str, max_rows: int = 5000):
+                    _ = max_rows
+                    u = sql.upper()
+                    if "SHOW PARTITIONS" in u:
+                        if inc_mode[0] == "large_parts":
+                            rows = [[f"dt=2026{m:02d}{d:02d}"] for m in range(1, 11) for d in range(1, 31)]
+                            rows.append(["dt=__HIVE_DEFAULT_PARTITION__"])
+                            return rows
+                        raise RuntimeError("Table is not partitioned")
+                    if "DESCRIBE FORMATTED" in u:
+                        if inc_mode[0] == "bucketed":
+                            return [
+                                ["Num Buckets:", "16", ""],
+                                ["", "numRows", "500000"],
+                            ]
+                        return [["", "numRows", "120000"]]
+                    if "MIN(" in u and "MAX(" in u:
+                        return [[1000, 9000, 120000]]
+                    return []
+
+            @contextlib.contextmanager
+            def _fake_inc_ro(cid: str, timeout_sec: int = 12):
+                _ = (cid, timeout_sec)
+                yield _FakeInceptorConnNoCursor()
+
+            ctx.connection_hub.readonly_session = _fake_inc_ro
+            hw_inc = {"engine": "rust_sidecar", "tier": 1, "highway": "Tier 1 · Rust Inceptor 原生直连"}
+            try:
+                # 2a) 301 个分区（含 __HIVE_DEFAULT_PARTITION__）打包为 <=32 个分组分片且不抛 AttributeError
+                p_inc_part = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_plan_src",
+                    schema_name="dw_inc",
+                    table_name="fact_txn",
+                    columns=[{"column_name": "acct_id", "data_type": "STRING"}],
+                    highway=hw_inc,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertEqual(p_inc_part["strategy_used"], "partition")
+                self.assertLessEqual(len(p_inc_part["shards"]), 33)
+                self.assertGreaterEqual(len(p_inc_part["shards"]), 8)
+                all_inc_preds = " || ".join(s["predicate_sql"] for s in p_inc_part["shards"])
+                self.assertIn("__HIVE_DEFAULT_PARTITION__", all_inc_preds)
+                self.assertIn("IS NULL", all_inc_preds)
+
+                # 2b) 非分区但分桶表 (Num Buckets = 16, numRows = 500000) -> TABLESAMPLE(BUCKET i OUT OF 4)
+                inc_mode[0] = "bucketed"
+                p_inc_bkt = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_plan_src",
+                    schema_name="dw_inc",
+                    table_name="fact_bucketed",
+                    columns=[{"column_name": "acct_id", "data_type": "STRING"}],
+                    highway=hw_inc,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertEqual(p_inc_bkt["strategy_used"], "inceptor_bucket")
+                self.assertEqual(p_inc_bkt["estimated_rows"], 500000)
+                self.assertEqual(
+                    [s["table_sample_sql"] for s in p_inc_bkt["shards"]],
+                    [
+                        "TABLESAMPLE(BUCKET 1 OUT OF 4)",
+                        "TABLESAMPLE(BUCKET 2 OUT OF 4)",
+                        "TABLESAMPLE(BUCKET 3 OUT OF 4)",
+                        "TABLESAMPLE(BUCKET 4 OUT OF 4)",
+                    ],
+                )
+
+                # 2c) 非分区非分桶但有数值主键 -> 经由 execute_query 准确算出 MIN/MAX 切分（验证修复 .cursor() 崩溃！）
+                inc_mode[0] = "numeric"
+                p_inc_num = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_plan_src",
+                    schema_name="dw_inc",
+                    table_name="fact_num",
+                    columns=[{"column_name": "seq_id", "data_type": "BIGINT", "is_primary_key": True}],
+                    highway=hw_inc,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8, "null_fallback_shard": False},
+                )
+                self.assertEqual(p_inc_num["strategy_used"], "range_numeric")
+                self.assertEqual(len(p_inc_num["shards"]), 4)
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+            # 3) PostgreSQL 堆表 ctid 物理页切片 (relpages=4000, relkind='r')
+            ctx.connection_hub._profiles["pg_ctid_src"] = types.SimpleNamespace(
+                connection_id="pg_ctid_src",
+                db_type="PGSQL",
+                driver_track="NATIVE",
+                host="127.0.0.1",
+                port=5432,
+                dbname="postgres",
+            )
+
+            class _FakePgCtidCur:
+                def __init__(self) -> None:
+                    self._one = None
+                    self._all = []
+
+                def execute(self, sql: str, params=None) -> None:
+                    _ = params
+                    s = sql.lower()
+                    if "relpages" in s:
+                        self._one = (200_000, 4000, "r", "")
+                    elif "from pg_class" in s:
+                        self._one = (200_000,)
+                    else:
+                        self._one, self._all = None, []
+
+                def fetchone(self):
+                    return self._one
+
+                def fetchall(self):
+                    return self._all
+
+                def close(self) -> None:
+                    pass
+
+            class _FakePgCtidConn:
+                def cursor(self):
+                    return _FakePgCtidCur()
+
+                def rollback(self) -> None:
+                    pass
+
+            @contextlib.contextmanager
+            def _fake_pg_ctid_ro(cid: str, timeout_sec: int = 12):
+                _ = (cid, timeout_sec)
+                yield _FakePgCtidConn()
+
+            ctx.connection_hub.readonly_session = _fake_pg_ctid_ro
+            try:
+                p_ctid = plan_table_shards(
+                    ctx,
+                    src_conn_id="pg_ctid_src",
+                    schema_name="public",
+                    table_name="pg_heap_big",
+                    columns=[{"column_name": "uuid_str", "data_type": "TEXT"}],
+                    highway=hw_dws,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertEqual(p_ctid["strategy_used"], "ctid")
+                self.assertEqual(len(p_ctid["shards"]), 4)
+                self.assertEqual(p_ctid["shards"][0]["predicate_sql"], "ctid < '(1000,0)'::tid")
+                self.assertEqual(p_ctid["shards"][-1]["predicate_sql"], "ctid >= '(3000,0)'::tid")
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+    def test_29_false_10060_fallback_guard_sidecar_retry_grouped_partitions_and_multitable(self) -> None:
+        """回归验证：1) COPY TO STDOUT / FetchResults 的 Windows os error 10060 严禁误判为握手不兼容；
+        2) 已读出数据字节 (rows_read > 0) 严禁误触发握手降级；3) Rust Sidecar 单连接串行读多分区组、
+        零提交瞬断安全重试零重复、Inceptor TABLESAMPLE 发送；4) 多表并行导出/迁移汇总零串账。"""
+        import socket
+        import struct
+        import threading
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+            import dataog_plugins.data_migrator.service as svc_mod
+            from dataog_plugins.data_migrator.sidecar_bridge import resolve_active_sidecar_binary, run_sidecar_ipc_job
+
+            # 1) 精准回归用户的原话报错：包含中文“连接”与 os error 10060，但属于 COPY TO STDOUT / FetchResults 流读取中断 -> 必须返回 False！
+            self.assertFalse(
+                svc_mod._is_sidecar_prestream_fallback_error(
+                    "顺序流: COPY TO STDOUT 读取中断：由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败 (os error 10060)"
+                )
+            )
+            self.assertFalse(
+                svc_mod._is_sidecar_prestream_fallback_error(
+                    "Inceptor FetchResults 流读取中断: 由于连接方在一段时间后没有正确答复，连接尝试失败 (os error 10060)"
+                )
+            )
+            # 真正的建连握手阶段失败仍允许降级
+            self.assertTrue(
+                svc_mod._is_sidecar_prestream_fallback_error(
+                    "连接 DWS/PGSQL 失败 (10.0.0.1:8000): connection timed out (os error 10060)"
+                )
+            )
+
+            # 2) 已读出数据 (rows_read > 0, rows_done == 0) 时哪怕错误串含 connection reset 也严禁归类为握手不兼容！
+            src_db = os.path.join(tmp, "mt_src.sqlite3")
+            tgt_db = os.path.join(tmp, "mt_tgt.sqlite3")
+            with contextlib.closing(sqlite3.connect(src_db)) as conn:
+                conn.execute("CREATE TABLE tbl_a (id INTEGER PRIMARY KEY, val TEXT)")
+                conn.execute("CREATE TABLE tbl_b (id INTEGER PRIMARY KEY, val TEXT)")
+                conn.executemany("INSERT INTO tbl_a VALUES (?, ?)", [(i, f"a-{i}") for i in range(1, 31)])
+                conn.executemany("INSERT INTO tbl_b VALUES (?, ?)", [(i, f"b-{i}") for i in range(1, 41)])
+                conn.commit()
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                conn.execute("CREATE TABLE _init (x INT)")
+                conn.commit()
+
+            ctx.connection_hub._profiles["mt_src"] = types.SimpleNamespace(
+                connection_id="mt_src",
+                name="MT源",
+                db_type="SQLITE",
+                driver_track="NATIVE",
+                host="",
+                port=0,
+                sqlite_path=src_db,
+                dbname=src_db,
+                default_schema="main",
+            )
+            ctx.connection_hub._profiles["mt_tgt"] = types.SimpleNamespace(
+                connection_id="mt_tgt",
+                name="MT目标",
+                db_type="SQLITE",
+                driver_track="NATIVE",
+                host="",
+                port=0,
+                sqlite_path=tgt_db,
+                dbname=tgt_db,
+                default_schema="main",
+            )
+
+            @contextlib.contextmanager
+            def _ro_sess(cid: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                prof = ctx.connection_hub.require_profile(cid)
+                c = sqlite3.connect(f"file:{prof.sqlite_path}?mode=ro", uri=True, timeout=10.0)
+                c.row_factory = sqlite3.Row
+                try:
+                    yield c
+                finally:
+                    c.close()
+
+            orig_ro = ctx.connection_hub.readonly_session
+            ctx.connection_hub.readonly_session = _ro_sess
+            try:
+                client.put("/api/modules/data_migrator/guards/mt_tgt", json={"env_tier": "DEV", "write_locked": False})
+
+                def _fake_after_read_drop(binary_path, envelope, *, on_event=None, cancel_check=None):
+                    _ = (binary_path, envelope, on_event, cancel_check)
+                    return {
+                        "event": "done",
+                        "ok": False,
+                        "rows_done": 0,
+                        "bytes_done": 0,
+                        "rows_read": 50000,
+                        "bytes_read": 4194304,
+                        "done_shards": 0,
+                        "failed_shards": 1,
+                        "sql_proofs": [],
+                        "errors": ["connection reset by peer"],
+                        "archive_shards": [],
+                    }
+
+                with mock.patch.object(svc_mod, "resolve_active_sidecar_binary", return_value="/fake/sidecar"), \
+                     mock.patch.object(svc_mod, "probe_sidecar_status", return_value={"available": True, "binary_found": True}), \
+                     mock.patch.object(svc_mod, "run_sidecar_ipc_job", side_effect=_fake_after_read_drop):
+                    r_no_fb = client.post(
+                        "/api/modules/data_migrator/jobs/start",
+                        json={
+                            "job_mode": "db2db",
+                            "src_conn_id": "mt_src",
+                            "tgt_conn_id": "mt_tgt",
+                            "write_mode": "recreate",
+                            "run_sync": True,
+                            "tables": [{"src_schema": "main", "src_table": "tbl_a", "tgt_table": "tbl_a_nofb"}],
+                        },
+                    )
+                self.assertEqual(r_no_fb.status_code, 200)
+                self.assertEqual(r_no_fb.json()["job"]["status"], "failed")
+                self.assertNotIn("降级", r_no_fb.json()["job"]["engine_used"])
+
+                # 3) 多表并行导出 (table_concurrency=2) -> 校验 2 表并发执行汇总 70 行且 manifest 顺序严格保真！
+                arc_dir = os.path.join(tmp, "mt_export.dogarc")
+                client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+                r_mt = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "export",
+                        "src_conn_id": "mt_src",
+                        "archive_path": arc_dir,
+                        "archive_compression": "gzip",
+                        "perf_preset": "balanced",
+                        "advanced": {"table_concurrency": 2, "reader_concurrency": 4, "writer_concurrency": 4},
+                        "run_sync": True,
+                        "tables": [
+                            {"src_schema": "main", "src_table": "tbl_a"},
+                            {"src_schema": "main", "src_table": "tbl_b"},
+                        ],
+                    },
+                )
+                self.assertEqual(r_mt.status_code, 200)
+                j_mt = r_mt.json()["job"]
+                self.assertEqual(j_mt["status"], "done", j_mt)
+                self.assertEqual(j_mt["done_tables"], 2)
+                self.assertEqual(j_mt["rows_done"], 70)
+                with open(os.path.join(arc_dir, "manifest.json"), "r", encoding="utf-8") as mf:
+                    manifest = json.load(mf)
+                self.assertEqual([t["table_name"] for t in manifest["tables"]], ["tbl_a", "tbl_b"])
+                self.assertEqual([t["total_rows"] for t in manifest["tables"]], [30, 40])
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+            # 4) Rust Sidecar 真实端到端：分组多分区单连接串行读 + 零提交瞬断安全重试零重复
+            client.put("/api/modules/data_migrator/sidecar", json={"enabled": True})
+            binary = resolve_active_sidecar_binary(ctx.store)
+            if not binary:
+                return
+
+            def _send_be(sock: socket.socket, tag: bytes, payload: bytes) -> None:
+                sock.sendall(tag + struct.pack("!I", len(payload) + 4) + payload)
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    ch = sock.recv(n - len(buf))
+                    if not ch:
+                        raise EOFError("eof")
+                    buf.extend(ch)
+                return bytes(buf)
+
+            def _recv_fe(sock: socket.socket) -> tuple[bytes, bytes]:
+                hdr = _recv_exact(sock, 5)
+                mlen = struct.unpack("!I", hdr[1:5])[0]
+                return hdr[:1], (_recv_exact(sock, mlen - 4) if mlen > 4 else b"")
+
+            seen_sqls: list[str] = []
+            src_conn_count = [0]
+            drop_first_copy = [True]
+            stop_srv = threading.Event()
+            lock_s = threading.Lock()
+
+            def _serve_pg(conn: socket.socket, role: str) -> None:
+                if role == "src":
+                    with lock_s:
+                        src_conn_count[0] += 1
+                try:
+                    raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                    body = _recv_exact(conn, raw_len - 4)
+                    if raw_len == 8 and body == b"\x04\xd2\x16\x2f":
+                        conn.sendall(b"N")
+                        raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                        _recv_exact(conn, raw_len - 4)
+                    _send_be(conn, b"R", struct.pack("!i", 0))
+                    _send_be(conn, b"Z", b"I")
+                    while not stop_srv.is_set():
+                        tag, payload = _recv_fe(conn)
+                        if tag == b"X":
+                            break
+                        sql = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                        if role == "src" and sql.upper().startswith("COPY (SELECT"):
+                            with lock_s:
+                                seen_sqls.append(sql)
+                                should_drop = drop_first_copy[0]
+                                if should_drop:
+                                    drop_first_copy[0] = False
+                            if should_drop:
+                                # 模拟第 1 次拉流在 0 提交行时发生网络闪断（无 CopyDone，直接断连接）
+                                _send_be(conn, b"H", struct.pack("!BHHH", 0, 1, 0, 0))
+                                conn.close()
+                                return
+                            _send_be(conn, b"H", struct.pack("!BHHH", 0, 1, 0, 0))
+                            _send_be(conn, b"d", b"R1\nR2\n")
+                            _send_be(conn, b"c", b"")
+                            _send_be(conn, b"C", b"COPY 2\x00")
+                            _send_be(conn, b"Z", b"I")
+                        elif role == "tgt" and "FROM STDIN" in sql.upper():
+                            _send_be(conn, b"G", struct.pack("!BHHH", 0, 1, 0, 0))
+                            while True:
+                                ct, _ = _recv_fe(conn)
+                                if ct in (b"c", b"f"):
+                                    break
+                            _send_be(conn, b"C", b"COPY 2\x00")
+                            _send_be(conn, b"Z", b"T")
+                        else:
+                            _send_be(conn, b"C", b"OK\x00")
+                            _send_be(conn, b"Z", b"I")
+                except (EOFError, OSError):
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            def _bind_pg(role: str):
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(16)
+                srv.settimeout(0.2)
+                port = srv.getsockname()[1]
+
+                def _loop():
+                    while not stop_srv.is_set():
+                        try:
+                            c, _ = srv.accept()
+                            threading.Thread(target=_serve_pg, args=(c, role), daemon=True).start()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+
+                th = threading.Thread(target=_loop, daemon=True)
+                th.start()
+                return srv, port, th
+
+            s_srv, s_port, s_th = _bind_pg("src")
+            t_srv, t_port, t_th = _bind_pg("tgt")
+            try:
+                # 4a) 含 2 个分区的分组分片 + 首次闪断自动重试：最终读完 p_a (2行) + p_b (2行) = 4行，零重复！
+                env_grp = {
+                    "protocol_version": 1,
+                    "job_id": "TEST-GRP-RETRY",
+                    "job_mode": "db2db",
+                    "table_key": "dw.big_part",
+                    "source": {"db_type": "DWS", "host": "127.0.0.1", "port": s_port, "dbname": "gaussdb", "user": "u", "password": "p", "sslmode": "disable"},
+                    "target": {"db_type": "DWS", "host": "127.0.0.1", "port": t_port, "dbname": "gaussdb", "user": "u", "password": "p", "sslmode": "disable"},
+                    "src_schema": "dw",
+                    "src_table": "big_part",
+                    "tgt_schema": "dw",
+                    "tgt_table": "big_part_tgt",
+                    "select_exprs": ['"id"'],
+                    "target_cols": ["id"],
+                    "column_mappings": [{"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"}],
+                    "write_mode": "append",
+                    "auto_create_target": False,
+                    "shards": [
+                        {
+                            "shard_id": "g0",
+                            "shard_idx": 0,
+                            "label": "分区组 #1 (2 个分区)",
+                            "partition_names": ["p_202610", "p_202611"],
+                            "predicate_sql": "",
+                            "status": "pending",
+                        }
+                    ],
+                    "perf": {"reader_concurrency": 1, "writer_concurrency": 1, "chunk_bytes_mb": 1, "commit_bytes_mb": 8, "memory_budget_mb": 64},
+                }
+                res_grp = run_sidecar_ipc_job(binary, env_grp)
+                self.assertTrue(res_grp.get("ok"), res_grp)
+                self.assertEqual(res_grp.get("rows_done"), 4)
+                self.assertEqual(res_grp.get("rows_read"), 4)
+                # 第 1 次尝试建 1 条源连接闪断，第 2 次尝试仅建 1 条源连接完成全部 2 个分区 -> 总连接数 == 2！
+                self.assertEqual(src_conn_count[0], 2)
+                self.assertTrue(any('PARTITION ("p_202610")' in s for s in seen_sqls), seen_sqls)
+                self.assertTrue(any('PARTITION ("p_202611")' in s for s in seen_sqls), seen_sqls)
+            finally:
+                stop_srv.set()
+                s_srv.close()
+                t_srv.close()
+                s_th.join(timeout=2)
+                t_th.join(timeout=2)
+
+            # 4b) Rust Sidecar Inceptor TABLESAMPLE(BUCKET i OUT OF d) 端到端 SQL 发送验证
+            inc_seen_sqls: list[str] = []
+            stop_inc = threading.Event()
+
+            def _wh(ftype: int, fid: int) -> bytes:
+                return struct.pack(">Bh", ftype, fid)
+
+            def _wb(raw: bytes) -> bytes:
+                return struct.pack(">I", len(raw)) + raw
+
+            def _ok_status() -> bytes:
+                return _wh(12, 1) + _wh(8, 1) + struct.pack(">i", 0) + b"\x00"
+
+            def _pack_reply(method: str, seq: int, body: bytes) -> bytes:
+                mb = method.encode("utf-8")
+                msg = struct.pack(">II", 0x80010002, len(mb)) + mb + struct.pack(">i", seq) + body + b"\x00"
+                return struct.pack(">I", len(msg)) + msg
+
+            def _build_single_int_page(vals: list[int]) -> bytes:
+                out = bytearray()
+                out += _wh(12, 0) + _ok_status()
+                out += _wh(2, 2) + b"\x00"
+                out += _wh(12, 3) + _wh(10, 1) + struct.pack(">q", 0)
+                out += _wh(15, 3) + bytes([12]) + struct.pack(">I", 1)
+                out += _wh(12, 4) + _wh(15, 1) + bytes([8]) + struct.pack(">I", len(vals))
+                for v in vals:
+                    out += struct.pack(">i", v)
+                out += _wh(11, 2) + _wb(b"\x00") + b"\x00\x00"
+                out += b"\x00\x00"
+                return bytes(out)
+
+            def _serve_inc_sample(conn: socket.socket) -> None:
+                try:
+                    h1 = _recv_exact(conn, 5)
+                    _recv_exact(conn, struct.unpack(">BI", h1)[1])
+                    h2 = _recv_exact(conn, 5)
+                    _recv_exact(conn, struct.unpack(">BI", h2)[1])
+                    conn.sendall(struct.pack(">BI", 5, 0))
+                    page_no = 0
+                    while True:
+                        flen = struct.unpack(">I", _recv_exact(conn, 4))[0]
+                        raw = _recv_exact(conn, flen)
+                        nlen = struct.unpack_from(">I", raw, 4)[0]
+                        method = raw[8 : 8 + nlen].decode("utf-8")
+                        seq = struct.unpack_from(">i", raw, 8 + nlen)[0]
+                        if method == "OpenSession":
+                            hid = _wh(11, 1) + _wb(b"1234567890abcdef") + _wh(11, 2) + _wb(b"fedcba0987654321") + b"\x00"
+                            sh = _wh(12, 1) + hid + b"\x00"
+                            body = _wh(12, 0) + _ok_status() + _wh(8, 2) + struct.pack(">i", 4) + _wh(12, 3) + sh + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                        elif method == "ExecuteStatement":
+                            with lock_s:
+                                inc_seen_sqls.append(raw.decode("utf-8", errors="ignore"))
+                            hid = _wh(11, 1) + _wb(b"op1234567890abcd") + _wh(11, 2) + _wb(b"opsec_0987654321") + b"\x00"
+                            oph = _wh(12, 1) + hid + _wh(8, 2) + struct.pack(">i", 0) + _wh(2, 3) + b"\x01\x00"
+                            body = _wh(12, 0) + _ok_status() + _wh(12, 2) + oph + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                            page_no = 0
+                        elif method == "FetchResults":
+                            page_no += 1
+                            body = _build_single_int_page([101, 102]) if page_no == 1 else _build_single_int_page([])
+                            conn.sendall(_pack_reply(method, seq, body))
+                        elif method in ("CloseOperation", "CloseSession"):
+                            conn.sendall(_pack_reply(method, seq, _wh(12, 0) + _ok_status() + b"\x00"))
+                            if method == "CloseSession":
+                                break
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            inc_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            inc_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            inc_srv.bind(("127.0.0.1", 0))
+            inc_port = inc_srv.getsockname()[1]
+            inc_srv.listen(8)
+            inc_srv.settimeout(0.2)
+
+            def _accept_inc():
+                while not stop_inc.is_set():
+                    try:
+                        c, _ = inc_srv.accept()
+                        threading.Thread(target=_serve_inc_sample, args=(c,), daemon=True).start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            ith = threading.Thread(target=_accept_inc, daemon=True)
+            ith.start()
+            try:
+                tgt_sq = os.path.join(tmp, "inc_bucket_out.db")
+                env_bkt = {
+                    "protocol_version": 1,
+                    "job_id": "TEST-INC-BKT",
+                    "job_mode": "db2db",
+                    "table_key": "dw_bank.bucketed_tbl",
+                    "source": {
+                        "db_type": "INCEPTOR",
+                        "host": "127.0.0.1",
+                        "port": inc_port,
+                        "dbname": "dw_bank",
+                        "user": "hive",
+                        "password": "secret",
+                        "auth_mode": "LDAP",
+                    },
+                    "target": {"db_type": "SQLITE", "sqlite_path": tgt_sq},
+                    "src_schema": "dw_bank",
+                    "src_table": "bucketed_tbl",
+                    "tgt_schema": "main",
+                    "tgt_table": "bucketed_out",
+                    "select_exprs": ["`id`"],
+                    "target_cols": ["id"],
+                    "column_mappings": [{"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"}],
+                    "write_mode": "recreate",
+                    "create_ddl": 'CREATE TABLE "main"."bucketed_out" ("id" INTEGER)',
+                    "auto_create_target": True,
+                    "shards": [
+                        {
+                            "shard_id": "b0",
+                            "shard_idx": 0,
+                            "label": "分桶 1/2",
+                            "predicate_sql": "dt = '20261214'",
+                            "table_sample_sql": "TABLESAMPLE(BUCKET 1 OUT OF 2)",
+                            "status": "pending",
+                        },
+                        {
+                            "shard_id": "b1",
+                            "shard_idx": 1,
+                            "label": "分桶 2/2",
+                            "predicate_sql": "dt = '20261214'",
+                            "table_sample_sql": "TABLESAMPLE(BUCKET 2 OUT OF 2)",
+                            "status": "pending",
+                        },
+                    ],
+                    "perf": {"reader_concurrency": 2, "writer_concurrency": 2, "batch_size": 1000, "chunk_bytes_mb": 1, "commit_bytes_mb": 8, "memory_budget_mb": 64},
+                }
+                res_bkt = run_sidecar_ipc_job(binary, env_bkt)
+                self.assertTrue(res_bkt.get("ok"), res_bkt)
+                self.assertEqual(res_bkt.get("rows_done"), 4)
+                joined_inc = " | ".join(inc_seen_sqls)
+                self.assertIn("TABLESAMPLE(BUCKET 1 OUT OF 2) WHERE dt = '20261214'", joined_inc)
+                self.assertIn("TABLESAMPLE(BUCKET 2 OUT OF 2) WHERE dt = '20261214'", joined_inc)
+            finally:
+                stop_inc.set()
+                inc_srv.close()
+                ith.join(timeout=2)
 
 
 if __name__ == "__main__":

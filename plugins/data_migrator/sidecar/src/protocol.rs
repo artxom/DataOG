@@ -96,6 +96,10 @@ pub struct ShardSpec {
     pub predicate_sql: String,
     #[serde(default)]
     pub partition_name: String,
+    #[serde(default)]
+    pub partition_names: Vec<String>,
+    #[serde(default)]
+    pub table_sample_sql: String,
     #[serde(default = "default_pending")]
     pub status: String,
     #[serde(default)]
