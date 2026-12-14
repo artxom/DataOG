@@ -158,6 +158,10 @@ export class SqlConsoleView {
     this.activityBar.el.style.flexShrink = "0";
 
     this.editorGrid = new DataEditorGrid({
+      isActive: () =>
+        store.state.activeApp === "explorer" &&
+        this.mode === "sql" &&
+        this.activeTab === "rows",
       onApplyFilter: ({ whereClause, orderBy, page }) => {
         this._applyBrowseFilter({ whereClause, orderBy, page });
       },

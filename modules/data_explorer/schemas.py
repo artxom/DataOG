@@ -71,7 +71,7 @@ class PreviewDataEditsPayload(BaseModel):
     table_name: str = Field(..., min_length=1, max_length=256)
     locator_tier: str = Field(default="ALL_COLUMNS", max_length=32)
     locator_columns: List[str] = Field(default_factory=list, max_length=128)
-    operations: List[DataEditOperationPayload] = Field(..., min_length=1, max_length=500)
+    operations: List[DataEditOperationPayload] = Field(..., min_length=1, max_length=2000)
 
 
 class IssueVerifyCodePayload(BaseModel):
@@ -88,7 +88,7 @@ class CommitDataEditsPayload(BaseModel):
     table_name: str = Field(..., min_length=1, max_length=256)
     locator_tier: str = Field(default="ALL_COLUMNS", max_length=32)
     locator_columns: List[str] = Field(default_factory=list, max_length=128)
-    operations: List[DataEditOperationPayload] = Field(..., min_length=1, max_length=500)
+    operations: List[DataEditOperationPayload] = Field(..., min_length=1, max_length=2000)
     challenge_id: str = Field(default="", max_length=64)
     verification_code: str = Field(default="", max_length=16)
     note: str = Field(default="", max_length=300)

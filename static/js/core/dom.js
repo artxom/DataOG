@@ -129,6 +129,7 @@ const ICON_PATHS = {
   check: "M5 12l5 5L20 7",
   book: "M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z",
   copy: "M9 9h10v11H9V9zm-4 6H4V4h10v1",
+  clipboard: "M9 4h6a1 1 0 0 1 1 1v2H8V5a1 1 0 0 1 1-1zm7 2h2a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2",
   plus: "M12 5v14M5 12h14",
   trash: "M4 7h16M9 7V4h6v3m-7 3v7m4-7v7m4-7v7M6 7l1 13h10l1-13",
   send: "M21 3L10 14M21 3l-7 18-4-7-7-4 18-7z",
