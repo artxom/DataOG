@@ -1441,6 +1441,9 @@ class TestDataMigratorPlugin(unittest.TestCase):
                                     break
                                 if mode_flag[0] == "slow_abort":
                                     time.sleep(0.05)
+                                elif mode_flag[0] == "writer_fail":
+                                    # 限速模拟真实流式源端（400 批约 4s），避免 Linux 高速回环在目标报错前 30ms 内全部灌入 64MB 通道
+                                    time.sleep(0.01)
                             try:
                                 _send_be(conn, b"c", b"")
                                 _send_be(conn, b"C", b"COPY 0\x00")
