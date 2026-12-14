@@ -108,6 +108,16 @@ enum PgTransport {
     Rustls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
+impl PgTransport {
+    fn tcp_ref(&self) -> &TcpStream {
+        match self {
+            PgTransport::Plain(s) => s,
+            PgTransport::NativeTls(s) => s.get_ref(),
+            PgTransport::Rustls(s) => s.get_ref(),
+        }
+    }
+}
+
 impl Read for PgTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
@@ -165,18 +175,22 @@ impl PgIo {
                 self.rpos += take;
                 dst = &mut dst[take..];
             } else if dst.len() >= self.rbuf.len() {
-                let n = self.transport.read(dst)?;
-                if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "PG 连接意外断开"));
+                match self.transport.read(dst) {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "PG 连接意外断开")),
+                    Ok(n) => dst = &mut dst[n..],
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
                 }
-                dst = &mut dst[n..];
             } else {
-                let n = self.transport.read(&mut self.rbuf)?;
-                if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "PG 连接意外断开"));
+                match self.transport.read(&mut self.rbuf) {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "PG 连接意外断开")),
+                    Ok(n) => {
+                        self.rpos = 0;
+                        self.rlen = n;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
                 }
-                self.rpos = 0;
-                self.rlen = n;
             }
         }
         Ok(())
@@ -294,9 +308,12 @@ fn configure_tcp_socket(tcp: &TcpStream, timeout: Duration) {
     let _ = tcp.set_nodelay(true);
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(timeout));
+    // Aggressive TCP Keepalive (15s idle / 5s probe interval) prevents enterprise firewalls,
+    // NAT gateways, and cloud ELBs from silently dropping long-running 100M+ row COPY streams
+    // during DWS WLM queueing, CU scan TTFB, or downstream backpressure windows.
     let ka = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
     let sock_ref = SockRef::from(tcp);
     let _ = sock_ref.set_keepalive(true);
     let _ = sock_ref.set_tcp_keepalive(&ka);
@@ -408,6 +425,17 @@ fn is_startup_param_rejection(err: &str) -> bool {
 
 impl PgConn {
     pub fn connect(ep: &EndpointConfig, timeout_sec: u64, readonly: bool) -> Result<Self, String> {
+        Self::connect_with_slot(ep, timeout_sec, readonly, 0)
+    }
+
+    /// Connect with deterministic round-robin starting offset across multi-CN `host1,host2,...` endpoints
+    /// so parallel shard readers/writers balance across all Huawei DWS CN nodes while preserving full HA failover.
+    pub fn connect_with_slot(
+        ep: &EndpointConfig,
+        timeout_sec: u64,
+        readonly: bool,
+        slot_idx: usize,
+    ) -> Result<Self, String> {
         let raw_host = ep.host.trim();
         let dialect = normalize_pg_dialect(&ep.db_type);
         let default_port = if dialect == "DWS" { 8000 } else { 5432 };
@@ -416,9 +444,13 @@ impl PgConn {
             return Err(format!("{} 连接参数不完整 (host/dbname/user)", dialect));
         }
 
-        let candidates = parse_host_port_candidates(raw_host, base_port);
+        let mut candidates = parse_host_port_candidates(raw_host, base_port);
         if candidates.is_empty() {
             return Err(format!("{} 主机地址格式无效: {}", dialect, raw_host));
+        }
+        if candidates.len() > 1 {
+            let rot = slot_idx % candidates.len();
+            candidates.rotate_left(rot);
         }
 
         let handshake_to = Duration::from_secs(timeout_sec.max(10));
@@ -635,9 +667,16 @@ impl PgConn {
     }
 
     fn finalize_connected_session(&mut self, readonly: bool, set_client_encoding_post_auth: bool) {
-        // After handshake succeeds, allow long-running MERGE/DELETE/COPY commits (abort uses CancelRequest + socket shutdown)
+        // After handshake succeeds, clear the short handshake SO_RCVTIMEO directly on the active
+        // transport TcpStream (not only on the cloned raw_tcp handle!) so 100M+ row COPY TO STDOUT
+        // queries with long DWS WLM/CU TTFB or MERGE commits never trip false os error 10060 read
+        // timeouts on Windows. Dead links are caught by 15s/5s TCP Keepalive; user abort fires
+        // sub-second out-of-band CancelRequest + socket shutdown.
+        let active_tcp = self.io.transport.tcp_ref();
+        let _ = active_tcp.set_read_timeout(None);
+        let _ = active_tcp.set_write_timeout(Some(Duration::from_secs(3600)));
         if let Some(ref s) = self.raw_tcp {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(3600)));
+            let _ = s.set_read_timeout(None);
             let _ = s.set_write_timeout(Some(Duration::from_secs(3600)));
         }
         if set_client_encoding_post_auth {
@@ -1032,10 +1071,16 @@ impl PgConn {
             let mut first_err: Option<String> = None;
 
             loop {
-                let tag = self
-                    .io
-                    .read_msg(&mut self.scratch)
-                    .map_err(|e| format!("COPY TO STDOUT 读取中断: {}", e))?;
+                let tag = self.io.read_msg(&mut self.scratch).map_err(|e| {
+                    if e.kind() == io::ErrorKind::TimedOut || e.raw_os_error() == Some(10060) {
+                        format!(
+                            "COPY TO STDOUT 读取中断（大表长时间等待或网络/防火墙空闲断开，建议增大分片数拆分拉取）: {}",
+                            e
+                        )
+                    } else {
+                        format!("COPY TO STDOUT 读取中断: {}", e)
+                    }
+                })?;
                 match tag {
                     b'H' => {
                         started_copy = true;
@@ -2537,5 +2582,45 @@ mod tests {
                 ("::1".to_string(), 5432),
             ]
         );
+    }
+
+    #[test]
+    fn test_pg_wire_clears_read_timeout_after_auth_and_round_robins_multi_cn() {
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p1 = l1.local_addr().unwrap().port();
+        let p2 = l2.local_addr().unwrap().port();
+
+        let spawn_one = |listener: TcpListener| {
+            thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let _ = read_startup_skipping_ssl(&mut s);
+                write_backend_msg(&mut s, b'R', &0i32.to_be_bytes());
+                write_backend_msg(&mut s, b'Z', b"I");
+                loop {
+                    let (qtag, _) = read_frontend_msg(&mut s);
+                    if qtag == b'X' {
+                        break;
+                    }
+                    write_backend_msg(&mut s, b'C', b"OK\0");
+                    write_backend_msg(&mut s, b'Z', b"I");
+                }
+            })
+        };
+        let t1 = spawn_one(l1);
+        let t2 = spawn_one(l2);
+
+        let multi = format!("127.0.0.1:{},127.0.0.1:{}", p1, p2);
+        let ep = make_ep("DWS", &multi, p1, "u", "p", "disable");
+        let c0 = PgConn::connect_with_slot(&ep, 10, true, 0).unwrap();
+        let c1 = PgConn::connect_with_slot(&ep, 10, true, 1).unwrap();
+        assert_eq!(c0.port, p1);
+        assert_eq!(c1.port, p2);
+        assert_eq!(c0.io.transport.tcp_ref().read_timeout().unwrap(), None);
+        assert_eq!(c1.io.transport.tcp_ref().read_timeout().unwrap(), None);
+        drop(c0);
+        drop(c1);
+        t1.join().unwrap();
+        t2.join().unwrap();
     }
 }

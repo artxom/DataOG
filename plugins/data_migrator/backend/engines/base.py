@@ -145,8 +145,9 @@ class BaseProtocolAdapter:
         select_exprs: Sequence[str],
         predicate_sql: str = "",
         partition_name: str = "",
+        table_sample_sql: str = "",
     ) -> str:
-        _ = partition_name
+        _ = (partition_name, table_sample_sql)
         fq = qualify_table(schema_name, table_name, self.dialect_name)
         cols_sql = ", ".join(select_exprs)
         where = f" WHERE {predicate_sql}" if str(predicate_sql or "").strip() else ""
@@ -512,12 +513,32 @@ def run_decoupled_db2db_table(
             t0 = time.perf_counter()
             pred = str(sh.get("predicate_sql") or "")
             part_name = str(sh.get("partition_name") or "")
-            sel_sql = src_adapter.build_select_sql(
-                src_schema, src_table, select_exprs, pred, partition_name=part_name
-            )
+            part_names = [str(p).strip() for p in (sh.get("partition_names") or []) if str(p or "").strip()]
+            sample_sql = str(sh.get("table_sample_sql") or "")
+            if part_names:
+                sel_sqls = [
+                    src_adapter.build_select_sql(
+                        src_schema, src_table, select_exprs, pred, partition_name=pn
+                    )
+                    for pn in part_names
+                ]
+            else:
+                sel_sqls = [
+                    src_adapter.build_select_sql(
+                        src_schema,
+                        src_table,
+                        select_exprs,
+                        pred,
+                        partition_name=part_name,
+                        table_sample_sql=sample_sql,
+                    )
+                ]
+            sel_sql = sel_sqls[0]
             with stats_lock:
-                if len(sql_proofs) < 6:
-                    sql_proofs.append(sel_sql)
+                for proof_s in sel_sqls:
+                    if len(sql_proofs) >= 8:
+                        break
+                    sql_proofs.append(proof_s)
             if on_shard_update:
                 on_shard_update({**sh, "status": "running", "rows_done": 0, "bytes_done": 0})
 
@@ -533,6 +554,7 @@ def run_decoupled_db2db_table(
                         src_conn_id=src_conn_id,
                         tgt_conn_id=tgt_conn_id,
                         select_sql=sel_sql,
+                        select_sqls=sel_sqls,
                         tgt_schema=tgt_schema,
                         write_table=write_table,
                         target_cols=target_cols,
@@ -690,42 +712,43 @@ def run_decoupled_db2db_table(
                     with src_conn_lock:
                         src_conn_ref[0] = (rconn, src_pg_cancel)
                     try:
-                        for raw_batch in src_adapter.iter_read_batches(rconn, sel_sql, batch_size, cancel_token):
-                            if writer_err:
-                                raise writer_err[0]
-                            if cancel_token.abort_requested:
-                                raise JobAbortedError("任务已强行中止")
-                            if row_transformer is not None:
-                                out_batch = [row_transformer(r) for r in raw_batch]
-                            else:
-                                out_batch = raw_batch
-                            b_size = estimate_batch_bytes(out_batch)
-                            # 字节配额背压控制（永不 OOM）
-                            while in_flight_bytes[0] > mem_budget_bytes and not cancel_token.abort_requested and not writer_err:
-                                time.sleep(0.02)
-                            if writer_err:
-                                raise writer_err[0]
-                            if cancel_token.abort_requested:
-                                raise JobAbortedError("任务已强行中止")
-                            with stats_lock:
-                                in_flight_bytes[0] += b_size
-                                cur_mem = in_flight_bytes[0]
-                            if on_read_progress:
-                                on_read_progress(len(out_batch), b_size, cur_mem)
-                            while True:
+                        for cur_sel_sql in sel_sqls:
+                            for raw_batch in src_adapter.iter_read_batches(rconn, cur_sel_sql, batch_size, cancel_token):
                                 if writer_err:
-                                    with stats_lock:
-                                        in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
                                     raise writer_err[0]
                                 if cancel_token.abort_requested:
-                                    with stats_lock:
-                                        in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
                                     raise JobAbortedError("任务已强行中止")
-                                try:
-                                    chunk_q.put((out_batch, b_size), timeout=0.2)
-                                    break
-                                except queue.Full:
-                                    continue
+                                if row_transformer is not None:
+                                    out_batch = [row_transformer(r) for r in raw_batch]
+                                else:
+                                    out_batch = raw_batch
+                                b_size = estimate_batch_bytes(out_batch)
+                                # 字节配额背压控制（永不 OOM）
+                                while in_flight_bytes[0] > mem_budget_bytes and not cancel_token.abort_requested and not writer_err:
+                                    time.sleep(0.02)
+                                if writer_err:
+                                    raise writer_err[0]
+                                if cancel_token.abort_requested:
+                                    raise JobAbortedError("任务已强行中止")
+                                with stats_lock:
+                                    in_flight_bytes[0] += b_size
+                                    cur_mem = in_flight_bytes[0]
+                                if on_read_progress:
+                                    on_read_progress(len(out_batch), b_size, cur_mem)
+                                while True:
+                                    if writer_err:
+                                        with stats_lock:
+                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
+                                        raise writer_err[0]
+                                    if cancel_token.abort_requested:
+                                        with stats_lock:
+                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
+                                        raise JobAbortedError("任务已强行中止")
+                                    try:
+                                        chunk_q.put((out_batch, b_size), timeout=0.2)
+                                        break
+                                    except queue.Full:
+                                        continue
                     finally:
                         with src_conn_lock:
                             leftover = src_conn_ref[0]

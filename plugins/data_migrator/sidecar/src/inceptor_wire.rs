@@ -149,8 +149,8 @@ fn configure_tcp(tcp: &TcpStream, timeout: Duration) {
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(timeout));
     let ka = TcpKeepalive::new()
-        .with_time(Duration::from_secs(30))
-        .with_interval(Duration::from_secs(10));
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
     let sock_ref = SockRef::from(tcp);
     let _ = sock_ref.set_keepalive(true);
     let _ = sock_ref.set_tcp_keepalive(&ka);
@@ -183,14 +183,23 @@ fn connect_tcp_inceptor(host: &str, port: u16, timeout: Duration) -> Result<TcpS
 
 impl InceptorConn {
     pub fn connect(ep: &EndpointConfig, timeout_sec: u64) -> Result<Self, String> {
+        Self::connect_with_slot(ep, timeout_sec, 0)
+    }
+
+    /// Connect with deterministic round-robin offset across multi-HS2/Quark endpoints.
+    pub fn connect_with_slot(ep: &EndpointConfig, timeout_sec: u64, slot_idx: usize) -> Result<Self, String> {
         let raw_host = ep.host.trim();
         if raw_host.is_empty() {
             return Err("星环 Inceptor 主机地址不能为空".to_string());
         }
         let base_port = if ep.port > 0 { ep.port } else { 10000 };
-        let candidates = parse_host_port_candidates(raw_host, base_port);
+        let mut candidates = parse_host_port_candidates(raw_host, base_port);
         if candidates.is_empty() {
             return Err(format!("星环 Inceptor 主机地址格式无效: {}", raw_host));
+        }
+        if candidates.len() > 1 {
+            let rot = slot_idx % candidates.len();
+            candidates.rotate_left(rot);
         }
 
         let user = {
@@ -282,8 +291,12 @@ impl InceptorConn {
                     match conn.open_session(proto_ver, user, &password) {
                         Ok(()) => {
                             conn.protocol_used = format!("HS2-V{}", conn.protocol_version + 1);
+                            // Clear handshake read timeout directly on active `conn.sock` (not only on raw_clone)
+                            // so long-running Inceptor Spark/Holodesk queries never trip false 60s os error 10060.
+                            let _ = conn.sock.set_read_timeout(None);
+                            let _ = conn.sock.set_write_timeout(Some(Duration::from_secs(3600)));
                             if let Some(ref s) = conn.raw_clone {
-                                let _ = s.set_read_timeout(Some(Duration::from_secs(3600)));
+                                let _ = s.set_read_timeout(None);
                                 let _ = s.set_write_timeout(Some(Duration::from_secs(3600)));
                             }
                             if !dbname.is_empty() && !dbname.eq_ignore_ascii_case("default") {
@@ -320,9 +333,15 @@ impl InceptorConn {
 
     fn recv_exact(&mut self, n: usize) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; n];
-        self.sock
-            .read_exact(&mut buf)
-            .map_err(|e| format!("星环 Inceptor 读取断开: {}", e))?;
+        let mut pos = 0usize;
+        while pos < n {
+            match self.sock.read(&mut buf[pos..]) {
+                Ok(0) => return Err("星环 Inceptor 读取断开: unexpected eof".to_string()),
+                Ok(k) => pos += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("星环 Inceptor 读取断开: {}", e)),
+            }
+        }
         Ok(buf)
     }
 
@@ -569,7 +588,9 @@ impl InceptorConn {
         req.extend_from_slice(&max_rows.max(1).to_be_bytes());
         req.push(T_STOP);
 
-        let resp = self.send_rpc("FetchResults", &req)?;
+        let resp = self
+            .send_rpc("FetchResults", &req)
+            .map_err(|e| format!("Inceptor FetchResults 流读取中断: {}", e))?;
         let parsed = parse_thrift_message(&resp)?;
         let res_struct = parsed
             .get(&0)

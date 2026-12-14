@@ -486,22 +486,144 @@ export function openSidecarSheet({ sidecar, connections = [], onUpdated }) {
   });
 }
 
+const SHARD_STRATEGY_OPTIONS = [
+  { id: "auto", label: "自动择优" },
+  { id: "partition", label: "原生分区" },
+  { id: "dws_dn", label: "DWS 物理 DN (xc_node_id)", dialects: ["DWS"] },
+  { id: "inceptor_bucket", label: "Inceptor 分桶 (TABLESAMPLE)", dialects: ["INCEPTOR"] },
+  { id: "range_numeric", label: "数值列区间" },
+  { id: "range_time", label: "日期时间区间" },
+  { id: "ctid", label: "PG 物理页 (ctid)", dialects: ["PGSQL", "KINGBASE"] },
+  { id: "hash_mod", label: "哈希取模并行" },
+  { id: "custom", label: "自定义切片条件" },
+  { id: "single_stream", label: "单流顺序读" },
+];
+
 export function openMappingSheet({ tablePlan, maskRules, onSave }) {
   const mappings = (tablePlan.column_mappings || []).map((c) => ({ ...c }));
   const derived = (tablePlan.derived_columns || []).map((d) => ({ ...d }));
+  const srcDbType = String(tablePlan.src_db_type || "").toUpperCase();
+  const curStrategy = String(tablePlan.shard_strategy || "auto").toLowerCase();
+  const curShardCol = String(tablePlan.shard_column || "");
+  const curShardCount = Number(tablePlan.shard_count || 0);
+  const curCustomPreds = Array.isArray(tablePlan.custom_predicates) ? tablePlan.custom_predicates : [];
+
   const tgtTableInput = el("input", {
     type: "text",
     className: "mac-input mono",
     value: tablePlan.tgt_table || tablePlan.src_table || "",
-    style: { width: "220px" },
+    style: { width: "200px" },
   });
   const whereInput = el("input", {
     type: "text",
     className: "mac-input mono",
     placeholder: "可选过滤条件，如 biz_date = '${biz_date}'",
     value: tablePlan.where_sql || "",
-    style: { flex: "1", minWidth: "220px" },
+    style: { flex: "1", minWidth: "200px" },
   });
+
+  const strategyChoices = SHARD_STRATEGY_OPTIONS.filter(
+    (opt) => !opt.dialects || !srcDbType || opt.dialects.includes(srcDbType) || curStrategy === opt.id
+  );
+  const shardStrategySel = el(
+    "select",
+    {
+      className: "mac-input",
+      style: { minWidth: "168px", padding: "4px 8px", fontSize: "12px" },
+    },
+    strategyChoices.map((opt) =>
+      el("option", { value: opt.id, selected: curStrategy === opt.id, text: opt.label })
+    )
+  );
+
+  const colNames = mappings.map((m) => String(m.source_column || "")).filter(Boolean);
+  const shardColSel = el(
+    "select",
+    {
+      className: "mac-input mono",
+      style: { minWidth: "136px", padding: "4px 8px", fontSize: "12px" },
+    },
+    [
+      el("option", { value: "", selected: !curShardCol, text: "自动探测" }),
+      ...colNames.map((cn) => el("option", { value: cn, selected: curShardCol === cn, text: cn })),
+    ]
+  );
+
+  const shardCountInput = el("input", {
+    type: "number",
+    className: "mac-input mono tnum",
+    min: "0",
+    max: "64",
+    placeholder: "自动",
+    value: curShardCount > 0 ? String(curShardCount) : "",
+    style: { width: "74px", padding: "4px 8px", fontSize: "12px", textAlign: "center" },
+  });
+
+  const customPredInput = el("textarea", {
+    className: "mac-input mono",
+    rows: "3",
+    placeholder: "每行一条互斥 WHERE 条件，例如：\nregion_id = 1\nregion_id = 2",
+    value: curCustomPreds.join("\n"),
+    style: {
+      width: "100%",
+      height: "auto",
+      minHeight: "76px",
+      lineHeight: "1.45",
+      fontSize: "12px",
+      resize: "vertical",
+      padding: "6px 8px",
+    },
+  });
+
+  const shardColWrap = el(
+    "div",
+    { className: "dm-flex-row" },
+    el("span", { className: "dm-muted", text: "切片列" }),
+    shardColSel
+  );
+  const shardCountWrap = el(
+    "div",
+    { className: "dm-flex-row" },
+    el("span", { className: "dm-muted", text: "分片数" }),
+    shardCountInput
+  );
+  const customPredRow = el(
+    "div",
+    { className: "dm-row", style: { flexDirection: "column", alignItems: "stretch", gap: "6px", padding: "10px 14px" } },
+    el("span", { className: "dm-muted", text: "自定义互斥条件（每行 1 个分片）" }),
+    customPredInput
+  );
+
+  const syncShardInputs = () => {
+    const st = shardStrategySel.value || "auto";
+    const needCol = ["auto", "range_numeric", "range_time", "hash_mod"].includes(st);
+    const needCount = st !== "single_stream" && st !== "custom";
+    shardColWrap.style.display = needCol ? "" : "none";
+    shardCountWrap.style.display = needCount ? "" : "none";
+    customPredRow.style.display = st === "custom" ? "" : "none";
+  };
+  shardStrategySel.addEventListener("change", syncShardInputs);
+  syncShardInputs();
+
+  const shardCard = el(
+    "div",
+    { className: "dm-card dm-list" },
+    el(
+      "div",
+      { className: "dm-row", style: { padding: "10px 14px" } },
+      el(
+        "div",
+        { className: "dm-flex-row" },
+        el("span", { className: "dm-title-sm", text: "并行切片" }),
+        el("span", {
+          className: (tablePlan.shards?.length || 0) > 1 ? "dm-tag dm-tag-info" : "dm-tag dm-tag-muted",
+          text: tablePlan.shard_strategy_label || "单流",
+        })
+      ),
+      el("div", { className: "dm-flex-row" }, shardStrategySel, shardColWrap, shardCountWrap)
+    ),
+    customPredRow
+  );
 
   const listEl = el("div", { className: "dm-card dm-list" });
   const derivedListEl = el("div", { className: "dm-chips" });
@@ -615,6 +737,7 @@ export function openMappingSheet({ tablePlan, maskRules, onSave }) {
       el("span", { className: "dm-muted", text: "过滤条件" }),
       whereInput
     ),
+    shardCard,
     listEl,
     el(
       "div",
@@ -635,7 +758,7 @@ export function openMappingSheet({ tablePlan, maskRules, onSave }) {
   );
 
   Modal.open({
-    title: `字段映射与流式脱敏 · ${tablePlan.src_table}`,
+    title: `映射、切片与脱敏 · ${tablePlan.src_table}`,
     width: "min(760px, 94vw)",
     body,
     footer: [
@@ -645,9 +768,23 @@ export function openMappingSheet({ tablePlan, maskRules, onSave }) {
         className: "mac-btn mac-btn-primary",
         text: "应用修改",
         onClick: () => {
+          const strategy = shardStrategySel.value || "auto";
+          const parsedPredicates = customPredInput.value
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (strategy === "custom" && !parsedPredicates.length) {
+            Toast.error("自定义切片至少需填写 1 行 WHERE 条件");
+            return;
+          }
+          const rawCount = Number(shardCountInput.value);
           onSave?.({
             tgt_table: tgtTableInput.value.trim() || tablePlan.src_table,
             where_sql: whereInput.value.trim(),
+            shard_strategy: strategy,
+            shard_column: shardColSel.value || "",
+            shard_count: Number.isFinite(rawCount) && rawCount > 0 ? Math.min(64, Math.floor(rawCount)) : 0,
+            custom_predicates: strategy === "custom" ? parsedPredicates : [],
             column_mappings: mappings,
             derived_columns: derived,
           });
@@ -662,6 +799,7 @@ export function openAdvancedSheet({ advanced, onSave }) {
   const cur = {
     reader_concurrency: advanced?.reader_concurrency ?? 4,
     writer_concurrency: advanced?.writer_concurrency ?? 8,
+    table_concurrency: advanced?.table_concurrency ?? 2,
     batch_size: advanced?.batch_size ?? 20000,
     chunk_bytes_mb: advanced?.chunk_bytes_mb ?? 8,
     commit_bytes_mb: advanced?.commit_bytes_mb ?? 64,
@@ -704,6 +842,7 @@ export function openAdvancedSheet({ advanced, onSave }) {
     { className: "dm-card dm-list" },
     makeNumRow("源端读取并发 (R)", "reader_concurrency", 1, 16, 1, " 路"),
     makeNumRow("目标写入并发 (W)", "writer_concurrency", 1, 24, 1, " 路"),
+    makeNumRow("多表并行度", "table_concurrency", 1, 8, 1, " 表"),
     makeNumRow("单块传输大小", "chunk_bytes_mb", 1, 32, 1, " MB"),
     makeNumRow("持久化提交窗口 (DWS/PG)", "commit_bytes_mb", 8, 256, 8, " MB"),
     makeNumRow("本机内存配额上限", "memory_budget_mb", 128, 6144, 128, " MB"),
