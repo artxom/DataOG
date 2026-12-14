@@ -161,7 +161,7 @@ export function openGuardSheet({ connections, focusConnId = "", onUpdated }) {
   });
 }
 
-export function openSidecarSheet({ sidecar, onUpdated }) {
+export function openSidecarSheet({ sidecar, connections = [], onUpdated }) {
   let cur = { ...(sidecar || {}) };
   let enabled = cur.enabled !== false;
   let buildPollTimer = null;
@@ -207,6 +207,34 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
   const uploadBtn = el("button", { type: "button", className: "mac-btn", text: "导入引擎二进制" });
   const buildBtn = el("button", { type: "button", className: "mac-btn", text: "本地编译引擎" });
   const selftestBtn = el("button", { type: "button", className: "mac-btn", text: "性能自检" });
+  const probeConnList = (connections || []).filter(
+    (c) => String(c.driver_track || "NATIVE").toUpperCase() !== "JDBC"
+  );
+  const probeSelect = el(
+    "select",
+    {
+      className: "mac-input",
+      style: { flex: "1", minWidth: "180px", padding: "4px 8px", fontSize: "12px" },
+    },
+    probeConnList.length
+      ? probeConnList.map((c) =>
+          el("option", {
+            value: c.connection_id,
+            text: `${c.name || c.connection_id} (${c.db_type || ""})`,
+          })
+        )
+      : [el("option", { value: "", text: "暂无可探测的原生数据源" })]
+  );
+  const probeBtn = el("button", {
+    type: "button",
+    className: "mac-btn",
+    style: { padding: "4px 12px", fontSize: "12px" },
+    text: "握手诊断",
+  });
+  const probeResultLine = el("div", {
+    className: "dm-muted mono tnum",
+    style: { display: "none", fontSize: "12px", wordBreak: "break-all" },
+  });
   const saveSidecarBtn = el("button", {
     type: "button",
     className: "mac-btn mac-btn-primary",
@@ -247,6 +275,8 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
     detailLine.textContent = metaParts.length ? `${metaParts.join(" · ")} — ${cur.note || ""}` : cur.note || "";
     buildBtn.style.display = cur.can_local_build ? "" : "none";
     selftestBtn.disabled = busyAction || !ready;
+    probeBtn.disabled = busyAction || !ready || !probeConnList.length;
+    probeSelect.disabled = busyAction || !ready || !probeConnList.length;
     uploadBtn.disabled = busyAction;
     saveSidecarBtn.disabled = busyAction;
     buildBtn.disabled = busyAction || cur.build_state?.status === "building";
@@ -347,6 +377,40 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
     }
   });
 
+  probeBtn.addEventListener("click", async () => {
+    const cid = String(probeSelect.value || "").trim();
+    if (busyAction || !cid) return;
+    busyAction = true;
+    probeBtn.textContent = "探测中...";
+    syncStatusUi();
+    try {
+      const res = await migratorApi.probeSidecarConnection(cid);
+      const p = res.probe || {};
+      probeResultLine.style.display = "";
+      if (p.ok) {
+        probeResultLine.style.color = "var(--status-success)";
+        const meta = [p.dialect, p.transport, p.auth_mechanism, p.protocol_version, `${p.elapsed_ms || 0} ms`]
+          .filter(Boolean)
+          .join(" · ");
+        probeResultLine.textContent = `✓ Rust 握手通过 · ${meta}${p.server_version ? ` · ${p.server_version}` : ""}`;
+        Toast.success("Rust 原生连接握手通过");
+      } else {
+        probeResultLine.style.color = "var(--status-danger)";
+        probeResultLine.textContent = `✕ Rust 握手失败 (${p.elapsed_ms || 0} ms)：${p.error || "未知原因"}`;
+        Toast.error(p.error || "Rust 握手失败");
+      }
+    } catch (err) {
+      probeResultLine.style.display = "";
+      probeResultLine.style.color = "var(--status-danger)";
+      probeResultLine.textContent = `✕ 诊断异常：${err.message || "未知错误"}`;
+      Toast.error(err.message || "握手诊断失败");
+    } finally {
+      busyAction = false;
+      probeBtn.textContent = "握手诊断";
+      syncStatusUi();
+    }
+  });
+
   syncStatusUi();
   if (cur.build_state?.status === "building") {
     pollBuild();
@@ -375,10 +439,17 @@ export function openSidecarSheet({ sidecar, onUpdated }) {
           el("div", { className: "dm-title-sm", text: "优先路由至 Rust Sidecar 极速引擎" }),
           el("div", {
             className: "dm-muted",
-            text: "PG/DWS/MySQL/Doris/SQLite 与 .dogarc 走 Rust；DM8/Oracle/DB2/Inceptor 自动走内置通道",
+            text: "DWS/PGSQL/Inceptor/MySQL/Doris/SQLite 与 .dogarc 走 Rust；DM8/Oracle/DB2 走 JDBC 内置通道",
           })
         ),
         sw
+      ),
+      el(
+        "div",
+        { className: "dm-row", style: { flexDirection: "column", alignItems: "stretch", gap: "8px" } },
+        el("div", { className: "dm-title-sm", text: "数据源原生握手诊断（DWS / PGSQL / Inceptor）" }),
+        el("div", { className: "dm-flex-row" }, probeSelect, probeBtn),
+        probeResultLine
       ),
       el(
         "div",

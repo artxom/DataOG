@@ -3417,6 +3417,281 @@ class TestDataMigratorPlugin(unittest.TestCase):
                 sjs = fh.read()
             self.assertIn("stopBuildPoll(true)", sjs)
 
+    def test_27_inceptor_rust_routing_probe_conn_and_fallback_diagnostics(self) -> None:
+        """验证星环 Inceptor 纳入 Rust 原生路由、分页 NULL 位图解码、Rust probe-conn 诊断及握手降级原因留存."""
+        import socket
+        import sqlite3
+        import struct
+        import threading
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+
+            from dataog_plugins.data_migrator.engines.inceptor import _extract_rows_with_null_mask
+            from dataog_plugins.data_migrator.planner import select_adaptive_highway
+            from dataog_plugins.data_migrator.sidecar_bridge import (
+                probe_sidecar_connection,
+                resolve_active_sidecar_binary,
+                run_sidecar_ipc_job,
+            )
+
+            # 1) 验证 INCEPTOR ↔ DWS / PGSQL / export 均原生路由至 Rust Sidecar
+            inc_prof = types.SimpleNamespace(
+                connection_id="inc_1",
+                driver_track="NATIVE",
+                db_type="INCEPTOR",
+                host="10.0.0.9",
+                port=10000,
+                dbname="dw_bank",
+                auth_mode="LDAP",
+            )
+            dws_prof = types.SimpleNamespace(
+                connection_id="dws_1",
+                driver_track="NATIVE",
+                db_type="DWS",
+                host="10.0.0.8",
+                port=8000,
+                dbname="gaussdb",
+            )
+            hw_i2d = select_adaptive_highway(
+                job_mode="db2db",
+                src_profile=inc_prof,
+                tgt_profile=dws_prof,
+                column_mappings=[],
+                rust_sidecar_ready=True,
+            )
+            self.assertEqual(hw_i2d["engine"], "rust_sidecar")
+            self.assertIn("Inceptor", hw_i2d["highway"])
+
+            hw_i_exp = select_adaptive_highway(
+                job_mode="export",
+                src_profile=inc_prof,
+                tgt_profile=None,
+                column_mappings=[],
+                rust_sidecar_ready=True,
+                archive_compression="zstd",
+            )
+            self.assertEqual(hw_i_exp["engine"], "rust_sidecar")
+
+            # 2) 验证 Python 兜底 InceptorAdapter NULL 位图精确解码
+            rowset_col = {
+                3: [
+                    {4: {1: [101, 0, 103], 2: bytes([0b00000010])}},  # row 1 id is NULL
+                    {7: {1: [b"a", b"b", b""], 2: bytes([0b00000100])}},  # row 2 name is NULL
+                ]
+            }
+            decoded = _extract_rows_with_null_mask(rowset_col)
+            self.assertEqual(decoded, [[101, "a"], [None, "b"], [103, None]])
+
+            # 3) 端到端验证 Rust probe-conn 与 Mock HiveServer2 Thrift -> SQLite 分页流式迁移
+            binary = resolve_active_sidecar_binary(ctx.store)
+            if not binary:
+                self.skipTest("当前纯 Python CI 环境未预编译 Rust Sidecar，跳过 probe-conn 与 Inceptor Rust E2E")
+
+            # 3a) API 级 probe-connection（内置 SQLite）
+            pr = client.post(
+                "/api/modules/data_migrator/sidecar/probe-connection",
+                json={"connection_id": "conn_demo_sqlite"},
+            )
+            self.assertEqual(pr.status_code, 200)
+            pdata = pr.json()["probe"]
+            self.assertTrue(pdata["ok"], pdata)
+            self.assertEqual(pdata["dialect"], "SQLITE")
+            self.assertIn("SQLite", pdata.get("server_version", ""))
+
+            # 3b) 启动 localhost Mock HiveServer2 (SASL PLAIN + 分页 FetchResults + nulls 位图)
+            def _wh(ftype: int, fid: int) -> bytes:
+                return struct.pack(">Bh", ftype, fid)
+
+            def _wb(raw: bytes) -> bytes:
+                return struct.pack(">I", len(raw)) + raw
+
+            def _ok_status() -> bytes:
+                return _wh(12, 1) + _wh(8, 1) + struct.pack(">i", 0) + b"\x00"
+
+            def _pack_reply(method: str, seq: int, body: bytes) -> bytes:
+                mb = method.encode("utf-8")
+                msg = struct.pack(">II", 0x80010002, len(mb)) + mb + struct.pack(">i", seq) + body + b"\x00"
+                return struct.pack(">I", len(msg)) + msg
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    ch = sock.recv(n - len(buf))
+                    if not ch:
+                        raise EOFError("eof")
+                    buf.extend(ch)
+                return bytes(buf)
+
+            def _build_col_page(ids: list[int], id_nulls: bytes, names: list[bytes], nm_nulls: bytes) -> bytes:
+                out = bytearray()
+                out += _wh(12, 0) + _ok_status()
+                out += _wh(2, 2) + b"\x00"  # hasMoreRows=false (verify Rust keeps fetching until empty!)
+                out += _wh(12, 3) + _wh(10, 1) + struct.pack(">q", 0)
+                out += _wh(15, 3) + bytes([12]) + struct.pack(">I", 2)
+                # col 0: i32Val (fid=4)
+                out += _wh(12, 4) + _wh(15, 1) + bytes([8]) + struct.pack(">I", len(ids))
+                for v in ids:
+                    out += struct.pack(">i", v)
+                out += _wh(11, 2) + _wb(id_nulls) + b"\x00\x00"
+                # col 1: stringVal (fid=7)
+                out += _wh(12, 7) + _wh(15, 1) + bytes([11]) + struct.pack(">I", len(names))
+                for nm in names:
+                    out += _wb(nm)
+                out += _wh(11, 2) + _wb(nm_nulls) + b"\x00\x00"
+                out += b"\x00\x00"
+                return bytes(out)
+
+            stop_inc = threading.Event()
+            inc_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            inc_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            inc_srv.bind(("127.0.0.1", 0))
+            inc_port = inc_srv.getsockname()[1]
+            inc_srv.listen(8)
+            inc_srv.settimeout(0.2)
+
+            def _serve_inc(conn: socket.socket) -> None:
+                try:
+                    # SASL PLAIN handshake
+                    h1 = _recv_exact(conn, 5)
+                    l1 = struct.unpack(">BI", h1)[1]
+                    _recv_exact(conn, l1)
+                    h2 = _recv_exact(conn, 5)
+                    l2 = struct.unpack(">BI", h2)[1]
+                    _recv_exact(conn, l2)
+                    conn.sendall(struct.pack(">BI", 5, 0))  # SASL_COMPLETE
+
+                    page_no = 0
+                    while True:
+                        flen = struct.unpack(">I", _recv_exact(conn, 4))[0]
+                        raw = _recv_exact(conn, flen)
+                        nlen = struct.unpack_from(">I", raw, 4)[0]
+                        method = raw[8 : 8 + nlen].decode("utf-8")
+                        seq = struct.unpack_from(">i", raw, 8 + nlen)[0]
+                        if method == "OpenSession":
+                            hid = _wh(11, 1) + _wb(b"1234567890abcdef") + _wh(11, 2) + _wb(b"fedcba0987654321") + b"\x00"
+                            sh = _wh(12, 1) + hid + b"\x00"
+                            body = _wh(12, 0) + _ok_status() + _wh(8, 2) + struct.pack(">i", 4) + _wh(12, 3) + sh + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                        elif method == "ExecuteStatement":
+                            has_rs = b"SELECT" in raw.upper() or b"SHOW" in raw.upper()
+                            hid = _wh(11, 1) + _wb(b"op1234567890abcd") + _wh(11, 2) + _wb(b"opsec_0987654321") + b"\x00"
+                            oph = _wh(12, 1) + hid + _wh(8, 2) + struct.pack(">i", 0) + _wh(2, 3) + (b"\x01" if has_rs else b"\x00") + b"\x00"
+                            body = _wh(12, 0) + _ok_status() + _wh(12, 2) + oph + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                            page_no = 0
+                        elif method == "FetchResults":
+                            page_no += 1
+                            if page_no == 1:
+                                body = _build_col_page([1, 0], bytes([0x02]), [b"row_one", b"row_two"], bytes([0x00]))
+                            elif page_no == 2:
+                                body = _build_col_page([3], bytes([0x00]), [b""], bytes([0x01]))
+                            else:
+                                body = _build_col_page([], b"", [], b"")
+                            conn.sendall(_pack_reply(method, seq, body))
+                        elif method in ("CloseOperation", "CloseSession"):
+                            body = _wh(12, 0) + _ok_status() + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                            if method == "CloseSession":
+                                break
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            def _accept_inc() -> None:
+                while not stop_inc.is_set():
+                    try:
+                        c, _ = inc_srv.accept()
+                        threading.Thread(target=_serve_inc, args=(c,), daemon=True).start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            ath = threading.Thread(target=_accept_inc, daemon=True)
+            ath.start()
+            try:
+                # 3c) 测试 probe_sidecar_connection 探测星环 Inceptor
+                ctx.connection_hub._profiles["mock_inceptor"] = types.SimpleNamespace(
+                    connection_id="mock_inceptor",
+                    name="Mock Inceptor",
+                    driver_track="NATIVE",
+                    db_type="INCEPTOR",
+                    host="127.0.0.1",
+                    port=inc_port,
+                    dbname="dw_bank",
+                    default_schema="dw_bank",
+                    user="hive",
+                    password="secret",
+                    auth_mode="LDAP",
+                    sslmode="prefer",
+                    sqlite_path="",
+                    extra_props={},
+                )
+                probe_inc = probe_sidecar_connection(ctx, "mock_inceptor")
+                self.assertTrue(probe_inc["ok"], probe_inc)
+                self.assertEqual(probe_inc["dialect"], "INCEPTOR")
+                self.assertEqual(probe_inc["transport"], "thrift-sasl")
+                self.assertEqual(probe_inc["auth_mechanism"], "sasl-plain")
+
+                # 3d) 真实 Rust Sidecar IPC: Mock Inceptor -> 目标 SQLite 表（含 2 页分页 + NULL 保真）
+                tgt_sq = os.path.join(tmp, "inc_to_sq.db")
+                env_inc = {
+                    "protocol_version": 1,
+                    "job_id": "RUST-INC-E2E",
+                    "job_mode": "db2db",
+                    "table_key": "dw_bank.orders",
+                    "source": {
+                        "db_type": "INCEPTOR",
+                        "host": "127.0.0.1",
+                        "port": inc_port,
+                        "dbname": "dw_bank",
+                        "user": "hive",
+                        "password": "secret",
+                        "auth_mode": "LDAP",
+                    },
+                    "target": {
+                        "db_type": "SQLITE",
+                        "sqlite_path": tgt_sq,
+                    },
+                    "src_schema": "dw_bank",
+                    "src_table": "orders",
+                    "tgt_schema": "main",
+                    "tgt_table": "orders_out",
+                    "select_exprs": ["`id`", "`name`"],
+                    "target_cols": ["id", "name"],
+                    "column_mappings": [
+                        {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                        {"source_column": "name", "target_column": "name", "keep": True, "mask_rule": "none"},
+                    ],
+                    "write_mode": "recreate",
+                    "create_ddl": 'CREATE TABLE "main"."orders_out" ("id" INTEGER, "name" TEXT)',
+                    "auto_create_target": True,
+                    "shards": [{"shard_id": "s0", "shard_idx": 0, "label": "all", "predicate_sql": "", "status": "pending"}],
+                    "perf": {"reader_concurrency": 1, "writer_concurrency": 1, "batch_size": 2000, "chunk_bytes_mb": 1, "commit_bytes_mb": 8, "memory_budget_mb": 64},
+                }
+                res_inc = run_sidecar_ipc_job(binary, env_inc)
+                self.assertTrue(res_inc.get("ok"), res_inc)
+                self.assertEqual(res_inc.get("rows_done"), 3)
+
+                sconn = sqlite3.connect(tgt_sq)
+                try:
+                    got_rows = sconn.execute('SELECT "id", "name" FROM "orders_out" ORDER BY rowid').fetchall()
+                finally:
+                    sconn.close()
+                self.assertEqual(got_rows, [(1, "row_one"), (None, "row_two"), (3, None)])
+            finally:
+                stop_inc.set()
+                inc_srv.close()
+                ath.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

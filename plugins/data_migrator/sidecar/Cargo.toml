@@ -1,6 +1,6 @@
 [package]
 name = "data-migrator-worker"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "Data.O.G High-Performance Rust Sidecar & Headless CLI Worker for data_migrator plugin"
 license = "MIT"
@@ -25,7 +25,12 @@ flate2 = "1"
 zstd = { version = "0.13", features = ["zstdmt"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+native-tls = "0.2"
+socket2 = "0.5"
 mysql = { version = "25", default-features = false, features = ["minimal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+native-tls = { version = "0.2", features = ["vendored"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

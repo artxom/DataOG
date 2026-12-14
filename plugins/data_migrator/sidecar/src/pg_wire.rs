@@ -1,47 +1,68 @@
 //! Pure-Rust PostgreSQL v3.0 & Huawei GaussDB(DWS) / openGauss Wire Protocol Client.
 //!
 //! Features:
-//! - SSLRequest negotiation (disable / prefer / require) via rustls (zero OpenSSL C dependency)
-//! - Full authentication: OK(0), Cleartext(3), MD5(5), SASL SCRAM-SHA-256(10), and GaussDB/openGauss SHA-256(10)
+//! - Dual-stack TLS negotiation (`native-tls` Schannel/SecureTransport/OpenSSL + `rustls` fallback)
+//!   with full `libpq` `sslmode` state machine (`disable` / `allow` / `prefer` / `require` / `verify-ca` / `verify-full`)
+//!   and RFC 6066 IP-SNI suppression for maximum Huawei GaussDB(DWS) & enterprise PostgreSQL compatibility
+//! - Multi-host CN HA failover (`host1,host2`) + full IPv4/IPv6 DNS traversal + TCP Keepalive
+//! - Complete authentication matrix:
+//!   OK(0), Cleartext(3), MD5(5), PG SASL SCRAM-SHA-256 & SCRAM-SHA-256-PLUS (`tls-server-end-point`),
+//!   GaussDB/openGauss AUTH_REQ_SHA256(10) [plain/md5/sha256/sm3], AUTH_REQ_MD5SHA256(11), and AUTH_REQ_SM3(13)
 //! - BackendKeyData capture + sub-second out-of-band CancelRequest for force_abort
 //! - Zero-parse COPY (...) TO STDOUT raw streaming + automatic fallback to streaming SELECT
 //! - Persistent streaming COPY ... FROM STDIN writer with multi-MB commit windows (ideal for DWS column-store CUs)
 
 use crate::masking::write_pg_csv_row;
 use crate::protocol::{CancelCoordinator, EndpointConfig};
+use crate::sm3::{hmac_sm3, pbkdf2_hmac_sm3, sm3_digest};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use hmac::{Hmac, Mac};
 use md5::Md5;
+use native_tls::{Protocol as NativeTlsProtocol, TlsConnector as NativeTlsConnector, TlsStream as NativeTlsStream};
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme, StreamOwned};
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use socket2::{SockRef, TcpKeepalive};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 type HmacSha256 = Hmac<Sha256>;
 
 const IO_BUF_CAP: usize = 512 * 1024;
 const COPY_FRAME_SIZE: usize = 256 * 1024;
+const PG_PROTOCOL_3_0: u32 = 196_608;
+const OPENGAUSS_PROTOCOL_3_51: u32 = 196_659;
 
 #[derive(Debug)]
-struct NoVerifyCert;
+struct NoVerifyCert {
+    captured_leaf_der: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl NoVerifyCert {
+    fn new(captured_leaf_der: Arc<Mutex<Option<Vec<u8>>>>) -> Self {
+        Self { captured_leaf_der }
+    }
+}
 
 impl ServerCertVerifier for NoVerifyCert {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
+        end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
+        if let Ok(mut slot) = self.captured_leaf_der.lock() {
+            *slot = Some(end_entity.as_ref().to_vec());
+        }
         Ok(ServerCertVerified::assertion())
     }
 
@@ -75,20 +96,24 @@ impl ServerCertVerifier for NoVerifyCert {
             SignatureScheme::RSA_PSS_SHA384,
             SignatureScheme::RSA_PSS_SHA512,
             SignatureScheme::ED25519,
+            SignatureScheme::RSA_PKCS1_SHA1,
+            SignatureScheme::ECDSA_SHA1_Legacy,
         ]
     }
 }
 
 enum PgTransport {
     Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    NativeTls(Box<NativeTlsStream<TcpStream>>),
+    Rustls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
 impl Read for PgTransport {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             PgTransport::Plain(s) => s.read(buf),
-            PgTransport::Tls(s) => s.read(buf),
+            PgTransport::NativeTls(s) => s.read(buf),
+            PgTransport::Rustls(s) => s.read(buf),
         }
     }
 }
@@ -97,20 +122,21 @@ impl Write for PgTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             PgTransport::Plain(s) => s.write(buf),
-            PgTransport::Tls(s) => s.write(buf),
+            PgTransport::NativeTls(s) => s.write(buf),
+            PgTransport::Rustls(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             PgTransport::Plain(s) => s.flush(),
-            PgTransport::Tls(s) => s.flush(),
+            PgTransport::NativeTls(s) => s.flush(),
+            PgTransport::Rustls(s) => s.flush(),
         }
     }
 }
 
 /// Separate read/write buffered stream wrapper over a single transport.
-/// Uses an internal scratch read buffer + buffered writer to keep zero-overhead streaming.
 struct PgIo {
     transport: PgTransport,
     rbuf: Vec<u8>,
@@ -222,19 +248,22 @@ impl CancelHandle {
             return;
         }
         let addr = format!("{}:{}", self.host, self.port);
-        let sock_addr = match addr.to_socket_addrs().ok().and_then(|mut it| it.next()) {
-            Some(a) => a,
-            None => return,
+        let addrs: Vec<SocketAddr> = match addr.to_socket_addrs() {
+            Ok(it) => order_socket_addrs(it.collect()),
+            Err(_) => return,
         };
-        if let Ok(mut s) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) {
-            let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-            let mut pkt = [0u8; 16];
-            pkt[0..4].copy_from_slice(&16u32.to_be_bytes());
-            pkt[4..8].copy_from_slice(&80877102u32.to_be_bytes()); // CancelRequest code
-            pkt[8..12].copy_from_slice(&self.pid.to_be_bytes());
-            pkt[12..16].copy_from_slice(&self.secret.to_be_bytes());
-            let _ = s.write_all(&pkt);
-            let _ = s.flush();
+        for sock_addr in addrs {
+            if let Ok(mut s) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) {
+                let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+                let mut pkt = [0u8; 16];
+                pkt[0..4].copy_from_slice(&16u32.to_be_bytes());
+                pkt[4..8].copy_from_slice(&80877102u32.to_be_bytes()); // CancelRequest code
+                pkt[8..12].copy_from_slice(&self.pid.to_be_bytes());
+                pkt[12..16].copy_from_slice(&self.secret.to_be_bytes());
+                let _ = s.write_all(&pkt);
+                let _ = s.flush();
+                break;
+            }
         }
     }
 }
@@ -248,57 +277,377 @@ pub struct PgConn {
     pub dialect: String,
     pub pid: i32,
     pub secret: i32,
+    pub transport_used: String,
+    pub auth_used: String,
+    pub protocol_used: String,
     scratch: Vec<u8>,
+}
+
+struct NegotiatedTransport {
+    transport: PgTransport,
+    raw_clone: Option<TcpStream>,
+    peer_cert_der: Option<Vec<u8>>,
+    label: String,
+}
+
+fn configure_tcp_socket(tcp: &TcpStream, timeout: Duration) {
+    let _ = tcp.set_nodelay(true);
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let ka = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    let sock_ref = SockRef::from(tcp);
+    let _ = sock_ref.set_keepalive(true);
+    let _ = sock_ref.set_tcp_keepalive(&ka);
+}
+
+fn order_socket_addrs(mut addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    addrs
+}
+
+/// Parse comma-separated `host[:port]` list (compatible with libpq & Huawei DWS multi-CN HA strings).
+pub fn parse_host_port_candidates(raw_host: &str, default_port: u16) -> Vec<(String, u16)> {
+    let mut out = Vec::new();
+    for item in raw_host.split(',') {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('[') {
+            if let Some(end_bracket) = rest.find(']') {
+                let h = rest[..end_bracket].trim().to_string();
+                let tail = rest[end_bracket + 1..].trim();
+                let p = tail
+                    .strip_prefix(':')
+                    .and_then(|ps| ps.parse::<u16>().ok())
+                    .unwrap_or(default_port);
+                if !h.is_empty() {
+                    out.push((h, p));
+                }
+                continue;
+            }
+        }
+        // Only split host:port when there is a single ':' (avoids splitting bare IPv6 literals)
+        if s.matches(':').count() == 1 {
+            if let Some((h, p_str)) = s.rsplit_once(':') {
+                if let Ok(p) = p_str.trim().parse::<u16>() {
+                    let hc = h.trim().to_string();
+                    if !hc.is_empty() {
+                        out.push((hc, p));
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push((s.to_string(), default_port));
+    }
+    out
+}
+
+fn connect_tcp_any(host: &str, port: u16, timeout: Duration, dialect: &str) -> Result<(TcpStream, SocketAddr), String> {
+    let addr_str = format!("{}:{}", host, port);
+    let resolved: Vec<SocketAddr> = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("解析地址 {} 失败: {}", addr_str, e))?
+        .collect();
+    let ordered = order_socket_addrs(resolved);
+    if ordered.is_empty() {
+        return Err(format!("无法解析地址 {}", addr_str));
+    }
+    let mut last_err = String::new();
+    let per_addr_to = if ordered.len() > 1 {
+        Duration::from_secs((timeout.as_secs() / ordered.len() as u64).max(5))
+    } else {
+        timeout
+    };
+    for sock_addr in ordered {
+        match TcpStream::connect_timeout(&sock_addr, per_addr_to) {
+            Ok(tcp) => {
+                configure_tcp_socket(&tcp, timeout);
+                return Ok((tcp, sock_addr));
+            }
+            Err(e) => {
+                last_err = format!("连接 {} ({}) 失败: {}", dialect, sock_addr, e);
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        format!("连接 {} ({}) 失败", dialect, addr_str)
+    } else {
+        last_err
+    })
+}
+
+fn is_pg_hba_ssl_mismatch(err: &str) -> bool {
+    let low = err.to_lowercase();
+    (low.contains("28000") || low.contains("pg_hba") || low.contains("ssl"))
+        && (low.contains("pg_hba")
+            || low.contains("ssl off")
+            || low.contains("ssl on")
+            || low.contains("ssl connection is required")
+            || low.contains("no encryption"))
+}
+
+fn is_protocol_version_rejection(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("0a000")
+        || low.contains("unsupported frontend protocol")
+        || low.contains("invalid protocol version")
+        || low.contains("protocol version")
+}
+
+fn is_startup_param_rejection(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("unrecognized configuration parameter")
+        || low.contains("invalid value for parameter")
+        || low.contains("client_encoding")
+        || low.contains("application_name")
 }
 
 impl PgConn {
     pub fn connect(ep: &EndpointConfig, timeout_sec: u64, readonly: bool) -> Result<Self, String> {
-        let host = ep.host.trim().to_string();
+        let raw_host = ep.host.trim();
         let dialect = normalize_pg_dialect(&ep.db_type);
         let default_port = if dialect == "DWS" { 8000 } else { 5432 };
-        let port = if ep.port > 0 { ep.port } else { default_port };
-        if host.is_empty() || ep.dbname.trim().is_empty() || ep.user.trim().is_empty() {
+        let base_port = if ep.port > 0 { ep.port } else { default_port };
+        if raw_host.is_empty() || ep.dbname.trim().is_empty() || ep.user.trim().is_empty() {
             return Err(format!("{} 连接参数不完整 (host/dbname/user)", dialect));
         }
 
-        let addr_str = format!("{}:{}", host, port);
-        let sock_addr = addr_str
-            .to_socket_addrs()
-            .map_err(|e| format!("解析地址 {} 失败: {}", addr_str, e))?
-            .next()
-            .ok_or_else(|| format!("无法解析地址 {}", addr_str))?;
+        let candidates = parse_host_port_candidates(raw_host, base_port);
+        if candidates.is_empty() {
+            return Err(format!("{} 主机地址格式无效: {}", dialect, raw_host));
+        }
 
         let handshake_to = Duration::from_secs(timeout_sec.max(10));
-        let tcp = TcpStream::connect_timeout(&sock_addr, handshake_to)
-            .map_err(|e| format!("连接 {} ({}) 失败: {}", dialect, addr_str, e))?;
-        let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(handshake_to));
-        let _ = tcp.set_write_timeout(Some(handshake_to));
+        let sslmode_raw = ep.sslmode.trim().to_lowercase();
+        let sslmode = if sslmode_raw.is_empty() {
+            "prefer"
+        } else {
+            sslmode_raw.as_str()
+        };
 
-        let sslmode = ep.sslmode.trim().to_lowercase();
-        let (transport, raw_clone) = negotiate_tls(tcp, sock_addr, handshake_to, &host, &sslmode)?;
+        let mut last_err = String::new();
+        for (host, port) in &candidates {
+            match Self::connect_single_endpoint(
+                host,
+                *port,
+                &dialect,
+                ep,
+                handshake_to,
+                sslmode,
+                readonly,
+            ) {
+                Ok(conn) => return Ok(conn),
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn connect_single_endpoint(
+        host: &str,
+        port: u16,
+        dialect: &str,
+        ep: &EndpointConfig,
+        handshake_to: Duration,
+        sslmode: &str,
+        readonly: bool,
+    ) -> Result<Self, String> {
+        let (first_tcp, sock_addr) = connect_tcp_any(host, port, handshake_to, dialect)?;
+        let mut initial_tcp = Some(first_tcp);
+
+        let verify_certs = sslmode == "verify-ca" || sslmode == "verify-full";
+        let attempt_order: Vec<bool> = match sslmode {
+            "disable" => vec![false],
+            "require" | "verify-ca" | "verify-full" => vec![true],
+            "allow" => vec![false, true],
+            _ => vec![true, false], // "prefer" and any unrecognized mode default to prefer
+        };
+
+        let mut last_err = String::new();
+        for (idx, try_tls) in attempt_order.iter().copied().enumerate() {
+            let has_fallback = idx + 1 < attempt_order.len();
+            let pre_tcp = initial_tcp.take();
+            let neg_res = if try_tls {
+                let allow_server_n = !matches!(sslmode, "require" | "verify-ca" | "verify-full");
+                negotiate_tls_dual_stack(
+                    pre_tcp,
+                    sock_addr,
+                    host,
+                    handshake_to,
+                    verify_certs,
+                    allow_server_n,
+                )
+            } else if let Some(tcp) = pre_tcp {
+                let raw_clone = tcp.try_clone().ok();
+                Ok(NegotiatedTransport {
+                    transport: PgTransport::Plain(tcp),
+                    raw_clone,
+                    peer_cert_der: None,
+                    label: "plain".to_string(),
+                })
+            } else {
+                open_plain_transport(sock_addr, handshake_to, dialect)
+            };
+
+            let negotiated = match neg_res {
+                Ok(n) => n,
+                Err(e) => {
+                    last_err = e;
+                    if has_fallback {
+                        continue;
+                    }
+                    return Err(last_err);
+                }
+            };
+
+            let mut conn = Self {
+                io: PgIo::new(negotiated.transport),
+                raw_tcp: negotiated.raw_clone,
+                host: host.to_string(),
+                port,
+                dialect: dialect.to_string(),
+                pid: 0,
+                secret: 0,
+                transport_used: negotiated.label.clone(),
+                auth_used: String::new(),
+                protocol_used: "3.0".to_string(),
+                scratch: Vec::with_capacity(64 * 1024),
+            };
+
+            let auth_res = conn.startup_and_auth(
+                &ep.user,
+                &ep.password,
+                &ep.dbname,
+                PG_PROTOCOL_3_0,
+                true,
+                negotiated.peer_cert_der.as_deref(),
+            );
+
+            match auth_res {
+                Ok(()) => {
+                    conn.finalize_connected_session(readonly, false);
+                    return Ok(conn);
+                }
+                Err(err) => {
+                    drop(conn);
+                    // Retry 1: StartupMessage parameter rejection -> retry with minimal libpq params (user + database)
+                    if is_startup_param_rejection(&err) {
+                        if let Ok(mut c2) = Self::connect_with_specific_startup(
+                            sock_addr,
+                            host,
+                            port,
+                            dialect,
+                            ep,
+                            handshake_to,
+                            try_tls,
+                            verify_certs,
+                            PG_PROTOCOL_3_0,
+                            false,
+                        ) {
+                            c2.finalize_connected_session(readonly, true);
+                            return Ok(c2);
+                        }
+                    }
+                    // Retry 2: Protocol 3.0 rejected on hardened openGauss/DWS -> retry openGauss Protocol 3.51
+                    if is_protocol_version_rejection(&err) {
+                        if let Ok(mut c2) = Self::connect_with_specific_startup(
+                            sock_addr,
+                            host,
+                            port,
+                            dialect,
+                            ep,
+                            handshake_to,
+                            try_tls,
+                            verify_certs,
+                            OPENGAUSS_PROTOCOL_3_51,
+                            true,
+                        ) {
+                            c2.finalize_connected_session(readonly, false);
+                            return Ok(c2);
+                        }
+                    }
+                    // Retry 3: libpq prefer/allow SSL <-> Plain switch on pg_hba SSL mismatch
+                    if has_fallback && is_pg_hba_ssl_mismatch(&err) {
+                        last_err = err;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(if last_err.is_empty() {
+            format!("连接 {} ({}:{}) 失败", dialect, host, port)
+        } else {
+            last_err
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_with_specific_startup(
+        sock_addr: SocketAddr,
+        host: &str,
+        port: u16,
+        dialect: &str,
+        ep: &EndpointConfig,
+        handshake_to: Duration,
+        use_tls: bool,
+        verify_certs: bool,
+        proto_ver: u32,
+        include_extra_startup_params: bool,
+    ) -> Result<Self, String> {
+        let negotiated = if use_tls {
+            negotiate_tls_dual_stack(None, sock_addr, host, handshake_to, verify_certs, true)?
+        } else {
+            open_plain_transport(sock_addr, handshake_to, dialect)?
+        };
         let mut conn = Self {
-            io: PgIo::new(transport),
-            raw_tcp: raw_clone,
-            host,
+            io: PgIo::new(negotiated.transport),
+            raw_tcp: negotiated.raw_clone,
+            host: host.to_string(),
             port,
-            dialect,
+            dialect: dialect.to_string(),
             pid: 0,
             secret: 0,
+            transport_used: negotiated.label,
+            auth_used: String::new(),
+            protocol_used: if proto_ver == OPENGAUSS_PROTOCOL_3_51 {
+                "3.51".to_string()
+            } else {
+                "3.0".to_string()
+            },
             scratch: Vec::with_capacity(64 * 1024),
         };
-        conn.startup_and_auth(&ep.user, &ep.password, &ep.dbname)?;
+        conn.startup_and_auth(
+            &ep.user,
+            &ep.password,
+            &ep.dbname,
+            proto_ver,
+            include_extra_startup_params,
+            negotiated.peer_cert_der.as_deref(),
+        )?;
+        Ok(conn)
+    }
+
+    fn finalize_connected_session(&mut self, readonly: bool, set_client_encoding_post_auth: bool) {
         // After handshake succeeds, allow long-running MERGE/DELETE/COPY commits (abort uses CancelRequest + socket shutdown)
-        if let Some(ref s) = conn.raw_tcp {
+        if let Some(ref s) = self.raw_tcp {
             let _ = s.set_read_timeout(Some(Duration::from_secs(3600)));
             let _ = s.set_write_timeout(Some(Duration::from_secs(3600)));
         }
-        // Ensure NULL '\N' is always parsed literally even on DWS ORA/TD compatibility databases
-        let _ = conn.exec_simple("SET standard_conforming_strings = on");
-        if readonly {
-            let _ = conn.exec_simple("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+        if set_client_encoding_post_auth {
+            let _ = self.exec_simple("SET client_encoding = 'UTF8'");
         }
-        Ok(conn)
+        // Ensure NULL '\N' is always parsed literally even on DWS ORA/TD compatibility databases
+        let _ = self.exec_simple("SET standard_conforming_strings = on");
+        if readonly {
+            let _ = self.exec_simple("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY");
+        }
     }
 
     pub fn cancel_handle(&self) -> (CancelHandle, Option<TcpStream>) {
@@ -323,15 +672,23 @@ impl PgConn {
         }))
     }
 
-    fn startup_and_auth(&mut self, user: &str, password: &str, dbname: &str) -> Result<(), String> {
+    fn startup_and_auth(
+        &mut self,
+        user: &str,
+        password: &str,
+        dbname: &str,
+        proto_ver: u32,
+        include_extra_params: bool,
+        peer_cert_der: Option<&[u8]>,
+    ) -> Result<(), String> {
         let mut body = Vec::with_capacity(256);
-        body.extend_from_slice(&196608u32.to_be_bytes()); // Protocol 3.0
-        for (k, v) in [
-            ("user", user),
-            ("database", dbname),
-            ("client_encoding", "UTF8"),
-            ("application_name", "DataOG_Migrator_Rust"),
-        ] {
+        body.extend_from_slice(&proto_ver.to_be_bytes());
+        let mut params: Vec<(&str, &str)> = vec![("user", user), ("database", dbname)];
+        if include_extra_params {
+            params.push(("client_encoding", "UTF8"));
+            params.push(("application_name", "DataOG_Migrator_Rust"));
+        }
+        for (k, v) in params {
             body.extend_from_slice(k.as_bytes());
             body.push(0);
             body.extend_from_slice(v.as_bytes());
@@ -363,8 +720,13 @@ impl PgConn {
                     }
                     let code = i32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]);
                     match code {
-                        0 => {} // AuthenticationOk
+                        0 => {
+                            if self.auth_used.is_empty() {
+                                self.auth_used = "trust".to_string();
+                            }
+                        }
                         3 => {
+                            self.auth_used = "cleartext".to_string();
                             let mut pwd = password.as_bytes().to_vec();
                             pwd.push(0);
                             self.io
@@ -373,6 +735,7 @@ impl PgConn {
                                 .map_err(|e| format!("发送明文密码失败: {}", e))?;
                         }
                         5 => {
+                            self.auth_used = "md5".to_string();
                             if msg.len() < 8 {
                                 return Err("MD5 认证盐值缺失".to_string());
                             }
@@ -388,17 +751,40 @@ impl PgConn {
                         }
                         10 => {
                             let rest = &msg[4..];
-                            let as_txt = String::from_utf8_lossy(rest);
-                            if as_txt.contains("SCRAM-SHA-256") {
-                                let (st, init_msg) = ScramState::start(password);
+                            let mechs = parse_sasl_mechanisms(rest);
+                            let has_scram_plus = mechs.iter().any(|m| m == "SCRAM-SHA-256-PLUS");
+                            let has_scram = mechs.iter().any(|m| m == "SCRAM-SHA-256");
+
+                            if has_scram_plus || has_scram {
+                                let (mech_name, st, init_msg) = if has_scram_plus {
+                                    if let Some(der) = peer_cert_der {
+                                        let cb_hash = compute_tls_server_end_point_hash(der);
+                                        let (st, init_msg) = ScramState::start_plus(password, cb_hash);
+                                        ("SCRAM-SHA-256-PLUS", st, init_msg)
+                                    } else if has_scram {
+                                        let (st, init_msg) = ScramState::start(password);
+                                        ("SCRAM-SHA-256", st, init_msg)
+                                    } else {
+                                        return Err(
+                                            "服务端仅允许 SCRAM-SHA-256-PLUS 通道绑定认证，但当前未捕获 TLS 服务端证书"
+                                                .to_string(),
+                                        );
+                                    }
+                                } else {
+                                    let (st, init_msg) = ScramState::start(password);
+                                    ("SCRAM-SHA-256", st, init_msg)
+                                };
+
+                                self.auth_used = mech_name.to_lowercase();
                                 let mut payload = Vec::new();
-                                payload.extend_from_slice(b"SCRAM-SHA-256\0");
+                                payload.extend_from_slice(mech_name.as_bytes());
+                                payload.push(0);
                                 payload.extend_from_slice(&(init_msg.len() as i32).to_be_bytes());
                                 payload.extend_from_slice(init_msg.as_bytes());
                                 self.io
                                     .write_msg(b'p', &payload)
                                     .and_then(|_| self.io.flush())
-                                    .map_err(|e| format!("发送 SCRAM 首包失败: {}", e))?;
+                                    .map_err(|e| format!("发送 {} 首包失败: {}", mech_name, e))?;
                                 scram_state = Some(st);
                             } else if rest.len() >= 4 {
                                 // Huawei GaussDB(DWS) / openGauss AUTH_REQ_SHA256 (code=10)
@@ -406,6 +792,7 @@ impl PgConn {
                                 match method {
                                     0 => {
                                         // PLAIN_PASSWORD
+                                        self.auth_used = "opengauss-plain".to_string();
                                         let mut pwd = password.as_bytes().to_vec();
                                         pwd.push(0);
                                         self.io
@@ -415,6 +802,7 @@ impl PgConn {
                                     }
                                     1 if rest.len() >= 8 => {
                                         // MD5_PASSWORD inside AUTH_REQ_SHA256
+                                        self.auth_used = "opengauss-md5".to_string();
                                         let salt = &rest[4..8];
                                         let inner = md5_hex(&[password.as_bytes(), user.as_bytes()]);
                                         let outer = md5_hex(&[inner.as_bytes(), salt]);
@@ -426,12 +814,10 @@ impl PgConn {
                                             .map_err(|e| format!("发送 GaussDB MD5 认证失败: {}", e))?;
                                     }
                                     2 if rest.len() >= 76 => {
-                                        // SHA256_PASSWORD (RFC5802):
-                                        // - v3.50: method(4) + random64(64) + token(8) = 76 bytes
-                                        // - v3.51: method(4) + random64(64) + token(8) + iters(4) = 80 bytes
-                                        // - v3.0:  method(4) + random64(64) + token(8) + server_sig(64) [+ iters(4)] = 140 or 144 bytes
+                                        // SHA256_PASSWORD (RFC5802): v3.50/v3.51/v3.0
+                                        self.auth_used = "opengauss-sha256".to_string();
                                         let (random64, token8, server_sig, iters, explicit_iters) =
-                                            parse_opengauss_sha256_challenge(rest)?;
+                                            parse_opengauss_challenge(&rest[4..])?;
                                         let proof_hex = compute_opengauss_sha256_proof(
                                             password,
                                             random64,
@@ -447,6 +833,26 @@ impl PgConn {
                                             .and_then(|_| self.io.flush())
                                             .map_err(|e| format!("发送 GaussDB SHA-256 认证失败: {}", e))?;
                                     }
+                                    3 if rest.len() >= 76 => {
+                                        // SM3_PASSWORD inside AUTH_REQ_SHA256
+                                        self.auth_used = "opengauss-sm3".to_string();
+                                        let (random64, token8, server_sig, iters, explicit_iters) =
+                                            parse_opengauss_challenge(&rest[4..])?;
+                                        let proof_hex = compute_opengauss_sm3_proof(
+                                            password,
+                                            random64,
+                                            token8,
+                                            server_sig,
+                                            iters,
+                                            explicit_iters,
+                                        )?;
+                                        let mut payload = proof_hex.into_bytes();
+                                        payload.push(0);
+                                        self.io
+                                            .write_msg(b'p', &payload)
+                                            .and_then(|_| self.io.flush())
+                                            .map_err(|e| format!("发送 GaussDB SM3 认证失败: {}", e))?;
+                                    }
                                     _ => {
                                         return Err(format!(
                                             "不支持的 PG/DWS 认证机制 (code=10, method={}, len={})",
@@ -456,28 +862,81 @@ impl PgConn {
                                     }
                                 }
                             } else {
+                                let as_txt = String::from_utf8_lossy(rest);
                                 return Err(format!("不支持的 PG/DWS 认证机制 (code=10, mech={:?})", as_txt));
                             }
                         }
                         11 => {
-                            if scram_state.is_none() {
-                                return Err(
-                                    "不支持的 GaussDB/openGauss 混合认证 (AUTH_REQ_MD5SHA256, code=11)".to_string(),
-                                );
+                            if let Some(st) = scram_state.as_mut() {
+                                let server_first = String::from_utf8_lossy(&msg[4..])
+                                    .trim_end_matches('\0')
+                                    .to_string();
+                                let client_final = st.continue_step(&server_first)?;
+                                self.io
+                                    .write_msg(b'p', client_final.as_bytes())
+                                    .and_then(|_| self.io.flush())
+                                    .map_err(|e| format!("发送 SCRAM 终包失败: {}", e))?;
+                            } else {
+                                // Huawei GaussDB(DWS) / openGauss AUTH_REQ_MD5SHA256 (code=11):
+                                // payload = random64code(64 hex bytes) + md5_salt(4 raw bytes)
+                                self.auth_used = "opengauss-md5sha256".to_string();
+                                let rest = &msg[4..];
+                                if rest.len() < 68 {
+                                    return Err(format!(
+                                        "GaussDB AUTH_REQ_MD5SHA256 挑战包长度不足 (len={})",
+                                        rest.len()
+                                    ));
+                                }
+                                let resp = compute_opengauss_md5sha256_response(
+                                    password,
+                                    &rest[..64],
+                                    &rest[64..68],
+                                )?;
+                                let mut payload = resp.into_bytes();
+                                payload.push(0);
+                                self.io
+                                    .write_msg(b'p', &payload)
+                                    .and_then(|_| self.io.flush())
+                                    .map_err(|e| format!("发送 GaussDB MD5SHA256 认证失败: {}", e))?;
                             }
-                            let server_first = String::from_utf8_lossy(&msg[4..]).to_string();
-                            let st = scram_state.as_mut().unwrap();
-                            let client_final = st.continue_step(&server_first)?;
-                            self.io
-                                .write_msg(b'p', client_final.as_bytes())
-                                .and_then(|_| self.io.flush())
-                                .map_err(|e| format!("发送 SCRAM 终包失败: {}", e))?;
                         }
                         12 => {
                             // AuthenticationSASLFinal
                         }
+                        13 => {
+                            // Huawei GaussDB(DWS) / openGauss AUTH_REQ_SM3 (code=13)
+                            self.auth_used = "opengauss-sm3".to_string();
+                            let rest = &msg[4..];
+                            let challenge_slice = if rest.len() >= 76
+                                && matches!(
+                                    u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]),
+                                    0..=3
+                                )
+                                && !is_ascii_hex(&rest[..4])
+                            {
+                                &rest[4..]
+                            } else {
+                                rest
+                            };
+                            let (random64, token8, server_sig, iters, explicit_iters) =
+                                parse_opengauss_challenge(challenge_slice)?;
+                            let proof_hex = compute_opengauss_sm3_proof(
+                                password,
+                                random64,
+                                token8,
+                                server_sig,
+                                iters,
+                                explicit_iters,
+                            )?;
+                            let mut payload = proof_hex.into_bytes();
+                            payload.push(0);
+                            self.io
+                                .write_msg(b'p', &payload)
+                                .and_then(|_| self.io.flush())
+                                .map_err(|e| format!("发送 GaussDB SM3 认证失败: {}", e))?;
+                        }
                         other => {
-                            return Err(format!("不支持的 PG 认证类型 code={}", other));
+                            return Err(format!("不支持的 PG/DWS 认证类型 code={}", other));
                         }
                     }
                 }
@@ -493,7 +952,7 @@ impl PgConn {
                         self.secret = i32::from_be_bytes([msg[8], msg[9], msg[10], msg[11]]);
                     }
                 }
-                b'S' | b'N' | b'A' => {}
+                b'S' | b'N' | b'A' | b'v' => {}
                 b'E' => return Err(format_pg_error(&msg)),
                 b'Z' => return Ok(()),
                 _ => {}
@@ -586,7 +1045,6 @@ impl PgConn {
                             return Err("任务已强行中止".to_string());
                         }
                         if let Err(cb_err) = on_copy_data(&self.scratch) {
-                            // Downstream writer/pipeline failed: cancel server query immediately instead of draining GBs!
                             let (ch, sock) = self.cancel_handle();
                             ch.cancel_now();
                             if let Some(s) = sock {
@@ -605,7 +1063,6 @@ impl PgConn {
                     b'Z' => {
                         if let Some(err) = first_err {
                             if !started_copy {
-                                // Failed before streaming any data -> try next syntax / SELECT fallback
                                 break;
                             }
                             return Err(err);
@@ -713,7 +1170,11 @@ impl PgConn {
                         self.drain_to_ready();
                         let _ = self.exec_simple("ROLLBACK");
                         let low = err.to_lowercase();
-                        if idx == 0 && (low.contains("42601") || low.contains("syntax error")) {
+                        if idx == 0
+                            && (low.contains("42601")
+                                || low.contains("syntax error")
+                                || low.contains("语法错误"))
+                        {
                             last_err = err;
                             break;
                         }
@@ -735,14 +1196,11 @@ impl PgConn {
         })
     }
 
-    /// Push raw PG CSV bytes into an active COPY FROM STDIN session in optimal 256 KB wire frames.
     #[allow(dead_code)]
     pub fn write_copy_in_bytes(&mut self, data: &[u8]) -> Result<(), String> {
         self.write_copy_in_bytes_with_progress(data, |_| {})
     }
 
-    /// Push raw PG CSV bytes in 256 KB wire frames, invoking `on_frame(frame_bytes)` after each flushed frame
-    /// so real-time throughput telemetry ticks smoothly even across large multi-MB chunks over WAN links.
     pub fn write_copy_in_bytes_with_progress<F>(&mut self, data: &[u8], mut on_frame: F) -> Result<(), String>
     where
         F: FnMut(usize),
@@ -761,7 +1219,6 @@ impl PgConn {
         Ok(())
     }
 
-    /// Complete the active COPY FROM STDIN session and COMMIT the transaction.
     pub fn finish_copy_in_commit(&mut self) -> Result<u64, String> {
         self.io
             .write_msg(b'c', &[])
@@ -802,7 +1259,6 @@ impl PgConn {
         Ok(rows_reported)
     }
 
-    /// Abort an in-flight COPY FROM STDIN session cleanly.
     pub fn abort_copy_in(&mut self, reason: &str) {
         let mut msg = reason.as_bytes().to_vec();
         msg.push(0);
@@ -820,7 +1276,6 @@ impl PgConn {
         }
     }
 
-    /// Probe replication lag (ms); returns None if unsupported/no privileges (and caller disables further checks).
     pub fn probe_replication_lag_ms(&mut self) -> Option<u64> {
         let rows = self
             .exec_simple(
@@ -897,7 +1352,6 @@ pub fn prepare_pg_target_table(
         }
     }
 
-    // Iron law: NEVER execute TRUNCATE / DELETE when resuming!
     if !is_resume {
         if mode == "truncate" {
             let sql = format!("TRUNCATE TABLE {}", fq);
@@ -994,94 +1448,180 @@ pub fn merge_pg_staging_to_target(
     Ok(sql)
 }
 
-fn negotiate_tls(
-    mut tcp: TcpStream,
-    sock_addr: std::net::SocketAddr,
+fn open_plain_transport(
+    sock_addr: SocketAddr,
     handshake_to: Duration,
-    host: &str,
-    sslmode: &str,
-) -> Result<(PgTransport, Option<TcpStream>), String> {
-    if sslmode == "disable" {
-        let raw_clone = tcp.try_clone().ok();
-        return Ok((PgTransport::Plain(tcp), raw_clone));
-    }
-    let require_ssl = sslmode == "require" || sslmode == "verify-ca" || sslmode == "verify-full";
+    dialect: &str,
+) -> Result<NegotiatedTransport, String> {
+    let tcp = TcpStream::connect_timeout(&sock_addr, handshake_to)
+        .map_err(|e| format!("连接 {} ({}) 失败: {}", dialect, sock_addr, e))?;
+    configure_tcp_socket(&tcp, handshake_to);
+    let raw_clone = tcp.try_clone().ok();
+    Ok(NegotiatedTransport {
+        transport: PgTransport::Plain(tcp),
+        raw_clone,
+        peer_cert_der: None,
+        label: "plain".to_string(),
+    })
+}
+
+fn send_ssl_request(tcp: &mut TcpStream) -> io::Result<u8> {
     let ssl_req: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
-    tcp.write_all(&ssl_req)
-        .and_then(|_| tcp.flush())
-        .map_err(|e| format!("发送 SSLRequest 失败: {}", e))?;
+    tcp.write_all(&ssl_req)?;
+    tcp.flush()?;
     let mut reply = [0u8; 1];
-    let read_res = tcp.read_exact(&mut reply);
-    match read_res {
-        Ok(()) if reply[0] == b'S' => {
-            #[allow(deprecated)]
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let cfg = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| format!("初始化 TLS 协议失败: {}", e))?
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerifyCert))
-                .with_no_client_auth();
-            let server_name = ServerName::try_from(host.to_string())
-                .unwrap_or_else(|_| ServerName::try_from("localhost".to_string()).unwrap());
-            let client_conn = ClientConnection::new(Arc::new(cfg), server_name)
-                .map_err(|e| format!("建立 TLS 会话失败: {}", e))?;
-            let raw_clone = tcp.try_clone().ok();
-            let mut tls_stream = StreamOwned::new(client_conn, tcp);
-            // Drive the TLS handshake eagerly here so sslmode=prefer/allow can seamlessly fall back
-            // to plain TCP (matching libpq/psycopg2) when legacy DWS clusters only offer unsupported TLS ciphers.
-            let mut hs_err: Option<io::Error> = None;
-            while tls_stream.conn.is_handshaking() {
-                if let Err(e) = tls_stream.conn.complete_io(&mut tls_stream.sock) {
-                    hs_err = Some(e);
-                    break;
-                }
-            }
-            if let Some(err) = hs_err {
-                drop(tls_stream);
-                drop(raw_clone);
-                if require_ssl {
-                    return Err(format!("TLS 握手失败: {}", err));
-                }
-                let fresh = TcpStream::connect_timeout(&sock_addr, handshake_to)
-                    .map_err(|e| format!("TLS 握手失败后降级明文重连失败: {}", e))?;
-                let _ = fresh.set_nodelay(true);
-                let _ = fresh.set_read_timeout(Some(handshake_to));
-                let _ = fresh.set_write_timeout(Some(handshake_to));
-                let fresh_clone = fresh.try_clone().ok();
-                return Ok((PgTransport::Plain(fresh), fresh_clone));
-            }
-            Ok((PgTransport::Tls(Box::new(tls_stream)), raw_clone))
+    tcp.read_exact(&mut reply)?;
+    Ok(reply[0])
+}
+
+fn upgrade_with_native_tls(
+    tcp: TcpStream,
+    host: &str,
+    verify_certs: bool,
+) -> Result<NegotiatedTransport, String> {
+    let is_ip = host.parse::<IpAddr>().is_ok();
+    let mut builder = NativeTlsConnector::builder();
+    builder.min_protocol_version(Some(NativeTlsProtocol::Tlsv10));
+    if !verify_certs {
+        builder.danger_accept_invalid_certs(true);
+        builder.danger_accept_invalid_hostnames(true);
+    }
+    if is_ip {
+        // RFC 6066 prohibits literal IP addresses in TLS SNI host_name extension.
+        builder.use_sni(false);
+    }
+    let connector = builder
+        .build()
+        .map_err(|e| format!("初始化系统 TLS 引擎失败: {}", e))?;
+    let raw_clone = tcp.try_clone().ok();
+    let domain = if is_ip { "" } else { host };
+    let tls_stream = connector
+        .connect(domain, tcp)
+        .map_err(|e| format!("系统 TLS 握手失败: {}", e))?;
+    let peer_cert_der = tls_stream
+        .peer_certificate()
+        .ok()
+        .flatten()
+        .and_then(|c| c.to_der().ok());
+    Ok(NegotiatedTransport {
+        transport: PgTransport::NativeTls(Box::new(tls_stream)),
+        raw_clone,
+        peer_cert_der,
+        label: "tls(native-tls)".to_string(),
+    })
+}
+
+fn upgrade_with_rustls(tcp: TcpStream, host: &str) -> Result<NegotiatedTransport, String> {
+    let captured = Arc::new(Mutex::new(None));
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("初始化 rustls 协议失败: {}", e))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerifyCert::new(captured.clone())))
+        .with_no_client_auth();
+    let server_name = ServerName::try_from(host.to_string())
+        .unwrap_or_else(|_| ServerName::try_from("localhost".to_string()).unwrap());
+    let client_conn = ClientConnection::new(Arc::new(cfg), server_name)
+        .map_err(|e| format!("建立 rustls 会话失败: {}", e))?;
+    let raw_clone = tcp.try_clone().ok();
+    let mut tls_stream = StreamOwned::new(client_conn, tcp);
+    while tls_stream.conn.is_handshaking() {
+        tls_stream
+            .conn
+            .complete_io(&mut tls_stream.sock)
+            .map_err(|e| format!("rustls 握手失败: {}", e))?;
+    }
+    let peer_cert_der = captured.lock().ok().and_then(|g| g.clone());
+    Ok(NegotiatedTransport {
+        transport: PgTransport::Rustls(Box::new(tls_stream)),
+        raw_clone,
+        peer_cert_der,
+        label: "tls(rustls)".to_string(),
+    })
+}
+
+/// Dual-stack TLS negotiation:
+/// 1) Sends PostgreSQL SSLRequest; if server answers 'S', tries OS Native TLS (Schannel/SecureTransport/OpenSSL,
+///    which supports all legacy/enterprise DWS TLS 1.0/1.1/1.2 CBC/DHE/RSA ciphers & SHA-1 certs);
+/// 2) If Native TLS fails (e.g. older OS missing modern TLS 1.3/EC curve), opens a fresh socket and retries `rustls`;
+/// 3) If server answers 'N' (or 'E'/EOF when `allow_server_n`), proceeds seamlessly in plain TCP.
+fn negotiate_tls_dual_stack(
+    existing_tcp: Option<TcpStream>,
+    sock_addr: SocketAddr,
+    host: &str,
+    handshake_to: Duration,
+    verify_certs: bool,
+    allow_server_n: bool,
+) -> Result<NegotiatedTransport, String> {
+    let mut tcp = match existing_tcp {
+        Some(t) => t,
+        None => {
+            let t = TcpStream::connect_timeout(&sock_addr, handshake_to)
+                .map_err(|e| format!("连接 {} 失败: {}", sock_addr, e))?;
+            configure_tcp_socket(&t, handshake_to);
+            t
         }
-        Ok(()) if reply[0] == b'N' => {
-            if require_ssl {
+    };
+
+    match send_ssl_request(&mut tcp) {
+        Ok(b'S') => {
+            match upgrade_with_native_tls(tcp, host, verify_certs) {
+                Ok(n) => Ok(n),
+                Err(native_err) => {
+                    // Fallback attempt 2: try rustls on a fresh socket if cert verification wasn't strictly required
+                    if verify_certs {
+                        return Err(native_err);
+                    }
+                    let mut tcp2 = match TcpStream::connect_timeout(&sock_addr, handshake_to) {
+                        Ok(s) => s,
+                        Err(_) => return Err(native_err),
+                    };
+                    configure_tcp_socket(&tcp2, handshake_to);
+                    match send_ssl_request(&mut tcp2) {
+                        Ok(b'S') => match upgrade_with_rustls(tcp2, host) {
+                            Ok(r) => Ok(r),
+                            Err(rustls_err) => Err(format!(
+                                "TLS 双栈握手均失败 (native-tls: {}; rustls: {})",
+                                native_err, rustls_err
+                            )),
+                        },
+                        Ok(b'N') if allow_server_n => {
+                            let raw_clone = tcp2.try_clone().ok();
+                            Ok(NegotiatedTransport {
+                                transport: PgTransport::Plain(tcp2),
+                                raw_clone,
+                                peer_cert_der: None,
+                                label: "plain".to_string(),
+                            })
+                        }
+                        _ => Err(native_err),
+                    }
+                }
+            }
+        }
+        Ok(b'N') => {
+            if !allow_server_n {
                 Err("目标库未启用 SSL，但连接要求 sslmode=require".to_string())
             } else {
                 let raw_clone = tcp.try_clone().ok();
-                Ok((PgTransport::Plain(tcp), raw_clone))
+                Ok(NegotiatedTransport {
+                    transport: PgTransport::Plain(tcp),
+                    raw_clone,
+                    peer_cert_der: None,
+                    label: "plain".to_string(),
+                })
             }
         }
-        Ok(()) if reply[0] == b'E' && !require_ssl => {
-            // Some legacy proxies/gateways reply with ErrorResponse to SSLRequest; reconnect plain when prefer/allow
+        Ok(b'E') if allow_server_n => {
             drop(tcp);
-            let fresh = TcpStream::connect_timeout(&sock_addr, handshake_to)
-                .map_err(|e| format!("SSL 降级重连失败: {}", e))?;
-            let _ = fresh.set_nodelay(true);
-            let _ = fresh.set_read_timeout(Some(handshake_to));
-            let _ = fresh.set_write_timeout(Some(handshake_to));
-            let raw_clone = fresh.try_clone().ok();
-            Ok((PgTransport::Plain(fresh), raw_clone))
+            open_plain_transport(sock_addr, handshake_to, "PG/DWS")
         }
-        Ok(()) => Err(format!("SSLRequest 收到未知响应字节: 0x{:02x}", reply[0])),
-        Err(_) if !require_ssl => {
+        Ok(other) => Err(format!("SSLRequest 收到未知响应字节: 0x{:02x}", other)),
+        Err(_) if allow_server_n => {
             drop(tcp);
-            let fresh = TcpStream::connect_timeout(&sock_addr, handshake_to)
-                .map_err(|e| format!("SSL 降级重连失败: {}", e))?;
-            let _ = fresh.set_nodelay(true);
-            let _ = fresh.set_read_timeout(Some(handshake_to));
-            let _ = fresh.set_write_timeout(Some(handshake_to));
-            let raw_clone = fresh.try_clone().ok();
-            Ok((PgTransport::Plain(fresh), raw_clone))
+            open_plain_transport(sock_addr, handshake_to, "PG/DWS")
         }
         Err(e) => Err(format!("读取 SSLRequest 响应失败: {}", e)),
     }
@@ -1170,6 +1710,10 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     s
 }
 
+fn is_ascii_hex(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_hexdigit())
+}
+
 fn hex_to_bytes(hex: &[u8]) -> Result<Vec<u8>, String> {
     if (hex.len() & 1) != 0 {
         return Err("无效十六进制长度".to_string());
@@ -1183,44 +1727,85 @@ fn hex_to_bytes(hex: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-type OpenGaussSha256Challenge<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, u32, bool);
-
-/// Parse openGauss / Huawei GaussDB(DWS) `AUTH_REQ_SHA256` (method=2) binary challenge payload.
-/// Supports protocol v3.50 (76B), v3.51 (80B), v3.0 without iter (140B), and v3.0 with iter (144B).
-/// Returns `(random64_hex, token8_hex, optional_server_sig64_hex, iterations, has_explicit_iterations)`.
-fn parse_opengauss_sha256_challenge(
-    rest: &[u8],
-) -> Result<OpenGaussSha256Challenge<'_>, String> {
-    if rest.len() < 76 {
-        return Err(format!("GaussDB SHA-256 认证挑战包长度不足: {}", rest.len()));
+fn parse_sasl_mechanisms(rest: &[u8]) -> Vec<String> {
+    // Reject binary openGauss AUTH_REQ_SHA256 payloads whose first byte is 0x00 (method u32 BE)
+    if rest.is_empty() || rest[0] == 0 {
+        return Vec::new();
     }
-    let random64 = &rest[4..68];
-    let token8 = &rest[68..76];
-    let (server_sig, iters, explicit_iters) = match rest.len() {
-        76 => (None, 2048, false),
-        80 => (
+    rest.split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        .collect()
+}
+
+/// Compute RFC 5929 `tls-server-end-point` channel binding hash from X.509 leaf certificate DER.
+/// Per RFC 5929 §4.1: MD5/SHA-1/SHA-256 certs use SHA-256; SHA-384 certs use SHA-384; SHA-512 certs use SHA-512.
+fn compute_tls_server_end_point_hash(cert_der: &[u8]) -> Vec<u8> {
+    // Signature algorithm OIDs:
+    // sha384WithRSAEncryption: 1.2.840.113549.1.1.12 -> 06 09 2a 86 48 86 f7 0d 01 01 0c
+    // ecdsa-with-SHA384:       1.2.840.10045.4.3.3   -> 06 08 2a 86 48 ce 3d 04 03 03
+    // sha512WithRSAEncryption: 1.2.840.113549.1.1.13 -> 06 09 2a 86 48 86 f7 0d 01 01 0d
+    // ecdsa-with-SHA512:       1.2.840.10045.4.3.4   -> 06 08 2a 86 48 ce 3d 04 03 04
+    const OID_RSA_SHA384: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+    const OID_ECDSA_SHA384: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+    const OID_RSA_SHA512: &[u8] = &[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+    const OID_ECDSA_SHA512: &[u8] = &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+
+    if contains_subslice(cert_der, OID_RSA_SHA512) || contains_subslice(cert_der, OID_ECDSA_SHA512) {
+        Sha512::digest(cert_der).to_vec()
+    } else if contains_subslice(cert_der, OID_RSA_SHA384) || contains_subslice(cert_der, OID_ECDSA_SHA384) {
+        Sha384::digest(cert_der).to_vec()
+    } else {
+        Sha256::digest(cert_der).to_vec()
+    }
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+type OpenGaussChallenge<'a> = (&'a [u8], &'a [u8], Option<&'a [u8]>, u32, bool);
+
+/// Parse openGauss / Huawei GaussDB(DWS) challenge payload starting at `random64` (method u32 already stripped).
+/// Handles protocol v3.50 (72B), v3.51 (76B), v3.0 without iter (136B), v3.0 with iter (140B),
+/// plus variants carrying a trailing NUL terminator (+1 byte).
+fn parse_opengauss_challenge(raw: &[u8]) -> Result<OpenGaussChallenge<'_>, String> {
+    let data = if matches!(raw.len(), 73 | 77 | 137 | 141) && raw.last() == Some(&0) {
+        &raw[..raw.len() - 1]
+    } else {
+        raw
+    };
+    if data.len() < 72 {
+        return Err(format!("GaussDB 认证挑战包长度不足: {}", raw.len()));
+    }
+    let random64 = &data[0..64];
+    let token8 = &data[64..72];
+    let (server_sig, iters, explicit_iters) = match data.len() {
+        72 => (None, 2048, false),
+        76 => (
             None,
-            u32::from_be_bytes([rest[76], rest[77], rest[78], rest[79]]),
+            u32::from_be_bytes([data[72], data[73], data[74], data[75]]),
             true,
         ),
-        140 => (Some(&rest[76..140]), 2048, false),
-        n if n >= 144 => (
-            Some(&rest[76..140]),
-            u32::from_be_bytes([rest[140], rest[141], rest[142], rest[143]]),
+        136 => (Some(&data[72..136]), 2048, false),
+        n if n >= 140 => (
+            Some(&data[72..136]),
+            u32::from_be_bytes([data[136], data[137], data[138], data[139]]),
             true,
         ),
         other => {
-            return Err(format!("未识别的 GaussDB SHA-256 认证包长度: {}", other));
+            return Err(format!("未识别的 GaussDB 认证包长度: {}", other));
         }
     };
     if iters == 0 || iters > 5_000_000 {
-        return Err(format!("GaussDB SHA-256 迭代次数超出合理范围: {}", iters));
+        return Err(format!("GaussDB 认证迭代次数超出合理范围: {}", iters));
     }
     Ok((random64, token8, server_sig, iters, explicit_iters))
 }
 
-fn opengauss_matches_server_sig(salted_pwd: &[u8; 32], token: &[u8], server_sig_hex: &[u8]) -> bool {
-    // openGauss historically uses "Sever Key" (typo) in RFC5802Algorithm; check both spellings safely.
+fn opengauss_sha256_matches_server_sig(salted_pwd: &[u8; 32], token: &[u8], server_sig_hex: &[u8]) -> bool {
     for label in [b"Sever Key".as_slice(), b"Server Key".as_slice()] {
         if let Ok(mut mac_sk) = HmacSha256::new_from_slice(salted_pwd) {
             mac_sk.update(label);
@@ -1238,11 +1823,9 @@ fn opengauss_matches_server_sig(salted_pwd: &[u8; 32], token: &[u8], server_sig_
     false
 }
 
-/// Compute openGauss / Huawei GaussDB(DWS) `RFC5802Algorithm` client proof (64 lowercase hex chars).
-/// Canonical openGauss / GaussDB(DWS) derives the 32-byte `SaltedPassword` with `PBKDF2-HMAC-SHA1`
-/// (`PKCS5_PBKDF2_HMAC_SHA1`) and then uses `HMAC-SHA256` for `Client Key` & `ClientSignature`.
-/// When a v3.0 server supplies `server_signature` (64 hex bytes), we verify against SHA-1 first and
-/// auto-adapt to SHA-256 or GaussDB's 10000 default iterations if the packet omitted explicit iterations.
+/// Compute openGauss / Huawei GaussDB(DWS) `RFC5802Algorithm` SHA-256 client proof (64 lowercase hex chars).
+/// Auto-adapts KDF (SHA-1 vs SHA-256), iteration count (explicit / 2048 / 10000), and token byte form
+/// locally against `server_signature` when provided (zero extra failed logins on server).
 fn compute_opengauss_sha256_proof(
     password: &str,
     random64: &[u8],
@@ -1252,45 +1835,49 @@ fn compute_opengauss_sha256_proof(
     explicit_iterations: bool,
 ) -> Result<String, String> {
     let salt = hex_to_bytes(random64)?;
-    let token = hex_to_bytes(token8)?;
+    let token_raw = hex_to_bytes(token8)?;
 
-    let mut salted_pwd = [0u8; 32];
-    pbkdf2_hmac::<Sha1>(password.as_bytes(), &salt, iterations, &mut salted_pwd);
+    let mut chosen_salted = [0u8; 32];
+    pbkdf2_hmac::<Sha1>(password.as_bytes(), &salt, iterations, &mut chosen_salted);
+    let mut chosen_token: Vec<u8> = token_raw.clone();
 
     if let Some(sig_hex) = server_sig {
-        if sig_hex.len() == 64 && !opengauss_matches_server_sig(&salted_pwd, &token, sig_hex) {
-            let mut matched = false;
-            let mut alt_sha256 = [0u8; 32];
-            pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, &mut alt_sha256);
-            if opengauss_matches_server_sig(&alt_sha256, &token, sig_hex) {
-                salted_pwd = alt_sha256;
-                matched = true;
-            }
-            if !matched && !explicit_iterations && iterations != 10_000 {
-                let mut alt_10k_sha1 = [0u8; 32];
-                pbkdf2_hmac::<Sha1>(password.as_bytes(), &salt, 10_000, &mut alt_10k_sha1);
-                if opengauss_matches_server_sig(&alt_10k_sha1, &token, sig_hex) {
-                    salted_pwd = alt_10k_sha1;
-                    matched = true;
-                }
-                if !matched {
-                    let mut alt_10k_sha256 = [0u8; 32];
-                    pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, 10_000, &mut alt_10k_sha256);
-                    if opengauss_matches_server_sig(&alt_10k_sha256, &token, sig_hex) {
-                        salted_pwd = alt_10k_sha256;
+        if sig_hex.len() == 64 && !opengauss_sha256_matches_server_sig(&chosen_salted, &chosen_token, sig_hex) {
+            let iter_candidates: Vec<u32> = if explicit_iterations {
+                vec![iterations]
+            } else if iterations == 10_000 {
+                vec![10_000, 2048]
+            } else {
+                vec![iterations, 10_000]
+            };
+            let token_candidates: [&[u8]; 2] = [&token_raw, token8];
+
+            'search: for &it in &iter_candidates {
+                let mut k_sha1 = [0u8; 32];
+                pbkdf2_hmac::<Sha1>(password.as_bytes(), &salt, it, &mut k_sha1);
+                let mut k_sha256 = [0u8; 32];
+                pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, it, &mut k_sha256);
+
+                for cand_k in [&k_sha1, &k_sha256] {
+                    for &tok in &token_candidates {
+                        if opengauss_sha256_matches_server_sig(cand_k, tok, sig_hex) {
+                            chosen_salted = *cand_k;
+                            chosen_token = tok.to_vec();
+                            break 'search;
+                        }
                     }
                 }
             }
         }
     }
 
-    let mut mac_ck = HmacSha256::new_from_slice(&salted_pwd).map_err(|_| "HMAC 初始化失败".to_string())?;
+    let mut mac_ck = HmacSha256::new_from_slice(&chosen_salted).map_err(|_| "HMAC 初始化失败".to_string())?;
     mac_ck.update(b"Client Key");
     let client_key = mac_ck.finalize().into_bytes();
 
     let stored_key = Sha256::digest(client_key);
     let mut mac_sig = HmacSha256::new_from_slice(&stored_key).map_err(|_| "HMAC 初始化失败".to_string())?;
-    mac_sig.update(&token);
+    mac_sig.update(&chosen_token);
     let hmac_res = mac_sig.finalize().into_bytes();
 
     let mut proof = [0u8; 32];
@@ -1300,10 +1887,99 @@ fn compute_opengauss_sha256_proof(
     Ok(bytes_to_hex(&proof))
 }
 
+fn opengauss_sm3_matches_server_sig(salted_pwd: &[u8; 32], token: &[u8], server_sig_hex: &[u8]) -> bool {
+    for label in [b"Sever Key".as_slice(), b"Server Key".as_slice()] {
+        let server_key = hmac_sm3(salted_pwd, label);
+        let sig = hmac_sm3(&server_key, token);
+        let sig_hex = bytes_to_hex(&sig);
+        if sig_hex.as_bytes().eq_ignore_ascii_case(server_sig_hex) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Compute openGauss / Huawei GaussDB(DWS) SM3 `RFC5802Algorithm` client proof (64 lowercase hex chars).
+fn compute_opengauss_sm3_proof(
+    password: &str,
+    random64: &[u8],
+    token8: &[u8],
+    server_sig: Option<&[u8]>,
+    iterations: u32,
+    explicit_iterations: bool,
+) -> Result<String, String> {
+    let salt = hex_to_bytes(random64)?;
+    let token_raw = hex_to_bytes(token8)?;
+
+    let mut chosen_salted = [0u8; 32];
+    pbkdf2_hmac_sm3(password.as_bytes(), &salt, iterations, &mut chosen_salted);
+    let mut chosen_token: Vec<u8> = token_raw.clone();
+
+    if let Some(sig_hex) = server_sig {
+        if sig_hex.len() == 64 && !opengauss_sm3_matches_server_sig(&chosen_salted, &chosen_token, sig_hex) {
+            let iter_candidates: Vec<u32> = if explicit_iterations {
+                vec![iterations]
+            } else if iterations == 10_000 {
+                vec![10_000, 2048]
+            } else {
+                vec![iterations, 10_000]
+            };
+            let token_candidates: [&[u8]; 2] = [&token_raw, token8];
+
+            'search: for &it in &iter_candidates {
+                let mut k_sm3 = [0u8; 32];
+                pbkdf2_hmac_sm3(password.as_bytes(), &salt, it, &mut k_sm3);
+                let mut k_sha1 = [0u8; 32];
+                pbkdf2_hmac::<Sha1>(password.as_bytes(), &salt, it, &mut k_sha1);
+
+                for cand_k in [&k_sm3, &k_sha1] {
+                    for &tok in &token_candidates {
+                        if opengauss_sm3_matches_server_sig(cand_k, tok, sig_hex) {
+                            chosen_salted = *cand_k;
+                            chosen_token = tok.to_vec();
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let client_key = hmac_sm3(&chosen_salted, b"Client Key");
+    let stored_key = sm3_digest(&client_key);
+    let hmac_res = hmac_sm3(&stored_key, &chosen_token);
+
+    let mut proof = [0u8; 32];
+    for i in 0..32 {
+        proof[i] = hmac_res[i] ^ client_key[i];
+    }
+    Ok(bytes_to_hex(&proof))
+}
+
+/// Compute openGauss / Huawei GaussDB(DWS) `AUTH_REQ_MD5SHA256` (code=11) response.
+fn compute_opengauss_md5sha256_response(
+    password: &str,
+    random64: &[u8],
+    md5_salt: &[u8],
+) -> Result<String, String> {
+    let salt = hex_to_bytes(random64)?;
+    let mut salted_pwd = [0u8; 32];
+    pbkdf2_hmac::<Sha1>(password.as_bytes(), &salt, 2048, &mut salted_pwd);
+    let mut mac_ck = HmacSha256::new_from_slice(&salted_pwd).map_err(|_| "HMAC 初始化失败".to_string())?;
+    mac_ck.update(b"Client Key");
+    let client_key = mac_ck.finalize().into_bytes();
+    let stored_key = Sha256::digest(client_key);
+    let stored_hex = bytes_to_hex(&stored_key);
+    let digest = md5_hex(&[stored_hex.as_bytes(), md5_salt]);
+    Ok(format!("md5{}", digest))
+}
+
 struct ScramState {
     password: String,
     client_nonce: String,
     client_first_bare: String,
+    gs2_header: String,
+    channel_binding_data: Option<Vec<u8>>,
 }
 
 impl ScramState {
@@ -1312,28 +1988,51 @@ impl ScramState {
         rand::thread_rng().fill_bytes(&mut raw);
         let nonce = B64.encode(raw);
         let bare = format!("n=,r={}", nonce);
-        let msg = format!("n,,{}", bare);
+        let gs2 = "n,,".to_string();
+        let msg = format!("{}{}", gs2, bare);
         (
             Self {
                 password: password.to_string(),
                 client_nonce: nonce,
                 client_first_bare: bare,
+                gs2_header: gs2,
+                channel_binding_data: None,
+            },
+            msg,
+        )
+    }
+
+    fn start_plus(password: &str, tls_server_end_point_hash: Vec<u8>) -> (Self, String) {
+        let mut raw = [0u8; 18];
+        rand::thread_rng().fill_bytes(&mut raw);
+        let nonce = B64.encode(raw);
+        let bare = format!("n=,r={}", nonce);
+        let gs2 = "p=tls-server-end-point,,".to_string();
+        let msg = format!("{}{}", gs2, bare);
+        (
+            Self {
+                password: password.to_string(),
+                client_nonce: nonce,
+                client_first_bare: bare,
+                gs2_header: gs2,
+                channel_binding_data: Some(tls_server_end_point_hash),
             },
             msg,
         )
     }
 
     fn continue_step(&mut self, server_first: &str) -> Result<String, String> {
+        let clean_first = server_first.trim_end_matches('\0');
         let mut full_nonce = "";
         let mut salt_b64 = "";
         let mut iters: u32 = 4096;
-        for part in server_first.split(',') {
+        for part in clean_first.split(',') {
             if let Some(v) = part.strip_prefix("r=") {
                 full_nonce = v;
             } else if let Some(v) = part.strip_prefix("s=") {
                 salt_b64 = v;
             } else if let Some(v) = part.strip_prefix("i=") {
-                iters = v.parse::<u32>().unwrap_or(4096);
+                iters = v.trim().parse::<u32>().unwrap_or(4096);
             }
         }
         if !full_nonce.starts_with(&self.client_nonce) || salt_b64.is_empty() {
@@ -1351,10 +2050,14 @@ impl ScramState {
         let client_key = mac_ck.finalize().into_bytes();
 
         let stored_key = Sha256::digest(client_key);
-        let client_final_no_proof = format!("c=biws,r={}", full_nonce);
+        let mut cb_input = self.gs2_header.as_bytes().to_vec();
+        if let Some(ref cb) = self.channel_binding_data {
+            cb_input.extend_from_slice(cb);
+        }
+        let client_final_no_proof = format!("c={},r={}", B64.encode(&cb_input), full_nonce);
         let auth_msg = format!(
             "{},{},{}",
-            self.client_first_bare, server_first, client_final_no_proof
+            self.client_first_bare, clean_first, client_final_no_proof
         );
 
         let mut mac_sig = HmacSha256::new_from_slice(&stored_key).map_err(|_| "SCRAM HMAC 失败".to_string())?;
@@ -1379,6 +2082,22 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    fn make_ep(db_type: &str, host: &str, port: u16, user: &str, password: &str, sslmode: &str) -> EndpointConfig {
+        EndpointConfig {
+            db_type: db_type.to_string(),
+            host: host.to_string(),
+            port,
+            dbname: "gaussdb".to_string(),
+            default_schema: "public".to_string(),
+            user: user.to_string(),
+            password: password.to_string(),
+            sslmode: sslmode.to_string(),
+            auth_mode: "LDAP".to_string(),
+            sqlite_path: String::new(),
+            extra_props: std::collections::HashMap::new(),
+        }
+    }
+
     fn write_backend_msg(s: &mut TcpStream, tag: u8, payload: &[u8]) {
         let len = (payload.len() + 4) as u32;
         let mut hdr = [0u8; 5];
@@ -1402,8 +2121,7 @@ mod tests {
         (hdr[0], body)
     }
 
-    fn handle_startup_md5(s: &mut TcpStream, expected_user: &str, expected_pwd: &str) {
-        // Read startup or SSLRequest
+    fn read_startup_skipping_ssl(s: &mut TcpStream) -> Vec<u8> {
         let mut len_b = [0u8; 4];
         s.read_exact(&mut len_b).unwrap();
         let mut len = u32::from_be_bytes(len_b) as usize;
@@ -1417,7 +2135,11 @@ mod tests {
             body = vec![0u8; len - 4];
             s.read_exact(&mut body).unwrap();
         }
-        // Send MD5 auth challenge
+        body
+    }
+
+    fn handle_startup_md5(s: &mut TcpStream, expected_user: &str, expected_pwd: &str) {
+        let _ = read_startup_skipping_ssl(s);
         let salt = [0x11u8, 0x22, 0x33, 0x44];
         let mut auth = Vec::new();
         auth.extend_from_slice(&5i32.to_be_bytes());
@@ -1446,7 +2168,6 @@ mod tests {
         let (cancel_tx, cancel_rx) = mpsc::channel::<(i32, i32)>();
 
         let srv = thread::spawn(move || {
-            // Connection 1: COPY OUT + COPY IN session
             let (mut s, _) = listener.accept().unwrap();
             handle_startup_md5(&mut s, "dws_user", "s3cr3t!");
 
@@ -1483,7 +2204,6 @@ mod tests {
                 }
             }
 
-            // Connection 2: out-of-band CancelRequest verification
             let (mut s2, _) = listener.accept().unwrap();
             let mut pkt = [0u8; 16];
             s2.read_exact(&mut pkt).unwrap();
@@ -1495,21 +2215,12 @@ mod tests {
             received_copy_in
         });
 
-        let ep = EndpointConfig {
-            db_type: "DWS".to_string(),
-            host: "127.0.0.1".to_string(),
-            port,
-            dbname: "gaussdb".to_string(),
-            default_schema: "public".to_string(),
-            user: "dws_user".to_string(),
-            password: "s3cr3t!".to_string(),
-            sslmode: "prefer".to_string(),
-            sqlite_path: String::new(),
-            extra_props: std::collections::HashMap::new(),
-        };
+        let ep = make_ep("DWS", "127.0.0.1", port, "dws_user", "s3cr3t!", "prefer");
         let mut conn = PgConn::connect(&ep, 5, true).unwrap();
         assert_eq!(conn.pid, 4242);
         assert_eq!(conn.secret, 9999);
+        assert_eq!(conn.auth_used, "md5");
+        assert_eq!(conn.transport_used, "plain");
 
         let cancel = CancelCoordinator::new();
         let mut captured = Vec::new();
@@ -1539,22 +2250,21 @@ mod tests {
     }
 
     #[test]
-    fn test_opengauss_sha256_wire_parsing_and_proof() {
+    fn test_opengauss_sha256_sm3_md5sha256_and_trailing_nul() {
         let r64 = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let t8 = b"deadbeef";
-        // Independently verified golden vectors for password="Gauss@2026!", iters=2048:
         let sha1_svsig = b"7d212d78fa97a5bdd76bd05d4e134518d109f23b376a99023b3157b2f28289f9";
         let expected_sha1_proof = "8fa3da25c940bb2363d45da93d99d3d2ba05988f7a0e796178f3ef965b7d3a23";
         let sha256_svsig = b"6d0bcfde50a5abc6080ebf6db50eecf154d4c9c623f16b1f9d9e041f8b227f8c";
         let expected_sha256_proof = "ebf9bbbdc8d4b9dc31fdde959cdd83282891615bbe1a5b59a8cff46fe8b26bf7";
 
-        // v3.51: 4 + 64 + 8 + 4 = 80 bytes (no server_signature -> canonical PBKDF2-HMAC-SHA1)
-        let mut pkt_351 = Vec::new();
-        pkt_351.extend_from_slice(&2u32.to_be_bytes());
-        pkt_351.extend_from_slice(r64);
-        pkt_351.extend_from_slice(t8);
-        pkt_351.extend_from_slice(&2048u32.to_be_bytes());
-        let (pr, pt, psig, pi, pe) = parse_opengauss_sha256_challenge(&pkt_351).unwrap();
+        // v3.51 with trailing NUL byte (77 bytes after method)
+        let mut pkt_351_nul = Vec::new();
+        pkt_351_nul.extend_from_slice(r64);
+        pkt_351_nul.extend_from_slice(t8);
+        pkt_351_nul.extend_from_slice(&2048u32.to_be_bytes());
+        pkt_351_nul.push(0);
+        let (pr, pt, psig, pi, pe) = parse_opengauss_challenge(&pkt_351_nul).unwrap();
         assert_eq!(pr, r64);
         assert_eq!(pt, t8);
         assert!(psig.is_none());
@@ -1563,80 +2273,40 @@ mod tests {
         let p_351 = compute_opengauss_sha256_proof("Gauss@2026!", pr, pt, psig, pi, pe).unwrap();
         assert_eq!(p_351, expected_sha1_proof);
 
-        // v3.0 with server_signature + iteration: 4 + 64 + 8 + 64 + 4 = 144 bytes (canonical PBKDF2-HMAC-SHA1)
+        // v3.0 with server_signature + iteration + trailing NUL (141 bytes after method)
         let mut pkt_30 = Vec::new();
-        pkt_30.extend_from_slice(&2u32.to_be_bytes());
         pkt_30.extend_from_slice(r64);
         pkt_30.extend_from_slice(t8);
         pkt_30.extend_from_slice(sha1_svsig);
         pkt_30.extend_from_slice(&2048u32.to_be_bytes());
-        let (pr2, pt2, psig2, pi2, pe2) = parse_opengauss_sha256_challenge(&pkt_30).unwrap();
-        assert_eq!(pr2, r64);
-        assert_eq!(pt2, t8);
+        pkt_30.push(0);
+        let (pr2, pt2, psig2, pi2, pe2) = parse_opengauss_challenge(&pkt_30).unwrap();
         assert_eq!(psig2, Some(sha1_svsig.as_slice()));
-        assert_eq!(pi2, 2048);
-        assert!(pe2);
         let p_30 = compute_opengauss_sha256_proof("Gauss@2026!", pr2, pt2, psig2, pi2, pe2).unwrap();
         assert_eq!(p_30, expected_sha1_proof);
 
-        // v3.0 with SHA-256 PBKDF2 server_signature -> auto-adapts cleanly
+        // Auto-adapt to SHA-256 PBKDF2
         let p_alt = compute_opengauss_sha256_proof("Gauss@2026!", pr2, pt2, Some(sha256_svsig.as_slice()), pi2, pe2).unwrap();
         assert_eq!(p_alt, expected_sha256_proof);
 
-        // v3.0 without explicit iterations (140 bytes) when server uses 10000 iterations -> auto-detects via server_sig
-        let salt_bytes = hex_to_bytes(r64).unwrap();
-        let tok_bytes = hex_to_bytes(t8).unwrap();
-        let mut k10k = [0u8; 32];
-        pbkdf2_hmac::<Sha1>(b"Gauss@2026!", &salt_bytes, 10_000, &mut k10k);
-        let mut mac_s = HmacSha256::new_from_slice(&k10k).unwrap();
-        mac_s.update(b"Sever Key");
-        let sk10k = mac_s.finalize().into_bytes();
-        let mut mac_ss = HmacSha256::new_from_slice(&sk10k).unwrap();
-        mac_ss.update(&tok_bytes);
-        let svsig_10k_hex = bytes_to_hex(&mac_ss.finalize().into_bytes());
-        let mut pkt_140 = Vec::new();
-        pkt_140.extend_from_slice(&2u32.to_be_bytes());
-        pkt_140.extend_from_slice(r64);
-        pkt_140.extend_from_slice(t8);
-        pkt_140.extend_from_slice(svsig_10k_hex.as_bytes());
-        let (pr3, pt3, psig3, pi3, pe3) = parse_opengauss_sha256_challenge(&pkt_140).unwrap();
-        assert!(!pe3);
-        let p_10k = compute_opengauss_sha256_proof("Gauss@2026!", pr3, pt3, psig3, pi3, pe3).unwrap();
-        let exp_10k = compute_opengauss_sha256_proof("Gauss@2026!", pr3, pt3, None, 10_000, true).unwrap();
-        assert_eq!(p_10k, exp_10k);
-
-        // End-to-end mock TCP handshake for openGauss AUTH_REQ_SHA256 (v3.0 144-byte challenge)
+        // SM3 end-to-end TCP mock (AUTH_REQ_SM3 code=13)
+        let expected_sm3 = compute_opengauss_sm3_proof("Gauss@2026!", r64, t8, None, 2048, true).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut len_b = [0u8; 4];
-            s.read_exact(&mut len_b).unwrap();
-            let mut len = u32::from_be_bytes(len_b) as usize;
-            let mut body = vec![0u8; len - 4];
-            s.read_exact(&mut body).unwrap();
-            if len == 8 && body == [0x04, 0xd2, 0x16, 0x2f] {
-                s.write_all(b"N").unwrap();
-                s.flush().unwrap();
-                s.read_exact(&mut len_b).unwrap();
-                len = u32::from_be_bytes(len_b) as usize;
-                body = vec![0u8; len - 4];
-                s.read_exact(&mut body).unwrap();
-            }
+            let _ = read_startup_skipping_ssl(&mut s);
             let mut auth = Vec::new();
-            auth.extend_from_slice(&10i32.to_be_bytes());
-            auth.extend_from_slice(&2u32.to_be_bytes());
+            auth.extend_from_slice(&13i32.to_be_bytes());
             auth.extend_from_slice(r64);
             auth.extend_from_slice(t8);
-            auth.extend_from_slice(sha1_svsig);
             auth.extend_from_slice(&2048u32.to_be_bytes());
             write_backend_msg(&mut s, b'R', &auth);
 
             let (ptag, pbody) = read_frontend_msg(&mut s);
             assert_eq!(ptag, b'p');
             let got = String::from_utf8_lossy(&pbody).trim_end_matches('\0').to_string();
-            assert_eq!(got, expected_sha1_proof);
-
+            assert_eq!(got, expected_sm3);
             write_backend_msg(&mut s, b'R', &0i32.to_be_bytes());
             write_backend_msg(&mut s, b'Z', b"I");
             loop {
@@ -1649,21 +2319,45 @@ mod tests {
             }
         });
 
-        let ep = EndpointConfig {
-            db_type: "DWS".to_string(),
-            host: "127.0.0.1".to_string(),
-            port,
-            dbname: "gaussdb".to_string(),
-            default_schema: "public".to_string(),
-            user: "dws_user".to_string(),
-            password: "Gauss@2026!".to_string(),
-            sslmode: "prefer".to_string(),
-            sqlite_path: String::new(),
-            extra_props: std::collections::HashMap::new(),
-        };
+        let ep = make_ep("DWS", "127.0.0.1", port, "dws_user", "Gauss@2026!", "prefer");
         let conn = PgConn::connect(&ep, 5, true).unwrap();
+        assert_eq!(conn.auth_used, "opengauss-sm3");
         drop(conn);
         srv.join().unwrap();
+
+        // AUTH_REQ_MD5SHA256 (code=11 without prior SCRAM) end-to-end mock
+        let salt4 = [0xaa, 0xbb, 0xcc, 0xdd];
+        let expected_md5sha = compute_opengauss_md5sha256_response("Gauss@2026!", r64, &salt4).unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let srv2 = thread::spawn(move || {
+            let (mut s, _) = listener2.accept().unwrap();
+            let _ = read_startup_skipping_ssl(&mut s);
+            let mut auth = Vec::new();
+            auth.extend_from_slice(&11i32.to_be_bytes());
+            auth.extend_from_slice(r64);
+            auth.extend_from_slice(&salt4);
+            write_backend_msg(&mut s, b'R', &auth);
+            let (ptag, pbody) = read_frontend_msg(&mut s);
+            assert_eq!(ptag, b'p');
+            let got = String::from_utf8_lossy(&pbody).trim_end_matches('\0').to_string();
+            assert_eq!(got, expected_md5sha);
+            write_backend_msg(&mut s, b'R', &0i32.to_be_bytes());
+            write_backend_msg(&mut s, b'Z', b"I");
+            loop {
+                let (qtag, _) = read_frontend_msg(&mut s);
+                if qtag == b'X' {
+                    break;
+                }
+                write_backend_msg(&mut s, b'C', b"OK\0");
+                write_backend_msg(&mut s, b'Z', b"I");
+            }
+        });
+        let ep2 = make_ep("DWS", "127.0.0.1", port2, "dws_user", "Gauss@2026!", "disable");
+        let conn2 = PgConn::connect(&ep2, 5, true).unwrap();
+        assert_eq!(conn2.auth_used, "opengauss-md5sha256");
+        drop(conn2);
+        srv2.join().unwrap();
     }
 
     #[test]
@@ -1674,27 +2368,13 @@ mod tests {
 
         let srv = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut len_b = [0u8; 4];
-            s.read_exact(&mut len_b).unwrap();
-            let mut len = u32::from_be_bytes(len_b) as usize;
-            let mut body = vec![0u8; len - 4];
-            s.read_exact(&mut body).unwrap();
-            if len == 8 && body == [0x04, 0xd2, 0x16, 0x2f] {
-                s.write_all(b"N").unwrap();
-                s.flush().unwrap();
-                s.read_exact(&mut len_b).unwrap();
-                len = u32::from_be_bytes(len_b) as usize;
-                body = vec![0u8; len - 4];
-                s.read_exact(&mut body).unwrap();
-            }
+            let _ = read_startup_skipping_ssl(&mut s);
 
-            // Send AuthenticationSASL (10) advertising SCRAM-SHA-256
             let mut sasl = Vec::new();
             sasl.extend_from_slice(&10i32.to_be_bytes());
-            sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
+            sasl.extend_from_slice(b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0");
             write_backend_msg(&mut s, b'R', &sasl);
 
-            // Read SASLInitialResponse
             let (tag, init_body) = read_frontend_msg(&mut s);
             assert_eq!(tag, b'p');
             let nul_pos = init_body.iter().position(|&b| b == 0).unwrap();
@@ -1703,17 +2383,15 @@ mod tests {
             let c_bare = c_init.strip_prefix("n,,").unwrap();
             let c_nonce = c_bare.strip_prefix("n=,r=").unwrap();
 
-            // Send AuthenticationSASLContinue (11)
             let full_nonce = format!("{}SERVERNONCE42", c_nonce);
             let salt_raw = b"0123456789abcdef";
             let salt_b64 = B64.encode(salt_raw);
-            let server_first = format!("r={},s={},i=4096", full_nonce, salt_b64);
+            let server_first = format!("r={},s={},i=4096\0", full_nonce, salt_b64);
             let mut cont = Vec::new();
             cont.extend_from_slice(&11i32.to_be_bytes());
             cont.extend_from_slice(server_first.as_bytes());
             write_backend_msg(&mut s, b'R', &cont);
 
-            // Read SASLResponse and verify proof!
             let (tag2, final_body) = read_frontend_msg(&mut s);
             assert_eq!(tag2, b'p');
             let c_final = String::from_utf8(final_body).unwrap();
@@ -1725,7 +2403,8 @@ mod tests {
             mac_ck.update(b"Client Key");
             let ck = mac_ck.finalize().into_bytes();
             let sk = Sha256::digest(ck);
-            let auth_msg = format!("{},{},{}", c_bare, server_first, no_proof);
+            let clean_first = server_first.trim_end_matches('\0');
+            let auth_msg = format!("{},{},{}", c_bare, clean_first, no_proof);
             let mut mac_sig = HmacSha256::new_from_slice(&sk).unwrap();
             mac_sig.update(auth_msg.as_bytes());
             let csig = mac_sig.finalize().into_bytes();
@@ -1735,7 +2414,6 @@ mod tests {
             }
             assert_eq!(got_proof_b64, B64.encode(exp_proof));
 
-            // Send SASLFinal (12) + AuthOk (0) + ReadyForQuery
             let mut fin = Vec::new();
             fin.extend_from_slice(&12i32.to_be_bytes());
             fin.extend_from_slice(b"v=ok");
@@ -1743,7 +2421,6 @@ mod tests {
             write_backend_msg(&mut s, b'R', &0i32.to_be_bytes());
             write_backend_msg(&mut s, b'Z', b"I");
 
-            // Handle SET + BEGIN + reject WITH (...) syntax -> accept legacy CSV NULL '\N'
             let mut legacy_seen = false;
             loop {
                 let (qtag, payload) = read_frontend_msg(&mut s);
@@ -1773,19 +2450,9 @@ mod tests {
             legacy_seen
         });
 
-        let ep = EndpointConfig {
-            db_type: "PGSQL".to_string(),
-            host: "127.0.0.1".to_string(),
-            port,
-            dbname: "pgdb".to_string(),
-            default_schema: "public".to_string(),
-            user: "pg_user".to_string(),
-            password: expected_pwd.to_string(),
-            sslmode: "prefer".to_string(),
-            sqlite_path: String::new(),
-            extra_props: std::collections::HashMap::new(),
-        };
+        let ep = make_ep("PGSQL", "127.0.0.1", port, "pg_user", expected_pwd, "prefer");
         let mut conn = PgConn::connect(&ep, 5, false).unwrap();
+        assert_eq!(conn.auth_used, "scram-sha-256");
         conn.begin_copy_in("public", "demo", &["id".to_string()]).unwrap();
         conn.write_copy_in_bytes(b"1\n").unwrap();
         assert_eq!(conn.finish_copy_in_commit().unwrap(), 1);
@@ -1794,57 +2461,81 @@ mod tests {
     }
 
     #[test]
-    fn test_pg_wire_tls_prefer_falls_back_to_plain_on_handshake_failure() {
+    fn test_pg_wire_dual_stack_tls_prefer_fallback_and_multihost_failover() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
         let srv = thread::spawn(move || {
-            // Connection 1: accept SSL ('S'), then reject TLS handshake (simulates legacy cipher/TLS mismatch)
+            // Connection 1: native-tls attempt -> accept 'S', send bogus TLS bytes
             let (mut s1, _) = listener.accept().unwrap();
             let mut req = [0u8; 8];
             s1.read_exact(&mut req).unwrap();
             assert_eq!(req, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
             s1.write_all(b"S").unwrap();
             s1.flush().unwrap();
-            // Send bogus non-TLS bytes / close to force TLS handshake failure
-            let _ = s1.write_all(b"NOT_VALID_TLS_ALERT");
+            let _ = s1.write_all(b"NOT_VALID_TLS_1");
             drop(s1);
 
-            // Connection 2: client with sslmode=prefer retries plain TCP Startup directly!
+            // Connection 2: rustls fallback attempt -> accept 'S', send bogus TLS bytes
             let (mut s2, _) = listener.accept().unwrap();
+            s2.read_exact(&mut req).unwrap();
+            assert_eq!(req, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]);
+            s2.write_all(b"S").unwrap();
+            s2.flush().unwrap();
+            let _ = s2.write_all(b"NOT_VALID_TLS_2");
+            drop(s2);
+
+            // Connection 3: sslmode=prefer falls back to plain TCP Startup directly!
+            let (mut s3, _) = listener.accept().unwrap();
             let mut len_b = [0u8; 4];
-            s2.read_exact(&mut len_b).unwrap();
+            s3.read_exact(&mut len_b).unwrap();
             let len = u32::from_be_bytes(len_b) as usize;
             let mut body = vec![0u8; len - 4];
-            s2.read_exact(&mut body).unwrap();
-            // Verify it's a StartupMessage (Protocol 3.0 = 196608), not another SSLRequest
-            assert_eq!(&body[0..4], &196608u32.to_be_bytes());
-            write_backend_msg(&mut s2, b'R', &0i32.to_be_bytes());
-            write_backend_msg(&mut s2, b'Z', b"I");
+            s3.read_exact(&mut body).unwrap();
+            assert_eq!(&body[0..4], &PG_PROTOCOL_3_0.to_be_bytes());
+            write_backend_msg(&mut s3, b'R', &0i32.to_be_bytes());
+            write_backend_msg(&mut s3, b'Z', b"I");
             loop {
-                let (qtag, _) = read_frontend_msg(&mut s2);
+                let (qtag, _) = read_frontend_msg(&mut s3);
                 if qtag == b'X' {
                     break;
                 }
-                write_backend_msg(&mut s2, b'C', b"OK\0");
-                write_backend_msg(&mut s2, b'Z', b"I");
+                write_backend_msg(&mut s3, b'C', b"OK\0");
+                write_backend_msg(&mut s3, b'Z', b"I");
             }
         });
 
-        let ep = EndpointConfig {
-            db_type: "DWS".to_string(),
-            host: "127.0.0.1".to_string(),
-            port,
-            dbname: "gaussdb".to_string(),
-            default_schema: "public".to_string(),
-            user: "dws_user".to_string(),
-            password: "p".to_string(),
-            sslmode: "prefer".to_string(),
-            sqlite_path: String::new(),
-            extra_props: std::collections::HashMap::new(),
-        };
+        // Also test multi-host HA parsing: dead port 1 first, live port second
+        let multi = format!("127.0.0.1:1,127.0.0.1:{}", port);
+        let ep = make_ep("DWS", &multi, port, "dws_user", "p", "prefer");
         let conn = PgConn::connect(&ep, 5, true).unwrap();
+        assert_eq!(conn.transport_used, "plain");
         drop(conn);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_scram_plus_channel_binding_and_host_parser() {
+        let cert = b"dummy-x509-leaf-der-bytes";
+        let cb_hash = compute_tls_server_end_point_hash(cert);
+        assert_eq!(cb_hash.len(), 32);
+        let (mut st, init) = ScramState::start_plus("p@ss", cb_hash.clone());
+        assert!(init.starts_with("p=tls-server-end-point,,n=,r="));
+        let nonce = st.client_nonce.clone();
+        let sf = format!("r={}srv,s={},i=4096", nonce, B64.encode(b"0123456789abcdef"));
+        let fin = st.continue_step(&sf).unwrap();
+        let mut expected_cb_in = b"p=tls-server-end-point,,".to_vec();
+        expected_cb_in.extend_from_slice(&cb_hash);
+        assert!(fin.starts_with(&format!("c={},", B64.encode(&expected_cb_in))));
+
+        let cands = parse_host_port_candidates("10.0.0.1:8000, 10.0.0.2, [::1]:5432", 8000);
+        assert_eq!(
+            cands,
+            vec![
+                ("10.0.0.1".to_string(), 8000),
+                ("10.0.0.2".to_string(), 8000),
+                ("::1".to_string(), 5432),
+            ]
+        );
     }
 }

@@ -1276,7 +1276,30 @@ class DataMigratorService:
                 return False
             return _is_sidecar_prestream_fallback_error(" ; ".join(str(e) for e in errs))
 
-        def _reset_table_for_builtin_fallback(t_idx: int, tplan: Dict[str, Any], fallback_highway: str) -> None:
+        fallback_reasons: List[str] = []
+
+        def _sanitize_fallback_reason(errs: Optional[Sequence[Any]]) -> str:
+            raw = " ; ".join(str(e or "").strip() for e in (errs or []) if str(e or "").strip())
+            clean = re.sub(r"\s+", " ", raw).strip()
+            return clean[:220]
+
+        def _reset_table_for_builtin_fallback(
+            t_idx: int,
+            tplan: Dict[str, Any],
+            fallback_highway: str,
+            fallback_errors: Optional[Sequence[Any]] = None,
+        ) -> None:
+            reason_txt = _sanitize_fallback_reason(fallback_errors)
+            if reason_txt:
+                fallback_reasons.append(f"{tplan['table_key']}: {reason_txt}")
+                try:
+                    self.ctx.store.add_log(
+                        "WARN",
+                        "数据迁移",
+                        f"作业 [{job_id}] {tplan['table_key']} Rust 引擎握手降级至 {fallback_highway}，原始原因: {reason_txt}",
+                    )
+                except Exception:
+                    pass
             for sh in tplan["shards"]:
                 if sh.get("status") != "done":
                     sh["status"] = "pending"
@@ -1306,10 +1329,13 @@ class DataMigratorService:
                 if 0 <= t_idx < len(live.table_states):
                     live.table_states[t_idx]["highway"] = fallback_highway
                     live.table_states[t_idx]["errors"] = []
+                    if reason_txt:
+                        live.table_states[t_idx]["fallback_reason"] = reason_txt
                 live._last_sidecar_ts = 0.0
+            reason_suffix = f"（{reason_txt[:90]}）" if reason_txt else ""
             live.set_phase(
                 "streaming",
-                f"Rust 引擎连接/认证握手不兼容，已无缝回退至 {fallback_highway} · {tplan['table_key']}",
+                f"Rust 引擎连接/认证握手不兼容{reason_suffix}，已无缝回退至 {fallback_highway} · {tplan['table_key']}",
             )
             with self.ctx.store.module_db(scope="private") as pconn:
                 pconn.execute(
@@ -1373,6 +1399,7 @@ class DataMigratorService:
                                 t_idx,
                                 tplan,
                                 f"内置 {eff_comp_used.upper()} 流式归档 (Rust 握手降级)",
+                                rres.get("errors"),
                             )
                             use_rust = False
                             did_fallback = True
@@ -1521,6 +1548,7 @@ class DataMigratorService:
                                 t_idx,
                                 tplan,
                                 f"内置批量还原 ({plan['tgt_db_type']} · Rust 握手降级)",
+                                rres.get("errors"),
                             )
                             use_rust = False
                             did_fallback = True
@@ -1652,7 +1680,7 @@ class DataMigratorService:
                             and row_transformer is None
                             else f"Tier 3 · 内置高速通道 ({plan['src_db_type']}→{plan['tgt_db_type']} · Rust 握手降级)"
                         )
-                        _reset_table_for_builtin_fallback(t_idx, tplan, fb_hw)
+                        _reset_table_for_builtin_fallback(t_idx, tplan, fb_hw, res.get("errors"))
                         use_rust = False
                         did_fallback = True
                 if not use_rust:
@@ -1756,6 +1784,7 @@ class DataMigratorService:
                 "archive_path": archive_path if job_mode in ("export", "restore") else "",
                 "tables": snap["table_states"],
                 "errors": overall_errors[:10],
+                "fallback_reasons": fallback_reasons[:10],
             }
             # 原子化落盘顺序：必须先完成 SQLite 任务终态更新与 SHA-256 审计回执落盘，再切换 live.status，
             # 彻底杜绝 SSE 消费者在竞态窗口读到 status=running 或 receipt=None 的问题！

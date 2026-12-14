@@ -3,6 +3,10 @@
 //! and atomic crash-safe shard checkpoints.
 
 use crate::archive::{stream_archive_shard_to_pg_csv, AtomicArchiveShardWriter};
+use crate::inceptor_wire::{
+    drop_inceptor_table_if_exists, merge_inceptor_staging_to_target, prepare_inceptor_target_table,
+    qualify_inceptor_table, quote_inceptor_ident, write_csv_chunk_to_inceptor, InceptorConn,
+};
 use crate::masking::{CsvChunkSplitter, RowMasker};
 use crate::mysql_wire::{
     drop_mysql_table_if_exists, merge_mysql_staging_to_target, open_mysql_conn,
@@ -66,6 +70,7 @@ enum DialectFamily {
     PgDws(String), // DWS | PGSQL | KINGBASE
     Mysql,         // MYSQL | OCEANBASE | TIDB | GBASE
     Doris,         // DORIS | STARROCKS
+    Inceptor,      // INCEPTOR | ARGODB | HIVE
     Sqlite,
 }
 
@@ -81,6 +86,8 @@ fn classify_dialect(raw: &str) -> Result<DialectFamily, String> {
         Ok(DialectFamily::Doris)
     } else if u == "MYSQL" || u == "MARIADB" || u == "OCEANBASE" || u == "TIDB" || u == "GBASE" {
         Ok(DialectFamily::Mysql)
+    } else if u == "INCEPTOR" || u.contains("ARGODB") || u == "HIVE" {
+        Ok(DialectFamily::Inceptor)
     } else if u == "SQLITE" {
         Ok(DialectFamily::Sqlite)
     } else {
@@ -99,6 +106,7 @@ fn build_select_sql(
     let fq = match family {
         DialectFamily::PgDws(_) => qualify_pg_table(schema_name, table_name),
         DialectFamily::Mysql | DialectFamily::Doris => qualify_mysql_table(schema_name, table_name),
+        DialectFamily::Inceptor => qualify_inceptor_table(schema_name, table_name),
         DialectFamily::Sqlite => qualify_sqlite_table(schema_name, table_name),
     };
     let part_clause = match family {
@@ -141,6 +149,10 @@ fn make_staging_ddl(
             qualify_mysql_table(schema_name, target_table),
             qualify_mysql_table(schema_name, staging_table),
         ),
+        DialectFamily::Inceptor => (
+            qualify_inceptor_table(schema_name, target_table),
+            qualify_inceptor_table(schema_name, staging_table),
+        ),
         DialectFamily::Sqlite => (
             qualify_sqlite_table(schema_name, target_table),
             qualify_sqlite_table(schema_name, staging_table),
@@ -168,6 +180,7 @@ fn make_staging_ddl(
             DialectFamily::Mysql | DialectFamily::Doris => {
                 format!("`{}` TEXT", c.trim().replace('`', "``"))
             }
+            DialectFamily::Inceptor => format!("{} STRING", quote_inceptor_ident(c)),
             DialectFamily::Sqlite => format!("{} TEXT", quote_sqlite_ident(c)),
         })
         .collect::<Vec<_>>()
@@ -293,6 +306,38 @@ fn prepare_target_and_staging(
             cancel.unregister_hook(hook_id);
             prep_res?;
         }
+        DialectFamily::Inceptor => {
+            let mut conn = InceptorConn::connect(tgt_ep, 30)?;
+            let hook_id = conn.register_cancel(cancel);
+            let prep_res = (|| -> Result<(), String> {
+                proofs.extend(prepare_inceptor_target_table(
+                    &mut conn,
+                    &env.tgt_schema,
+                    &env.tgt_table,
+                    &env.create_ddl,
+                    eff_mode,
+                    &env.delete_where_sql,
+                    env.auto_create_target,
+                    env.is_resume,
+                )?);
+                if use_staging {
+                    let stg_ddl = make_staging_ddl(
+                        tgt_fam,
+                        &env.tgt_schema,
+                        &env.tgt_table,
+                        write_table,
+                        &env.create_ddl,
+                        &env.target_cols,
+                    );
+                    drop_inceptor_table_if_exists(&mut conn, &env.tgt_schema, write_table);
+                    conn.execute_statement_no_result(&stg_ddl)?;
+                    proofs.push(format!("-- Rust 创建高速临时表 {}", write_table));
+                }
+                Ok(())
+            })();
+            cancel.unregister_hook(hook_id);
+            prep_res?;
+        }
         DialectFamily::Sqlite => {
             let conn = open_sqlite_writable(tgt_ep)?;
             let hook_id = register_sqlite_cancel(&conn, cancel);
@@ -374,6 +419,22 @@ fn finalize_staging_merge(
                 merge_sql = Some(sql);
                 Ok(())
             }
+            DialectFamily::Inceptor => {
+                let mut conn = InceptorConn::connect(tgt_ep, 60)?;
+                let hook_id = conn.register_cancel(cancel);
+                let res = merge_inceptor_staging_to_target(
+                    &mut conn,
+                    &env.tgt_schema,
+                    write_table,
+                    &env.tgt_table,
+                    &env.target_cols,
+                    &env.key_columns,
+                );
+                cancel.unregister_hook(hook_id);
+                let sql = res?;
+                merge_sql = Some(sql);
+                Ok(())
+            }
             DialectFamily::Sqlite => {
                 let conn = open_sqlite_writable(tgt_ep)?;
                 let hook_id = register_sqlite_cancel(&conn, cancel);
@@ -406,6 +467,11 @@ fn finalize_staging_merge(
         DialectFamily::Mysql | DialectFamily::Doris => {
             if let Ok(mut conn) = open_mysql_conn(tgt_ep, false) {
                 drop_mysql_table_if_exists(&mut conn, &env.tgt_schema, write_table);
+            }
+        }
+        DialectFamily::Inceptor => {
+            if let Ok(mut conn) = InceptorConn::connect(tgt_ep, 30) {
+                drop_inceptor_table_if_exists(&mut conn, &env.tgt_schema, write_table);
             }
         }
         DialectFamily::Sqlite => {
@@ -447,6 +513,7 @@ where
 {
     let effective_writers = match tgt_fam {
         DialectFamily::Sqlite => 1,
+        DialectFamily::Inceptor => fanout_writers.clamp(1, 4),
         _ => fanout_writers.clamp(1, 32),
     };
     let q_cap = (mem_budget_bytes / chunk_bytes.max(64 * 1024)).clamp(4, 1024);
@@ -551,6 +618,9 @@ where
                     &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
                 ),
                 DialectFamily::Mysql => mysql_batch_writer(
+                    &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
+                ),
+                DialectFamily::Inceptor => inceptor_batch_writer(
                     &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
                 ),
                 DialectFamily::Sqlite => sqlite_batch_writer(
@@ -921,6 +991,54 @@ fn mysql_batch_writer(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn inceptor_batch_writer(
+    ep: &EndpointConfig,
+    schema: &str,
+    table: &str,
+    target_cols: &[String],
+    writer_failed: &AtomicBool,
+    reader_failed: &AtomicBool,
+    rx: &Receiver<RawChunk>,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+    shard_rows: &AtomicU64,
+    shard_bytes: &AtomicU64,
+) -> Result<(), String> {
+    let first = match rx.recv() {
+        Ok(c) => c,
+        Err(_) => return Ok(()),
+    };
+    if cancel.is_aborted() {
+        return Err("任务已强行中止".to_string());
+    }
+    if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let mut conn = InceptorConn::connect(ep, 60)?;
+    let hook_id = conn.register_cancel(cancel);
+    let res = (|| -> Result<(), String> {
+        for mut chunk in std::iter::once(first).chain(rx.iter()) {
+            let blen = chunk.bytes.len();
+            if cancel.is_aborted() {
+                return Err("任务已强行中止".to_string());
+            }
+            if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let written = write_csv_chunk_to_inceptor(&mut conn, schema, table, target_cols, &chunk.bytes)?;
+            chunk.release_in_flight();
+            telemetry.set_queue_depth(rx.len());
+            telemetry.add_written(written, blen as u64);
+            shard_rows.fetch_add(written, Ordering::Relaxed);
+            shard_bytes.fetch_add(blen as u64, Ordering::Relaxed);
+        }
+        Ok(())
+    })();
+    cancel.unregister_hook(hook_id);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sqlite_batch_writer(
     ep: &EndpointConfig,
     schema: &str,
@@ -973,6 +1091,7 @@ fn stream_source_shard(
     src_ep: &EndpointConfig,
     src_fam: &DialectFamily,
     select_sql: &str,
+    batch_size: usize,
     chunk_bytes: usize,
     fanout_writers: usize,
     cancel: &CancelCoordinator,
@@ -1029,6 +1148,27 @@ fn stream_source_shard(
                 let chunk = RawChunk::new(bytes, rows, telemetry);
                 tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
             });
+            shard_cancel.unregister_hook(shard_hook_id);
+            cancel.unregister_hook(hook_id);
+            res
+        }
+        DialectFamily::Inceptor => {
+            let mut conn = InceptorConn::connect(src_ep, 60)?;
+            let hook_id = conn.register_cancel(cancel);
+            let shard_hook_id = conn.register_cancel(shard_cancel);
+            let res = conn.stream_query_to_csv(
+                select_sql,
+                batch_size,
+                chunk_bytes,
+                fanout_writers,
+                cancel,
+                |bytes, rows| {
+                    telemetry.add_read(rows, bytes.len() as u64);
+                    backpressure_wait()?;
+                    let chunk = RawChunk::new(bytes, rows, telemetry);
+                    tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                },
+            );
             shard_cancel.unregister_hook(shard_hook_id);
             cancel.unregister_hook(hook_id);
             res
@@ -1175,6 +1315,7 @@ fn run_db2db_job(
         let errs_c = errors.clone();
         let lag_limit = env.perf.lag_limit_ms;
         let sleep_ms = env.perf.shard_sleep_ms;
+        let batch_size = env.perf.batch_size;
 
         worker_handles.push(thread::spawn(move || {
             while let Ok(sh) = srx.recv() {
@@ -1216,6 +1357,7 @@ fn run_db2db_job(
                             &src_ep_c,
                             &src_fam_c,
                             &sel_sql,
+                            batch_size,
                             chunk_bytes,
                             fanout_writers,
                             &cancel_c,
@@ -1369,6 +1511,7 @@ fn run_export_job(
         let t_bytes = total_bytes.clone();
         let d_shards = done_shards.clone();
         let f_shards = failed_shards.clone();
+        let batch_size = env.perf.batch_size;
 
         handles.push(thread::spawn(move || {
             while let Ok(sh) = srx.recv() {
@@ -1413,6 +1556,7 @@ fn run_export_job(
                             &src_ep_r,
                             &src_fam_r,
                             &sel_r,
+                            batch_size,
                             chunk_bytes,
                             1,
                             &cancel_r,

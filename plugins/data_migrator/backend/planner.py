@@ -17,7 +17,7 @@ from .db_session import get_endpoint_fingerprint, open_readonly_conn
 from .masking import has_active_masking, render_sql_variables
 from .type_mapper import normalize_dialect, qualify_table, quote_ident
 
-RUST_NATIVE_DIALECTS = frozenset({"DWS", "PGSQL", "KINGBASE", "MYSQL", "OCEANBASE", "TIDB", "GBASE", "DORIS", "STARROCKS", "SQLITE"})
+RUST_NATIVE_DIALECTS = frozenset({"DWS", "PGSQL", "KINGBASE", "INCEPTOR", "MYSQL", "OCEANBASE", "TIDB", "GBASE", "DORIS", "STARROCKS", "SQLITE"})
 
 PERF_PRESETS: Dict[str, Dict[str, Any]] = {
     "gentle": {
@@ -189,6 +189,17 @@ def select_adaptive_highway(
                 "highway": "Tier 1 · Rust COPY 零解析直通",
                 "zero_parse": True,
             }
+        if src_dt == "INCEPTOR" or tgt_dt == "INCEPTOR":
+            return {
+                "tier": 2,
+                "engine": "rust_sidecar",
+                "highway": (
+                    f"Tier 2 · Rust Inceptor 并发脱敏管道 ({src_dt}→{tgt_dt})"
+                    if masking_on
+                    else f"Tier 2 · Rust Inceptor 流式直通 ({src_dt}→{tgt_dt})"
+                ),
+                "zero_parse": False,
+            }
         return {
             "tier": 2,
             "engine": "rust_sidecar",
@@ -271,6 +282,41 @@ def probe_source_table_stats(
     }
     try:
         with open_readonly_conn(ctx, connection_id, timeout_sec=12) as conn:
+            if dt == "INCEPTOR":
+                if hasattr(conn, "execute_query"):
+                    try:
+                        prows = conn.execute_query(f"SHOW PARTITIONS {fq}", max_rows=257) or []
+                        if 2 <= len(prows) <= 256:
+                            part_preds: List[Dict[str, str]] = []
+                            valid = True
+                            for r in prows:
+                                spec = str(r[0] if r else "").strip()
+                                if not spec or "=" not in spec or "__HIVE_DEFAULT_PARTITION__" in spec:
+                                    valid = False
+                                    break
+                                clauses: List[str] = []
+                                for seg in spec.split("/"):
+                                    if "=" not in seg:
+                                        valid = False
+                                        break
+                                    pk, pv = seg.split("=", 1)
+                                    pk = pk.strip()
+                                    pv = pv.strip()
+                                    if not pk:
+                                        valid = False
+                                        break
+                                    pv_esc = pv.replace("\\", "\\\\").replace("'", "\\'")
+                                    clauses.append(f"{quote_ident(pk, 'INCEPTOR')} = '{pv_esc}'")
+                                if not valid or not clauses:
+                                    valid = False
+                                    break
+                                part_preds.append({"label": spec, "predicate": " AND ".join(clauses)})
+                            if valid and len(part_preds) >= 2:
+                                stats["inceptor_partitions"] = part_preds
+                    except Exception:
+                        pass
+                return stats
+
             cur = conn.cursor()
             try:
                 if dt == "SQLITE":
@@ -443,6 +489,24 @@ def plan_table_shards(
         return {
             "strategy_used": "partition",
             "strategy_label": f"DWS 分区并行 ({len(shards)} 分区)",
+            "estimated_rows": est_rows,
+            "shards": shards,
+        }
+
+    # 1.6 星环 Inceptor 分区表并行切片（SHOW PARTITIONS 零全扫并发读取）
+    inc_parts = stats.get("inceptor_partitions") or []
+    if dt == "INCEPTOR" and len(inc_parts) >= 2 and shard_strategy in ("auto", "partition"):
+        shards = [
+            {
+                "shard_idx": idx,
+                "label": f"分区 {p['label']}",
+                "predicate_sql": _combine_predicates(rendered_base, p["predicate"]),
+            }
+            for idx, p in enumerate(inc_parts)
+        ]
+        return {
+            "strategy_used": "partition",
+            "strategy_label": f"Inceptor 分区并行 ({len(shards)} 分区)",
             "estimated_rows": est_rows,
             "shards": shards,
         }

@@ -51,8 +51,10 @@ function fmtSpeed(mbPerSec) {
 function shortEngineLabel(raw) {
   const txt = String(raw || "");
   if (!txt) return "内置通道";
+  if (txt.includes("降级")) return "内置降级";
   if (txt.includes("Tier 0") || txt.includes("库内直传")) return "库内直传";
   if (txt.includes("Rust") && txt.includes("COPY")) return "Rust COPY";
+  if (txt.includes("Rust") && txt.includes("Inceptor")) return "Rust Inceptor";
   if (txt.includes("Rust") && txt.includes("Stream Load")) return "Rust Stream";
   if (txt.includes("Rust")) return "Rust 极速";
   if (txt.includes("JDBC")) return "JDBC Batch";
@@ -1477,7 +1479,11 @@ export class WizardView {
     r.tableEl.textContent = snap.current_table || "准备通道中...";
     const hw = snap.active_highway || snap.engine_used || "初始化";
     r.highwayTagEl.textContent = hw;
-    r.highwayTagEl.className = hw.includes("Rust") ? "dm-tag dm-tag-ok" : "dm-tag dm-tag-info";
+    r.highwayTagEl.className = hw.includes("降级")
+      ? "dm-tag dm-tag-uat"
+      : hw.includes("Rust")
+      ? "dm-tag dm-tag-ok"
+      : "dm-tag dm-tag-info";
 
     this._patchStreamIndicator();
     const detail = snap.phase_detail || (this.streamStatus === "reconnecting" ? "正在自动重连遥测流..." : "高速传输中...");
@@ -1736,20 +1742,32 @@ export class WizardView {
 
     const tblList = el("div", { className: "dm-card dm-list" });
     for (const ts of snap.table_states || []) {
+      const metaNodes = [
+        el(
+          "div",
+          {},
+          el("span", { className: "mono dm-title-sm", text: `${ts.table_key} → ${ts.tgt_key || ""}` }),
+          el("span", {
+            className: "dm-muted tnum",
+            style: { marginLeft: "10px" },
+            text: `${fmtRows(ts.rows_done)} 行 · ${ts.status}`,
+          })
+        ),
+      ];
+      if (ts.fallback_reason) {
+        metaNodes.push(
+          el("div", {
+            className: "dm-muted mono",
+            style: { fontSize: "11px", marginTop: "3px", color: "var(--status-warn, #b45309)" },
+            text: `Rust 握手降级原因：${ts.fallback_reason}`,
+          })
+        );
+      }
       tblList.appendChild(
         el(
           "div",
           { className: "dm-row", style: { padding: "10px 14px" } },
-          el(
-            "div",
-            {},
-            el("span", { className: "mono dm-title-sm", text: `${ts.table_key} → ${ts.tgt_key || ""}` }),
-            el("span", {
-              className: "dm-muted tnum",
-              style: { marginLeft: "10px" },
-              text: `${fmtRows(ts.rows_done)} 行 · ${ts.status}`,
-            })
-          ),
+          el("div", { style: { minWidth: "0", flex: "1" } }, ...metaNodes),
           el("button", {
             type: "button",
             className: "mac-btn",
