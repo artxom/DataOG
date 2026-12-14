@@ -7985,6 +7985,19 @@ dialog::backdrop {
   background: rgba(40, 205, 65, 0.13) !important;
 }
 
+@keyframes dePasteFlash {
+  0% {
+    box-shadow: inset 0 0 0 9999px rgba(40, 205, 65, 0.22);
+  }
+  100% {
+    box-shadow: inset 0 0 0 9999px rgba(40, 205, 65, 0);
+  }
+}
+
+.de-row.is-pasted-fresh > td.de-td {
+  animation: dePasteFlash 0.9s ease-out;
+}
+
 .de-row.is-deleted {
   background: rgba(255, 59, 48, 0.08) !important;
 }
@@ -8391,6 +8404,158 @@ dialog::backdrop {
 
 .de-vkey-item:hover {
   background: var(--os-hover);
+}
+
+/* 批量粘贴新增行弹窗 */
+.de-paste-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.de-paste-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.de-paste-status {
+  font-size: 11px;
+  color: var(--os-text-secondary);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+}
+
+.de-paste-textarea {
+  width: 100%;
+  min-height: 88px;
+  max-height: 180px;
+  resize: vertical;
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  white-space: pre;
+  overflow: auto;
+}
+
+.de-paste-options {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 0.5px solid var(--os-border);
+  background: var(--os-subtle-bg);
+}
+
+.de-paste-select {
+  width: auto;
+  min-width: 120px;
+  height: 26px;
+  font-size: 12px;
+}
+
+.de-paste-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--os-text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.de-paste-check[hidden] {
+  display: none;
+}
+
+.de-paste-preview-host {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.de-paste-empty {
+  padding: 22px 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--os-text-secondary);
+  border-radius: 9px;
+  border: 0.5px dashed var(--os-border-strong);
+  background: var(--os-subtle-bg);
+}
+
+.de-paste-preview-table-wrap {
+  max-height: 248px;
+  border: 0.5px solid var(--os-border);
+  border-radius: 9px;
+  overflow: auto;
+  background: var(--os-win-bg);
+}
+
+.de-paste-preview-table th.de-paste-map-th {
+  min-width: 128px;
+  padding: 6px 8px;
+  vertical-align: top;
+}
+
+.de-paste-th-src {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+  margin-bottom: 5px;
+  max-width: 180px;
+}
+
+.de-paste-th-src > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.de-paste-col-select {
+  width: 100%;
+  height: 24px;
+  font-size: 11.5px;
+  padding: 0 6px;
+}
+
+.de-paste-col-select.is-ignored {
+  color: var(--os-muted);
+  opacity: 0.78;
+}
+
+.de-paste-col-select.is-dup {
+  border-color: var(--status-danger, #ff3b30);
+  color: var(--status-danger, #ff3b30);
+}
+
+.de-paste-td {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.de-paste-td.is-ignored {
+  color: var(--os-muted);
+  opacity: 0.52;
+  text-decoration: line-through;
+}
+
+.de-paste-more-hint {
+  font-size: 11px;
+  color: var(--os-text-secondary);
+  text-align: right;
+  padding: 0 2px;
 }
 
 /* 变更日志与一键回滚页签 */

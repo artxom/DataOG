@@ -626,6 +626,8 @@ class TestDataEditorV42(unittest.TestCase):
             os.path.join(static_dir, "js", "views", "sql_console_view.js"),
             os.path.join(static_dir, "js", "views", "explorer", "data_editor_grid.js"),
             os.path.join(static_dir, "js", "views", "explorer", "data_editor_modals.js"),
+            os.path.join(static_dir, "js", "views", "explorer", "clipboard_table_parser.js"),
+            os.path.join(static_dir, "js", "views", "explorer", "paste_rows_modal.js"),
             os.path.join(static_dir, "js", "views", "explorer", "edit_changelog_panel.js"),
         ]
         for fpath in checked_files:
@@ -1022,6 +1024,483 @@ console.log("SIDEBAR_RESIZER_AND_IGNORE_OTHER_OK");
             f"Node 侧栏拖拽与忽略其他 Schema 验证失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
         self.assertIn("SIDEBAR_RESIZER_AND_IGNORE_OTHER_OK", proc.stdout)
+
+    def test_clipboard_multi_row_paste_insert_end_to_end(self) -> None:
+        """验证 Excel/CSV 多行粘贴解析、中文注释表头识别、自增列自动跳过、顺序保真与 500+ 行批量提交回滚."""
+        # 1. 后端 build_column_edit_metadata 透出 column_comment 供中文表头智能匹配
+        meta_with_comments = TableMeta(
+            schema_name="main",
+            table_name="users_cn",
+            exists=True,
+            primary_keys=["id"],
+            columns=[
+                ColumnMeta(1, "id", "INTEGER", is_primary_key=True, is_not_null=True, column_comment="编号"),
+                ColumnMeta(2, "name", "TEXT", is_not_null=True, column_comment="姓名"),
+                ColumnMeta(3, "score", "INTEGER", column_default="60", column_comment="分数"),
+                ColumnMeta(4, "remark", "TEXT", column_comment="备注"),
+            ],
+        )
+        cm_list = build_column_edit_metadata(["id", "name", "score", "remark"], meta_with_comments, "SQLITE")
+        self.assertEqual([c["column_comment"] for c in cm_list], ["编号", "姓名", "分数", "备注"])
+
+        # 2. 后端支持单次 520 行批量粘贴新增（突破原 500 上限）及一键原子回滚
+        with tempfile.TemporaryDirectory() as tmp:
+            priv_root = os.path.join(tmp, "priv_vault")
+            biz_db = os.path.join(tmp, "bulk_paste.sqlite3")
+            with contextlib.closing(sqlite3.connect(biz_db)) as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE users_bulk (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        score INTEGER DEFAULT 60,
+                        remark TEXT
+                    )
+                    """
+                )
+                conn.commit()
+
+            app = create_app(private_root=priv_root)
+            ctx: PlatformContext = app.state.platform_ctx
+            _activate_test_ctx(ctx)
+            client = TestClient(app)
+            cid = _create_sqlite_conn(client, biz_db, "批量粘贴库")
+
+            bulk_ops = [
+                {
+                    "op_type": "INSERT",
+                    "row_ref": f"ins:ins_{i + 1}",
+                    "after_row": {"id": None, "name": f"User_{i + 1}", "score": 70 + (i % 30), "remark": None},
+                }
+                for i in range(520)
+            ]
+            prev = client.post(
+                "/api/modules/data_explorer/editor/preview-changes",
+                json={
+                    "connection_id": cid,
+                    "schema_name": "main",
+                    "table_name": "users_bulk",
+                    "locator_tier": "PRIMARY_KEY",
+                    "locator_columns": ["id"],
+                    "operations": bulk_ops,
+                },
+            )
+            self.assertEqual(prev.status_code, 200, prev.text)
+            self.assertEqual(prev.json()["preview"]["insert_count"], 520)
+
+            ch = client.post(
+                "/api/modules/data_explorer/editor/challenge",
+                json={
+                    "action_kind": "commit",
+                    "connection_id": cid,
+                    "schema_name": "main",
+                    "table_name": "users_bulk",
+                },
+            ).json()
+            cmt = client.post(
+                "/api/modules/data_explorer/editor/commit",
+                json={
+                    "connection_id": cid,
+                    "schema_name": "main",
+                    "table_name": "users_bulk",
+                    "locator_tier": "PRIMARY_KEY",
+                    "locator_columns": ["id"],
+                    "operations": bulk_ops,
+                    "challenge_id": ch["challenge_id"],
+                    "verification_code": ch["code"],
+                    "note": "Excel 批量粘贴 520 行",
+                },
+            )
+            self.assertEqual(cmt.status_code, 200, cmt.text)
+            batch_id = cmt.json()["batch"]["batch_id"]
+            with contextlib.closing(sqlite3.connect(biz_db)) as conn:
+                cnt = conn.execute("SELECT COUNT(*) FROM users_bulk").fetchone()[0]
+                first_name = conn.execute("SELECT name FROM users_bulk ORDER BY id ASC LIMIT 1").fetchone()[0]
+                last_name = conn.execute("SELECT name FROM users_bulk ORDER BY id DESC LIMIT 1").fetchone()[0]
+                self.assertEqual(cnt, 520)
+                self.assertEqual(first_name, "User_1")
+                self.assertEqual(last_name, "User_520")
+
+            rb_ch = client.post(
+                "/api/modules/data_explorer/editor/challenge",
+                json={"action_kind": "rollback", "batch_id": batch_id},
+            ).json()
+            rb = client.post(
+                f"/api/modules/data_explorer/editor/logs/{batch_id}/rollback",
+                json={"challenge_id": rb_ch["challenge_id"], "verification_code": rb_ch["code"]},
+            )
+            self.assertEqual(rb.status_code, 200, rb.text)
+            with contextlib.closing(sqlite3.connect(biz_db)) as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM users_bulk").fetchone()[0], 0)
+
+        # 3. Node.js 真实执行剪贴板解析、列映射、网格直接粘贴、空白新行替换、调整映射与安全防误拦测试
+        if getattr(sys, "frozen", False) or not shutil.which("node"):
+            return
+
+        static_dir = resolve_static_dir()
+        project_root = os.path.dirname(static_dir)
+        node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class MockNode {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.nodeType = 1;
+    this.parentNode = null;
+    this.parentElement = null;
+    this.children = [];
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.style = {};
+    this.dataset = {};
+    this.className = "";
+    this.value = "";
+    this.hidden = false;
+    this.isConnected = true;
+    this.scrollTop = 120;
+    const self = this;
+    this.classList = {
+      add(...cs) { self.className = [...new Set([...(self.className||"").split(/\s+/).filter(Boolean), ...cs])].join(" "); },
+      remove(...cs) { const s = new Set(cs); self.className = (self.className||"").split(/\s+/).filter(x => x && !s.has(x)).join(" "); },
+      toggle(c, f) { const has = (self.className||"").split(/\s+/).includes(c); const on = f === undefined ? !has : Boolean(f); if (on) this.add(c); else this.remove(c); },
+      contains(c) { return (self.className||"").split(/\s+/).includes(c); },
+    };
+  }
+  appendChild(c) {
+    if (c && c.tagName === "#FRAGMENT") {
+      for (const ch of c.children) this.appendChild(ch);
+      return c;
+    }
+    if (c) {
+      c.parentNode = this;
+      c.parentElement = this;
+    }
+    this.children.push(c);
+    return c;
+  }
+  replaceChildren(...ns) {
+    this.children = [];
+    for (const n of ns) if (n) this.appendChild(n);
+  }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode || cur.parentElement || null;
+    }
+    return false;
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (sel.startsWith(".") && cur.classList?.contains(sel.slice(1))) return cur;
+      cur = cur.parentElement || cur.parentNode || null;
+    }
+    return null;
+  }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.get(k) ?? null; }
+  addEventListener(e, fn) { (this.listeners.get(e) || this.listeners.set(e, []).get(e)).push(fn); }
+  removeEventListener(e, fn) {
+    const arr = this.listeners.get(e) || [];
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  }
+  focus() {}
+  select() {}
+}
+
+const docListeners = new Map();
+let openDialogFlag = false;
+
+const modalNodes = {
+  "global-modal": Object.assign(new MockNode("dialog"), {
+    open: false,
+    returnValue: "",
+    showModal() { this.open = true; openDialogFlag = true; },
+    close(v = "") {
+      this.returnValue = String(v);
+      this.open = false;
+      openDialogFlag = false;
+      for (const fn of [...(this.listeners.get("close") || [])]) fn();
+    },
+  }),
+  "global-modal-title": new MockNode("h2"),
+  "global-modal-body": new MockNode("div"),
+  "global-modal-footer": new MockNode("div"),
+  "global-modal-close": new MockNode("button"),
+};
+
+globalThis.Node = MockNode;
+globalThis.HTMLDialogElement = class HTMLDialogElement {};
+globalThis.window = { addEventListener() {}, removeEventListener() {}, dispatchEvent() {} };
+globalThis.document = {
+  head: new MockNode("head"),
+  body: new MockNode("body"),
+  createElement: (tag) => new MockNode(tag),
+  createElementNS: (_ns, tag) => new MockNode(tag),
+  createTextNode: (t) => Object.assign(new MockNode("#text"), { nodeType: 3, textContent: String(t) }),
+  createDocumentFragment: () => new MockNode("#fragment"),
+  getElementById: (id) => modalNodes[id] || null,
+  querySelector: (sel) => (sel === "dialog[open]" && openDialogFlag ? modalNodes["global-modal"] : null),
+  addEventListener(e, fn) { (docListeners.get(e) || docListeners.set(e, []).get(e)).push(fn); },
+  removeEventListener(e, fn) {
+    const arr = docListeners.get(e) || [];
+    const idx = arr.indexOf(fn);
+    if (idx >= 0) arr.splice(idx, 1);
+  },
+};
+
+function dispatchDocPaste({ target, plain = "", html = "" }) {
+  let prevented = false;
+  const ev = {
+    target,
+    clipboardData: {
+      getData(type) {
+        if (type === "text/plain") return plain;
+        if (type === "text/html") return html;
+        return "";
+      },
+    },
+    preventDefault() { prevented = true; },
+    stopPropagation() {},
+  };
+  for (const fn of [...(docListeners.get("paste") || [])]) {
+    fn(ev);
+  }
+  return prevented;
+}
+
+function findFirst(node, pred) {
+  if (!node) return null;
+  if (pred(node)) return node;
+  for (const ch of node.children || []) {
+    const hit = findFirst(ch, pred);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const root = process.argv[1];
+const imp = (rel) => import(pathToFileURL(path.join(root, rel)).href);
+const parser = await imp("static/js/views/explorer/clipboard_table_parser.js");
+const { DataEditorGrid } = await imp("static/js/views/explorer/data_editor_grid.js");
+const { openPasteRowsModal } = await imp("static/js/views/explorer/paste_rows_modal.js");
+
+const assert = (cond, msg) => {
+  if (!cond) throw new Error(msg);
+};
+
+// A. 纯解析器测试：BOM + RFC 4180 引号转义 + 内嵌换行 + Excel TSV + 中段引号 + 分号 CSV + 单列多行
+{
+  const q = '"';
+  const csv = `\ufeffname,score,remark\r\n${q}Smith, ${q}${q}Alice${q}${q}${q},95,${q}line1\r\nline2${q}\r\nBob,NULL,\\N\r\n\r\n`;
+  const p = parser.parseClipboardTable(csv);
+  assert(p.delimiter === ",", `Expected comma CSV, got ${p.delimiter}`);
+  assert(p.rows.length === 3, `Expected 3 rows, got ${p.rows.length}`);
+  assert(p.rows[1][0] === 'Smith, "Alice"', `Bad escaped quote: ${p.rows[1][0]}`);
+  assert(p.rows[1][2] === "line1\nline2", `Bad multiline cell: ${JSON.stringify(p.rows[1][2])}`);
+  assert(p.rows[2][1] === "NULL" && p.rows[2][2] === "\\N", "NULL/\\N tokens preserved");
+
+  const tsv = '1\t15" Monitor, Pro\t1,299.00\r\n2\t27" Display\t2,599.00\r\n';
+  const pt = parser.parseClipboardTable(tsv);
+  assert(pt.delimiter === "\t", `Expected TSV, got ${pt.delimiter}`);
+  assert(pt.rows[0][1] === '15" Monitor, Pro', `Bad unquoted mid-field quote: ${pt.rows[0][1]}`);
+  assert(pt.rows[0][2] === "1,299.00", `Commas inside TSV must not split: ${pt.rows[0][2]}`);
+
+  const semi = "1;Alice;90,50\n2;Bob;80,25";
+  const ps = parser.parseClipboardTable(semi);
+  assert(ps.delimiter === ";" && ps.rows[0][2] === "90,50", `Expected semicolon CSV, got ${JSON.stringify(ps)}`);
+
+  const oneCol = "Alpha\r\nBeta\r\nGamma\r\n";
+  const po = parser.parseClipboardTable(oneCol);
+  assert(po.delimiter === "none" && po.rows.length === 3 && po.maxCols === 1, "Single-column multi-row failed");
+}
+
+// B. 表头匹配（中文字段注释 + 乱序映射）与自增列自动跳过
+{
+  const cols = parser.normalizeTableColumns(
+    [{ name: "id" }, { name: "name" }, { name: "score" }, { name: "remark" }],
+    [
+      { index: 0, name: "id", source_column: "id", column_comment: "编号", is_primary_key: true, is_auto_increment: true, has_default: true, editable_insert: true },
+      { index: 1, name: "name", source_column: "name", column_comment: "姓名", editable_insert: true },
+      { index: 2, name: "score", source_column: "score", column_comment: "分数", has_default: true, editable_insert: true },
+      { index: 3, name: "remark", source_column: "remark", column_comment: "备注", editable_insert: true },
+    ]
+  );
+
+  // 中文表头乱序 + 多余未知列
+  const cnCsv = "备注,姓名,分数,多余列\n重点,张三,98,ignored\n普通,李四,,ignored2";
+  const pCn = parser.parseClipboardTable(cnCsv);
+  const mCn = parser.computeColumnMapping(pCn, cols);
+  assert(mCn.hasHeader === true && mCn.headerMappedByName === true, "Chinese comment header should auto-detect");
+  assert(mCn.colMapping.join(",") === "3,1,2,-1", `Unexpected Chinese header mapping: ${mCn.colMapping}`);
+  assert(mCn.unmatchedHeaders.join(",") === "多余列", "Should report unmatched header");
+  const recs = parser.buildInsertedRowRecords(mCn.dataRows, mCn.colMapping, cols);
+  assert(recs.length === 2, "Expected 2 data rows");
+  assert(recs[0].values[0] === null && recs[0].values[1] === "张三" && recs[0].values[2] === "98" && recs[0].values[3] === "重点", "Row 0 values mismatch");
+  assert(recs[1].values[2] === null && !recs[1].explicitNullCols.has("score"), "Empty score should become DEFAULT (not explicit NULL)");
+
+  // 无表头 3 列 -> 自动跳过自增列 id
+  const noHdr = "Frank\t92\tvip\nGrace\tNULL\t\n";
+  const pNo = parser.parseClipboardTable(noHdr);
+  const mNo = parser.computeColumnMapping(pNo, cols);
+  assert(mNo.hasHeader === false && mNo.skippedAutoIncrement === true, "Should auto-skip auto-inc PK");
+  assert(mNo.colMapping.join(",") === "1,2,3", `Unexpected auto-skip mapping: ${mNo.colMapping}`);
+  const recsNo = parser.buildInsertedRowRecords(mNo.dataRows, mNo.colMapping, cols);
+  assert(recsNo[1].values[2] === null && recsNo[1].explicitNullCols.has("score"), "Explicit NULL token must set explicitNullCols");
+  assert(recsNo[1].values[3] === null && !recsNo[1].explicitNullCols.has("remark"), "Empty cell should be null without explicitNullCols");
+}
+
+// C. DataEditorGrid 真实交互：直接 ⌘V 粘贴顺序保真、替换空白新行、防误拦、调整粘贴与部分撤销
+{
+  let activeFlag = true;
+  const grid = new DataEditorGrid({ isActive: () => activeFlag });
+  grid.setData(
+    {
+      connection_id: "conn-1",
+      columns: [{ name: "id" }, { name: "name" }, { name: "score" }, { name: "remark" }],
+      rows: [[1, "Alice", 90, "vip"]],
+      row_count: 1,
+    },
+    {
+      editable: true,
+      connection_id: "conn-1",
+      schema_name: "main",
+      table_name: "users_pk",
+      locator_tier: "PRIMARY_KEY",
+      locator_columns: ["id"],
+      row_tokens: [{}],
+      column_meta: [
+        { index: 0, name: "id", source_column: "id", column_comment: "编号", is_primary_key: true, is_auto_increment: true, has_default: true, editable_update: true, editable_insert: true },
+        { index: 1, name: "name", source_column: "name", column_comment: "姓名", editable_update: true, editable_insert: true },
+        { index: 2, name: "score", source_column: "score", column_comment: "分数", has_default: true, editable_update: true, editable_insert: true },
+        { index: 3, name: "remark", source_column: "remark", column_comment: "备注", editable_update: true, editable_insert: true },
+      ],
+      pagination: { mode: "table_browse", page: 1, page_size: 50, has_prev: false, has_more: false },
+    }
+  );
+
+  // 1) 在 SQL 编辑器 textarea / WHERE input / 弹窗开启 / 非激活态下粘贴绝不误拦
+  const sqlTa = new MockNode("textarea");
+  assert(!dispatchDocPaste({ target: sqlTa, plain: "SELECT 1\nFROM t" }), "Must not intercept SQL textarea");
+  const filterInp = new MockNode("input");
+  assert(!dispatchDocPaste({ target: filterInp, plain: "a,b\nc,d" }), "Must not intercept filter input");
+  openDialogFlag = true;
+  assert(!dispatchDocPaste({ target: document.body, plain: "Frank\t92\tvip\nGrace\t88\tnew" }), "Must not intercept when modal dialog is open");
+  openDialogFlag = false;
+  activeFlag = false;
+  assert(!dispatchDocPaste({ target: document.body, plain: "Frank\t92\tvip\nGrace\t88\tnew" }), "Must not intercept when explorer rows tab is inactive");
+  activeFlag = true;
+
+  // 2) 点击「+ 新增行」后自动进入第 1 列单元格编辑，此时按 ⌘V 粘贴 3 行 Excel TSV：
+  //    应无缝替换该空白新行（不留空行），且展示顺序与提交 INSERT 顺序均为 Frank -> Grace -> Henry
+  grid.addNewRow("");
+  assert(grid.insertedRows.length === 1, "addNewRow should create 1 blank row");
+  const cellInput = findFirst(grid.root, (n) => n.classList?.contains("de-cell-input"));
+  assert(Boolean(cellInput), "addNewRow should open inline cell input");
+
+  // 单行含逗号普通文本在单元格内粘贴绝不误拦
+  assert(!dispatchDocPaste({ target: cellInput, plain: "Beijing, China" }), "Single-line comma text inside cell input must not be intercepted");
+  assert(grid.insertedRows.length === 1, "Blank row should remain untouched after non-tabular paste");
+
+  // 多行 Excel TSV 粘贴
+  const intercepted = dispatchDocPaste({
+    target: cellInput,
+    plain: "Frank\t92\tvip\r\nGrace\t88\tnew\r\nHenry\t77\tok\r\n",
+  });
+  assert(intercepted === true, "Multi-row TSV inside blank row cell input should be intercepted");
+  assert(grid.insertedRows.length === 3, `Blank row should be replaced with 3 rows, got ${grid.insertedRows.length}`);
+  assert(
+    grid.insertedRows.map((r) => r.values[1]).join(",") === "Frank,Grace,Henry",
+    `Display order should be top-to-bottom Frank,Grace,Henry, got ${grid.insertedRows.map((r) => r.values[1]).join(",")}`
+  );
+  const payload1 = grid.buildOperationsPayload();
+  assert(
+    payload1.operations.map((o) => o.after_row.name).join(",") === "Frank,Grace,Henry",
+    `INSERT execution order should be Frank,Grace,Henry, got ${payload1.operations.map((o) => o.after_row.name).join(",")}`
+  );
+  assert(payload1.operations[0].after_row.id === null, "Auto-inc id should stay null (DEFAULT)");
+
+  // 3) 叠加 1 条手动 UPDATE，再对刚才粘贴的 3 行执行「调整粘贴」替换与「仅撤销本次粘贴」
+  grid._setOrigCellValue(0, 2, "99");
+  const lastBatchIds = [...grid._getActiveLastPasteBatch().tempIds];
+  grid.pasteTabularText("name,score\nFrank2,93\nGrace2,89", {
+    replaceBatchTempIds: lastBatchIds,
+    silentToast: true,
+  });
+  assert(grid.insertedRows.length === 2, "Adjust paste should replace 3 rows with 2 rows");
+  assert(grid.getPendingSummary().updateRowCount === 1, "Manual UPDATE must be preserved during adjust paste");
+  assert(grid.insertedRows.map((r) => r.values[1]).join(",") === "Frank2,Grace2", "Updated rows mismatch");
+
+  // 仅撤销本次粘贴 -> UPDATE 仍保留
+  grid.removeInsertedRowsByIds(grid._getActiveLastPasteBatch().tempIds);
+  assert(grid.insertedRows.length === 0 && grid.getPendingSummary().updateRowCount === 1, "Undo paste batch should keep manual UPDATE");
+
+  // 4) 开启只读保护锁时禁止粘贴新增
+  grid.readOnlyLock = true;
+  const blocked = dispatchDocPaste({ target: grid.root, plain: "X\t1\ta\nY\t2\tb" });
+  assert(blocked === true && grid.insertedRows.length === 0, "ReadOnly lock should prevent inserting pasted rows");
+  grid.readOnlyLock = false;
+
+  // 5) 在页面直接 ⌘V 粘贴带完整 4 列的数据（自动聚焦 col 1 救援回退从 col 0 对齐）
+  grid.addNewRow("");
+  const cellInput2 = findFirst(grid.root, (n) => n.classList?.contains("de-cell-input"));
+  const interceptedFull = dispatchDocPaste({
+    target: cellInput2,
+    plain: "101\tIvan\t91\tnote1\r\n102\tJudy\t82\tnote2\r\n",
+  });
+  assert(interceptedFull === true && grid.insertedRows.length === 2, "Full 4-col paste into col 1 should replace blank row");
+  assert(
+    grid.insertedRows[0].values.join("|") === "101|Ivan|91|note1",
+    `Full 4-col paste should align from col 0, got ${grid.insertedRows[0].values.join("|")}`
+  );
+
+  // 6) 超出 2000 行上限守卫
+  const hugeLines = Array.from({ length: 2005 }, (_, i) => `User${i},10,ok`).join("\n");
+  const overRes = grid.pasteTabularText(hugeLines, { silentToast: true });
+  assert(overRes.ok === false && overRes.reason === "limit_exceeded", "Should reject >2000 pending ops");
+  assert(grid.insertedRows.length === 2, "Over-limit paste must not mutate existing draft rows");
+
+  // 7) 粘贴映射弹窗（openPasteRowsModal）真实打开、解析预览、手工改列映射并提交
+  let appliedPayload = null;
+  openPasteRowsModal({
+    tableColumns: grid._getTableColumns(),
+    existingPendingOps: grid.getPendingSummary().totalOps,
+    onApply: (p) => { appliedPayload = p; },
+  });
+  assert(modalNodes["global-modal"].open === true, "Paste modal should open");
+  const pasteTa = findFirst(modalNodes["global-modal-body"], (n) => n.classList?.contains("de-paste-textarea"));
+  assert(Boolean(pasteTa), "Paste modal should contain textarea");
+  pasteTa.value = "name,remark\nKate,vip\nLeo,";
+  for (const fn of pasteTa.listeners.get("input") || []) fn({ target: pasteTa });
+  const submitBtn = findFirst(modalNodes["global-modal-footer"], (n) => n.classList?.contains("mac-btn-primary"));
+  assert(Boolean(submitBtn) && !submitBtn.disabled, "Submit button should enable after valid paste");
+  assert(String(submitBtn.textContent || "").includes("2"), `Submit button should show 2 rows, got ${submitBtn.textContent}`);
+  for (const fn of submitBtn.listeners.get("click") || []) fn({});
+  assert(Boolean(appliedPayload) && appliedPayload.useHeader === true, "Paste modal should emit onApply with detected header");
+  assert(appliedPayload.customMapping.join(",") === "1,3", `Expected mapping 1,3, got ${appliedPayload.customMapping}`);
+
+  grid.destroy();
+}
+
+console.log("CLIPBOARD_MULTI_ROW_PASTE_NODE_OK");
+"""
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script, project_root],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Node 剪贴板多行粘贴测试失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("CLIPBOARD_MULTI_ROW_PASTE_NODE_OK", proc.stdout)
 
 
 if __name__ == "__main__":

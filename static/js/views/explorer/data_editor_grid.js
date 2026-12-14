@@ -5,12 +5,22 @@
  * - 顶部快速 WHERE / ORDER BY 筛选栏 + 服务端分页翻页条（表浏览模式）；
  * - 跨库/分布式四级智能行定位徽章（点击可手动指定虚拟唯一键）+ 只读防误触锁开关；
  * - DBeaver 风格双击原地编辑（清晰区分 NULL / 空串 / DEFAULT，支持 Tab/Shift+Tab/Enter/Esc/⌘S）；
+ * - Excel / CSV 多行批量粘贴新增（直接 ⌘V 零摩擦插行 + 智能表头/自增列识别 + 粘贴预览与列映射微调弹窗）；
  * - 修改单元格琥珀底色 + 角标 + 旧→新悬停对比、新增行翠绿状态条、待删行珊瑚红删除线、冲突行红框高亮；
- * - 底部毛玻璃悬浮变更暂存条（预览 SQL / 全部撤销 / 立即提交保存）。
+ * - 底部毛玻璃悬浮变更暂存条（调整粘贴 / 预览 SQL / 全部撤销 / 立即提交保存）。
  */
 
 import { badge, clearEl, el, svgIcon } from "../../core/dom.js";
 import { Toast } from "../../ui/toast.js";
+import {
+  MAX_EDITOR_OPERATIONS,
+  buildInsertedRowRecords,
+  computeColumnMapping,
+  normalizeTableColumns,
+  parseClipboardTable,
+  shouldInterceptPasteEvent,
+} from "./clipboard_table_parser.js";
+import { openPasteRowsModal } from "./paste_rows_modal.js";
 
 function _valuesEqual(a, b) {
   if (a === b) return true;
@@ -69,6 +79,7 @@ export class DataEditorGrid {
    *   onPreviewSql?: () => void,
    *   onCommit?: () => void,
    *   onDirtyChange?: (summary: { insertCount: number, updateRowCount: number, updateCellCount: number, deleteCount: number, totalOps: number }) => void,
+   *   isActive?: () => boolean,
    * }} callbacks
    */
   constructor(callbacks = {}) {
@@ -82,8 +93,12 @@ export class DataEditorGrid {
     this.orderInputValue = "";
     this.modifiedCells = new Map(); // Map<rowIdx, Map<colIdx, { oldVal, newVal }>>
     this.deletedRows = new Set(); // Set<rowIdx>
-    this.insertedRows = []; // Array<{ tempId, values: any[], explicitNullCols: Set<string> }>
+    this.insertedRows = []; // Array<{ tempId, orderSeq, values: any[], explicitNullCols: Set<string> }>
     this._insSeq = 0;
+    this._insOrderSeq = 0;
+    this._lastPasteBatch = null;
+    this._freshPasteIds = new Set();
+    this._tableWrapEl = null;
 
     this.selectedRowRef = ""; // "orig:<idx>" | "ins:<tempId>"
     this.failedRowRef = "";
@@ -99,11 +114,18 @@ export class DataEditorGrid {
         }
       }
     };
+    this._onPaste = (e) => this._handleDocumentPaste(e);
     this.root.addEventListener("keydown", this._onKeyDown);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("paste", this._onPaste);
+    }
   }
 
   destroy() {
     this.root.removeEventListener("keydown", this._onKeyDown);
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("paste", this._onPaste);
+    }
     clearEl(this.root);
   }
 
@@ -113,6 +135,8 @@ export class DataEditorGrid {
     this.modifiedCells.clear();
     this.deletedRows.clear();
     this.insertedRows = [];
+    this._lastPasteBatch = null;
+    this._freshPasteIds.clear();
     this.selectedRowRef = "";
     this.failedRowRef = "";
     this.editingCell = null;
@@ -264,7 +288,8 @@ export class DataEditorGrid {
     }
 
     const tempId = `ins_${++this._insSeq}`;
-    this.insertedRows.unshift({ tempId, values, explicitNullCols });
+    const orderSeq = ++this._insOrderSeq;
+    this.insertedRows.unshift({ tempId, orderSeq, values, explicitNullCols });
     this.selectedRowRef = `ins:${tempId}`;
     this.failedRowRef = "";
 
@@ -278,6 +303,340 @@ export class DataEditorGrid {
     }
     this._notifyDirty();
     this.render();
+  }
+
+  _getTableColumns() {
+    return normalizeTableColumns(this.result?.columns || [], this.editContext?.column_meta || []);
+  }
+
+  _getActiveLastPasteBatch() {
+    if (!this._lastPasteBatch || !Array.isArray(this._lastPasteBatch.tempIds)) return null;
+    const liveIds = new Set(this.insertedRows.map((r) => r.tempId));
+    const activeIds = this._lastPasteBatch.tempIds.filter((id) => liveIds.has(id));
+    if (!activeIds.length) {
+      this._lastPasteBatch = null;
+      return null;
+    }
+    if (activeIds.length !== this._lastPasteBatch.tempIds.length) {
+      this._lastPasteBatch = { ...this._lastPasteBatch, tempIds: activeIds };
+    }
+    return this._lastPasteBatch;
+  }
+
+  _isElementInsideRoot(node) {
+    if (!node) return false;
+    if (node === this.root) return true;
+    if (typeof this.root.contains === "function") {
+      try {
+        return this.root.contains(node);
+      } catch (_e) {
+        return false;
+      }
+    }
+    let cur = node;
+    while (cur) {
+      if (cur === this.root) return true;
+      cur = cur.parentNode || cur.parentElement || null;
+    }
+    return false;
+  }
+
+  _handleDocumentPaste(e) {
+    if (!this.result || !(this.result.columns || []).length) return;
+    if (this.root.isConnected === false) return;
+    if (typeof this.callbacks.isActive === "function" && !this.callbacks.isActive()) return;
+    if (typeof document !== "undefined" && document.querySelector?.("dialog[open]")) return;
+
+    const rawTarget = e?.target || (typeof document !== "undefined" ? document.activeElement : null);
+    const targetEl = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentElement : rawTarget;
+    const inGrid = this._isElementInsideRoot(targetEl);
+    const inCellEditor = Boolean(
+      this.editingCell && inGrid && targetEl && typeof targetEl.closest === "function" && targetEl.closest(".de-cell-editor")
+    );
+
+    if (!inCellEditor && targetEl) {
+      const tag = String(targetEl.tagName || "").toUpperCase();
+      const isEditableInput =
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        Boolean(targetEl.isContentEditable) ||
+        Boolean(typeof targetEl.closest === "function" && targetEl.closest("[contenteditable='true']"));
+      if (isEditableInput) return;
+    }
+
+    const cd = e?.clipboardData;
+    if (!cd || typeof cd.getData !== "function") return;
+    const rawText = String(cd.getData("text/plain") || "");
+    const htmlText = String(cd.getData("text/html") || "");
+    if (!rawText && !htmlText) return;
+
+    const tableColumns = this._getTableColumns();
+    const parsed = parseClipboardTable(rawText, { delimiter: "auto", htmlText });
+    const isMultilineEditor = inCellEditor && String(targetEl?.tagName || "").toUpperCase() === "TEXTAREA";
+
+    if (
+      !shouldInterceptPasteEvent({
+        rawText,
+        parsed,
+        inCellEditor,
+        isMultilineEditor,
+        inGrid,
+        tableColumns,
+      })
+    ) {
+      return;
+    }
+
+    if (!this.isEditableNow()) {
+      if (inGrid || inCellEditor) {
+        e.preventDefault?.();
+        Toast.warn(
+          this.readOnlyLock
+            ? "请先解锁「只读保护锁」再粘贴新增行"
+            : this.editContext?.readonly_reason || "当前结果集为只读模式，不支持粘贴新增行"
+        );
+      }
+      return;
+    }
+
+    e.preventDefault?.();
+    e.stopPropagation?.();
+
+    const startColIdx = inCellEditor && this.editingCell ? this.editingCell.colIdx : 0;
+    let replaceBlankTempId = "";
+    if (inCellEditor && this.editingCell?.rowRef?.startsWith("ins:")) {
+      const curTid = this.editingCell.rowRef.slice(4);
+      const curIns = this.insertedRows.find((r) => r.tempId === curTid);
+      const inputNow = String(targetEl?.value ?? "");
+      if (
+        curIns &&
+        !inputNow &&
+        curIns.explicitNullCols.size === 0 &&
+        curIns.values.every((v) => v === null || v === undefined || v === "")
+      ) {
+        replaceBlankTempId = curTid;
+      }
+    }
+
+    // 取消当前单元格内联编辑状态，避免把残余内容误写到原单元格或触发离焦二次渲染
+    this.cancelActiveInlineEditor();
+
+    this.pasteTabularText(rawText, {
+      htmlText,
+      startColIdx,
+      replaceBlankTempId,
+    });
+  }
+
+  /**
+   * 将 CSV / Excel TSV 多行文本解析并批量插入为待提交新增行
+   * @param {string} rawText
+   * @param {{
+   *   htmlText?: string,
+   *   delimiter?: "auto" | "\t" | "," | ";" | "none",
+   *   useHeader?: "auto" | boolean,
+   *   skipAutoIncrement?: "auto" | boolean,
+   *   startColIdx?: number,
+   *   emptyAsNull?: boolean,
+   *   parseNullTokens?: boolean,
+   *   customMapping?: number[] | null,
+   *   replaceBlankTempId?: string,
+   *   replaceBatchTempIds?: string[] | null,
+   *   silentToast?: boolean,
+   * }} [options]
+   */
+  pasteTabularText(rawText, options = {}) {
+    if (!this.isEditableNow()) {
+      if (!options.silentToast) {
+        Toast.warn(
+          this.readOnlyLock
+            ? "请先解锁「只读保护锁」再粘贴新增行"
+            : this.editContext?.readonly_reason || "当前结果集为只读模式，不支持粘贴新增行"
+        );
+      }
+      return { ok: false, insertedCount: 0, reason: "readonly" };
+    }
+
+    this.commitActiveInlineEditor();
+    const tableColumns = this._getTableColumns();
+    if (!tableColumns.length) {
+      return { ok: false, insertedCount: 0, reason: "no_columns" };
+    }
+
+    const htmlText = String(options.htmlText || "");
+    const delimiter = options.delimiter || "auto";
+    const emptyAsNull = options.emptyAsNull !== false;
+    const parseNullTokens = options.parseNullTokens !== false;
+
+    const parsed = parseClipboardTable(rawText, { delimiter, htmlText });
+    const mapping = computeColumnMapping(parsed, tableColumns, {
+      useHeader: options.useHeader ?? "auto",
+      skipAutoIncrement: options.skipAutoIncrement ?? "auto",
+      startColIdx: options.startColIdx ?? 0,
+      customMapping: options.customMapping ?? null,
+    });
+
+    if (!mapping.dataRows.length) {
+      if (!options.silentToast) {
+        Toast.warn("剪贴板中未检测到可插入的数据行");
+      }
+      return { ok: false, insertedCount: 0, reason: "empty" };
+    }
+
+    const mappedCount = mapping.colMapping.filter((i) => i >= 0).length;
+    if (mappedCount === 0) {
+      if (!options.silentToast) {
+        Toast.warn("粘贴列未能映射到任何可写字段，请点击「粘贴行」手动指定列映射");
+      }
+      return { ok: false, insertedCount: 0, reason: "unmapped" };
+    }
+
+    const replaceSet = new Set();
+    if (Array.isArray(options.replaceBatchTempIds) && options.replaceBatchTempIds.length > 0) {
+      for (const id of options.replaceBatchTempIds) replaceSet.add(id);
+    } else if (options.replaceBlankTempId) {
+      replaceSet.add(options.replaceBlankTempId);
+    }
+
+    const currentTotalOps = this.getPendingSummary().totalOps;
+    const existingReplacedCount = this.insertedRows.filter((r) => replaceSet.has(r.tempId)).length;
+    const projectedOps = currentTotalOps - existingReplacedCount + mapping.dataRows.length;
+    if (projectedOps > MAX_EDITOR_OPERATIONS) {
+      if (!options.silentToast) {
+        Toast.warn(
+          `单次在线编辑最多支持 ${MAX_EDITOR_OPERATIONS} 条待提交操作（本次粘贴后将达 ${projectedOps} 条），请分批粘贴提交`
+        );
+      }
+      return { ok: false, insertedCount: 0, reason: "limit_exceeded" };
+    }
+
+    const rowRecords = buildInsertedRowRecords(mapping.dataRows, mapping.colMapping, tableColumns, {
+      emptyAsNull,
+      parseNullTokens,
+    });
+
+    const newItems = rowRecords.map((rec) => ({
+      tempId: `ins_${++this._insSeq}`,
+      orderSeq: ++this._insOrderSeq,
+      values: rec.values,
+      explicitNullCols: rec.explicitNullCols,
+    }));
+
+    if (replaceSet.size > 0) {
+      const firstIdx = this.insertedRows.findIndex((r) => replaceSet.has(r.tempId));
+      const kept = this.insertedRows.filter((r) => !replaceSet.has(r.tempId));
+      const insertAt = firstIdx >= 0 ? Math.min(firstIdx, kept.length) : 0;
+      kept.splice(insertAt, 0, ...newItems);
+      this.insertedRows = kept;
+    } else {
+      // 批次内部保持与 Excel / CSV 一致的从上到下展示顺序，同时通过递增 orderSeq 确保提交 INSERT 顺序一致
+      this.insertedRows = [...newItems, ...this.insertedRows];
+    }
+
+    const newIds = newItems.map((it) => it.tempId);
+    this.selectedRowRef = `ins:${newIds[0]}`;
+    this.failedRowRef = "";
+    this.editingCell = null;
+    this._freshPasteIds = new Set(newIds);
+    this._lastPasteBatch = {
+      rawText: String(rawText || ""),
+      htmlText,
+      tempIds: newIds,
+      options: {
+        delimiter: parsed.delimiter,
+        useHeader: mapping.hasHeader,
+        skipAutoIncrement: mapping.skippedAutoIncrement,
+        startColIdx: mapping.effectiveStartColIdx,
+        emptyAsNull,
+        parseNullTokens,
+        customMapping: [...mapping.colMapping],
+      },
+    };
+
+    this._notifyDirty();
+    this.render();
+    if (this._tableWrapEl && typeof this._tableWrapEl.scrollTop === "number") {
+      this._tableWrapEl.scrollTop = 0;
+    }
+
+    if (!options.silentToast) {
+      const parts = [parsed.formatLabel];
+      if (mapping.headerMappedByName) {
+        parts.push("已按表头匹配列");
+      } else if (mapping.hasHeader) {
+        parts.push("已跳过首行表头");
+      } else if (mapping.skippedAutoIncrement && mapping.skippedAutoCols.length) {
+        parts.push(`已自动跳过自增列 ${mapping.skippedAutoCols.join("/")}`);
+      } else if (mapping.effectiveStartColIdx > 0) {
+        parts.push(`从 ${tableColumns[mapping.effectiveStartColIdx]?.name || "当前列"} 起写入`);
+      }
+      const extras = [];
+      if (mapping.ignoredExtraCols > 0) {
+        extras.push(`忽略多余 ${mapping.ignoredExtraCols} 列`);
+      }
+      if (mapping.unmatchedHeaders.length > 0) {
+        const previewNames = mapping.unmatchedHeaders.slice(0, 3).join("、");
+        extras.push(`未匹配列 ${previewNames}${mapping.unmatchedHeaders.length > 3 ? "…" : ""}`);
+      }
+      const actionVerb =
+        Array.isArray(options.replaceBatchTempIds) && options.replaceBatchTempIds.length > 0
+          ? "已更新粘贴的"
+          : "已粘贴新增";
+      const suffix = extras.length ? `；${extras.join("，")}` : "";
+      Toast.success(`${actionVerb} ${newItems.length} 行（${parts.join(" · ")}${suffix}）`);
+    }
+
+    return { ok: true, insertedCount: newItems.length, tempIds: newIds, parsed, mapping };
+  }
+
+  removeInsertedRowsByIds(tempIds = []) {
+    const idSet = new Set(tempIds || []);
+    if (!idSet.size) return;
+    this.commitActiveInlineEditor();
+    const beforeLen = this.insertedRows.length;
+    this.insertedRows = this.insertedRows.filter((r) => !idSet.has(r.tempId));
+    if (this.insertedRows.length === beforeLen) return;
+    if (this.selectedRowRef.startsWith("ins:") && idSet.has(this.selectedRowRef.slice(4))) {
+      this.selectedRowRef = "";
+    }
+    this._getActiveLastPasteBatch();
+    this.failedRowRef = "";
+    this._notifyDirty();
+    this.render();
+    Toast.info(`已撤销 ${beforeLen - this.insertedRows.length} 行粘贴草稿`);
+  }
+
+  openPasteDialog({ adjustLast = false } = {}) {
+    if (!this.isEditableNow()) {
+      Toast.warn(
+        this.readOnlyLock
+          ? "请先解锁「只读保护锁」再粘贴新增行"
+          : this.editContext?.readonly_reason || "当前查询结果不支持粘贴新增行"
+      );
+      return;
+    }
+    this.commitActiveInlineEditor();
+    const activeBatch = adjustLast ? this._getActiveLastPasteBatch() : null;
+    openPasteRowsModal({
+      tableColumns: this._getTableColumns(),
+      existingPendingOps: this.getPendingSummary().totalOps,
+      adjustBatch: activeBatch,
+      onApply: (params) => {
+        this.pasteTabularText(params.rawText, {
+          htmlText: params.htmlText,
+          delimiter: params.delimiter,
+          useHeader: params.useHeader,
+          skipAutoIncrement: params.skipAutoIncrement,
+          startColIdx: params.startColIdx,
+          emptyAsNull: params.emptyAsNull,
+          parseNullTokens: params.parseNullTokens,
+          customMapping: params.customMapping,
+          replaceBatchTempIds: params.replaceBatchTempIds,
+        });
+      },
+      onUndoBatch: (tempIds) => this.removeInsertedRowsByIds(tempIds),
+    });
   }
 
   toggleDeleteSelectedRow() {
@@ -329,6 +688,8 @@ export class DataEditorGrid {
     this.modifiedCells.clear();
     this.deletedRows.clear();
     this.insertedRows = [];
+    this._lastPasteBatch = null;
+    this._freshPasteIds.clear();
     this.failedRowRef = "";
     this._notifyDirty();
     this.render();
@@ -397,8 +758,15 @@ export class DataEditorGrid {
       });
     }
 
-    // 3. INSERT 操作（按用户添加顺序，顶部新行逆序使先加的先插）
-    const orderedInserts = [...this.insertedRows].reverse();
+    // 3. INSERT 操作（按 orderSeq 递增提交，保证逐行新增与多行粘贴批次均按自然顺序入库）
+    const orderedInserts = [...this.insertedRows]
+      .map((item, idx) => ({ item, idx }))
+      .sort((a, b) => {
+        const oa = Number.isFinite(a.item.orderSeq) ? a.item.orderSeq : this.insertedRows.length - a.idx;
+        const ob = Number.isFinite(b.item.orderSeq) ? b.item.orderSeq : this.insertedRows.length - b.idx;
+        return oa - ob;
+      })
+      .map((entry) => entry.item);
     for (const ins of orderedInserts) {
       const afterRow = {};
       cols.forEach((_c, cIdx) => {
@@ -432,8 +800,21 @@ export class DataEditorGrid {
     if (typeof this._activeCommitFn === "function") {
       const fn = this._activeCommitFn;
       this._activeCommitFn = null;
+      this._activeCancelFn = null;
       fn();
     }
+  }
+
+  cancelActiveInlineEditor() {
+    if (typeof this._activeCancelFn === "function") {
+      const fn = this._activeCancelFn;
+      this._activeCancelFn = null;
+      this._activeCommitFn = null;
+      fn();
+    } else {
+      this._activeCommitFn = null;
+    }
+    this.editingCell = null;
   }
 
   _startEditingCell(rowRef, colIdx) {
@@ -498,6 +879,7 @@ export class DataEditorGrid {
       if (committed) return;
       committed = true;
       this._activeCommitFn = null;
+      this._activeCancelFn = null;
       if (mode === "cancel") {
         this.editingCell = null;
         this.render();
@@ -513,6 +895,11 @@ export class DataEditorGrid {
       }
     };
     this._activeCommitFn = () => finalize("save");
+    this._activeCancelFn = () => {
+      committed = true;
+      this._activeCommitFn = null;
+      this._activeCancelFn = null;
+    };
 
     const inputEl = el(isMultiline ? "textarea" : "input", {
       className: "de-cell-input mono",
@@ -543,6 +930,7 @@ export class DataEditorGrid {
         }
       },
       onBlur: (e) => {
+        if (committed) return;
         // 若焦点移动到本编辑器的 NULL / 还原微按钮上，不提前关闭
         const rel = e.relatedTarget;
         if (rel && rel.closest && rel.closest(".de-cell-editor")) return;
@@ -579,6 +967,7 @@ export class DataEditorGrid {
             e.stopPropagation();
             committed = true;
             this._activeCommitFn = null;
+            this._activeCancelFn = null;
             const rIdx = Number(rowRef.slice(5));
             const oldV = this._getOrigCellVal(rIdx, colIdx);
             this._setOrigCellValue(rIdx, colIdx, oldV);
@@ -788,6 +1177,18 @@ export class DataEditorGrid {
             {
               type: "button",
               className: "mac-btn mac-btn-sm",
+              disabled: !canEdit,
+              title: "粘贴 Excel / CSV 多行作为新增行（也可直接在表格中按 ⌘V）",
+              onClick: () => this.openPasteDialog({ adjustLast: false }),
+            },
+            svgIcon("clipboard", 13),
+            " 粘贴行"
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mac-btn mac-btn-sm",
               disabled: !canEdit || !this.selectedRowRef,
               title: "复制当前选中行的值创建新行（自动跳过自增主键）",
               onClick: () => this.addNewRow(this.selectedRowRef),
@@ -862,6 +1263,8 @@ export class DataEditorGrid {
       );
     }
 
+    const activePasteBatch = this._getActiveLastPasteBatch();
+
     return el(
       "div",
       { className: "de-floating-bar", role: "region", "aria-label": "待提交数据变更" },
@@ -869,6 +1272,15 @@ export class DataEditorGrid {
       el(
         "div",
         { className: "de-floating-actions" },
+        activePasteBatch
+          ? el("button", {
+              type: "button",
+              className: "mac-btn mac-btn-sm mac-btn-ghost",
+              title: `调整或撤销刚刚粘贴的 ${activePasteBatch.tempIds.length} 行列映射`,
+              text: "调整粘贴",
+              onClick: () => this.openPasteDialog({ adjustLast: true }),
+            })
+          : null,
         el("button", {
           type: "button",
           className: "mac-btn mac-btn-sm",
@@ -956,12 +1368,21 @@ export class DataEditorGrid {
     });
 
     const tbody = el("tbody", {});
+    const frag =
+      typeof document !== "undefined" && typeof document.createDocumentFragment === "function"
+        ? document.createDocumentFragment()
+        : null;
+    const appendRow = (tr) => {
+      if (frag) frag.appendChild(tr);
+      else tbody.appendChild(tr);
+    };
 
     // 1. 顶部渲染待新增的行（翠绿状态条）
     this.insertedRows.forEach((ins, insIdx) => {
       const rowRef = `ins:${ins.tempId}`;
       const isSelected = this.selectedRowRef === rowRef;
       const isFailed = this.failedRowRef === rowRef;
+      const isFreshPaste = this._freshPasteIds.has(ins.tempId);
       const cells = [
         el(
           "td",
@@ -1023,13 +1444,14 @@ export class DataEditorGrid {
         );
       });
 
-      tbody.appendChild(
+      appendRow(
         el(
           "tr",
           {
             className: [
               "de-row",
               "is-inserted",
+              isFreshPaste ? "is-pasted-fresh" : "",
               isSelected ? "is-selected" : "",
               isFailed ? "is-conflict" : "",
             ]
@@ -1047,10 +1469,11 @@ export class DataEditorGrid {
         )
       );
     });
+    this._freshPasteIds.clear();
 
     // 2. 渲染原始查询行（支持修改高亮、待删除高亮、冲突高亮）
     if (rows.length === 0 && this.insertedRows.length === 0) {
-      tbody.appendChild(
+      appendRow(
         el(
           "tr",
           {},
@@ -1059,7 +1482,7 @@ export class DataEditorGrid {
             className: "grid-empty",
             style: { padding: "28px 14px", textAlign: "center" },
             text: this.editContext?.editable
-              ? "当前条件下 0 行记录（可点击上方「+ 新增行」直接插入数据）"
+              ? "当前条件下 0 行记录（可点击「+ 新增行」或直接 ⌘V 粘贴 Excel / CSV 多行）"
               : "0 行记录",
           })
         )
@@ -1148,7 +1571,7 @@ export class DataEditorGrid {
         );
       });
 
-      tbody.appendChild(
+      appendRow(
         el(
           "tr",
           {
@@ -1174,11 +1597,15 @@ export class DataEditorGrid {
       );
     });
 
-    return el(
+    if (frag) tbody.appendChild(frag);
+
+    const tableWrap = el(
       "div",
       { className: "table-wrapper de-table-wrapper", tabindex: "0", role: "region", "aria-label": "可编辑查询结果网格" },
       el("table", { className: "data-grid-table de-data-table" }, el("thead", {}, el("tr", {}, headerCells)), tbody)
     );
+    this._tableWrapEl = tableWrap;
+    return tableWrap;
   }
 
   render() {
