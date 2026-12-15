@@ -16,7 +16,9 @@ import {
   clearEl,
   copyText,
   el,
+  pickLocalFile,
   renderBrandMark,
+  statusDot,
   svgIcon,
 } from "../core/dom.js";
 import { platformApi } from "../core/platform_api.js";
@@ -829,6 +831,329 @@ export function openWikiManual() {
   return true;
 }
 
+function _formatWikiSummaryLine(st) {
+  if (!st?.installed) return "尚未安装本地离线手册";
+  const parts = [];
+  if (st.version) parts.push(`v${st.version}`);
+  if (st.file_count) parts.push(`${st.file_count} 文件`);
+  if (st.video_count || st.clip_count) {
+    parts.push(`${st.video_count || 0} 串讲 / ${st.clip_count || 0} 微视频`);
+  }
+  if (st.total_mb) parts.push(`${st.total_mb} MB`);
+  return parts.join(" · ") || "已安装";
+}
+
+export function openWikiPackageDialog({
+  onInstalled = null,
+  showNotInstalledHint = false,
+} = {}) {
+  const state = {
+    status: store.state.wikiStatus ? { ...store.state.wikiStatus } : null,
+    zipPath: "",
+    busy: false,
+    busyText: "",
+    error: "",
+    receipt: null,
+  };
+
+  const body = el("div", { className: "wiki-pkg-body" });
+  const footerWrap = el("div", { className: "wiki-pkg-footer-row" });
+
+  const appVer = String(store.state.version || "5.1.2");
+  const expectedPkg = `DataOG-Wiki-Offline-v${appVer}.zip`;
+
+  const renderReceipt = () => {
+    const rec = state.receipt;
+    const st = rec?.wiki || state.status || {};
+    const effVer = st.version || appVer;
+    const vidText =
+      st.video_count || st.clip_count
+        ? `${st.video_count || 0} / ${st.clip_count || 0}`
+        : "已就绪";
+
+    clearEl(
+      body,
+      el(
+        "div",
+        { className: "sdk-receipt-hero" },
+        el("div", { className: "sdk-receipt-icon", "aria-hidden": "true" }, svgIcon("check", 22)),
+        el("div", { className: "sdk-receipt-title", text: "离线手册已解压就绪" }),
+        el("div", {
+          className: "sdk-receipt-sub mono",
+          text: `v${effVer} · ${st.target_label || "程序目录/wiki"} · 零重启生效`,
+        })
+      ),
+      el(
+        "div",
+        { className: "wiki-pkg-kpi-grid" },
+        el(
+          "div",
+          { className: "wiki-pkg-kpi" },
+          el("div", { className: "wiki-pkg-kpi-lbl", text: "解压文件" }),
+          el("div", { className: "wiki-pkg-kpi-val mono", text: String(st.file_count || rec?.extracted_files || 0) })
+        ),
+        el(
+          "div",
+          { className: "wiki-pkg-kpi" },
+          el("div", { className: "wiki-pkg-kpi-lbl", text: "串讲 / 微视频" }),
+          el("div", { className: "wiki-pkg-kpi-val mono", text: vidText })
+        ),
+        el(
+          "div",
+          { className: "wiki-pkg-kpi" },
+          el("div", { className: "wiki-pkg-kpi-lbl", text: "占用体积" }),
+          el("div", { className: "wiki-pkg-kpi-val mono", text: `${st.total_mb ?? rec?.extracted_mb ?? 0} MB` })
+        )
+      )
+    );
+
+    clearEl(
+      footerWrap,
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        text: "关闭",
+        onClick: () => Modal.close("ok"),
+      }),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          autofocus: true,
+          onClick: () => {
+            Modal.close("open_wiki");
+            openWikiManual();
+          },
+        },
+        svgIcon("book", 14),
+        el("span", { text: "立即打开手册" })
+      )
+    );
+  };
+
+  const runInstallPath = async () => {
+    if (state.busy) return;
+    const raw = String(state.zipPath || "").trim();
+    if (!raw) {
+      state.error = "请先输入或粘贴离线手册 .zip 压缩包的本地路径";
+      renderForm();
+      return;
+    }
+    state.busy = true;
+    state.busyText = "正在校验并解压至程序目录…";
+    state.error = "";
+    Modal.setCloseLocked(true);
+    renderForm();
+    try {
+      const res = await platformApi.installWikiFromPath(raw);
+      if (res?.wiki) {
+        state.status = res.wiki;
+        store.updateWikiStatus(res.wiki);
+      }
+      state.receipt = res;
+      Toast.success(res?.message || "离线手册已解压至程序目录");
+      onInstalled?.(res);
+      renderReceipt();
+    } catch (err) {
+      state.error = err?.message || "离线手册压缩包解压失败";
+      renderForm();
+    } finally {
+      state.busy = false;
+      state.busyText = "";
+      Modal.setCloseLocked(false);
+    }
+  };
+
+  const runUploadFile = async () => {
+    if (state.busy) return;
+    const file = await pickLocalFile(".zip");
+    if (!file) return;
+    state.busy = true;
+    state.busyText = `正在导入 ${file.name} 并解压…`;
+    state.error = "";
+    Modal.setCloseLocked(true);
+    renderForm();
+    try {
+      const res = await platformApi.uploadWikiPackage(file);
+      if (res?.wiki) {
+        state.status = res.wiki;
+        store.updateWikiStatus(res.wiki);
+      }
+      state.receipt = res;
+      Toast.success(res?.message || "离线手册已解压至程序目录");
+      onInstalled?.(res);
+      renderReceipt();
+    } catch (err) {
+      state.error = err?.message || "上传并解压离线手册失败";
+      renderForm();
+    } finally {
+      state.busy = false;
+      state.busyText = "";
+      Modal.setCloseLocked(false);
+    }
+  };
+
+  const renderForm = () => {
+    if (state.receipt) {
+      renderReceipt();
+      return;
+    }
+    const st = state.status;
+    const installed = Boolean(st?.installed);
+
+    const pathInput = el("input", {
+      type: "text",
+      className: "mac-input mono wiki-pkg-path-input",
+      placeholder: `例如 D:\\Downloads\\${expectedPkg}`,
+      value: state.zipPath,
+      disabled: state.busy,
+      onInput: (e) => {
+        state.zipPath = e.target.value;
+        if (state.error) {
+          state.error = "";
+          errSlot.hidden = true;
+          errSlot.textContent = "";
+        }
+      },
+      onKeyDown: (e) => {
+        if (e.key === "Enter" && !state.busy) {
+          e.preventDefault();
+          runInstallPath();
+        }
+      },
+    });
+
+    const errSlot = el("div", {
+      className: "wiki-pkg-error",
+      hidden: !state.error,
+      text: state.error || "",
+    });
+
+    const statusBar = el(
+      "div",
+      { className: "wiki-pkg-status-bar" },
+      statusDot(
+        installed ? `已安装 · ${_formatWikiSummaryLine(st)}` : "未安装本地离线手册",
+        installed ? "success" : "warn"
+      ),
+      badge(st?.target_label || "程序目录/wiki", "neutral")
+    );
+
+    const hintBanner = showNotInstalledHint && !installed
+      ? el("div", {
+          className: "wiki-pkg-hint",
+          text: `未检测到本地 wiki/ 目录。指定 ${expectedPkg} 后将自动安全解压至程序目录，零重启打开。`,
+        })
+      : null;
+
+    const inputCard = el(
+      "div",
+      { className: "wiki-pkg-card" },
+      el(
+        "div",
+        { className: "wiki-pkg-card-head" },
+        el("span", { className: "sdk-field-lbl", text: "本地 .zip 包路径" }),
+        el(
+          "button",
+          {
+            type: "button",
+            className: "btn btn-xs",
+            disabled: state.busy,
+            onClick: () => runUploadFile(),
+          },
+          svgIcon("upload", 12),
+          el("span", { text: "选择本地 .zip" })
+        )
+      ),
+      pathInput,
+      el("div", {
+        className: "wiki-pkg-sub",
+        text: "自动识别包内 wiki/ 目录并安全替换解压，支持直接粘贴带引号的 Windows 路径。",
+      }),
+      errSlot
+    );
+
+    clearEl(body, statusBar, hintBanner, inputCard);
+
+    const leftAction = installed
+      ? el(
+          "button",
+          {
+            type: "button",
+            className: "mac-btn",
+            disabled: state.busy,
+            style: { marginRight: "auto" },
+            onClick: () => {
+              Modal.close("open_wiki");
+              openWikiManual();
+            },
+          },
+          svgIcon("book", 13),
+          el("span", { text: "打开手册" })
+        )
+      : showNotInstalledHint
+      ? el("button", {
+          type: "button",
+          className: "mac-btn",
+          disabled: state.busy,
+          style: { marginRight: "auto" },
+          text: "打开引导页",
+          onClick: () => {
+            Modal.close("open_guide");
+            openWikiManual();
+          },
+        })
+      : null;
+
+    clearEl(
+      footerWrap,
+      leftAction,
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        disabled: state.busy,
+        text: "取消",
+        onClick: () => Modal.close("cancel"),
+      }),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          disabled: state.busy,
+          onClick: () => runInstallPath(),
+        },
+        el("span", { text: state.busy ? state.busyText || "正在解压…" : "解压至程序目录" })
+      )
+    );
+  };
+
+  renderForm();
+  Modal.open({
+    title: "离线功能演示手册 (Wiki)",
+    body,
+    footer: [footerWrap],
+    width: "560px",
+  });
+
+  // 静默拉取最新状态，确保展示实时文件数与版本
+  if (typeof platformApi?.getWikiStatus === "function") {
+    platformApi
+      .getWikiStatus()
+      .then((res) => {
+        if (res?.wiki && !state.receipt) {
+          state.status = res.wiki;
+          store.updateWikiStatus(res.wiki);
+          renderForm();
+        }
+      })
+      .catch(() => {
+        // 静默忽略未激活或离线态查询失败
+      });
+  }
+}
+
 export class SystemMenuController {
   constructor({ buttonEl, menuEl, isAuthorizedFn = () => true } = {}) {
     this.buttonEl = buttonEl;
@@ -894,6 +1219,7 @@ export class SystemMenuController {
       store.state.pluginSummary?.restart_required ||
         store.state.updateSummary?.restart_required
     );
+    const wikiMissing = store.state.wikiStatus?.installed === false;
     clearEl(
       this.menuEl,
       this._makeItem({
@@ -905,10 +1231,23 @@ export class SystemMenuController {
       }),
       this._makeItem({
         label: "功能演示手册",
-        hint: "Wiki",
+        hint: wikiMissing ? "未安装" : "Wiki",
         icon: "book",
         requiresAuth: false,
-        onSelect: () => openWikiManual(),
+        onSelect: () => {
+          if (this.isAuthorizedFn() && store.state.wikiStatus?.installed === false) {
+            openWikiPackageDialog({ showNotInstalledHint: true });
+          } else {
+            openWikiManual();
+          }
+        },
+      }),
+      this._makeItem({
+        label: "指定 Wiki 压缩包…",
+        hint: "Wiki .zip",
+        icon: "upload",
+        requiresAuth: true,
+        onSelect: () => openWikiPackageDialog(),
       }),
       this._makeItem({
         label: "开发新工具…",

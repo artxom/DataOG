@@ -9890,3 +9890,134 @@ dialog::backdrop {
   flex: 1;
   min-width: 220px;
 }
+
+/* 离线功能演示手册 (Wiki) 压缩包路径指定与原子解压卡片 */
+.wiki-pkg-body {
+  display: grid;
+  gap: 12px;
+}
+
+.wiki-pkg-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+  font-size: 12.5px;
+}
+
+.wiki-pkg-hint {
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--os-accent) 9%, var(--os-subtle-bg));
+  border: 0.5px solid color-mix(in srgb, var(--os-accent) 28%, var(--os-border));
+  color: var(--os-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.wiki-pkg-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+}
+
+.wiki-pkg-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wiki-pkg-path-input {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.wiki-pkg-sub {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  line-height: 1.45;
+}
+
+.wiki-pkg-error {
+  font-size: 12px;
+  color: var(--status-danger, #dc2626);
+  line-height: 1.45;
+}
+
+.wiki-pkg-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+.wiki-pkg-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.wiki-pkg-kpi {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+  text-align: center;
+}
+
+.wiki-pkg-kpi-lbl {
+  font-size: 11px;
+  color: var(--os-muted);
+  margin-bottom: 4px;
+}
+
+.wiki-pkg-kpi-val {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--os-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.wiki-pkg-settings-meta {
+  font-size: 12px;
+  color: var(--os-text-secondary);
+  margin-bottom: 10px;
+  line-height: 1.5;
+}
+
+.wiki-pkg-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wiki-pkg-settings-row .wiki-pkg-path-input {
+  flex: 1 1 280px;
+}
+
+.wiki-pkg-settings-receipt {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--status-success, #16a34a) 10%, var(--os-subtle-bg));
+  border: 0.5px solid color-mix(in srgb, var(--status-success, #16a34a) 32%, var(--os-border));
+  color: var(--os-text);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}

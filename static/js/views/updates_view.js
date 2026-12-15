@@ -22,12 +22,16 @@ import {
   confirmAndRestartBackend,
   promptRestartAfterInstall,
 } from "../ui/restart_manager.js";
+import { openWikiManual } from "../ui/system_menu.js";
 import { Toast } from "../ui/toast.js";
 
 export class UpdatesView {
   constructor({ onChange = null } = {}) {
     this.onChange = onChange;
     this.status = null;
+    this.wikiStatus = store.state.wikiStatus ? { ...store.state.wikiStatus } : null;
+    this.wikiZipPath = "";
+    this.wikiLastMessage = "";
     this.loading = false;
     this.busyAction = "";
     this.lastScanSkipped = [];
@@ -39,21 +43,86 @@ export class UpdatesView {
     // 无常驻定时器，随 SettingsView 一并销毁
   }
 
+  syncWikiFromStore(wikiStatus) {
+    if (!wikiStatus || typeof wikiStatus !== "object") return;
+    this.wikiStatus = { ...wikiStatus };
+    this.render();
+  }
+
   async refreshFromServer() {
     this.loading = true;
     this.render();
     try {
-      const res = await platformApi.getUpdateStatus();
-      if (res?.update) {
-        this.status = res.update;
-        store.updateUpdateSummary(res.update);
+      const [updRes, wikiRes] = await Promise.allSettled([
+        platformApi.getUpdateStatus(),
+        platformApi.getWikiStatus(),
+      ]);
+      if (updRes.status === "fulfilled" && updRes.value?.update) {
+        this.status = updRes.value.update;
+        store.updateUpdateSummary(updRes.value.update);
+      } else if (updRes.status === "rejected") {
+        Toast.error(updRes.reason?.message || "获取版本与升级状态失败");
       }
-    } catch (err) {
-      Toast.error(err.message || "获取版本与升级状态失败");
+      if (wikiRes.status === "fulfilled" && wikiRes.value?.wiki) {
+        this.wikiStatus = wikiRes.value.wiki;
+        store.updateWikiStatus(wikiRes.value.wiki);
+      }
     } finally {
       this.loading = false;
       this.render();
       this.onChange?.();
+    }
+  }
+
+  async installWikiByPath() {
+    if (this.busyAction) return;
+    const raw = String(this.wikiZipPath || "").trim();
+    if (!raw) {
+      Toast.warn("请先输入或粘贴离线手册 .zip 压缩包的本地路径");
+      return;
+    }
+    this.busyAction = "wiki_path";
+    this.wikiLastMessage = "";
+    this.render();
+    try {
+      const res = await platformApi.installWikiFromPath(raw);
+      if (res?.wiki) {
+        this.wikiStatus = res.wiki;
+        store.updateWikiStatus(res.wiki);
+      }
+      this.wikiZipPath = "";
+      this.wikiLastMessage = res?.message || "离线手册已解压至程序目录，零重启生效";
+      Toast.success(this.wikiLastMessage);
+      this.onChange?.();
+    } catch (err) {
+      Toast.error(err?.message || "离线手册压缩包解压失败");
+    } finally {
+      this.busyAction = "";
+      this.render();
+    }
+  }
+
+  async uploadWikiPackage() {
+    if (this.busyAction) return;
+    const file = await pickLocalFile(".zip");
+    if (!file) return;
+    this.busyAction = "wiki_upload";
+    this.wikiLastMessage = "";
+    this.render();
+    try {
+      const res = await platformApi.uploadWikiPackage(file);
+      if (res?.wiki) {
+        this.wikiStatus = res.wiki;
+        store.updateWikiStatus(res.wiki);
+      }
+      this.wikiLastMessage = res?.message || "离线手册已解压至程序目录，零重启生效";
+      Toast.success(this.wikiLastMessage);
+      this.onChange?.();
+    } catch (err) {
+      Toast.error(err?.message || "上传并解压离线手册失败");
+    } finally {
+      this.busyAction = "";
+      this.render();
     }
   }
 
@@ -442,7 +511,120 @@ export class UpdatesView {
       guideGrid
     );
 
-    // 3. 本地缓存补丁历史列表
+    // 3. 离线功能演示手册 (Wiki) 压缩包解压融合区
+    const wikiSt = this.wikiStatus || store.state.wikiStatus || {};
+    const wikiInstalled = Boolean(wikiSt.installed);
+    const wikiVer = wikiSt.version ? `v${wikiSt.version}` : "";
+    const expectedWikiPkg = wikiSt.expected_package_name || `DataOG-Wiki-Offline-v${st.running_version}.zip`;
+    const wikiMetaParts = [];
+    if (wikiInstalled) {
+      if (wikiVer) wikiMetaParts.push(wikiVer);
+      if (wikiSt.file_count) wikiMetaParts.push(`${wikiSt.file_count} 文件`);
+      if (wikiSt.video_count || wikiSt.clip_count) {
+        wikiMetaParts.push(`${wikiSt.video_count || 0} 串讲 / ${wikiSt.clip_count || 0} 微视频`);
+      }
+      if (wikiSt.total_mb) wikiMetaParts.push(`${wikiSt.total_mb} MB`);
+    }
+    const wikiSummaryText = wikiInstalled
+      ? `已融合至 ${wikiSt.target_label || "程序目录/wiki"}（${wikiMetaParts.join(" · ") || "就绪"}），可随时指定新包覆盖更新。`
+      : `尚未检测到本地 wiki/ 目录，指定 ${expectedWikiPkg} 路径后将自动校验并解压至程序目录，零重启生效。`;
+
+    const wikiPathInput = el("input", {
+      type: "text",
+      className: "mac-input mono wiki-pkg-path-input",
+      placeholder: `输入或粘贴本地 .zip 路径，如 D:\\Downloads\\${expectedWikiPkg}`,
+      value: this.wikiZipPath,
+      disabled: busy,
+      onInput: (e) => {
+        this.wikiZipPath = e.target.value;
+      },
+      onKeyDown: (e) => {
+        if (e.key === "Enter" && !busy) {
+          e.preventDefault();
+          this.installWikiByPath();
+        }
+      },
+    });
+
+    const wikiCard = el(
+      "div",
+      { className: "mac-section" },
+      el(
+        "div",
+        { className: "mac-section-header" },
+        el(
+          "div",
+          { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+          el("h3", { className: "mac-section-title", text: "离线功能演示手册 (Wiki)" }),
+          wikiInstalled ? badge(wikiVer ? `已安装 ${wikiVer}` : "已安装", "success") : badge("未安装", "warn")
+        ),
+        wikiInstalled
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "btn btn-xs",
+                disabled: busy,
+                onClick: () => openWikiManual(),
+              },
+              svgIcon("book", 12),
+              el("span", { text: "打开手册" })
+            )
+          : null
+      ),
+      el(
+        "div",
+        { className: "ws-arch-card" },
+        el("div", {
+          className: "wiki-pkg-settings-meta",
+          text: wikiSummaryText,
+        }),
+        el(
+          "div",
+          { className: "wiki-pkg-settings-row" },
+          wikiPathInput,
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mac-btn mac-btn-primary",
+              disabled: busy,
+              onClick: () => this.installWikiByPath(),
+            },
+            el("span", { text: this.busyAction === "wiki_path" ? "正在解压..." : "解压安装" })
+          ),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "mac-btn",
+              disabled: busy,
+              onClick: () => this.uploadWikiPackage(),
+            },
+            svgIcon("upload", 13),
+            el("span", { text: this.busyAction === "wiki_upload" ? "导入中..." : "浏览 .zip 文件" })
+          )
+        ),
+        this.wikiLastMessage
+          ? el(
+              "div",
+              { className: "wiki-pkg-settings-receipt" },
+              el("span", { text: this.wikiLastMessage }),
+              el(
+                "button",
+                {
+                  type: "button",
+                  className: "btn btn-xs",
+                  onClick: () => openWikiManual(),
+                },
+                el("span", { text: "立即打开手册" })
+              )
+            )
+          : null
+      )
+    );
+
+    // 4. 本地缓存补丁历史列表
     const releaseRows = releases.length
       ? releases.map((rel) => {
           const isHighlight = rel.is_active || rel.is_running;
@@ -524,6 +706,6 @@ export class UpdatesView {
       el("div", {}, ...releaseRows)
     );
 
-    clearEl(this.root, statusCard, upgradeCard, historyCard);
+    clearEl(this.root, statusCard, upgradeCard, wikiCard, historyCard);
   }
 }

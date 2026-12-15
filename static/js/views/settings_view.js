@@ -102,6 +102,12 @@ export class SettingsView {
         }
         return;
       }
+      if (reason === "wiki_status") {
+        if (this.activeSection === "updates") {
+          this.updatesPane.syncWikiFromStore(_state.wikiStatus);
+        }
+        return;
+      }
       if (["appearance", "apps_changed", "llm", "connections", "drivers", "workspace_switched", "workspace_meta", "bootstrap"].includes(reason)) {
         this.render();
       }

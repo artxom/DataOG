@@ -516,6 +516,335 @@ console.log("SYSTEM_MENU_WIKI_OK");
         self.assertGreaterEqual(cli_rep["total_fixes"], 20)
         self.assertEqual(cli_rep["total_uncovered_risks"], 0)
 
+    def test_wiki_zip_install_from_path_upload_layouts_security_and_frontend_entries(self) -> None:
+        """端到端验证通过本地路径/上传导入 Wiki 压缩包、三类目录布局自动归一、安全防线、零重启融合及左上角菜单/设置前端交互."""
+        import zipfile
+
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        old_env = os.environ.get("DATAOG_WIKI_DIR")
+        os.environ.pop("DATAOG_WIKI_DIR", None)
+
+        def _make_wiki_zip(out_zip: str, *, prefix: str, version: str, marker: str, extras: dict | None = None) -> str:
+            with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    f"{prefix}index.html",
+                    f'<!doctype html><html><head><meta name="dataog-wiki-version" content="{version}" /></head>'
+                    f"<body>{marker}</body></html>",
+                )
+                zf.writestr(f"{prefix}assets/js/wiki_app.js", f"// {marker}\n")
+                zf.writestr(f"{prefix}assets/js/wiki_data.js", f"window.DATAOG_WIKI_DATA = {{version: '{version}'}};\n")
+                zf.writestr(f"{prefix}assets/css/wiki.css", "body { margin: 0; }\n")
+                zf.writestr(f"{prefix}media/videos/vid-overview.mp4", b"0" * 2048)
+                zf.writestr(f"{prefix}media/clips/ch01_step01.mp4", b"1" * 1536)
+                if extras:
+                    for rel_k, val in extras.items():
+                        zf.writestr(rel_k, val)
+            return out_zip
+
+        try:
+            with tempfile.TemporaryDirectory(prefix="dataog_wiki_inst_") as tmp:
+                priv_root = os.path.join(tmp, "vault_secret_xyz")
+                app_dir = os.path.join(tmp, "DataOG_App")
+                os.makedirs(app_dir, exist_ok=True)
+                app = create_app(private_root=priv_root, install_dir=app_dir)
+                ctx = app.state.platform_ctx
+                try:
+                    # 1. 未激活态调用写接口被 Gate 1/2 严格拦截 401
+                    unauth = TestClient(app, auto_activate=False)
+                    self.assertEqual(unauth.get("/api/platform/wiki/status").status_code, 401)
+                    self.assertEqual(
+                        unauth.post("/api/platform/wiki/install-path", json={"zip_path": "/tmp/a.zip"}).status_code,
+                        401,
+                    )
+
+                    # 2. 已激活态初始未安装，/wiki/index.html 返回零脚本引导页（提示新入口）
+                    client = TestClient(app, auto_activate=True)
+                    r_st0 = client.get("/api/platform/wiki/status")
+                    self.assertEqual(r_st0.status_code, 200)
+                    self.assertFalse(r_st0.json()["wiki"]["installed"])
+
+                    r_boot0 = client.get("/api/platform/bootstrap")
+                    self.assertEqual(r_boot0.status_code, 200)
+                    self.assertFalse(r_boot0.json()["wiki_status"]["installed"])
+
+                    r_guide = client.get("/wiki/index.html")
+                    self.assertEqual(r_guide.status_code, 200)
+                    self.assertIn("指定 Wiki 压缩包", r_guide.text)
+                    self.assertNotIn("<script", r_guide.text.lower())
+
+                    # 3. 布局一：官方 DataOG-Wiki-Offline-v5.1.2.zip（顶层含说明 txt + wiki/ 目录），并验证带引号路径清洗
+                    zip_std = _make_wiki_zip(
+                        os.path.join(tmp, "DataOG-Wiki-Offline-v5.1.2.zip"),
+                        prefix="wiki/",
+                        version="5.1.2",
+                        marker="WIKI_STD_LAYOUT_OK",
+                        extras={"如何打开与融合至DataOG.txt": "readme"},
+                    )
+                    r_inst1 = client.post(
+                        "/api/platform/wiki/install-path",
+                        json={"zip_path": f'  "{zip_std}"  '},
+                    )
+                    self.assertEqual(r_inst1.status_code, 200, r_inst1.text)
+                    body1 = r_inst1.json()
+                    self.assertTrue(body1["ok"])
+                    self.assertTrue(body1["wiki"]["installed"])
+                    self.assertEqual(body1["wiki"]["version"], "5.1.2")
+                    self.assertEqual(body1["wiki"]["video_count"], 1)
+                    self.assertEqual(body1["wiki"]["clip_count"], 1)
+                    self.assertNotIn("vault_secret_xyz", r_inst1.text)
+                    self.assertTrue(os.path.isfile(os.path.join(app_dir, "wiki", "index.html")))
+                    self.assertFalse(os.path.exists(os.path.join(app_dir, "wiki", "wiki")))
+                    self.assertFalse(os.path.exists(os.path.join(app_dir, "wiki", "如何打开与融合至DataOG.txt")))
+
+                    # 零重启即刻通过 /wiki/index.html 生效
+                    r_live1 = client.get("/wiki/index.html")
+                    self.assertEqual(r_live1.status_code, 200)
+                    self.assertIn("WIKI_STD_LAYOUT_OK", r_live1.text)
+
+                    # 4. 布局二：嵌套外包目录 + __MACOSX 垃圾目录，通过上传接口替换更新
+                    zip_nested = _make_wiki_zip(
+                        os.path.join(tmp, "nested_wiki.zip"),
+                        prefix="DataOG-Wiki-Offline-v5.1.2/wiki/",
+                        version="5.1.2",
+                        marker="WIKI_NESTED_UPLOAD_OK",
+                        extras={"__MACOSX/wiki/._index.html": b"junk", "DataOG-Wiki-Offline-v5.1.2/.DS_Store": b"junk"},
+                    )
+                    with open(zip_nested, "rb") as fh:
+                        r_up = client.post(
+                            "/api/platform/wiki/upload",
+                            files={"file": ("nested_wiki.zip", fh.read(), "application/zip")},
+                        )
+                    self.assertEqual(r_up.status_code, 200, r_up.text)
+                    self.assertEqual(r_up.json()["source_mode"], "upload")
+                    r_live2 = client.get("/wiki/index.html")
+                    self.assertIn("WIKI_NESTED_UPLOAD_OK", r_live2.text)
+
+                    # 5. 布局三：扁平根目录（index.html 直接位于 zip 顶层）
+                    zip_flat = _make_wiki_zip(
+                        os.path.join(tmp, "flat_wiki.zip"),
+                        prefix="",
+                        version="5.1.2",
+                        marker="WIKI_FLAT_LAYOUT_OK",
+                        extras={"如何打开与融合至DataOG.txt": "readme"},
+                    )
+                    r_inst3 = client.post("/api/platform/wiki/install-path", json={"zip_path": zip_flat})
+                    self.assertEqual(r_inst3.status_code, 200, r_inst3.text)
+                    self.assertIn("WIKI_FLAT_LAYOUT_OK", client.get("/wiki/index.html").text)
+                    self.assertFalse(os.path.exists(os.path.join(app_dir, "wiki", "如何打开与融合至DataOG.txt")))
+
+                    # 6. 安全守卫：Zip-Slip / 可执行文件扩展名 / 非法包 / 路径错误均拒绝且完好保留既有 wiki/
+                    zip_slip = os.path.join(tmp, "evil_slip.zip")
+                    with zipfile.ZipFile(zip_slip, "w") as zf:
+                        zf.writestr("../escape.txt", "boom")
+                        zf.writestr("wiki/index.html", "<html>Data.O.G</html>")
+                    self.assertEqual(
+                        client.post("/api/platform/wiki/install-path", json={"zip_path": zip_slip}).status_code,
+                        400,
+                    )
+
+                    zip_exe = _make_wiki_zip(
+                        os.path.join(tmp, "evil_exe.zip"),
+                        prefix="wiki/",
+                        version="5.1.2",
+                        marker="BAD",
+                        extras={"wiki/evil.exe": b"MZ"},
+                    )
+                    self.assertEqual(
+                        client.post("/api/platform/wiki/install-path", json={"zip_path": zip_exe}).status_code,
+                        400,
+                    )
+
+                    zip_unrelated = os.path.join(tmp, "unrelated.zip")
+                    with zipfile.ZipFile(zip_unrelated, "w") as zf:
+                        zf.writestr("notes.txt", "not a wiki")
+                    self.assertEqual(
+                        client.post("/api/platform/wiki/install-path", json={"zip_path": zip_unrelated}).status_code,
+                        400,
+                    )
+
+                    self.assertEqual(
+                        client.post("/api/platform/wiki/install-path", json={"zip_path": os.path.join(tmp, "no_such.zip")}).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.post("/api/platform/wiki/install-path", json={"zip_path": app_dir}).status_code,
+                        400,
+                    )
+                    # 既有已安装手册不受任何非法包影响
+                    self.assertIn("WIKI_FLAT_LAYOUT_OK", client.get("/wiki/index.html").text)
+                finally:
+                    ctx.close()
+        finally:
+            if old_env is None:
+                os.environ.pop("DATAOG_WIKI_DIR", None)
+            else:
+                os.environ["DATAOG_WIKI_DIR"] = old_env
+
+        # 7. Node.js 验证左上角系统菜单「指定 Wiki 压缩包…」与「系统配置 → 版本与升级」Wiki 卡片端到端调用
+        if not getattr(sys, "frozen", False) and shutil.which("node"):
+            node_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class MockNode {
+  constructor(tag) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.children = [];
+    this.attributes = new Map();
+    this.listeners = new Map();
+    this.style = {};
+    this.dataset = {};
+    this.className = "";
+    this.textContent = "";
+    this.value = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.open = false;
+    const self = this;
+    this.classList = {
+      add(...cs) { self.className = [...new Set([...(self.className||"").split(/\s+/).filter(Boolean), ...cs])].join(" "); },
+      remove(...cs) { const s = new Set(cs); self.className = (self.className||"").split(/\s+/).filter(x => x && !s.has(x)).join(" "); },
+      contains(c) { return (self.className||"").split(/\s+/).includes(c); },
+    };
+  }
+  appendChild(c) { if (c) this.children.push(c); return c; }
+  append(...ns) { for (const n of ns) if (n) this.children.push(n); }
+  replaceChildren(...ns) { this.children = ns.filter(Boolean); }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  getAttribute(k) { return this.attributes.get(k) ?? null; }
+  addEventListener(e, fn) { (this.listeners.get(e) || this.listeners.set(e, []).get(e)).push(fn); }
+  removeEventListener() {}
+  contains() { return false; }
+  showModal() { this.open = true; }
+  close(v) { this.open = false; this.returnValue = v || ""; }
+}
+
+function collectText(node) {
+  let out = node?.textContent || "";
+  for (const c of node?.children || []) out += " " + collectText(c);
+  return out;
+}
+
+function findNode(node, pred) {
+  if (!node) return null;
+  if (pred(node)) return node;
+  for (const c of node.children || []) {
+    const hit = findNode(c, pred);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const byId = new Map([
+  ["global-modal", new MockNode("dialog")],
+  ["global-modal-title", new MockNode("h3")],
+  ["global-modal-body", new MockNode("div")],
+  ["global-modal-footer", new MockNode("div")],
+  ["global-modal-close", new MockNode("button")],
+  ["toast-container", new MockNode("div")],
+]);
+
+const fetchCalls = [];
+globalThis.Node = MockNode;
+globalThis.HTMLDialogElement = function () {};
+globalThis.HTMLDialogElement.prototype = { closedBy: "any" };
+globalThis.window = {
+  open() { return { focus() {} }; },
+  addEventListener() {},
+  removeEventListener() {},
+};
+globalThis.document = {
+  createElement: (tag) => new MockNode(tag),
+  createElementNS: (_ns, tag) => new MockNode(tag),
+  createTextNode: (t) => Object.assign(new MockNode("#text"), { textContent: String(t) }),
+  getElementById: (id) => byId.get(id) || null,
+  querySelector: () => null,
+  addEventListener() {},
+  removeEventListener() {},
+};
+globalThis.fetch = async (url, init = {}) => {
+  fetchCalls.push({ url: String(url), method: init.method || "GET", body: init.body || null });
+  if (String(url).includes("/api/platform/wiki/install-path")) {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "application/json" },
+      async json() {
+        return {
+          ok: true,
+          message: "离线功能演示手册已解压至程序目录/wiki",
+          extracted_files: 157,
+          extracted_mb: 75.2,
+          wiki: { installed: true, version: "5.1.2", file_count: 157, video_count: 10, clip_count: 66, total_mb: 75.2, target_label: "程序目录/wiki" },
+        };
+      },
+    };
+  }
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    async json() {
+      return {
+        ok: true,
+        wiki: { installed: false, version: "", file_count: 0, video_count: 0, clip_count: 0, total_mb: 0, target_label: "程序目录/wiki" },
+      };
+    },
+  };
+};
+
+const root = process.argv[1];
+const { store } = await import(pathToFileURL(path.join(root, "static/js/core/state.js")).href);
+const { SystemMenuController } = await import(pathToFileURL(path.join(root, "static/js/ui/system_menu.js")).href);
+const { UpdatesView } = await import(pathToFileURL(path.join(root, "static/js/views/updates_view.js")).href);
+
+store.updateWikiStatus({ installed: false, version: "" });
+const btn = new MockNode("button");
+const menu = new MockNode("div");
+const ctrl = new SystemMenuController({ buttonEl: btn, menuEl: menu, isAuthorizedFn: () => true });
+
+// 1. 左上角系统菜单同时含「功能演示手册」与「指定 Wiki 压缩包…」
+const zipItem = menu.children.find((c) => collectText(c).includes("指定 Wiki 压缩包"));
+if (!zipItem) throw new Error("System menu missing 指定 Wiki 压缩包 item");
+for (const fn of zipItem.listeners.get("click") || []) fn();
+if (!byId.get("global-modal").open) throw new Error("Expected Wiki zip modal to open");
+const pathInput = findNode(byId.get("global-modal-body"), (n) => n.tagName === "INPUT");
+if (!pathInput) throw new Error("Missing path input in Wiki zip dialog");
+for (const fn of pathInput.listeners.get("input") || []) fn({ target: { value: "D:\\Downloads\\DataOG-Wiki-Offline-v5.1.2.zip" } });
+const submitBtn = findNode(byId.get("global-modal-footer"), (n) => n.tagName === "BUTTON" && collectText(n).includes("解压至程序目录"));
+if (!submitBtn) throw new Error("Missing submit button in Wiki zip dialog");
+for (const fn of submitBtn.listeners.get("click") || []) await fn();
+if (!store.state.wikiStatus?.installed) throw new Error("Expected store.state.wikiStatus.installed === true");
+if (!collectText(byId.get("global-modal-body")).includes("离线手册已解压就绪")) {
+  throw new Error("Expected crisp receipt inside Wiki dialog");
+}
+ctrl.destroy();
+
+// 2. 设置 → 版本与升级 视图包含「离线功能演示手册 (Wiki)」卡片且支持输入路径解压
+const uv = new UpdatesView();
+uv.render();
+const uvText = collectText(uv.root);
+if (!uvText.includes("离线功能演示手册 (Wiki)") || !uvText.includes("解压安装") || !uvText.includes("浏览 .zip 文件")) {
+  throw new Error("UpdatesView missing Wiki zip installer controls");
+}
+uv.wikiZipPath = "/tmp/DataOG-Wiki-Offline-v5.1.2.zip";
+await uv.installWikiByPath();
+const installCalls = fetchCalls.filter((c) => c.url.includes("/api/platform/wiki/install-path"));
+if (installCalls.length < 2) {
+  throw new Error("Expected both system menu and settings to call /api/platform/wiki/install-path");
+}
+console.log("WIKI_ZIP_FRONTEND_OK");
+"""
+            proc = subprocess.run(
+                ["node", "--input-type=module", "-e", node_script, project_root],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, f"STDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+            self.assertIn("WIKI_ZIP_FRONTEND_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

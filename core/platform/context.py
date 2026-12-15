@@ -25,6 +25,7 @@ from core.platform.storage import PlatformStateStore
 from core.platform.storage_paths import resolve_private_storage_layout
 from core.platform.update_hub import UpdateHub
 from core.platform.vcs_sync import VcsSyncHub
+from core.platform.wiki_hub import WikiHub
 from core.platform.workspace_hub import WorkspaceManager
 
 
@@ -155,6 +156,12 @@ class PlatformContext:
             install_dir=install_dir,
             verifier_pubkey=verifier_pubkey,
         )
+        self.wiki_hub = WikiHub(
+            install_dir=install_dir,
+            tmp_dir=eff_tmp_dir,
+            app_version=self.app_version,
+            store=self.store,
+        )
         self.diagnostics_hub = DiagnosticsHub(self)
 
     def register_module_manifest(
@@ -227,6 +234,7 @@ class PlatformContext:
                 "repo_url": "https://github.com/artxom/DataOG",
             },
             "update_summary": self.update_hub.get_bootstrap_summary(),
+            "wiki_status": self.wiki_hub.get_bootstrap_summary(),
             "plugin_summary": self.plugin_hub.get_bootstrap_summary(),
             "plugins": self.plugin_hub.get_active_frontend_plugins(),
             "storage_mode": "SEPARATED" if self.store.is_split_storage else "COMPAT",

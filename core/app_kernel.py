@@ -168,10 +168,10 @@ def _render_wiki_not_installed_html(version: str) -> str:
         '  <main class="card">\n'
         f'    <span class="pill">Data.O.G v{ver} · 精简仅程序版</span>\n'
         "    <h1>尚未检测到本地离线演示手册</h1>\n"
-        "    <p class=\"sub\">当前为精简仅程序包（免下载大体积演示视频）。如需在软件内观看 14 支高清中文配音实景视频与 50 张分步截图，只需一步放入离线手册包即可零重启生效：</p>\n"
+        "    <p class=\"sub\">当前为精简仅程序包（免下载大体积演示视频）。如需在软件内观看 10 支高清配音串讲视频与 16 章 66 段分步微视频，导入离线手册压缩包即可零重启生效：</p>\n"
         "    <ol>\n"
         f'      <li><span class="num">1</span><span>下载同版本独立离线手册包 <code>{pkg_name}</code>。</span></li>\n'
-        '      <li><span class="num">2</span><span>将其中的 <code>wiki/</code> 文件夹解压至 <code>DataOG.exe</code> 同级目录（绿包与免权限安装目录均支持，后续升级自动保留）。</span></li>\n'
+        '      <li><span class="num">2</span><span>在工作台左上角 <code>Data.O.G ▾ → 指定 Wiki 压缩包…</code> 或「系统配置 → 版本与升级」中指定该 <code>.zip</code> 路径，程序将自动安全解压至程序目录（也可手动解压至 <code>DataOG.exe</code> 同级目录）。</span></li>\n'
         '      <li><span class="num">3</span><span>点击下方「重新检测手册」立即进入全功能平行演示系统，也可直接双击 <code>wiki/index.html</code> 离线观看。</span></li>\n'
         "    </ol>\n"
         '    <div class="actions">\n'
@@ -349,15 +349,16 @@ def create_app(
     ctx: Optional[PlatformContext] = None,
     *,
     private_root: Optional[str] = None,
+    install_dir: Optional[str] = None,
     extra_modules: Optional[List[Any]] = None,
     dev_plugin_dirs: Optional[List[str]] = None,
 ) -> FastAPI:
     base_ver = update_bootstrap.get_runtime_base_version(fallback=APP_VERSION)
     if ctx is None:
         if db_path:
-            ctx = PlatformContext(db_path=db_path, base_version=base_ver)
+            ctx = PlatformContext(db_path=db_path, install_dir=install_dir, base_version=base_ver)
         else:
-            ctx = PlatformContext(private_root=private_root, base_version=base_ver)
+            ctx = PlatformContext(private_root=private_root, install_dir=install_dir, base_version=base_ver)
     store = ctx.store
 
     # 清理旧版本遗留的内置沙盒假数据，确保纯净初始化
@@ -750,7 +751,7 @@ def create_app(
         clean_rel = str(wiki_path or "").strip().lstrip("/")
         if not clean_rel:
             clean_rel = "index.html"
-        wiki_dir = resolve_wiki_dir()
+        wiki_dir = ctx.wiki_hub.resolve_active_wiki_dir()
         if not wiki_dir:
             if clean_rel == "index.html":
                 return HTMLResponse(

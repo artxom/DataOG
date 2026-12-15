@@ -17,6 +17,7 @@ from core.platform.routes.plugins import router as plugins_router
 from core.platform.routes.standards import router as standards_router
 from core.platform.routes.updates import router as updates_router
 from core.platform.routes.vcs_sync import router as vcs_sync_router
+from core.platform.routes.wiki import router as wiki_router
 from core.platform.routes.workspaces import router as workspaces_router
 
 router = APIRouter(prefix="/api/platform", tags=["platform"])
@@ -29,6 +30,7 @@ router.include_router(workspaces_router)
 router.include_router(vcs_sync_router)
 router.include_router(diagnostics_router)
 router.include_router(updates_router)
+router.include_router(wiki_router)
 router.include_router(plugins_router)
 
 __all__ = ["extract_task_id", "router"]
