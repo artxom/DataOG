@@ -10,10 +10,30 @@ import os
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import update_bootstrap
 
 from core.platform.storage import PlatformStateStore
-from core.platform.storage_paths import _apply_hidden_dir_attrs, redact_private_storage_paths
+from core.platform.storage_paths import (
+    _apply_hidden_dir_attrs,
+    clear_readonly_attr,
+    redact_private_storage_paths,
+    same_filesystem_path,
+)
+from core.platform.vcs_sync.distribution import (
+    DIST_CATALOG_FILENAME,
+    DIST_DIR_NAME,
+    MAX_DIST_PACKAGE_BYTES,
+    canonical_dist_rel_path,
+    default_dist_preferences,
+    inspect_distribution_package_bytes,
+    is_valid_dist_rel_path,
+    make_version_dismiss_key,
+    normalize_dist_preferences,
+    scan_worktree_distribution,
+    write_catalog_json,
+)
 from core.platform.vcs_sync.backends import (
     DEFAULT_AUTO_COMMIT_INTERVAL_MINUTES,
     MAX_AUTO_COMMIT_INTERVAL_MINUTES,
@@ -62,6 +82,9 @@ from core.platform.workspace_hub import (
 _META_CONFIG_KEY = "vcs_sync_config"
 _META_STATE_KEY = "vcs_sync_state"
 _META_EVENTS_KEY = "vcs_sync_events"
+_META_DIST_PREFS_KEY = "vcs_dist_preferences"
+_META_DIST_CACHE_KEY = "vcs_dist_scan_cache"
+_META_DIST_SUMMARY_KEY = "vcs_dist_summary"
 _MAX_RECENT_EVENTS = 25
 
 
@@ -197,9 +220,13 @@ class VcsSyncHub:
         vcs_dir: str,
         tmp_dir: str,
         auto_start: bool = True,
+        update_hub: Optional[Any] = None,
+        plugin_hub: Optional[Any] = None,
     ) -> None:
         self.store = store
         self.workspace_hub = workspace_hub
+        self.update_hub = update_hub
+        self.plugin_hub = plugin_hub
         self.vcs_dir = os.path.realpath(os.path.abspath(vcs_dir))
         self.tmp_dir = os.path.realpath(os.path.abspath(tmp_dir))
 
@@ -662,6 +689,7 @@ class VcsSyncHub:
             ),
             "next_auto_sync_in_sec": next_in,
             "last_error": str(st.get("last_error") or ""),
+            "distribution": self._get_fast_distribution_summary(cfg),
         }
 
     def get_progress(self) -> Dict[str, Any]:
@@ -827,6 +855,7 @@ class VcsSyncHub:
                 ),
                 "next_auto_sync_in_sec": next_in,
                 "discovered_workspaces": list(st.get("discovered_workspaces") or []),
+                "distribution": self._get_fast_distribution_summary(cfg),
             },
             "tools": tools,
             "recent_events": self._load_events(),
@@ -992,6 +1021,8 @@ class VcsSyncHub:
                 _rmtree_force(self.vcs_dir)
                 os.makedirs(self.vcs_dir, exist_ok=True)
                 _apply_hidden_dir_attrs(self.vcs_dir)
+                self.store.save_meta(_META_DIST_CACHE_KEY, {})
+                self.store.save_meta(_META_DIST_SUMMARY_KEY, {})
             self._save_state_raw(st)
             with self._state_lock:
                 self._startup_sync_pending = False
@@ -1089,7 +1120,7 @@ class VcsSyncHub:
         if not rec:
             raise LookupError("未找到要导出的工作区")
         src_path = self.workspace_hub._get_workspace_file_path_for_record(rec)
-        if os.path.abspath(src_path) == os.path.abspath(self.store.workspace_db_path):
+        if same_filesystem_path(src_path, self.store.workspace_db_path):
             self.store.checkpoint_workspace()
         else:
             _checkpoint_sqlite_quietly(src_path)
@@ -1379,6 +1410,10 @@ class VcsSyncHub:
         )
         backend = self._build_backend(cfg)
         wt_info = backend.ensure_synced_worktree()
+        try:
+            self._scan_distribution_internal(cfg, worktree_dir=backend.worktree_dir, persist_cache=True)
+        except Exception:
+            pass
         eff_branch = str(
             wt_info.get("branch")
             or cfg.get("branch")
@@ -2426,3 +2461,681 @@ class VcsSyncHub:
                 raise VcsBackendError(safe_err) from exc
             finally:
                 self._set_busy(False, "")
+
+    # =========================================================================
+    # 团队软件更新与插件分发中枢 (_dataog_dist/ 双轨扫描、推送、安装、忽略与下架)
+    # =========================================================================
+
+    def _empty_dist_summary(self) -> Dict[str, Any]:
+        return {
+            "pending_count": 0,
+            "pending_updates": 0,
+            "pending_plugins": 0,
+            "ignored_count": 0,
+            "installed_count": 0,
+            "incompatible_count": 0,
+            "total_count": 0,
+            "invalid_count": 0,
+            "last_checked_at": "",
+            "pending_items": [],
+        }
+
+    def _load_dist_preferences(self) -> Dict[str, Any]:
+        return normalize_dist_preferences(self.store.get_meta(_META_DIST_PREFS_KEY, None))
+
+    def _save_dist_preferences(self, prefs: Dict[str, Any]) -> None:
+        self.store.save_meta(_META_DIST_PREFS_KEY, normalize_dist_preferences(prefs))
+
+    def _get_verifier_pubkey(self) -> Optional[bytes]:
+        if self.update_hub is not None and getattr(self.update_hub, "verifier_pubkey", None) is not None:
+            return getattr(self.update_hub, "verifier_pubkey")
+        if self.plugin_hub is not None and getattr(self.plugin_hub, "verifier_pubkey", None) is not None:
+            return getattr(self.plugin_hub, "verifier_pubkey")
+        return None
+
+    def _get_runtime_versions(self) -> Tuple[str, str]:
+        base_ver = str(getattr(self.update_hub, "base_version", "") or "5.2.0")
+        running_ver = str(
+            getattr(self.update_hub, "running_version", "")
+            or getattr(self.plugin_hub, "platform_version", "")
+            or base_ver
+        )
+        return base_ver, running_ver
+
+    def _scan_distribution_internal(
+        self,
+        cfg: Dict[str, Any],
+        *,
+        worktree_dir: str = "",
+        persist_cache: bool = False,
+    ) -> Dict[str, Any]:
+        enabled = bool(cfg.get("enabled") and cfg.get("repo_url"))
+        provider = str(cfg.get("provider") or "git")
+        eff_wt = worktree_dir
+        if not eff_wt and enabled:
+            try:
+                eff_wt = self._worktree_dir_for(provider, str(cfg.get("repo_url") or ""))
+            except Exception:
+                eff_wt = ""
+        old_cache = self.store.get_meta(_META_DIST_CACHE_KEY, {})
+        if not isinstance(old_cache, dict):
+            old_cache = {}
+        prefs = self._load_dist_preferences()
+
+        payload, new_cache = scan_worktree_distribution(
+            worktree_dir=eff_wt if enabled else "",
+            remote_path=str(cfg.get("remote_path") or ""),
+            update_hub=self.update_hub,
+            plugin_hub=self.plugin_hub,
+            scan_cache=old_cache,
+            preferences=prefs,
+            repo_enabled=enabled,
+            provider=provider,
+        )
+        # 严格脱敏任何失败原因字段
+        for inv in payload.get("invalid_items") or []:
+            if isinstance(inv, dict) and inv.get("reason"):
+                inv["reason"] = self._redact(str(inv["reason"]))
+        if persist_cache or new_cache != old_cache:
+            try:
+                self.store.save_meta(_META_DIST_CACHE_KEY, new_cache)
+                self.store.save_meta(_META_DIST_SUMMARY_KEY, payload.get("summary") or self._empty_dist_summary())
+            except Exception:
+                pass
+        return payload
+
+    def _get_fast_distribution_summary(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        if not cfg.get("enabled") or not cfg.get("repo_url"):
+            return self._empty_dist_summary()
+        if self.update_hub is None and self.plugin_hub is None:
+            return self._empty_dist_summary()
+        try:
+            payload = self._scan_distribution_internal(cfg, persist_cache=False)
+            return dict(payload.get("summary") or self._empty_dist_summary())
+        except Exception:
+            cached = self.store.get_meta(_META_DIST_SUMMARY_KEY, None)
+            return dict(cached) if isinstance(cached, dict) else self._empty_dist_summary()
+
+    def get_distribution(self, *, refresh: bool = False) -> Dict[str, Any]:
+        """获取团队分发清单（refresh=True 时先拉取远端 SVN/Git 最新提交再扫描）."""
+        cfg = self._load_config()
+        if refresh and cfg.get("enabled") and cfg.get("repo_url"):
+            with self._sync_lock:
+                cfg = self._load_config()
+                if cfg.get("enabled") and cfg.get("repo_url"):
+                    backend = self._build_backend(cfg)
+                    wt_info = backend.ensure_synced_worktree()
+                    st = self._load_state()
+                    if wt_info.get("remote_revision"):
+                        st["last_remote_revision"] = str(wt_info["remote_revision"])
+                        self._save_state_raw(st)
+                    return self._scan_distribution_internal(
+                        cfg,
+                        worktree_dir=backend.worktree_dir,
+                        persist_cache=True,
+                    )
+        return self._scan_distribution_internal(cfg, persist_cache=False)
+
+    def inspect_distribution_upload(self, raw_bytes: bytes, filename: str = "") -> Dict[str, Any]:
+        """验签并预检待推送至团队仓库的更新包或插件包，返回是否会替换现有同系列/同插件包."""
+        base_ver, running_ver = self._get_runtime_versions()
+        info = inspect_distribution_package_bytes(
+            raw_bytes,
+            filename,
+            base_version=base_ver,
+            running_version=running_ver,
+            verifier_pubkey=self._get_verifier_pubkey(),
+        )
+        cfg = self._load_config()
+        existing_matches: List[Dict[str, Any]] = []
+        if cfg.get("enabled") and cfg.get("repo_url"):
+            try:
+                cur_dist = self._scan_distribution_internal(cfg, persist_cache=False)
+                for item in cur_dist.get("all_items") or []:
+                    if item["kind"] != info["kind"]:
+                        continue
+                    same_group = (
+                        item.get("series") == info.get("series")
+                        if info["kind"] == "update"
+                        else item.get("target_id") == info.get("target_id")
+                    )
+                    if same_group:
+                        existing_matches.append(
+                            {
+                                "rel_path": item["rel_path"],
+                                "version": item["version"],
+                                "name": item["name"],
+                                "size_bytes": item["size_bytes"],
+                            }
+                        )
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            **info,
+            "existing_matches": existing_matches,
+        }
+
+    def publish_distribution_package(
+        self,
+        raw_bytes: bytes,
+        filename: str = "",
+        *,
+        note: str = "",
+        replace_existing: bool = True,
+        commit_message: str = "",
+    ) -> Dict[str, Any]:
+        """验签后将增量更新包或应用插件推送至 SVN/Git 团队分发目录 `_dataog_dist/`."""
+        with self._sync_lock:
+            cfg = self._load_config()
+            if not cfg.get("enabled") or not cfg.get("repo_url"):
+                raise ValueError("尚未启用 Git / SVN 版本同步，请先在「同步与配置」中绑定仓库")
+
+            provider = str(cfg.get("provider") or "git")
+            author_name = str(cfg.get("author_name") or cfg.get("username") or "Data.O.G")
+            author_email = str(cfg.get("author_email") or "dataog@local")
+            base_ver, running_ver = self._get_runtime_versions()
+            info = inspect_distribution_package_bytes(
+                raw_bytes,
+                filename,
+                base_version=base_ver,
+                running_version=running_ver,
+                verifier_pubkey=self._get_verifier_pubkey(),
+            )
+
+            kind = str(info["kind"])
+            target_id = str(info["target_id"])
+            version = str(info["version"])
+            target_rel = canonical_dist_rel_path(kind, target_id, version, filename)
+            clean_note = (note or "").replace("\x00", "").strip()[:240]
+            eff_msg = (
+                (commit_message or "").replace("\x00", "").strip()[:240]
+                or (
+                    f"[Data.O.G Dist] 推送系统增量更新 v{version}"
+                    if kind == "update"
+                    else f"[Data.O.G Dist] 推送应用插件「{info['name']}」v{version}"
+                )
+            )
+
+            self._set_busy(True, f"正在推送 {info['name']} 至 {provider.upper()}...")
+            try:
+                backend = self._build_backend(cfg)
+                commit_res: Dict[str, Any] = {}
+                replaced_paths: List[str] = []
+                for attempt in range(3):
+                    backend.ensure_synced_worktree()
+                    replaced_paths = []
+                    if replace_existing:
+                        pre_dist = self._scan_distribution_internal(
+                            cfg,
+                            worktree_dir=backend.worktree_dir,
+                            persist_cache=False,
+                        )
+                        for item in pre_dist.get("all_items") or []:
+                            if item["kind"] != kind or item["rel_path"] == target_rel:
+                                continue
+                            # 仅替换默认根 _dataog_dist 内的同系列/同插件旧包
+                            if not str(item["rel_path"]).startswith(f"{DIST_DIR_NAME}/"):
+                                continue
+                            same_group = (
+                                item.get("series") == info.get("series")
+                                if kind == "update"
+                                else item.get("target_id") == target_id
+                            )
+                            if same_group:
+                                replaced_paths.append(item["rel_path"])
+
+                    target_abs = os.path.join(backend.worktree_dir, *target_rel.split("/"))
+                    os.makedirs(os.path.dirname(target_abs), exist_ok=True)
+                    clear_readonly_attr(target_abs)
+                    with open(target_abs, "wb") as fh:
+                        fh.write(raw_bytes)
+
+                    catalog_entry = {
+                        "kind": kind,
+                        "target_id": target_id,
+                        "plugin_id": info.get("plugin_id") or "",
+                        "name": info["name"],
+                        "version": version,
+                        "series": info.get("series") or "",
+                        "min_base_version": info.get("min_base_version") or "",
+                        "min_platform_version": info.get("min_platform_version") or "",
+                        "max_platform_version": info.get("max_platform_version") or "",
+                        "sha256": info["sha256"],
+                        "size_bytes": len(raw_bytes),
+                        "release_note": clean_note or info.get("notes") or info.get("summary") or "",
+                        "published_by": author_name,
+                        "published_at": _now_str(),
+                    }
+                    catalog_rel = write_catalog_json(
+                        backend.worktree_dir,
+                        upsert_entries={target_rel: catalog_entry},
+                        remove_rel_paths=replaced_paths,
+                    )
+                    try:
+                        commit_res = backend.commit_and_push(
+                            [target_rel, catalog_rel],
+                            eff_msg,
+                            deleted_paths=replaced_paths,
+                            author_name=author_name,
+                            author_email=author_email,
+                        )
+                        break
+                    except VcsPushConflictError:
+                        if attempt >= 2:
+                            raise
+
+                new_rev = str(commit_res.get("revision") or backend.get_head_revision())
+                short_r = format_short_revision(new_rev, provider)
+                dist_payload = self._scan_distribution_internal(
+                    cfg,
+                    worktree_dir=backend.worktree_dir,
+                    persist_cache=True,
+                )
+                label = f"系统更新 v{version}" if kind == "update" else f"应用插件「{info['name']}」v{version}"
+                rep_note = f"（替换 {len(replaced_paths)} 个旧包）" if replaced_paths else ""
+                summary_msg = f"已推送{label}至 {provider.upper()} 团队分发目录 ({short_r}){rep_note}"
+                self._append_event(
+                    action="dist_publish",
+                    status="ok",
+                    revision=new_rev,
+                    message=summary_msg,
+                    provider=provider,
+                )
+                self.store.add_log("INFO", "团队分发", f"[{provider.upper()}] {summary_msg}")
+                return {
+                    "ok": True,
+                    "published": {
+                        **info,
+                        "rel_path": target_rel,
+                        "release_note": clean_note or info.get("notes") or info.get("summary") or "",
+                    },
+                    "replaced_paths": replaced_paths,
+                    "revision": new_rev,
+                    "short_revision": short_r,
+                    "message": summary_msg,
+                    "distribution": dist_payload,
+                }
+            except Exception as exc:
+                safe_err = self._redact(str(exc or "推送团队分发包失败"))
+                self._append_event(
+                    action="dist_publish",
+                    status="error",
+                    message=safe_err,
+                    provider=provider,
+                )
+                self.store.add_log("ERROR", "团队分发", f"[{provider.upper()}] {safe_err}")
+                raise VcsBackendError(safe_err) from exc
+            finally:
+                self._set_busy(False, "")
+
+    def remove_distribution_item(
+        self,
+        rel_path: str,
+        *,
+        commit_message: str = "",
+    ) -> Dict[str, Any]:
+        """从 SVN / Git 仓库 `_dataog_dist/` 下架并删除指定分发包."""
+        ok_rel, clean_rel = is_valid_dist_rel_path(rel_path, allow_catalog=False)
+        if not ok_rel or not clean_rel:
+            raise ValueError("仅允许移除 _dataog_dist/ 目录内的分发包文件")
+
+        with self._sync_lock:
+            cfg = self._load_config()
+            if not cfg.get("enabled") or not cfg.get("repo_url"):
+                raise ValueError("尚未启用 Git / SVN 版本同步")
+
+            provider = str(cfg.get("provider") or "git")
+            author_name = str(cfg.get("author_name") or cfg.get("username") or "Data.O.G")
+            author_email = str(cfg.get("author_email") or "dataog@local")
+            fname = os.path.basename(clean_rel)
+            eff_msg = (
+                (commit_message or "").replace("\x00", "").strip()[:240]
+                or f"[Data.O.G Dist] 下架分发包 {fname}"
+            )
+
+            self._set_busy(True, f"正在移除 {fname}...")
+            try:
+                backend = self._build_backend(cfg)
+                commit_res: Dict[str, Any] = {}
+                for attempt in range(3):
+                    backend.ensure_synced_worktree()
+                    real_wt = os.path.realpath(backend.worktree_dir)
+                    target_abs = os.path.realpath(os.path.join(real_wt, *clean_rel.split("/")))
+                    if not os.path.normcase(target_abs).startswith(
+                        os.path.normcase(real_wt) + os.path.normcase(os.sep)
+                    ):
+                        raise ValueError("分发包路径越界")
+                    if not os.path.isfile(target_abs):
+                        raise LookupError(f"仓库中未找到分发包: {fname}")
+
+                    parts = clean_rel.split("/")
+                    dist_idx = parts.index(DIST_DIR_NAME)
+                    dist_root_rel = "/".join(parts[: dist_idx + 1])
+                    cat_abs = os.path.join(backend.worktree_dir, *dist_root_rel.split("/"), DIST_CATALOG_FILENAME)
+                    rel_to_commit: List[str] = []
+                    if os.path.isfile(cat_abs):
+                        cat_rel = write_catalog_json(
+                            backend.worktree_dir,
+                            remove_rel_paths=[clean_rel],
+                            dist_rel_root=dist_root_rel,
+                        )
+                        rel_to_commit.append(cat_rel)
+
+                    try:
+                        commit_res = backend.commit_and_push(
+                            rel_to_commit,
+                            eff_msg,
+                            deleted_paths=[clean_rel],
+                            author_name=author_name,
+                            author_email=author_email,
+                        )
+                        break
+                    except VcsPushConflictError:
+                        if attempt >= 2:
+                            raise
+
+                new_rev = str(commit_res.get("revision") or backend.get_head_revision())
+                short_r = format_short_revision(new_rev, provider)
+                dist_payload = self._scan_distribution_internal(
+                    cfg,
+                    worktree_dir=backend.worktree_dir,
+                    persist_cache=True,
+                )
+                summary_msg = f"已从 {provider.upper()} 仓库下架分发包 {fname} ({short_r})"
+                self._append_event(
+                    action="dist_remove",
+                    status="ok",
+                    revision=new_rev,
+                    message=summary_msg,
+                    provider=provider,
+                )
+                self.store.add_log("INFO", "团队分发", f"[{provider.upper()}] {summary_msg}")
+                return {
+                    "ok": True,
+                    "removed_rel_path": clean_rel,
+                    "revision": new_rev,
+                    "short_revision": short_r,
+                    "message": summary_msg,
+                    "distribution": dist_payload,
+                }
+            except LookupError:
+                raise
+            except Exception as exc:
+                safe_err = self._redact(str(exc or "下架分发包失败"))
+                self._append_event(
+                    action="dist_remove",
+                    status="error",
+                    message=safe_err,
+                    provider=provider,
+                )
+                self.store.add_log("ERROR", "团队分发", f"[{provider.upper()}] {safe_err}")
+                raise VcsBackendError(safe_err) from exc
+            finally:
+                self._set_busy(False, "")
+
+    def install_distribution_items(self, items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        """从已同步的本地 SVN / Git 工作副本安全验签并安装选定的团队更新包/插件包."""
+        if not items:
+            raise ValueError("请至少选择一项要安装的更新或插件")
+        if len(items) > 20:
+            raise ValueError("单次最多批量安装 20 个分发包")
+
+        with self._sync_lock:
+            cfg = self._load_config()
+            if not cfg.get("enabled") or not cfg.get("repo_url"):
+                raise ValueError("尚未启用 Git / SVN 版本同步")
+
+            provider = str(cfg.get("provider") or "git")
+            backend = self._build_backend(cfg)
+            if not os.path.isdir(backend.worktree_dir):
+                backend.ensure_synced_worktree()
+
+            real_wt = os.path.realpath(backend.worktree_dir)
+            norm_wt = os.path.normcase(real_wt)
+            norm_sep = os.path.normcase(os.sep)
+            base_ver, running_ver = self._get_runtime_versions()
+            verifier_pk = self._get_verifier_pubkey()
+
+            prefs = self._load_dist_preferences()
+            prefs_changed = False
+            results: List[Dict[str, Any]] = []
+            any_restart_required = False
+            installed_count = 0
+            failed_count = 0
+
+            for req in items:
+                raw_rel = str((req or {}).get("rel_path") or "").strip()
+                exp_sha = str((req or {}).get("sha256") or "").strip().lower()
+                ok_rel, clean_rel = is_valid_dist_rel_path(raw_rel, allow_catalog=False)
+                if not ok_rel or not clean_rel:
+                    failed_count += 1
+                    results.append(
+                        {
+                            "ok": False,
+                            "rel_path": raw_rel,
+                            "error": "非法的分发包相对路径",
+                        }
+                    )
+                    continue
+
+                full_abs = os.path.realpath(os.path.join(real_wt, *clean_rel.split("/")))
+                if not os.path.normcase(full_abs).startswith(norm_wt + norm_sep) or not os.path.isfile(full_abs):
+                    failed_count += 1
+                    results.append(
+                        {
+                            "ok": False,
+                            "rel_path": clean_rel,
+                            "error": "本地同步工作副本中未找到该分发包，请先重新同步",
+                        }
+                    )
+                    continue
+
+                try:
+                    fsize = os.path.getsize(full_abs)
+                    if fsize <= 0 or fsize > MAX_DIST_PACKAGE_BYTES:
+                        raise ValueError("分发包体积不合法或超出安全上限")
+                    with open(full_abs, "rb") as fh:
+                        raw_bytes = fh.read(MAX_DIST_PACKAGE_BYTES + 1)
+                    info = inspect_distribution_package_bytes(
+                        raw_bytes,
+                        os.path.basename(clean_rel),
+                        base_version=base_ver,
+                        running_version=running_ver,
+                        verifier_pubkey=verifier_pk,
+                    )
+                    if exp_sha and exp_sha not in (
+                        str(info.get("sha256") or "").lower(),
+                        str(info.get("file_sha256") or "").lower(),
+                    ):
+                        raise ValueError("分发包内容已发生变化，请刷新列表后重试")
+
+                    kind = str(info["kind"])
+                    ver = str(info["version"])
+                    target_id = str(info["target_id"])
+                    fname = os.path.basename(clean_rel)
+
+                    if kind == "update":
+                        if self.update_hub is None:
+                            raise RuntimeError("系统增量更新服务未就绪")
+                        inst_res = self.update_hub.install_update_bytes(
+                            raw_bytes,
+                            fname,
+                            source="vcs_dist",
+                        )
+                    else:
+                        if self.plugin_hub is None:
+                            raise RuntimeError("应用插件服务未就绪")
+                        inst_res = self.plugin_hub.install_plugin_bytes(
+                            raw_bytes,
+                            fname,
+                            source="vcs_dist",
+                        )
+
+                    req_restart = bool(inst_res.get("restart_required"))
+                    any_restart_required = any_restart_required or req_restart
+                    installed_count += 1
+
+                    # 用户主动安装后，自动清理该项曾经的静默规则
+                    vkey = make_version_dismiss_key(kind, target_id, ver)
+                    if vkey in prefs["dismissed_versions"]:
+                        prefs["dismissed_versions"].pop(vkey, None)
+                        prefs_changed = True
+                    if kind == "plugin" and target_id in prefs["muted_plugins"]:
+                        prefs["muted_plugins"].pop(target_id, None)
+                        prefs_changed = True
+
+                    results.append(
+                        {
+                            "ok": True,
+                            "kind": kind,
+                            "target_id": target_id,
+                            "name": info["name"],
+                            "version": ver,
+                            "rel_path": clean_rel,
+                            "restart_required": req_restart,
+                            "message": str(inst_res.get("message") or f"{info['name']} 安装就绪"),
+                        }
+                    )
+                    self.store.add_log(
+                        "INFO",
+                        "团队分发",
+                        f"[{provider.upper()}] 已安装团队推送的{'增量更新' if kind == 'update' else '应用插件'} {info['name']} (v{ver})",
+                    )
+                except Exception as exc:
+                    failed_count += 1
+                    safe_err = self._redact(str(exc or "安装失败"))
+                    results.append(
+                        {
+                            "ok": False,
+                            "rel_path": clean_rel,
+                            "error": safe_err,
+                        }
+                    )
+                    self.store.add_log("ERROR", "团队分发", f"[{provider.upper()}] 安装 {os.path.basename(clean_rel)} 失败: {safe_err}")
+
+            if prefs_changed:
+                self._save_dist_preferences(prefs)
+
+            dist_payload = self._scan_distribution_internal(
+                cfg,
+                worktree_dir=backend.worktree_dir,
+                persist_cache=True,
+            )
+            if installed_count and not failed_count:
+                msg = (
+                    f"已成功安装 {installed_count} 项团队分发内容，重启 Data.O.G 后生效。"
+                    if any_restart_required
+                    else f"已成功处理 {installed_count} 项团队分发内容。"
+                )
+            elif installed_count and failed_count:
+                msg = f"已完成 {installed_count} 项安装，{failed_count} 项失败（请查看详情）。"
+            else:
+                first_err = next((r.get("error") for r in results if not r.get("ok")), "安装失败")
+                msg = str(first_err or "安装失败")
+
+            return {
+                "ok": installed_count > 0,
+                "installed_count": installed_count,
+                "failed_count": failed_count,
+                "restart_required": any_restart_required,
+                "results": results,
+                "message": msg,
+                "distribution": dist_payload,
+                "update_summary": self.update_hub.get_bootstrap_summary() if self.update_hub else None,
+                "plugin_summary": self.plugin_hub.get_bootstrap_summary() if self.plugin_hub else None,
+            }
+
+    def update_distribution_preference(
+        self,
+        *,
+        action: str,
+        kind: str = "",
+        target_id: str = "",
+        version: str = "",
+        title: str = "",
+        items: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """更新本机私有分发静默偏好（不再提示此版本 / 不再提示此插件 / 恢复提示 / 清空全部忽略）."""
+        act = str(action or "").strip().lower()
+        if act not in ("dismiss_version", "mute_plugin", "dismiss_batch", "restore", "clear_all"):
+            raise ValueError(f"不支持的分发偏好操作: {action!r}")
+
+        with self._sync_lock:
+            prefs = self._load_dist_preferences()
+            now_s = _now_str()
+
+            def _apply_one(one_act: str, k: str, tid: str, ver: str, lbl: str) -> None:
+                norm_k = str(k or "").strip().lower()
+                norm_tid = str(tid or ("dataog" if norm_k == "update" else "")).strip().lower()
+                if one_act == "dismiss_version":
+                    key = make_version_dismiss_key(norm_k, norm_tid, ver)
+                    prefs["dismissed_versions"][key] = {
+                        "kind": norm_k,
+                        "target_id": norm_tid,
+                        "version": update_bootstrap.normalize_semver(ver),
+                        "title": (lbl or f"{norm_tid} v{ver}").strip()[:120],
+                        "dismissed_at": now_s,
+                    }
+                elif one_act == "mute_plugin":
+                    if not norm_tid:
+                        raise ValueError("缺少插件标识")
+                    prefs["muted_plugins"][norm_tid] = {
+                        "plugin_id": norm_tid,
+                        "name": (lbl or norm_tid).strip()[:120],
+                        "muted_at": now_s,
+                    }
+                elif one_act == "restore":
+                    if ver:
+                        try:
+                            key = make_version_dismiss_key(norm_k, norm_tid, ver)
+                            prefs["dismissed_versions"].pop(key, None)
+                        except ValueError:
+                            pass
+                    if norm_k == "plugin" and norm_tid:
+                        prefs["muted_plugins"].pop(norm_tid, None)
+                        if not ver:
+                            for dk in [
+                                x for x in prefs["dismissed_versions"].keys() if x.startswith(f"plugin:{norm_tid}:")
+                            ]:
+                                prefs["dismissed_versions"].pop(dk, None)
+                    elif norm_k == "update" and not ver:
+                        for dk in [
+                            x for x in prefs["dismissed_versions"].keys() if x.startswith("update:")
+                        ]:
+                            prefs["dismissed_versions"].pop(dk, None)
+
+            if act == "clear_all":
+                prefs = default_dist_preferences()
+                msg = "已恢复所有团队分发提醒"
+            elif act == "dismiss_batch":
+                batch = list(items or ())
+                if not batch:
+                    raise ValueError("缺少要忽略的分发项")
+                for entry in batch:
+                    ek = str((entry or {}).get("kind") or "").strip().lower()
+                    etid = str((entry or {}).get("target_id") or "").strip()
+                    ever = str((entry or {}).get("version") or "").strip()
+                    elbl = str((entry or {}).get("title") or "").strip()
+                    escope = str((entry or {}).get("scope") or "").strip().lower()
+                    if ek == "plugin" and escope == "plugin":
+                        _apply_one("mute_plugin", ek, etid, ever, elbl)
+                    else:
+                        _apply_one("dismiss_version", ek, etid, ever, elbl)
+                msg = f"已设置不再提示选定的 {len(batch)} 项内容"
+            else:
+                _apply_one(act, kind, target_id, version, title)
+                msg = (
+                    "已恢复提醒"
+                    if act == "restore"
+                    else ("已设置不再提示此插件" if act == "mute_plugin" else "已设置不再提示此版本")
+                )
+
+            self._save_dist_preferences(prefs)
+            cfg = self._load_config()
+            dist_payload = self._scan_distribution_internal(cfg, persist_cache=True)
+            return {
+                "ok": True,
+                "message": msg,
+                "distribution": dist_payload,
+            }

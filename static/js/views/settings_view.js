@@ -118,6 +118,9 @@ export class SettingsView {
     const vcs = store.state.vcsSync;
     if (!vcs?.enabled) return null;
     if (vcs.status === "error") return badge("异常", "danger");
+    if (Number(vcs.distribution?.pending_count || 0) > 0) {
+      return badge(`可更新 ${vcs.distribution.pending_count}`, "info");
+    }
     if (vcs.local_rollback_revision) return badge("本地回退", "warn");
     if (vcs.has_local_changes) return badge("待提交", "warn");
     return badge((vcs.provider || "git").toUpperCase(), "success");
@@ -164,6 +167,9 @@ export class SettingsView {
     if (this.activeSection === "workspaces") {
       this.workspacePane.refreshFromServer();
     } else if (this.activeSection === "vcs_sync") {
+      if (context?.tab) {
+        this.vcsSyncPane.setActiveTab(context.tab);
+      }
       this.vcsSyncPane.refreshFromServer();
     } else if (this.activeSection === "knowledge") {
       this.knowledgePane.refreshFromServer();

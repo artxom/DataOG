@@ -339,6 +339,45 @@ export const vcsApi = {
     requestJson("/api/platform/vcs/rollback", { method: "POST", body: payload }),
   disconnect: (payload = {}) =>
     requestJson("/api/platform/vcs/disconnect", { method: "POST", body: payload }),
+  distribution: ({ refresh = false } = {}) =>
+    requestJson(`/api/platform/vcs/distribution?refresh=${refresh ? "true" : "false"}`, {
+      cache: "no-store",
+    }),
+  refreshDistribution: () =>
+    requestJson("/api/platform/vcs/distribution/refresh", { method: "POST" }),
+  inspectDistribution: (file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return uploadFormData("/api/platform/vcs/distribution/inspect", fd);
+  },
+  publishDistribution: (
+    file,
+    { note = "", replaceExisting = true, commitMessage = "" } = {}
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (note) fd.append("note", note);
+    fd.append("replace_existing", replaceExisting ? "true" : "false");
+    if (commitMessage) fd.append("commit_message", commitMessage);
+    return uploadFormData("/api/platform/vcs/distribution/publish", fd);
+  },
+  installDistribution: (items) =>
+    requestJson("/api/platform/vcs/distribution/install", {
+      method: "POST",
+      body: { items },
+    }),
+  setDistributionPreference: (payload) =>
+    requestJson("/api/platform/vcs/distribution/preference", {
+      method: "POST",
+      body: payload,
+    }),
+  removeDistributionItem: (relPath, commitMessage = "") => {
+    const qs = new URLSearchParams({ rel_path: String(relPath || "") });
+    if (commitMessage) qs.set("commit_message", String(commitMessage));
+    return requestJson(`/api/platform/vcs/distribution/item?${qs.toString()}`, {
+      method: "DELETE",
+    });
+  },
 };
 
 export const standardsApi = {

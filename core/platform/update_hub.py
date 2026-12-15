@@ -237,7 +237,13 @@ class UpdateHub:
             "current_running_version": self.running_version,
         }
 
-    def install_update_bytes(self, raw_bytes: bytes, filename: str = "") -> Dict[str, Any]:
+    def install_update_bytes(
+        self,
+        raw_bytes: bytes,
+        filename: str = "",
+        *,
+        source: str = "upload",
+    ) -> Dict[str, Any]:
         """校验签名与兼容性并安装到 Layer 2，返回更新后状态."""
         verified = update_bootstrap.verify_update_package_bytes(
             raw_bytes,
@@ -270,7 +276,7 @@ class UpdateHub:
             updates_dir=self.updates_dir,
             base_version=self.base_version,
             verifier_pubkey=self.verifier_pubkey,
-            source="upload",
+            source=source or "upload",
             source_filename=os.path.basename(filename or ""),
         )
         ver = res["version"]

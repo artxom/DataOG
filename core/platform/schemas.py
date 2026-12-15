@@ -323,6 +323,32 @@ class VcsSyncDisconnectPayload(BaseModel):
     clear_cache: bool = False
 
 
+class VcsDistInstallItem(BaseModel):
+    rel_path: str = Field(..., min_length=1, max_length=512)
+    sha256: str = Field(default="", max_length=128)
+
+
+class VcsDistInstallPayload(BaseModel):
+    items: List[VcsDistInstallItem] = Field(..., min_length=1, max_length=20)
+
+
+class VcsDistPrefItem(BaseModel):
+    kind: str = Field(default="", max_length=32)
+    target_id: str = Field(default="", max_length=128)
+    version: str = Field(default="", max_length=64)
+    title: str = Field(default="", max_length=120)
+    scope: str = Field(default="", max_length=32)
+
+
+class VcsDistPreferencePayload(BaseModel):
+    action: str = Field(..., min_length=1, max_length=32)
+    kind: str = Field(default="", max_length=32)
+    target_id: str = Field(default="", max_length=128)
+    version: str = Field(default="", max_length=64)
+    title: str = Field(default="", max_length=120)
+    items: Optional[List[VcsDistPrefItem]] = None
+
+
 class WikiInstallPathPayload(BaseModel):
     zip_path: str = Field(..., min_length=1, max_length=1024)
 

@@ -645,18 +645,24 @@ class DiagnosticsHub:
             except OSError:
                 return 0
 
-        def _journal_mode(p: Optional[str]) -> str:
+        priv_db = getattr(store, "private_db_path", "") if store else ""
+        ws_db = getattr(store, "workspace_db_path", "") if store else ""
+
+        def _journal_mode(p: Optional[str], kind: str = "") -> str:
             if not p or not os.path.isfile(p):
                 return "NONE"
             try:
+                if store is not None and kind in ("private", "workspace"):
+                    with store._lock:
+                        cm = store._get_private_conn() if kind == "private" else store._get_workspace_conn()
+                        with cm as conn:
+                            row = conn.execute("PRAGMA journal_mode;").fetchone()
+                            return str(row[0]).upper() if row else "UNKNOWN"
                 with contextlib.closing(sqlite3.connect(p, timeout=2.0)) as conn:
                     row = conn.execute("PRAGMA journal_mode;").fetchone()
                     return str(row[0]).upper() if row else "UNKNOWN"
             except Exception:
                 return "UNKNOWN"
-
-        priv_db = getattr(store, "private_db_path", "") if store else ""
-        ws_db = getattr(store, "workspace_db_path", "") if store else ""
 
         table_counts: Dict[str, int] = {}
         if store is not None:
@@ -761,8 +767,8 @@ class DiagnosticsHub:
                     "private_wal_size_bytes": _file_size(f"{priv_db}-wal" if priv_db else ""),
                     "workspace_db_size_bytes": _file_size(ws_db),
                     "workspace_wal_size_bytes": _file_size(f"{ws_db}-wal" if ws_db else ""),
-                    "private_journal_mode": _journal_mode(priv_db),
-                    "workspace_journal_mode": _journal_mode(ws_db),
+                    "private_journal_mode": _journal_mode(priv_db, "private"),
+                    "workspace_journal_mode": _journal_mode(ws_db, "workspace"),
                     "table_counts": table_counts,
                 },
                 "network_proxy": {

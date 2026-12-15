@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from core.platform.context import PlatformContext, get_platform_context
 from core.platform.http_utils import json_error as _err
 from core.platform.schemas import (
+    VcsDistInstallPayload,
+    VcsDistPreferencePayload,
     VcsSyncCommitPayload,
     VcsSyncConfigPayload,
     VcsSyncDetectToolPayload,
@@ -17,6 +19,7 @@ from core.platform.schemas import (
     VcsSyncTestPayload,
 )
 from core.platform.storage_paths import redact_private_storage_paths
+from core.platform.vcs_sync.distribution import MAX_DIST_PACKAGE_BYTES
 
 router = APIRouter()
 
@@ -225,5 +228,146 @@ async def api_vcs_disconnect(
             **status_data,
             "message": "已停用版本同步",
         }
+    except Exception as exc:
+        return _safe_vcs_err(ctx, exc, 400)
+
+
+async def _read_dist_upload_bounded(file: UploadFile) -> bytes:
+    raw = await file.read(MAX_DIST_PACKAGE_BYTES + 1)
+    if len(raw) > MAX_DIST_PACKAGE_BYTES:
+        raise ValueError(f"分发包体积超过 {MAX_DIST_PACKAGE_BYTES // (1024 * 1024)} MB 安全上限")
+    return raw
+
+
+@router.get("/vcs/distribution")
+async def api_vcs_distribution_list(
+    refresh: bool = Query(default=False),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        dist = await run_in_threadpool(ctx.vcs_sync_hub.get_distribution, refresh=refresh)
+        return {"ok": True, "distribution": dist}
+    except Exception as exc:
+        return _safe_vcs_err(ctx, exc, 400)
+
+
+@router.post("/vcs/distribution/refresh")
+async def api_vcs_distribution_refresh(
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        dist = await run_in_threadpool(ctx.vcs_sync_hub.get_distribution, refresh=True)
+        vcs_summary = await run_in_threadpool(ctx.vcs_sync_hub.get_bootstrap_summary)
+        pending_cnt = int((dist.get("summary") or {}).get("pending_count") or 0)
+        msg = (
+            f"已检查仓库分发目录，发现 {pending_cnt} 项可安装的更新或插件"
+            if pending_cnt > 0
+            else "已检查仓库分发目录，当前无新增可安装项"
+        )
+        return {
+            "ok": True,
+            "distribution": dist,
+            "vcs_sync": vcs_summary,
+            "message": msg,
+        }
+    except Exception as exc:
+        return _safe_vcs_err(ctx, exc, 400)
+
+
+@router.post("/vcs/distribution/inspect")
+async def api_vcs_distribution_inspect(
+    file: UploadFile = File(...),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        raw = await _read_dist_upload_bounded(file)
+        info = await run_in_threadpool(
+            ctx.vcs_sync_hub.inspect_distribution_upload,
+            raw,
+            file.filename or "",
+        )
+        return info
+    except Exception as exc:
+        return _safe_vcs_err(ctx, exc, 400)
+
+
+@router.post("/vcs/distribution/publish")
+async def api_vcs_distribution_publish(
+    file: UploadFile = File(...),
+    note: str = Form(default=""),
+    replace_existing: bool = Form(default=True),
+    commit_message: str = Form(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        raw = await _read_dist_upload_bounded(file)
+        res = await run_in_threadpool(
+            ctx.vcs_sync_hub.publish_distribution_package,
+            raw,
+            file.filename or "",
+            note=note,
+            replace_existing=bool(replace_existing),
+            commit_message=commit_message,
+        )
+        vcs_summary = await run_in_threadpool(ctx.vcs_sync_hub.get_bootstrap_summary)
+        return {**res, "vcs_sync": vcs_summary}
+    except Exception as exc:
+        return _safe_vcs_err(ctx, exc, 400)
+
+
+@router.post("/vcs/distribution/install")
+async def api_vcs_distribution_install(
+    payload: VcsDistInstallPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        items_dicts = [it.model_dump() for it in payload.items]
+        res = await run_in_threadpool(ctx.vcs_sync_hub.install_distribution_items, items_dicts)
+        vcs_summary = await run_in_threadpool(ctx.vcs_sync_hub.get_bootstrap_summary)
+        if not res.get("ok"):
+            return _err(str(res.get("message") or "安装团队分发内容失败"), 400)
+        return {**res, "vcs_sync": vcs_summary}
+    except Exception as exc:
+        return _safe_vcs_err(ctx, exc, 400)
+
+
+@router.post("/vcs/distribution/preference")
+async def api_vcs_distribution_preference(
+    payload: VcsDistPreferencePayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        batch_items = [it.model_dump() for it in payload.items] if payload.items else None
+        res = await run_in_threadpool(
+            ctx.vcs_sync_hub.update_distribution_preference,
+            action=payload.action,
+            kind=payload.kind,
+            target_id=payload.target_id,
+            version=payload.version,
+            title=payload.title,
+            items=batch_items,
+        )
+        vcs_summary = await run_in_threadpool(ctx.vcs_sync_hub.get_bootstrap_summary)
+        return {**res, "vcs_sync": vcs_summary}
+    except Exception as exc:
+        return _safe_vcs_err(ctx, exc, 400)
+
+
+@router.delete("/vcs/distribution/item")
+async def api_vcs_distribution_remove(
+    rel_path: str = Query(..., min_length=1, max_length=512),
+    commit_message: str = Query(default="", max_length=240),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    try:
+        res = await run_in_threadpool(
+            ctx.vcs_sync_hub.remove_distribution_item,
+            rel_path,
+            commit_message=commit_message,
+        )
+        vcs_summary = await run_in_threadpool(ctx.vcs_sync_hub.get_bootstrap_summary)
+        return {**res, "vcs_sync": vcs_summary}
+    except LookupError as exc:
+        return _safe_vcs_err(ctx, exc, 404)
     except Exception as exc:
         return _safe_vcs_err(ctx, exc, 400)

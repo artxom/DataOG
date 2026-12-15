@@ -15,7 +15,9 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import tempfile
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import unquote, urlsplit
 
@@ -553,16 +555,45 @@ def diff_and_apply_bundle_to_worktree(
 
     if write_changes:
         for _inner, target_abs, raw_bytes in to_write:
+            target_lp = _win_long_path(target_abs)
             os.makedirs(_win_long_path(os.path.dirname(target_abs)), exist_ok=True)
-            with open(_win_long_path(target_abs), "wb") as fh:
-                fh.write(raw_bytes)
+            last_write_err: Optional[OSError] = None
+            for attempt in range(5):
+                try:
+                    if os.path.exists(target_lp):
+                        try:
+                            os.chmod(target_lp, stat.S_IWRITE | stat.S_IREAD)
+                        except OSError:
+                            pass
+                    with open(target_lp, "wb") as fh:
+                        fh.write(raw_bytes)
+                    last_write_err = None
+                    break
+                except PermissionError as exc:
+                    last_write_err = exc
+                    time.sleep(0.06 * (attempt + 1))
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) in (5, 32, 33):
+                        last_write_err = exc
+                        time.sleep(0.06 * (attempt + 1))
+                    else:
+                        raise
+            if last_write_err is not None:
+                raise last_write_err
         for del_abs in to_delete_abs:
             del_lp = _win_long_path(del_abs)
             if os.path.isfile(del_lp):
-                try:
-                    os.remove(del_lp)
-                except OSError:
-                    pass
+                for attempt in range(3):
+                    try:
+                        os.chmod(del_lp, stat.S_IWRITE | stat.S_IREAD)
+                    except OSError:
+                        pass
+                    try:
+                        os.remove(del_lp)
+                        break
+                    except OSError:
+                        if attempt < 2:
+                            time.sleep(0.05 * (attempt + 1))
 
     return diff
 
