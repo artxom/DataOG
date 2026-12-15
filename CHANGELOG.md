@@ -8,6 +8,30 @@
 
 ---
 
+## [5.1.2] - 2026-12-15
+
+> **全功能实景 Wiki 操作手册全面刷新与三款官方自研插件完整入驻 (`v5.1.2` 基线)**：依据 `v5.0.1–v5.1.1` 全量新增特性与单仓三款官方自研插件（**便利工具箱 `v1.2.0`**、**数据迁移 `v1.3.0`** 含 macOS Rust Sidecar、**渤海银行行内平台对接 `v1.0.4`**），严格按 `wiki-editorial` 干练务实同行标准全面重录并重构离线/内嵌双态实景操作手册——涵盖 **10 支高清配音与磨砂中文字幕串讲视频（总长约 22 分钟）** 与 **16 章 66 段静音循环步骤轨迹微视频（共 152 份媒体资产，零缺失零孤立）**；同时升级 `tools/wiki_studio/` 支持插件变更感知、强化 `FORBIDDEN_READER_TOKENS` 双向红线门禁与多音字词库，并修复 macOS `PingFang.ttc` 字幕字体索引偏移导致的简体缺字缺陷。
+
+### Added
+- **三款官方扩展插件完整实景 Wiki 演示与手册专章 (`tools/wiki_studio/film_videos_plugins.py`, `film_clips_part4.py`, `build_wiki_data.py`, `wiki/`)**：
+  - **便利工具箱 (`toolkit v1.2.0`，`vid-plugin-toolkit` + `ch14-plugin-toolkit`)**：实景录屏演示 `dws_overdue_five_class_d` 批量日期复制（`+36 行` 完成回执）、真实持锁会话扫描与表锁清场守护、跨库/同库表结构同步至隔离 Schema 与不可篡改 SHA-256 审计回执账本；
+  - **数据迁移 (`data_migrator v1.3.0`，`vid-plugin-data-migrator` + `ch15-plugin-data-migrator`)**：实景演示内置 Rust Sidecar (`data-migrator-worker 1.3.0`) 握手诊断与性能自检、PROD/UAT 环境分级写锁保护、`华为 DWS 生产库 (PROD 只读拉取) → 核心 MySQL (UAT 目标写入)` 实时流式迁移（1,500 行 / 235 ms）、跨库行数与 `DECIMAL` 金额轧差验收（零差异通过）、方案集轻定时、无密码 CLI 清单导出及 Apple Wallet 历史回执；
+  - **渤海银行行内平台对接 (`cbhb v1.0.4`，`vid-plugin-cbhb` + `ch16-plugin-cbhb`)**：实景演示 Schema 融合落标成果与批量治理配置、词表硬约束 AI 批量推断与前后对比采纳、字段逻辑/业务主键校准与外键词表维护、历史 DDM 回导及 PG (29 列) / DWS (28 列) 双模板合规导出。
+- **Wiki 前端插件专区与影院筛选升级 (`wiki/assets/js/wiki_app.js`, `wiki/assets/css/wiki.css`)**：
+  - 全景导览页拆分呈现 **「六大核心应用」** 与 **「官方扩展插件」**（带插件版本徽章与专属矢量图标）；视频影院页新增 **`官方插件 (3)`** 分组筛选标签；全量界面文案按干练务实标准精修并维持 100% 零 `innerHTML` / 零内联脚本安全防线。
+
+### Changed
+- **六大核心应用实景 Wiki 全面对齐 `v5.0.1–v5.1.2` 最新交互 (`tools/wiki_studio/film_videos.py`, `film_clips_part1/2/3.py`, `bootstrap_sandbox.py`, `mock_llm_server.py`)**：
+  - 刷新全景导览 (`vid-overview`) 与系统配置 (`vid-settings`)，纳入独立应用窗口、无黑框静默运行、单实例复用、左上角「退出 Data.O.G」与三款官方插件全景；
+  - 全面重录「数据比对」(`vid-comparator` + `ch08-cross-compare` 5 步微视频)，实景展示 `v5.1.0` 跨 Tab 库对横幅条、历史未归属表对收件箱反查归组、混合相似度匹配、全左对齐 Diff 结构对照表、AI 血缘解析与只读全量核对回执；
+  - 全面重录「数据探查」(`vid-explorer` + `ch10-sql-editor` 5 步微视频)，新增 `ch10_step04_paste_rows` 实景演示 `v5.1.1` Excel/CSV 多行粘贴新增、`调整粘贴` 列映射预览弹窗与单批次精准撤销。
+- **Wiki 录制产线工程加固 (`tools/wiki_studio/chapter_map.json`, `cli.py`, `pronunciation.py`, `pronunciation_lexicon.json`, `verify_wiki_e2e.py`, `README.md`)**：
+  - `chapter_map.json` 升级至 `schema_version 2.1`（10 支串讲 + 16 章），新增 `plugins/{toolkit,data_migrator,cbhb}/**` 变更感知规则；`cli.py` 将 `wiki-editorial` 双向红线禁用词纳入 `FORBIDDEN_READER_TOKENS` 长期守卫；`pronunciation.py` AST 扫描扩展覆盖 `film_videos_plugins.py` 并补充 `轧差`/`粘贴行`/`总行数`/`命令行`/`重入` 词典规则（53 段解说、49 处自动纠偏、0 处未覆盖风险）；
+  - 修复 `media_engine.py` 在 macOS `PingFang.ttc` 下误取 `PingFang TC` 索引导致「杀 / 杂 / 迟」等简体字在字幕中缺字的缺陷，改为按字族显式探测 `PingFang SC`，并为 `compose_final_video` 增加 `poster_scene_idx` 锁定代表封面帧；
+  - 同步升级 `5.1.1 -> 5.1.2` 至全仓版本声明与文档（保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变）；`tests/test_wiki_manual_and_system_menu.py` 同步校验 10 支串讲、16 章 66 段微视频、152 份媒体资产与插件变更感知规则，离线 `file://` 与内嵌 `/wiki/` 双模式真实浏览器 E2E、210 项单元测试与 `--smoke-test` 100% 通过。
+
+---
+
 ## [5.1.1] - 2026-12-14
 
 > **「数据探查」在线编辑支持从 Excel / CSV 直接多行粘贴新增**：在可编辑结果网格中直接按 `⌘V` / `Ctrl+V`（含刚点击 `+ 新增行` 聚焦空白行单元格时）或点击工具栏 **`粘贴行`**，即可自动解析 Excel/WPS/Google Sheets（Tab TSV、HTML 表格回退）与逗号/分号 CSV 多行数据并按原始顺序批量追加为待提交 `INSERT` 草稿行；智能识别英文列名与**中文字段注释表头**、自动跳过自增主键列、精确区分 `NULL` / `\N` / `DEFAULT` / 空串，并在底部悬浮条提供 **`调整粘贴`** 可视化列映射预览与单批次精准撤销（不影响其他手工编辑草稿），同时将单次在线编辑批量上限从 `500` 条提升至 `2000` 条。

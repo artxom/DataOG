@@ -102,6 +102,10 @@ PINYIN_TO_MONOPHONE: Dict[str, str] = {
     "jie4": "界",
     "zhuo2": "卓",
     "de2": "德",
+    "ga2": "嘎",
+    "zha2": "扎",
+    "qie1": "切",
+    "ka3": "卡",
 }
 
 # 英文缩写与品牌朗读优化（仅用于语音轨，保持字幕规范写法）
@@ -109,9 +113,17 @@ TTS_ACRONYM_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ("Data.O.G", "Data O G"),
     (".dataog.db", " dataog 点 db"),
     (".dogapp", " dogapp"),
+    (".dogarc", " dogarc"),
+    ("v5.1.2", "五点一点二"),
+    ("5.1.2", "五点一点二"),
+    ("v5.1.1", "五点一点一"),
+    ("v5.1.0", "五点一"),
     ("v5.0.0", "五点零"),
     ("5.0.0", "五点零"),
     ("5.0", "五点零"),
+    ("v1.3.0", "一点三"),
+    ("v1.2.0", "一点二"),
+    ("v1.0.4", "一点零点四"),
     ("GaussDB(DWS)", "华为 D W S"),
     ("GaussDB", "高斯数据库"),
     ("Inceptor", "星环"),
@@ -120,15 +132,31 @@ TTS_ACRONYM_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
     ("SQL", "S Q L"),
     ("XML", "X M L"),
     ("DDL", "D D L"),
+    ("DDM", "D D M"),
     ("CSV", "C S V"),
+    ("TSV", "T S V"),
     ("HTML", "H T M L"),
     ("JDBC", "J D B C"),
     ("Git/SVN", "Git 和 S V N"),
     ("SVN", "S V N"),
+    ("CLI", "C L I"),
+    ("SSE", "S S E"),
+    ("API", "A P I"),
+    ("JSON", "JSON"),
+    ("SHA-256", "SHA 二五六"),
     ("NVARCHAR2", "N VARCHAR 2"),
     ("EXPLAIN", "Explain"),
     ("CONFIRM", "Confirm"),
+    ("NULL", "Null"),
+    ("COPY", "Copy"),
+    ("PROD", "PROD"),
+    ("UAT", "UAT"),
+    ("DEV", "DEV"),
+    ("PK", "P K"),
+    ("Diff", "Diff"),
     ("⌘K", "Command K"),
+    ("⌘V", "Command V"),
+    ("⌘S", "Command S"),
     ("/goal", "goal 任务模式"),
     ("Goal", "Goal"),
     ("N:1", "多对一"),
@@ -514,32 +542,41 @@ def audit_texts(items: Sequence[Tuple[str, str]]) -> Dict[str, Any]:
 
 
 def extract_film_video_narrations(film_videos_path: Optional[Path] = None) -> List[Tuple[str, str]]:
-    """纯标准库 AST 静态解析 film_videos.py 中的全部 SceneSpec 字幕/口播文本（不触发 playwright 依赖）."""
+    """纯标准库 AST 静态解析 film_videos.py（及可选 film_videos_plugins.py）中的全部 SceneSpec 字幕/口播文本."""
     import ast
 
-    p = film_videos_path or (Path(__file__).resolve().parent / "film_videos.py")
-    tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+    if film_videos_path is not None:
+        paths = [film_videos_path]
+    else:
+        base_dir = Path(__file__).resolve().parent
+        paths = [base_dir / "film_videos.py"]
+        plg_path = base_dir / "film_videos_plugins.py"
+        if plg_path.is_file():
+            paths.append(plg_path)
+
     out: List[Tuple[str, str]] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if fn_name != "SceneSpec":
-                continue
-            pos_strs: List[Optional[str]] = []
-            for arg in node.args:
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    pos_strs.append(arg.value)
-                else:
-                    pos_strs.append(None)
-            kw_map: Dict[str, str] = {}
-            for kw in node.keywords:
-                if kw.arg and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
-                    kw_map[kw.arg] = kw.value.value
-            scene_id = kw_map.get("scene_id") or (pos_strs[0] if len(pos_strs) > 0 else "") or "unknown"
-            spoken = kw_map.get("spoken") or (pos_strs[3] if len(pos_strs) > 3 else None)
-            subtitle = kw_map.get("subtitle") or (pos_strs[2] if len(pos_strs) > 2 else "") or ""
-            text = spoken or subtitle
-            if text:
-                out.append((scene_id, text))
+    for p in paths:
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if fn_name != "SceneSpec":
+                    continue
+                pos_strs: List[Optional[str]] = []
+                for arg in node.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        pos_strs.append(arg.value)
+                    else:
+                        pos_strs.append(None)
+                kw_map: Dict[str, str] = {}
+                for kw in node.keywords:
+                    if kw.arg and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        kw_map[kw.arg] = kw.value.value
+                scene_id = kw_map.get("scene_id") or (pos_strs[0] if len(pos_strs) > 0 else "") or "unknown"
+                spoken = kw_map.get("spoken") or (pos_strs[3] if len(pos_strs) > 3 else None)
+                subtitle = kw_map.get("subtitle") or (pos_strs[2] if len(pos_strs) > 2 else "") or ""
+                text = spoken or subtitle
+                if text:
+                    out.append((scene_id, text))
     return out

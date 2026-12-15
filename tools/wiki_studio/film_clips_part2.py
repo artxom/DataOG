@@ -34,7 +34,14 @@ def _open_dock(page: Any, cur: CursorHelper, app_id: str, wait_ms: int = 550) ->
 
 def _switch_std_tab(page: Any, cur: CursorHelper, label: str, wait_ms: int = 650) -> None:
     vis = _active_win(page)
-    cur.click(vis.locator(".win-titlebar-center button", has_text=label).first, pause_ms=wait_ms)
+    btn = vis.locator(".win-titlebar-center button", has_text=label).first
+    btn.wait_for(state="visible", timeout=8000)
+    cur.click(btn, pause_ms=wait_ms)
+    # 防止首次挂载标准字典回调 refreshHeader() 在点击瞬间重绘顶栏导致切换落空
+    if vis.locator(".win-titlebar-center button.is-active", has_text=label).count() == 0:
+        btn = vis.locator(".win-titlebar-center button", has_text=label).first
+        btn.click(timeout=5000)
+        page.wait_for_timeout(wait_ms)
 
 
 def record_ch05_std_dict_clips() -> Dict[str, Any]:
@@ -81,9 +88,9 @@ def record_ch05_std_dict_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch05_step01_search", "按关键字秒搜国发银行 164 条标准", step1_search, post_hold=1.4),
-            StepClipSpec("ch05_step02_edit_modal", "切换不同数据库格式并打开详情编辑", step2_edit_formats, post_hold=1.6),
-            StepClipSpec("ch05_step03_import_wizard", "打开两步模板向导批量导入 Excel 字典", step3_import, post_hold=1.6),
+            StepClipSpec("ch05_step01_search", "按关键词检索 164 条标准字典", step1_search, post_hold=1.4),
+            StepClipSpec("ch05_step02_edit_modal", "切换多方言物理格式并编辑条目", step2_edit_formats, post_hold=1.6),
+            StepClipSpec("ch05_step03_import_wizard", "通过两步向导批量导入 Excel 字典", step3_import, post_hold=1.6),
         ],
     )
 
@@ -176,11 +183,11 @@ def record_ch06_std_migrate_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch06_step01_compliance", "点选左侧表查看字段差异与达标状态", step1_compliance, post_hold=1.6),
-            StepClipSpec("ch06_step02_adaptation", "打开对标设置并实时试算字符扩容适配", step2_adaptation, post_hold=1.6),
-            StepClipSpec("ch06_step03_queue_verify", "切到执行队列并实时核验所有待改项", step3_queue, post_hold=1.6),
-            StepClipSpec("ch06_step04_live_alter", "勾选合同表待改项并安全执行在线改表", step4_live_alter, post_hold=1.6),
-            StepClipSpec("ch06_step05_table_rebuild", "遇到字段互换冲突时一键保序重建表", step5_rebuild, post_hold=1.6),
+            StepClipSpec("ch06_step01_compliance", "查看目标表字段落标差异与状态", step1_compliance, post_hold=1.6),
+            StepClipSpec("ch06_step02_adaptation", "配置库级动态适配并实时试算", step2_adaptation, post_hold=1.6),
+            StepClipSpec("ch06_step03_queue_verify", "在执行队列运行实时核验与风险分级", step3_queue, post_hold=1.6),
+            StepClipSpec("ch06_step04_live_alter", "批量执行贷款合同表在线落标改造", step4_live_alter, post_hold=1.6),
+            StepClipSpec("ch06_step05_table_rebuild", "改名冲突识别与保序重建执行", step5_rebuild, post_hold=1.6),
         ],
     )
 
@@ -242,10 +249,10 @@ def record_ch07_changelog_rollback_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch07_step01_dual_view", "在有效净变更与完整流水之间自由切换", step1_dual_view, post_hold=1.5),
-            StepClipSpec("ch07_step02_checkpoint", "随时打一个命名的还原点方便回退", step2_checkpoint, post_hold=1.5),
-            StepClipSpec("ch07_step03_export_excel", "打开导出选项生成多页签审计 Excel", step3_export_excel, post_hold=1.6),
-            StepClipSpec("ch07_step04_rollback_preview", "点击回滚预览逆向 SQL 核对清单", step4_rollback_preview, post_hold=1.6),
+            StepClipSpec("ch07_step01_dual_view", "切换有效变更与完整流水双视图", step1_dual_view, post_hold=1.5),
+            StepClipSpec("ch07_step02_checkpoint", "创建命名还原点留存验收基线", step2_checkpoint, post_hold=1.5),
+            StepClipSpec("ch07_step03_export_excel", "导出 5 页签可编辑审计 Excel", step3_export_excel, post_hold=1.6),
+            StepClipSpec("ch07_step04_rollback_preview", "预览逆向 SQL 清单并确认回滚", step4_rollback_preview, post_hold=1.6),
         ],
     )
 
@@ -254,17 +261,39 @@ def record_ch08_cross_compare_clips() -> Dict[str, Any]:
     def setup(page: Any, cur: CursorHelper) -> None:
         _open_dock(page, cur, "comparator", 850)
 
-    def step1_mapping(page: Any, cur: CursorHelper) -> None:
+    def step1_banner_inbox(page: Any, cur: CursorHelper) -> None:
         vis = _active_win(page)
+        env_pill = vis.locator(".cmp-env-pill").first
+        if env_pill.count() > 0:
+            cur.click(env_pill, 650)
+            cur.click(env_pill, 350)
+        inbox_btn = vis.locator(".cmp-inbox-btn").first
+        if inbox_btn.count() > 0:
+            cur.click(inbox_btn, 900)
+            auto_btn = page.locator("#global-modal[open] button", has_text="按推断自动归组").first
+            if auto_btn.count() > 0:
+                cur.click(auto_btn, 950)
+            cur.close_modal_if_open(300)
+
+    def step2_diff_smart_match(page: Any, cur: CursorHelper) -> None:
+        vis = _active_win(page)
+        add_btn = vis.locator("button", has_text="添加表对").first
+        if add_btn.count() > 0:
+            cur.click(add_btn, 1000)
+            cur.move_xy(740, 440, steps=14)
+            cur.close_modal_if_open(300)
         pair_item = vis.locator(".mac-sidebar .cmp-pair-item", has_text="dwd_loan_receipt").first
         if pair_item.count() == 0:
             pair_item = vis.locator(".mac-sidebar .cmp-pair-item").first
         if pair_item.count() > 0:
             cur.click(pair_item, 850)
-        cur.move_xy(780, 380, steps=16)
-        cur.move_xy(780, 520, steps=16)
+        std_chk = vis.locator(".cmp-col-toggle-lbl", has_text="数据标准").first
+        if std_chk.count() > 0:
+            cur.click(std_chk, 550)
+            cur.click(std_chk, 350)
+        cur.move_xy(760, 460, steps=16)
 
-    def step2_lineage(page: Any, cur: CursorHelper) -> None:
+    def step3_lineage(page: Any, cur: CursorHelper) -> None:
         vis = _active_win(page)
         lin_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="血缘解析").first
         cur.click(lin_tab, 550)
@@ -284,7 +313,7 @@ def record_ch08_cross_compare_clips() -> Dict[str, Any]:
                 pass
             page.wait_for_timeout(450)
 
-    def step3_reconcile(page: Any, cur: CursorHelper) -> None:
+    def step4_reconcile(page: Any, cur: CursorHelper) -> None:
         vis = _active_win(page)
         cust_pair = vis.locator(".mac-sidebar .cmp-pair-item", has_text="dwd_cust_base_info").first
         if cust_pair.count() > 0:
@@ -300,7 +329,7 @@ def record_ch08_cross_compare_clips() -> Dict[str, Any]:
                 pass
             page.wait_for_timeout(450)
 
-    def step4_history(page: Any, cur: CursorHelper) -> None:
+    def step5_history(page: Any, cur: CursorHelper) -> None:
         vis = _active_win(page)
         diff_btn = vis.locator("button", has_text="差异明细").first
         if diff_btn.count() > 0:
@@ -322,22 +351,25 @@ def record_ch08_cross_compare_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch08_step01_structure_diag", "选中表对直接诊断字段长度与精度风险", step1_mapping, post_hold=1.6),
-            StepClipSpec("ch08_step02_ai_lineage", "上传存储过程让 AI 自动梳理血缘并追问上游", step2_lineage, post_hold=1.6),
-            StepClipSpec("ch08_step03_reconcile_run", "发起星环与华为 DWS 全量核对并生成回执单", step3_reconcile, post_hold=1.8),
-            StepClipSpec("ch08_step04_history_wallet", "查看差异明细并浏览账单式历史核对记录", step4_history, post_hold=1.6),
+            StepClipSpec("ch08_step01_link_banner_inbox", "库对横幅条切换与历史未归属表对自动归组", step1_banner_inbox, post_hold=1.6),
+            StepClipSpec("ch08_step02_diff_smart_match", "混合相似度匹配与全左对齐 Diff 结构诊断", step2_diff_smart_match, post_hold=1.6),
+            StepClipSpec("ch08_step03_ai_lineage", "四级模板与存储过程 AI 血缘解析追问", step3_lineage, post_hold=1.6),
+            StepClipSpec("ch08_step04_reconcile_run", "配置白名单执行只读全量核对并生成回执", step4_reconcile, post_hold=1.8),
+            StepClipSpec("ch08_step05_history_wallet", "查看差异明细并复查历史核对回执", step5_history, post_hold=1.6),
         ],
     )
 
 
 def record_ch09_code_adjust_clips() -> Dict[str, Any]:
     def setup(page: Any, cur: CursorHelper) -> None:
-        _open_dock(page, cur, "standard", 600)
-        _switch_std_tab(page, cur, "3. 贯标后代码调整", 800)
+        _open_dock(page, cur, "standard", 900)
+        _switch_std_tab(page, cur, "3. 贯标后代码调整", 900)
+        vis = _active_win(page)
+        vis.locator('input[type="file"][accept*="sql"]').first.wait_for(state="attached", timeout=10000)
 
     def step1_sql_rewrite(page: Any, cur: CursorHelper) -> None:
         vis = _active_win(page)
-        file_in = vis.locator('input[type="file"][accept*="sql"], input[type="file"]').nth(1)
+        file_in = vis.locator('input[type="file"][accept*="sql"]').first
         if file_in.count() == 0:
             file_in = vis.locator('input[type="file"]').last
         file_in.set_input_files(str(DEMO_FILES / "batch_loan_etl.sql"))
@@ -386,10 +418,10 @@ def record_ch09_code_adjust_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch09_step01_sql_rewrite", "上传旧 SQL 脚本自动同步新字段名与类型", step1_sql_rewrite, post_hold=1.6),
-            StepClipSpec("ch09_step02_sql_diff", "逐条核对改写前后差异与变更清单", step2_sql_diff, post_hold=1.6),
-            StepClipSpec("ch09_step03_xml_jbo", "批量导入 JBO/MyBatis XML 自动同步改写", step3_xml_jbo, post_hold=1.6),
-            StepClipSpec("ch09_step04_xml_mybatis", "切到 MyBatis 核对差异并查看结构体检", step4_xml_mybatis, post_hold=1.6),
+            StepClipSpec("ch09_step01_sql_rewrite", "上传 SQL 脚本同步新列名与类型转换", step1_sql_rewrite, post_hold=1.6),
+            StepClipSpec("ch09_step02_sql_diff", "逐行审查 Diff 差异与生效变更映射", step2_sql_diff, post_hold=1.6),
+            StepClipSpec("ch09_step03_xml_jbo", "批量导入 JBO/MyBatis XML 精准改写", step3_xml_jbo, post_hold=1.6),
+            StepClipSpec("ch09_step04_xml_mybatis", "多文件核对差异与 XML 结构体检", step4_xml_mybatis, post_hold=1.6),
         ],
     )
 

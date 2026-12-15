@@ -64,10 +64,27 @@ def _current_wiki_version() -> str:
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
+    # 优先显式探测 PingFang SC（简体中文），避免 macOS PingFang.ttc 不同版本下 index=0/2 落到 HK/TC 导致「杀/杂/迟」等简体字缺字
+    for pf_path in (PINGFANG_PATH, "/System/Library/Fonts/PingFang.ttc"):
+        if os.path.isfile(pf_path):
+            want_styles = ("Semibold", "Medium", "Bold") if bold else ("Regular", "Medium")
+            fallback_sc = None
+            for idx in range(24):
+                try:
+                    f = ImageFont.truetype(pf_path, size=size, index=idx)
+                except Exception:
+                    break
+                fam, sty = f.getname()
+                if fam == "PingFang SC":
+                    if sty in want_styles:
+                        return f
+                    if fallback_sc is None:
+                        fallback_sc = f
+            if fallback_sc is not None:
+                return fallback_sc
+
     candidates = [
-        (PINGFANG_PATH, 2 if bold else 0),
         (HEITI_PATH, 0),
-        ("/System/Library/Fonts/PingFang.ttc", 2 if bold else 0),
         (r"C:\Windows\Fonts\msyhbd.ttc" if bold else r"C:\Windows\Fonts\msyh.ttc", 0),
         ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc" if bold else "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
     ]
@@ -811,6 +828,7 @@ def compose_final_video(
     poster_webp: str,
     work_dir: str,
     version: Optional[str] = None,
+    poster_scene_idx: int = 0,
 ) -> Dict[str, Any]:
     """将录屏 WebM、开篇标题卡、精准时间戳配音与清晰中文字幕合成为最终高清 MP4."""
     os.makedirs(os.path.dirname(out_mp4), exist_ok=True)
@@ -1065,8 +1083,12 @@ def compose_final_video(
             check=True,
         )
 
-    # 抽取一张代表性高清 WebP 封面海报（取实景开场后第 3 秒）
-    poster_t = min(max(intro_dur + 3.0, 2.0), max(1.0, total_video_dur - 1.5))
+    # 抽取一张代表性高清 WebP 封面海报（默认取实景开场后第 3 秒，可指定 poster_scene_idx 锁定代表场景）
+    if 0 < poster_scene_idx < len(scene_starts):
+        target_base = intro_dur + scene_starts[poster_scene_idx][1] + 3.0
+    else:
+        target_base = intro_dur + 3.0
+    poster_t = min(max(target_base, 2.0), max(1.0, total_video_dur - 1.5))
     tmp_poster_png = os.path.join(work_dir, "poster.png")
     subprocess.run(
         [

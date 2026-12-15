@@ -635,6 +635,41 @@
       "phonemes": [{"index": 1, "char": "差", "sapi": "cha 4"}]
     },
     {
+      "word": "总行数",
+      "edge_spoken": "总航数",
+      "phonemes": [{"index": 1, "char": "行", "sapi": "hang 2"}],
+      "note": "防止被总行抢先匹配并确保行读 hang2"
+    },
+    {
+      "word": "粘贴行",
+      "edge_spoken": "粘贴航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "命令行",
+      "edge_spoken": "命令航",
+      "phonemes": [{"index": 2, "char": "行", "sapi": "hang 2"}]
+    },
+    {
+      "word": "轧差",
+      "edge_spoken": "嘎插",
+      "phonemes": [
+        {"index": 0, "char": "轧", "sapi": "ga 2"},
+        {"index": 1, "char": "差", "sapi": "cha 1"}
+      ],
+      "note": "金融轧差核对读作 ga2 cha1"
+    },
+    {
+      "word": "重入",
+      "edge_spoken": "崇入",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
+      "word": "重灌",
+      "edge_spoken": "崇灌",
+      "phonemes": [{"index": 0, "char": "重", "sapi": "chong 2"}]
+    },
+    {
       "word": "容差",
       "edge_spoken": "容插",
       "phonemes": [{"index": 1, "char": "差", "sapi": "cha 1"}]
@@ -872,6 +907,7 @@
     "利率",
     "年利率",
     "一致率",
+    "覆盖率",
     "落标率",
     "命中率",
     "频率",
@@ -895,6 +931,9 @@
     "供评审",
     "供开发",
     "供团队",
+    "供人工",
+    "供 AI",
+    "面对数十",
     "大模型",
     "模型",
     "模式",
@@ -908,6 +947,7 @@
     "切片",
     "切回",
     "切到",
+    "切至",
     "切看",
     "切名",
     "切成了",

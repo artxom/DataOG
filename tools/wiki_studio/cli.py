@@ -45,6 +45,38 @@ FORBIDDEN_READER_TOKENS: Tuple[str, ...] = (
     "启明商业银行",
     "启明银行",
     "qiming_dws",
+    # wiki-editorial 双向红线：禁用叫卖口癖、土味俗语、降智比喻与职场讨好腔
+    "大白话",
+    "一键活",
+    "抓漏网之鱼",
+    "向领导证明",
+    "给领导汇报",
+    "给领导评审",
+    "放心交差",
+    "拍脑袋",
+    "不串味",
+    "升坏了",
+    "当成一台桌面电脑",
+    "全行的统一尺子",
+    "像时光机一样",
+    "像改 Excel 一样",
+    "像翻电子账单一样",
+    "随叫随到的资深数仓同事",
+    "抽丝剥茧",
+    "跨库搬家",
+    "省下大半天",
+    "高危雷区",
+    "顺手好用",
+    "越用越聪明",
+    "秒通",
+    "秒搜",
+    "摸清强弱",
+    "瞎编",
+    "胡编",
+    "偷偷执行",
+    "看花眼",
+    "心里完全有底",
+    "心里有底",
 )
 
 
@@ -494,7 +526,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
                 parts.append(f"--chapters {c_csv}")
             print("    " + " ".join(parts))
         else:
-            print("\n  [最新] 7 支串讲视频与 13 个操作页均与当前基线同步，无需重录。")
+            v_tot = len(report.get("fresh_videos") or [])
+            c_tot = len(report.get("fresh_chapters") or [])
+            print(f"\n  [最新] {v_tot} 支串讲视频与 {c_tot} 个操作页均与当前基线同步，无需重录。")
 
         if report["unmapped_functional_files"]:
             print(f"\n  [提示] 另有 {len(report['unmapped_functional_files'])} 个未归属到具体章节的源码改动：")
@@ -789,7 +823,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.set_defaults(func=_cmd_build_data)
 
     p_sync = sub.add_parser("mark-synced", help="将指定或全部串讲视频与操作章节标记为已与当前 HEAD 同步")
-    p_sync.add_argument("--all", action="store_true", help="标记全部 7 支串讲视频与 13 个操作章节同步")
+    p_sync.add_argument("--all", action="store_true", help="标记全部串讲视频与操作章节同步")
     p_sync.add_argument("--videos", default="", help="逗号分隔的串讲视频 ID 前缀（如 vid-overview,vid-comparator）")
     p_sync.add_argument("--chapters", default="", help="逗号分隔的章节 ID 前缀（如 ch08,ch10）")
     p_sync.add_argument("--version", default="", help="指定记录版本号")

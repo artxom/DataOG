@@ -7,130 +7,166 @@
       "updated_at": "2026-12-09T12:27:06Z"
     },
     "ch01-desktop": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "d5d3fa24c57b8004",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "e4334b512013f31e",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch02-connections": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "d5d3fa24c57b8004",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "e4334b512013f31e",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch03-workspaces": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "d5d3fa24c57b8004",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "e4334b512013f31e",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch04-ai-kb-plugins": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "d5d3fa24c57b8004",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "e4334b512013f31e",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch05-std-dict": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "06ba34c5ecdef2cc",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c897f213a9f1a057",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch06-std-migrate": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "06ba34c5ecdef2cc",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c897f213a9f1a057",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch07-changelog-rollback": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "06ba34c5ecdef2cc",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c897f213a9f1a057",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch08-cross-compare": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "06ba34c5ecdef2cc",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c897f213a9f1a057",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch09-code-adjust": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "06ba34c5ecdef2cc",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c897f213a9f1a057",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch10-sql-editor": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "b03a63e1a0e5c144",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "3c030a4cef68394f",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch11-ai-explorer": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "b03a63e1a0e5c144",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "3c030a4cef68394f",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch12-polyglot": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "b03a63e1a0e5c144",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "3c030a4cef68394f",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "ch13-ai-assistant": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "b03a63e1a0e5c144",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "3c030a4cef68394f",
+      "updated_at": "2026-12-15T07:48:49Z"
+    },
+    "ch14-plugin-toolkit": {
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "8e2dc45a1bd9e5d8",
+      "updated_at": "2026-12-15T07:48:49Z"
+    },
+    "ch15-plugin-data-migrator": {
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "8e2dc45a1bd9e5d8",
+      "updated_at": "2026-12-15T07:48:49Z"
+    },
+    "ch16-plugin-cbhb": {
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "8e2dc45a1bd9e5d8",
+      "updated_at": "2026-12-15T07:48:49Z"
     }
   },
-  "last_filmed_commit": "c88a719",
-  "last_filmed_version": "5.0.0",
-  "updated_at": "2026-12-09T15:09:34Z",
-  "last_note": "v5.0.0 国发银行全新 Wiki 基线（7 支场景串讲 + 13 章 52 段步骤轨迹微视频）",
+  "last_filmed_commit": "1ea93d6",
+  "last_filmed_version": "5.1.2",
+  "updated_at": "2026-12-15T07:48:49Z",
+  "last_note": "v5.1.2 全功能与三款官方插件实景 Wiki 基线（10 支串讲 + 16 章 66 段微视频）",
   "videos": {
     "vid-overview": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "c1a3ac526f694900",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c091450c0e39c874",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "vid-settings": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "c1a3ac526f694900",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c091450c0e39c874",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "vid-standard": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "c1a3ac526f694900",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c091450c0e39c874",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "vid-comparator": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "c1a3ac526f694900",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c091450c0e39c874",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "vid-explorer": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "c1a3ac526f694900",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c091450c0e39c874",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "vid-polyglot": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "c1a3ac526f694900",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c091450c0e39c874",
+      "updated_at": "2026-12-15T07:48:49Z"
     },
     "vid-ai-assistant": {
-      "filmed_version": "5.0.0",
-      "filmed_commit": "c88a719",
-      "script_sha256": "c1a3ac526f694900",
-      "updated_at": "2026-12-09T15:09:34Z"
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "c091450c0e39c874",
+      "updated_at": "2026-12-15T07:48:49Z"
+    },
+    "vid-plugin-toolkit": {
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "f7c7396fa1d1ac9b",
+      "updated_at": "2026-12-15T07:48:49Z"
+    },
+    "vid-plugin-data-migrator": {
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "f7c7396fa1d1ac9b",
+      "updated_at": "2026-12-15T07:48:49Z"
+    },
+    "vid-plugin-cbhb": {
+      "filmed_version": "5.1.2",
+      "filmed_commit": "1ea93d6",
+      "script_sha256": "f7c7396fa1d1ac9b",
+      "updated_at": "2026-12-15T07:48:49Z"
     }
   }
 }

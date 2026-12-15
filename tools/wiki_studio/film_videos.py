@@ -1,20 +1,19 @@
-"""7 支场景化串讲视频录制脚本 (film_videos.py).
+"""7 支核心场景化串讲视频录制脚本 (film_videos.py).
 
-构成：
-1. vid-overview     : 全景导览——国发银行一天的数据治理全流程（约 3–3.5 分钟）
-2. vid-settings     : 系统配置——激活、连库、团队同步与平台工具（约 3–3.5 分钟）
-3. vid-standard     : 数据标准——管字典、做贯标、查回滚与改代码（约 3–3.5 分钟）
-4. vid-comparator   : 数据比对——结构核对、血缘梳理与全量对数（约 2–2.5 分钟）
-5. vid-explorer     : 数据探查——查表写 SQL、直接改数与 AI 查数（约 2–2.5 分钟）
-6. vid-polyglot     : 多邻国——中文起表名与跨库视图翻译（约 2 分钟）
-7. vid-ai-assistant : Data.O.G 智能助手——问数、调优、方案把关与复杂任务（约 2–2.5 分钟）
+遵循 .agents/skills/wiki-editorial/SKILL.md 干练务实标准，覆盖全部 6 大核心应用及 v5.1.x 新特性：
+1. vid-overview     : 全景导览——国发银行数据治理全流程与官方插件体系
+2. vid-settings     : 系统配置——离线授权、数据源连接、团队同步与运维工具
+3. vid-standard     : 数据标准——标准字典、落标改造、变更回滚与代码改写
+4. vid-comparator   : 数据比对——库对管理、相似度匹配、血缘解析与全量核对
+5. vid-explorer     : 数据探查——SQL 查询、受控编辑、批量粘贴与 AI 只读探查
+6. vid-polyglot     : 多邻国——智能命名与跨方言建表/视图转换
+7. vid-ai-assistant : Data.O.G 智能助手——执行计划调优、DDL 审批提案与长脚本审计
 """
 
 from __future__ import annotations
 
 import json
 import re
-import subprocess
 import time
 import urllib.request
 from typing import Any, Dict, List
@@ -34,7 +33,6 @@ from tools.wiki_studio.paths import (
     BASE_URL,
     DEMO_FILES_DIR as DEMO_FILES,
     MANIFESTS_DIR,
-    REPO_ROOT,
     WIKI_MEDIA,
     find_chromium_executable,
     get_work_root,
@@ -118,6 +116,7 @@ def _record_walkthrough(
     subtitle: str,
     scenes: List[SceneSpec],
     setup_fn: Any = None,
+    poster_scene_idx: int = 0,
 ) -> Dict[str, Any]:
     work_dir = WORK_ROOT / video_id
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -125,7 +124,10 @@ def _record_walkthrough(
 
     synth_scenes = synthesize_scenes(scenes, str(work_dir / "audio"))
     voice_total = sum(s.duration for s in synth_scenes)
-    print(f"  配音合成完成: {len(synth_scenes)} 个段落, 预计总时长约 {voice_total + 1.5 + len(synth_scenes)*0.6:.1f}s", flush=True)
+    print(
+        f"  配音合成完成: {len(synth_scenes)} 个段落, 预计总时长约 {voice_total + 1.5 + len(synth_scenes)*0.6:.1f}s",
+        flush=True,
+    )
 
     raw_video_dir = work_dir / "raw_video"
     raw_video_dir.mkdir(parents=True, exist_ok=True)
@@ -185,6 +187,7 @@ def _record_walkthrough(
         out_mp4=out_mp4,
         poster_webp=poster_webp,
         work_dir=str(work_dir / "master"),
+        poster_scene_idx=poster_scene_idx,
     )
     print(
         f"  [完成] {out_mp4} | 时长 {meta['duration']:.1f}s | 体积 {meta['size_bytes']/1024/1024:.2f} MB",
@@ -194,12 +197,12 @@ def _record_walkthrough(
 
 
 # =========================================================================
-# 1. 全景导览串讲视频（约 3 – 3.5 分钟，完整串起国发银行一天的数据治理工作）
+# 1. 全景导览串讲视频（涵盖六大核心应用 + 三款官方扩展插件）
 # =========================================================================
 def film_vid_overview() -> Dict[str, Any]:
     def s1_desktop(page: Any, cur: CursorHelper, _d: float) -> None:
-        cur.move_xy(500, 860, steps=24)
-        cur.move_xy(940, 860, steps=26)
+        cur.move_xy(460, 860, steps=22)
+        cur.move_xy(980, 860, steps=24)
         cur.click(page.locator("#btn-menubar-search"), 450)
         cur.type_text(page.locator("#spotlight-input"), "loan", delay_ms=80, pause_ms=900)
         cur.click(page.locator("#spotlight-close"), 300)
@@ -210,7 +213,7 @@ def film_vid_overview() -> Dict[str, Any]:
         vis = _active_win(page)
         test_btns = vis.locator("button", has_text="测试")
         for i in range(min(test_btns.count(), 3)):
-            cur.click(test_btns.nth(i), 600)
+            cur.click(test_btns.nth(i), 580)
 
     def s3_std_dict_check(page: Any, cur: CursorHelper, _d: float) -> None:
         _open_dock(page, cur, "standard", 650)
@@ -218,7 +221,7 @@ def film_vid_overview() -> Dict[str, Any]:
         vis = _active_win(page)
         inp = vis.locator('input[type="search"], input[placeholder*="搜索"], input[placeholder*="检索"]').first
         if inp.count() > 0:
-            cur.type_text(inp, "贷款", delay_ms=90, pause_ms=700)
+            cur.type_text(inp, "贷款", delay_ms=85, pause_ms=650)
             inp.fill("")
         _switch_std_tab(page, cur, "2. 落标绑定与贯标", 850)
         sidebar = vis.locator(".mac-sidebar").first
@@ -234,9 +237,9 @@ def film_vid_overview() -> Dict[str, Any]:
         q_tab = vis.locator("button", has_text="贯标改造执行队列").first
         if q_tab.count() > 0:
             cur.click(q_tab, 750)
-        cur.move_xy(760, 420, steps=18)
+        cur.move_xy(760, 420, steps=16)
         _switch_std_tab(page, cur, "3. 贯标后代码调整", 750)
-        cur.move_xy(720, 460, steps=18)
+        cur.move_xy(720, 460, steps=16)
 
     def s5_comparator(page: Any, cur: CursorHelper, _d: float) -> None:
         _open_dock(page, cur, "comparator", 850)
@@ -246,7 +249,7 @@ def film_vid_overview() -> Dict[str, Any]:
             cur.click(pair_item, 750)
         lin_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="血缘解析").first
         if lin_tab.count() > 0:
-            cur.click(lin_tab, 650)
+            cur.click(lin_tab, 600)
         rec_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="数据核对").first
         if rec_tab.count() > 0:
             cur.click(rec_tab, 650)
@@ -256,113 +259,113 @@ def film_vid_overview() -> Dict[str, Any]:
         _open_dock(page, cur, "explorer", 700)
         vis = _active_win(page)
         _expand_tree_table(vis, cur, "华为", "dwd_bank", "dwd_org_branch_info", mode="dblclick", wait_ms=850)
+        paste_b = vis.locator("button", has_text="粘贴行").first
+        if paste_b.count() > 0:
+            cur.move_to(paste_b, steps=14)
         ai_tab = vis.locator(".win-titlebar-center button", has_text="AI 探查").first
         if ai_tab.count() > 0:
             cur.click(ai_tab, 750)
-            cur.move_xy(740, 440, steps=16)
+            cur.move_xy(740, 440, steps=14)
 
-    def s7_polyglot(page: Any, cur: CursorHelper, _d: float) -> None:
+    def s7_polyglot_assistant(page: Any, cur: CursorHelper, _d: float) -> None:
         _open_dock(page, cur, "polyglot", 650)
         vis = _active_win(page)
-        ta = vis.locator("textarea").first
-        if ta.count() > 0:
-            cur.click(ta, 150)
-            ta.fill("对公客户统一编号\n逾期本金金额\n贷款执行年利率")
-            run_b = vis.locator("button.mac-btn-primary, button", has_text="开始命名").first
-            if run_b.count() > 0:
-                cur.click(run_b, 1200)
-        cur.click(vis.locator(".win-titlebar-center button", has_text="方言翻译").first, 700)
-
-    def s8_assistant(page: Any, cur: CursorHelper, _d: float) -> None:
+        cur.click(vis.locator(".win-titlebar-center button", has_text="方言翻译").first, 650)
         _open_dock(page, cur, "ai_assistant", 750)
         vis = _active_win(page)
         for lbl in ("性能优化", "DDL 助手"):
             b = vis.locator("button", has_text=lbl).first
             if b.count() > 0:
-                cur.click(b, 550)
-        cur.move_xy(720, 460, steps=18)
+                cur.click(b, 500)
+
+    def s8_plugins_showcase(page: Any, cur: CursorHelper, _d: float) -> None:
+        for pid in ("toolkit", "data_migrator", "cbhb"):
+            btn = page.locator(f'#os-dock button[data-app-id="{pid}"]')
+            if btn.count() > 0:
+                cur.click(btn, 850)
+                cur.move_xy(740, 420, steps=14)
 
     def s9_team_sync(page: Any, cur: CursorHelper, _d: float) -> None:
         _open_dock(page, cur, "settings", 600)
         _open_settings_section(page, cur, "工作区协作", 650)
         _open_settings_section(page, cur, "版本同步", 750)
-        cur.move_xy(780, 420, steps=18)
+        cur.move_xy(780, 420, steps=16)
 
     return _record_walkthrough(
         video_id="vid-overview",
-        badge="全景导览 · 约 3 分钟看懂全貌",
-        title="国发银行一天的数据治理全流程",
-        subtitle="一个桌面打通连库、贯标、改代码、新旧对数、查数与团队协作",
+        badge="全景导览 · 核心模块与扩展插件",
+        title="国发银行数据治理全流程与官方插件体系",
+        subtitle="一次配置数据源，贯通标准落标、跨库核对、受控探查、异构迁移与行内模板交付",
         scenes=[
             SceneSpec(
                 "overview_desktop",
-                "认识桌面与全局搜表",
-                "欢迎了解 Data.O.G。你可以把它当成一台专门给数据工程师准备的桌面电脑：底下一排六个图标，分别是系统配置、数据标准、数据比对、数据探查、多邻国和智能助手。平时记不住表在哪个库里，直接按 Command K 搜个关键词，一秒就能定位到对应的表和字段。",
+                "工作台布局与全局检索",
+                "Data.O.G 将系统配置、数据标准、数据比对、数据探查、多邻国与智能助手整合在同一工作台，并支持按需挂载官方扩展插件。任意界面按 Command K，即可跨已连接的全部数据源检索表名、字段名与中文注释，直接跳转定位。",
                 action=s1_desktop,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "overview_connections",
-                "第一步：连上国发银行三套库",
-                "我们用国发银行的真实迁仓项目来走一遍日常工作。早上开工第一件事，是在系统配置里把要用的库连好：这里已经配好了新数仓华为 DWS、老大数据平台星环，还有核心交易 MySQL。点一下测试全部秒通，而且连一次以后六个工具都能直接共用，不需要来回重填密码。",
+                "多引擎连接与凭据隔离",
+                "本演示基于国发银行数仓迁移场景展开。在系统配置中接入华为 DWS、星环和 MySQL 三套库，常用引擎内置原生驱动，无需额外配置 Java。测试连通后全部模块与插件共享连接列表，账号密码仅保存在本机私有库，不随工作区外泄。",
                 action=s2_connections,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "overview_standard_check",
-                "第二步：导入标准，一眼看出哪张表不合规",
-                "库连好后，打开数据标准。先把国发银行的一百六十四条标准字典导入进来，就能当成全行的统一尺子。切到第二步落标绑定与贯标，点开任意一张业务表，哪些字段名字不规范、长度不够、或者缺了中文备注，页面上直接红黄绿标得清清楚楚。",
+                "标准字典与落标核验",
+                "进入数据标准模块，导入国发银行一百六十四条金融数据标准，并按方言维护字段物理格式。切换至落标绑定与贯标，选中任意业务表，系统按标准核对字段名、类型长度与中文注释，并直观标出不达标项。",
                 action=s3_std_dict_check,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "overview_standard_exec",
-                "第三步：排队安全改表，顺手把旧代码也改好",
-                "查出问题以后不用自己一条条手敲改表语句。把要改的项加到执行队列里，点一下就能安全批量改表，改前还会自动留好还原点，万一改错了也能一键退回。更省心的是，改完表切到第三步代码调整，把老的 SQL 和 XML 脚本拖进去，工具会自动把里面的旧字段名同步换成新名字。",
+                "批量改造与代码同步改写",
+                "确认改造范围后，在执行队列进行实时核验并批量执行改表，执行前自动创建还原点，支持按变更日志逆向回滚。表结构落地后进入贯标后代码调整，上传下游 SQL 与 JBO、MyBatis XML，系统依据变更账本自动替换旧字段并保留原格式。",
                 action=s4_std_queue_and_code,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "overview_comparator",
-                "第四步：用独立「数据比对」核对新老系统",
-                "新数仓表建好、数据导进来以后，怎么向领导证明新库和老库完全一致？打开 5.0 全新独立出来的数据比对应用。就算还没导入数据标准，也可以直接把老表和新表配成一对，先查字段长度和小数位有没有缩水，再上传存储过程让 AI 梳理血缘，最后跑一遍只读全量核对，直接拿到一张一目了然的回执单。",
+                "跨库结构诊断与全量核对",
+                "独立的数据比对应用无需前置数据标准，顶部库对横幅条支持快速切换比对链路并归组历史未归属表对。主表采用全左对齐 Diff 视图定位字段截断与精度缩水，配套存储过程 AI 血缘解析与只读全量核对回执。",
                 action=s5_comparator,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "overview_explorer",
-                "第五步：平时查数、改数，还能用大白话问 AI",
-                "日常查表验证数据时，打开数据探查。既可以在左侧像平时用数据库客户端一样写 SQL、看表结构、甚至双击表格直接改数据并留痕回滚，也可以切到 AI 探查，直接用大白话提问，让 AI 帮你在几万条记录里查异常、抓漏网之鱼，同时强制只读，绝不会误删改生产数据。",
+                "SQL 探查、批量粘贴与只读 AI",
+                "日常查表与核数使用数据探查：除 SQL 执行、结构与 DDL 查看及双击行内编辑外，现已支持直接粘贴 Excel 或 CSV 多行数据新增并可视化调整列映射；切至 AI 探查可用自然语言多步查询异常，底层锁定只读会话阻断写操作。",
                 action=s6_explorer,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
-                "overview_polyglot",
-                "第六步：起规范表名与跨库翻建表语句",
-                "要是需要建新表或者把老星环上的复杂视图迁到新数仓，就打开多邻国。把业务给的中文清单粘进去，立刻按国发银行习惯生成规范的英文列名和建表语句；把嵌套好几层的老视图选进来，也能一键抽丝剥茧翻成目标库能直接跑的新语法。",
-                action=s7_polyglot,
-                extra_hold=0.7,
+                "overview_polyglot_assistant",
+                "多邻国转换与智能助手",
+                "新建表与迁移多层嵌套视图交由多邻国完成智能命名与跨方言 DDL 转换。复杂慢查询调优、规范建表提案与长存储过程审计使用智能助手，系统结合只读 EXPLAIN 与本地知识库分析，涉及写库动作一律通过确认卡片经人工审批后执行。",
+                action=s7_polyglot_assistant,
+                extra_hold=0.65,
             ),
             SceneSpec(
-                "overview_assistant",
-                "第七步：复杂排障与长脚本交给智能助手",
-                "遇到慢查询调优、写规范建表方案，或者审查几百行的复杂存储过程时，直接找 Data.O.G 智能助手。它会边查真实执行计划边翻内置的数据库知识库，给你有理有据的建议；凡是涉及改库的动作，都会弹出清晰卡片让你亲自点确认，绝不私自越权。",
-                action=s8_assistant,
+                "overview_plugins",
+                "三大官方扩展插件协同",
+                "底部扩展区已集成三款官方插件：便利工具箱提供批量日期复制、表锁清场与跨库结构同步；数据迁移内置 Rust Sidecar 极速引擎，支持环境写锁、流式脱敏、本地归档与跨库轧差验收；渤海银行对接插件融合落标成果批量配置治理属性并导出 PG、DWS 双模板。",
+                action=s8_plugins_showcase,
                 extra_hold=0.7,
             ),
             SceneSpec(
                 "overview_team_sync",
-                "收尾：零密码分享进度，团队用 Git/SVN 同步",
-                "一天的工作快结束时，打开工作区协作或版本同步。你维护的标准、映射关系和改表记录都可以导出成不带任何个人密码的文件发给同事，或者直接连上团队的 Git 和 SVN 仓库定时自动同步。接下来，你可以按需观看任意一个应用的专题串讲，或直接打开具体章节跟着操作动图动手上手。",
+                "零密码工作区与 Git/SVN 同步",
+                "团队协作阶段可通过工作区导出无密码文件进行增量合并，或接入 Git 与 SVN 仓库按表分片定时同步，并按提交历史回退工作区状态。后续可按需观看各应用与插件的专题串讲，或查阅分步操作指南。",
                 action=s9_team_sync,
-                extra_hold=0.9,
+                extra_hold=0.85,
             ),
         ],
     )
 
 
 # =========================================================================
-# 2. 系统配置串讲（覆盖 ch01 – ch04，约 3 – 3.5 分钟）
+# 2. 系统配置串讲（覆盖 ch01 – ch04，含 v5.0.1–v5.0.2 桌面运行与退服）
 # =========================================================================
 def film_vid_settings() -> Dict[str, Any]:
     def s1_desktop(page: Any, cur: CursorHelper, _d: float) -> None:
@@ -377,7 +380,8 @@ def film_vid_settings() -> Dict[str, Any]:
         cur.click(page.locator("#btn-menubar-search"), 400)
         cur.type_text(page.locator("#spotlight-input"), "cust", delay_ms=80, pause_ms=650)
         cur.click(page.locator("#spotlight-close"), 250)
-        cur.click(page.locator("#btn-menubar-home"), 500)
+        cur.click(page.locator("#btn-menubar-home"), 550)
+        cur.move_xy(80, 175, steps=14)
         cur.click(page.locator("#menubar-apple-menu button", has_text="关于 Data.O.G"), 650)
         cur.close_modal_if_open(300)
 
@@ -387,14 +391,14 @@ def film_vid_settings() -> Dict[str, Any]:
         vis = _active_win(page)
         test_btns = vis.locator("button", has_text="测试")
         for i in range(min(test_btns.count(), 3)):
-            cur.click(test_btns.nth(i), 650)
+            cur.click(test_btns.nth(i), 620)
         edit_btn = vis.locator("button", has_text="编辑").first
         if edit_btn.count() > 0:
             cur.click(edit_btn, 650)
 
     def s3_jdbc_theme(page: Any, cur: CursorHelper, _d: float) -> None:
         _open_settings_section(page, cur, "JDBC 驱动", 600)
-        cur.move_xy(800, 420, steps=18)
+        cur.move_xy(800, 420, steps=16)
         _open_settings_section(page, cur, "外观与图标", 600)
         vis = _active_win(page)
         sonoma = vis.locator("button", has_text="Sonoma").first
@@ -440,7 +444,7 @@ def film_vid_settings() -> Dict[str, Any]:
             page.wait_for_timeout(650)
 
     def s7_plugins_ops(page: Any, cur: CursorHelper, _d: float) -> None:
-        _open_settings_section(page, cur, "应用插件", 550)
+        _open_settings_section(page, cur, "应用插件", 600)
         cur.click(page.locator("#btn-menubar-home"), 400)
         cur.click(page.locator("#menubar-apple-menu button", has_text="开发新工具"), 750)
         cur.close_modal_if_open(300)
@@ -456,55 +460,56 @@ def film_vid_settings() -> Dict[str, Any]:
     return _record_walkthrough(
         video_id="vid-settings",
         badge="应用串讲 · 系统配置",
-        title="激活、连库、团队协作与运维一站配齐",
-        subtitle="一次配置全平台共享 · 密码留本机配置随团队走",
+        title="离线授权、数据源连接、团队同步与运维工具",
+        subtitle="一次配置全平台共享 · 凭据本机隔离 · 工作区零密码团队协同",
+        poster_scene_idx=1,
         scenes=[
             SceneSpec(
                 "settings_desktop",
-                "激活与桌面操作",
-                "先熟悉一下桌面基础操作。软件完全离线运行，激活后会一直记住授权状态，点右上角胶囊随时能看有效期或手动锁屏。打开窗口后，左上角红黄绿三个圆点和苹果电脑一样：黄点可以把做到一半的页面暂存到底部右侧，切回时进度一点不丢；按 Command K 可以秒搜所有库的表和字段；左上角菜单还集中放了操作手册、新建插件和一键重启服务。",
+                "离线激活与桌面操作",
+                "Data.O.G 采用离线非对称授权机制，桌面端默认以无黑框后台与独立应用窗口启动，重复双击自动复用现有实例。窗口支持最小化收纳至底部右侧保留现场，Command K 可跨库检索对象，左上角菜单集中提供操作手册、开发新工具、重启后台服务与安全退出。",
                 action=s1_desktop,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "settings_conns",
-                "连接三套数据库与外观",
-                "接着进入系统配置的数据库连接。这里已经配好了国发银行的华为 DWS、星环和核心 MySQL 三套库，常见数据库开箱就能直连，不用额外装 Java。依次点测试，绿色延迟亮起就说明全通了。点开编辑能看到，库地址和库名可以分享给团队，但你的账号密码只锁在自己电脑上，换工作区会自动匹配，绝不会传给别人。",
+                "多引擎数据源连接与凭据隔离",
+                "进入数据库连接页，配置华为 DWS、星环和 MySQL 三套库。主流引擎使用内置原生驱动直连，免配 Java 环境，点击测试即可验证连通延迟。编辑档案时，主机、端口与库名随工作区共享，账号密码仅存于本机私有库，导入他人工作区后按端点自动匹配。",
                 action=s2_conns,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "settings_jdbc_theme",
-                "扩展驱动与个性壁纸",
-                "如果项目里还要连达梦、Oracle 或 DB2，点左侧 JDBC 驱动把对应的驱动包上传进来就行，平时用不到的驱动不会拖慢启动速度。切到外观与图标，还能换一套自己喜欢的壁纸，或者上传银行自己的 Logo 和模块图标。",
+                "自定义 JDBC 驱动与外观配置",
+                "需要接入达梦、Oracle、DB2 或 GBase 时，在 JDBC 驱动页上传对应 jar 包并按模板填写连接参数，驱动采用按需懒加载，不影响原生通道性能。外观与图标页支持切换预设壁纸、上传自定义桌面背景与品牌图标。",
                 action=s3_jdbc_theme,
                 extra_hold=0.6,
             ),
             SceneSpec(
                 "settings_workspaces",
                 "团队工作区与版本同步",
-                "当一个项目同时有好几套环境、或者需要和同事分工合作时，就用工作区协作。你可以把不同的项目建成独立工作区随时一键切换，还能导出一个不含密码的文件发给同事。收到同事的文件后，点合并同事进度，按三步向导选好合并范围和冲突规则，就能把大家的成果合并到一起。",
+                "不同项目或环境可建立独立工作区即时切换，互不干扰。点击导出工作区生成零密码 .dataog.db 文件交付协作成员；收到同事工作区后，通过合并同事进度三步向导选择模块范围、重映射数据源并指定冲突策略，完成增量无损合入。",
                 action=s4_workspaces,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "settings_vcs",
-                "用 Git 或 SVN 自动保存与回退",
-                "如果团队本来就有 Git 或 SVN 仓库，更推荐打开版本同步。连上仓库后，系统会自动把工作区拆成一个个小文件按分支存好，每十五分钟自动帮你提交保存，多人同时改不同表也不会互相覆盖冲突。切到版本历史，还能像看时光机一样随时回退到之前的任意版本。",
+                "Git 与 SVN 分片自动同步",
+                "已有代码仓库的团队可在版本同步页接入 Git 或 SVN，系统将工作区按表拆分为多份小文件同步，Windows 安装包已内置精简版 SVN 命令行。开启十五分钟定时同步后多人并行维护不同表不易冲突，版本历史页支持浏览提交记录并按节点回退。",
                 action=s5_vcs,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "settings_llm_kb",
-                "大模型、知识库与插件运维",
-                "想用 AI 查数和智能助手，先到 AI 模型里配好公司内网或常用的大模型接口，点一下连通检测和能力探查，软件会自动摸清模型强弱并调整回答策略。再到参考知识库里，系统已经预装了国发银行常用的 DWS、星环和 PG 语法手册，断网也能一秒搜到，帮 AI 写 SQL 时不胡编语法。",
+                "AI 模型、知识库与平台运维",
+                "在 AI 模型页接入内网或云端 OpenAI 兼容接口，通过连通检测与能力探查自动评估模型档位，API Key 严格留存本机私有库。参考知识库预装华为 DWS、星环与 PG 语法规范，支持离线检索与导入行内规范文档，供 AI 功能生成 SQL 时引用依据。",
                 action=s6_llm_kb,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "settings_plugins_ops",
-                "装扩展插件、小包升级与一键体检",
-                "最后看运维相关的三块：应用插件用来安装团队自研的小工具，点左上角开发新工具就能一键生成开发模板；版本与升级支持通过不足一兆的小更新包离线升级，发邮件就能传，升坏了还能一键退回；平时觉得卡顿或连库慢，就到性能诊断跑一下体检，一键导出脱敏报告发给技术支持。",
+                "应用插件、增量升级与性能诊断",
+                "应用插件页支持安装、启停与安全卸载独立插件包，单个插件异常不影响主工作台；左上角开发新工具可快速生成标准插件工程。版本与升级页支持导入约一兆的加密增量包离线升级并支持回退，性能诊断页可运行基准检测并导出脱敏诊断报告。",
                 action=s7_plugins_ops,
                 extra_hold=0.8,
             ),
@@ -513,7 +518,7 @@ def film_vid_settings() -> Dict[str, Any]:
 
 
 # =========================================================================
-# 3. 数据标准串讲（覆盖 ch05、ch06、ch07、ch09，约 3 – 3.5 分钟）
+# 3. 数据标准串讲（覆盖 ch05、ch06、ch07、ch09）
 # =========================================================================
 def film_vid_standard() -> Dict[str, Any]:
     def setup(page: Any, cur: CursorHelper) -> None:
@@ -524,12 +529,12 @@ def film_vid_standard() -> Dict[str, Any]:
         vis = _active_win(page)
         inp = vis.locator('input[type="search"], input[placeholder*="搜索"], input[placeholder*="检索"]').first
         if inp.count() > 0:
-            cur.type_text(inp, "贷款", delay_ms=100, pause_ms=700)
+            cur.type_text(inp, "贷款", delay_ms=95, pause_ms=650)
             inp.fill("")
         edit_b = vis.locator("button", has_text="编辑").first
         if edit_b.count() > 0:
             cur.click(edit_b, 700)
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(550)
             cur.close_modal_if_open(300)
         imp_b = vis.locator("button", has_text="导入标准字典").first
         if imp_b.count() > 0:
@@ -581,7 +586,10 @@ def film_vid_standard() -> Dict[str, Any]:
         exec_btn = vis.locator("button", has_text="执行 (").first
         if checked > 0 and exec_btn.count() > 0:
             cur.click(exec_btn, 750)
-            confirm_b = page.locator("#global-modal[open] button.mac-btn-primary, #global-modal[open] button", has_text="确认").first
+            confirm_b = page.locator(
+                "#global-modal[open] button.mac-btn-primary, #global-modal[open] button",
+                has_text="确认",
+            ).first
             if confirm_b.count() > 0:
                 cur.click(confirm_b, 2400)
                 cur.close_modal_if_open(300)
@@ -621,7 +629,7 @@ def film_vid_standard() -> Dict[str, Any]:
         rb_b = vis.locator("tbody button", has_text="回滚").first
         if rb_b.count() > 0:
             cur.click(rb_b, 850)
-            page.wait_for_timeout(800)
+            page.wait_for_timeout(750)
             cur.close_modal_if_open(300)
 
     def s6_sql_rewrite(page: Any, cur: CursorHelper, _d: float) -> None:
@@ -647,7 +655,9 @@ def film_vid_standard() -> Dict[str, Any]:
         xml_in = vis.locator('input[type="file"][accept*="xml"]').first
         if xml_in.count() == 0:
             xml_in = vis.locator('input[type="file"]').last
-        xml_in.set_input_files([str(DEMO_FILES / "jbo_loan_contract.xml"), str(DEMO_FILES / "LoanContractMapper.xml")])
+        xml_in.set_input_files(
+            [str(DEMO_FILES / "jbo_loan_contract.xml"), str(DEMO_FILES / "LoanContractMapper.xml")]
+        )
         page.wait_for_timeout(650)
         run_b = vis.locator("button", has_text="开始分析与改写").first
         cur.click(run_b, 1400)
@@ -658,56 +668,56 @@ def film_vid_standard() -> Dict[str, Any]:
     return _record_walkthrough(
         video_id="vid-standard",
         badge="应用串讲 · 数据标准",
-        title="从导入字典、改表落标到自动改代码",
-        subtitle="国发银行信贷合同表真实贯标完整演示",
+        title="标准字典、落标改造、变更回滚与代码改写",
+        subtitle="国发银行信贷合同表与账户表端到端贯标改造流程",
         setup_fn=setup,
         scenes=[
             SceneSpec(
                 "std_dict",
-                "导入与检索标准字典",
-                "做数据标准治理，总共就分清清楚楚的三步。第一步是把全行的标准字典建好。这里导入了国发银行一百六十四条金融数据标准，平时找贷款相关的标准，搜一下关键词马上就能出来。点编辑可以看到，同一条标准可以同时存华为 DWS、星环、MySQL 等多种数据库的字段格式；以后要批量更新，直接按模板导入 Excel 就行，表格里的公式会自动算好。",
+                "标准字典导入与检索",
+                "数据标准模块按标准字典、落标改造与代码调整三步展开。第一步维护全行标准字典：这里已导入一百六十四条金融数据标准，按编号统一管理华为 DWS、星环、MySQL 与 Oracle 等多方言物理格式；批量导入 Excel 时自动求值跨表公式并清洗异常占位符。",
                 action=s1_dict,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "std_compliance",
-                "检查落标并执行改表",
-                "标准建好后进入第二步：落标绑定与贯标。在左侧树里点开客户基础信息表，每个字段和标准对比下来名字对不对、类型够不够长、备注齐不齐，一眼就能看清。如果遇到某个库因为中文编码需要把字符长度放宽三倍，也不用去改官方字典，点开右上角对标设置里的动态适配，选个策略就能实时试算效果。",
+                "落标核验与动态适配",
+                "切至第二步落标绑定与贯标，在左侧目录树点选客户基础信息表，右侧按列对照当前物理结构与标准定义，清晰标出命名、长度与注释差异。遇到特定编码环境需要字符扩容或转 NVARCHAR2 时，可通过对标设置配置库级动态适配并实时试算，不修改原始标准字典。",
                 action=s2_compliance,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "std_live_alter",
-                "排队核验并在线安全改表",
-                "确认好要改的字段后，切到贯标改造执行队列，点一下实时核验，工具会自动把所有待改项按风险高低标色排好队。我们勾选国发银行贷款合同表的四条待改规则点执行，系统在改前会再汇总确认一次并自动留好还原点，点确认后直接在真实数据库里完成改名和类型调整，改完自动核验通过。",
+                "队列实时核验与在线改表",
+                "将待改字段加入执行队列后，先执行实时核验拉取最新库表结构，并按风险级别分组展示待改项。勾选贷款合同表的四条规则发起执行，系统弹出变更汇总确认框并默认在执行前创建还原点，确认后在事务内完成改名、类型调整与注释补齐。",
                 action=s3_live_alter,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "std_rebuild",
-                "遇到占名冲突自动安全重建表",
-                "有时候改表会遇到麻烦事，比如两个字段要互换名字，或者分布键需要换类型，普通改表语句直接跑会报错。看这条账户演示表，系统自动识别后切成了保序重建策略：先按原来一模一样的列顺序建好新表，再把数据完整倒过去并切名，点一下就能安全完成，既不丢一行数据，也不打乱下游依赖的字段顺序。",
+                "改名冲突识别与保序重建",
+                "遇到字段链式改名或分布键变更等无法直接 ALTER 的场景，系统自动切换为保序重建策略。预览完整影子表 DDL，按原表物理列序建表、迁移数据并校验两百行记录完全一致后再切换表名，避免下游依赖列序的查询受影响。",
                 action=s4_rebuild,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "std_changelog",
-                "审计清单与还原点回滚",
-                "刚才改过的每一笔操作，都自动记进了变更日志里。默认展示合并后的净变化，省得来回改多次看花眼；你也可以随时打一个带名字的还原点，或者一键导出多页签的审计 Excel 交给评审。万一线上发现不对劲，点记录后面的回滚就能先预览逆向语句，确认无误再一键退回。",
+                "变更审计与还原点回滚",
+                "每次改表动作自动写入变更日志，支持在合并净变化的有效变更与按时间线排列的完整流水之间切换。可随时创建命名还原点或导出五页签可编辑审计 Excel 提交评审；需撤回时点击回滚先预览逆向 SQL 清单，核对无误后再执行还原。",
                 action=s5_changelog,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "std_sql_rewrite",
-                "SQL 与 XML 自动改写",
-                "表改完了，老的跑批 SQL 脚本里还写着旧字段名，一条条人工改既慢又容易漏。切到第三步贯标后代码调整，刚才的改表记录已经自动带过来了。我们把国发银行的信贷日终 SQL 脚本传上去点开始，工具自动顺着表别名和子查询把旧字段全部换成新名字，连日期类型转换也顺手补齐，改了哪几行红绿对照清清楚楚。",
+                "SQL 脚本自动改写",
+                "表结构调整完成后切至第三步贯标后代码调整，系统自动关联第二步的变更账本。上传信贷日终 ETL 脚本并启动分析，本地确定性引擎按表别名与子查询作用域将旧字段替换为标准新名，并补齐日期字面量类型转换，改动项通过红绿 Diff 逐行复核。",
                 action=s6_sql_rewrite,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "std_xml_rewrite",
-                "同步改写 JBO 与 MyBatis XML",
-                "除了 SQL，后端 Java 项目里还有大量 XML 映射文件。切到 XML 改写页签，把国发银行的 JBO 和 MyBatis 两个配置文件一起拖进来点分析，工具不仅把字段名和内嵌查询语句全部改对，还百分百保留原来的缩进、空行和中文注释，切到第二个文件也能一并核对无误后打包导出。",
+                "JBO 与 MyBatis XML 精准改写",
+                "切换至 XML 映射改写页签，批量上传 JBO 与 MyBatis 配置文件。系统仅精准替换命中字段与内嵌查询片段，完整保留原有缩进、换行、属性顺序与中文注释，切换文件标签核对结构体检报告无误后即可打包导出。",
                 action=s7_xml_rewrite,
                 extra_hold=0.8,
             ),
@@ -716,24 +726,48 @@ def film_vid_standard() -> Dict[str, Any]:
 
 
 # =========================================================================
-# 4. 数据比对串讲（覆盖 ch08，约 2 – 2.5 分钟）
+# 4. 数据比对串讲（全面更新至 v5.1.0 全链路交互重构）
 # =========================================================================
 def film_vid_comparator() -> Dict[str, Any]:
     def setup(page: Any, cur: CursorHelper) -> None:
         _open_dock(page, cur, "comparator", 850)
 
-    def s1_structure(page: Any, cur: CursorHelper, _d: float) -> None:
+    def s1_banner_inbox_similarity(page: Any, cur: CursorHelper, _d: float) -> None:
+        vis = _active_win(page)
+        env_pill = vis.locator(".cmp-env-pill").first
+        if env_pill.count() > 0:
+            cur.click(env_pill, 650)
+            cur.click(env_pill, 350)
+        inbox_btn = vis.locator(".cmp-inbox-btn").first
+        if inbox_btn.count() > 0:
+            cur.click(inbox_btn, 900)
+            auto_btn = page.locator("#global-modal[open] button", has_text="按推断自动归组").first
+            if auto_btn.count() > 0:
+                cur.click(auto_btn, 1000)
+            cur.close_modal_if_open(300)
+        add_btn = vis.locator("button", has_text="添加表对").first
+        if add_btn.count() > 0:
+            cur.click(add_btn, 1100)
+            cur.move_xy(740, 460, steps=16)
+            cur.close_modal_if_open(300)
+
+    def s2_diff_structure(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
         pair_item = vis.locator(".mac-sidebar .cmp-pair-item", has_text="dwd_loan_receipt").first
         if pair_item.count() > 0:
             cur.click(pair_item, 850)
-        cur.move_xy(740, 380, steps=18)
-        cur.move_xy(740, 520, steps=18)
+        std_chk = vis.locator(".cmp-col-toggle-lbl", has_text="数据标准").first
+        if std_chk.count() > 0:
+            cur.click(std_chk, 600)
+            cur.click(std_chk, 450)
+        cur.move_xy(740, 420, steps=16)
+        cur.move_xy(740, 560, steps=16)
 
-    def s2_lineage(page: Any, cur: CursorHelper, _d: float) -> None:
+    def s3_lineage(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
         lin_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="血缘解析").first
         cur.click(lin_tab, 600)
+        cur.move_xy(720, 380, steps=14)
         ai_sub = vis.locator(".seg-btn", has_text="存储过程 AI 血缘解析").first
         if ai_sub.count() > 0:
             cur.click(ai_sub, 500)
@@ -750,18 +784,14 @@ def film_vid_comparator() -> Dict[str, Any]:
                 pass
             page.wait_for_timeout(450)
 
-    def s3_reconcile_config(page: Any, cur: CursorHelper, _d: float) -> None:
+    def s4_reconcile_run(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
         cust_pair = vis.locator(".mac-sidebar .cmp-pair-item", has_text="dwd_cust_base_info").first
         if cust_pair.count() > 0:
             cur.click(cust_pair, 650)
         rec_tab = vis.locator(".win-titlebar-center .seg-btn", has_text="数据核对").first
         cur.click(rec_tab, 700)
-        cur.move_xy(720, 400, steps=16)
-        cur.move_xy(720, 540, steps=16)
-
-    def s4_reconcile_run(page: Any, cur: CursorHelper, _d: float) -> None:
-        vis = _active_win(page)
+        cur.move_xy(720, 440, steps=14)
         start_btn = vis.locator(".cmp-card button.mac-btn-primary", has_text="开始核对").first
         if start_btn.count() > 0:
             cur.click(start_btn, 700)
@@ -788,42 +818,42 @@ def film_vid_comparator() -> Dict[str, Any]:
     return _record_walkthrough(
         video_id="vid-comparator",
         badge="应用串讲 · 数据比对",
-        title="新老表结构诊断、AI 血缘梳理与全量对数",
-        subtitle="不用先配数据标准，直接核对两套数据库一不一样",
+        title="库对管理、相似度匹配、血缘解析与全量核对",
+        subtitle="免前置数标 · 全左对齐 Diff 诊断 · 只读全量一致性核对",
         setup_fn=setup,
         scenes=[
             SceneSpec(
+                "cmp_banner_inbox",
+                "库对横幅条与未归属收件箱",
+                "数据比对顶部常驻库对横幅条，清晰展示当前来源库与目标库并支持一键切换。历史未归属表对统一收纳在右上角收件箱，系统扫描本地元数据缓存自动反查库归属并按推断批量归组；新增表对时支持混合相似度匹配，仅百分之百同名默认勾选，相似候选附带前三备选供人工确认。",
+                action=s1_banner_inbox_similarity,
+                extra_hold=0.7,
+            ),
+            SceneSpec(
                 "cmp_structure",
-                "新建链路与结构诊断",
-                "在系统迁移或者上下游核数时，最怕两张表看着差不多，上线才发现字段截断或者金额小数位丢了。打开独立的数据比对应用，左侧按来源库到目标库管好比对链路。点开国发银行的贷款借据表，不用先导入数据标准就能直接配对，右侧立刻把位长缩水、小数精度变少这些隐患清楚标出来，还能一键设主键。",
-                action=s1_structure,
+                "全左对齐 Diff 结构诊断",
+                "左侧栏按来源 Schema 至目标 Schema 分组展示表清单并支持批量转移。选中贷款借据表，主区以全左对齐 Diff 视图呈现源列、诊断结论与目标列，高亮标出长度不足与小数精度缩窄风险；未映射字段可直接行内搜索配对，数据标准与加工逻辑列按需开关展开。",
+                action=s2_diff_structure,
                 extra_hold=0.7,
             ),
             SceneSpec(
                 "cmp_lineage",
-                "用 Excel 或存储过程快速梳理字段血缘",
-                "如果一张表有几十上百个字段，不想手工一条条配，可以切到血缘解析。有现成映射 Excel 的可以直接预览导入；要是手头只有老系统的存储过程，直接把脚本传上来点开始，AI 会自动跨过中间临时表把字段来源理清。遇到脚本里引用了别的表但没传源码时，还会弹出卡片让你补传，或者直接标成终点。",
-                action=s2_lineage,
-                extra_hold=0.7,
-            ),
-            SceneSpec(
-                "cmp_reconcile_setup",
-                "配置过滤条件与差异白名单",
-                "结构核完以后，进入最关键的数据核对。这里选中客户基础信息表，在卡片里你可以按日期设过滤条件，也可以勾选常见的差异白名单——比如老库空字符串和新库空值算一致、去掉文字末尾空格、金额小数末尾的零不算错、日期格式自动对齐，把那些没意义的假差异一次过滤干净。",
-                action=s3_reconcile_config,
+                "四级模板与存储过程 AI 血缘",
+                "切至血缘解析，阶段一支持新版四级库环境 Excel 映射模板，单份文件可混写多组库对并自动归组建链。阶段二支持上传老系统存储过程，AI 穿透中间临时表推导端到端字段映射，对缺失上游加工逻辑的表生成追问卡片，可补充脚本或标为起点后写入链路。",
+                action=s3_lineage,
                 extra_hold=0.7,
             ),
             SceneSpec(
                 "cmp_reconcile_run",
-                "只读全量核对并生成清晰回执单",
-                "点一下开始核对，后台全程在只读会话里分别把星环和华为 DWS 的数据拉出来比对，绝不改动两边任何数据。进度圈走完后，页面收敛成一张一目了然的回执单：一共核了多少行、完全一致有多少、缺行和值差异有几笔、耗时多久，一眼清清楚楚，直接就能导出 Excel 或离线网页发给业务验收。",
+                "差异白名单与只读全量核对",
+                "进入数据核对并选中客户基础信息表，可配置过滤条件与参数变量，并勾选空串与 NULL 等价、去尾随空格、数值尾零归一等异构差异白名单。启动核对后后台在只读会话流式比对全量数据，完成后生成回执单展示核对行数、一致率与豁免统计。",
                 action=s4_reconcile_run,
                 extra_hold=0.7,
             ),
             SceneSpec(
                 "cmp_history",
-                "点开差异明细与账单式历史追溯",
-                "如果发现有几行对不上，点一下差异明细就能逐行对比老库和新库的原始值，连排查用的 SQL 也帮你留好了证据。所有跑过的核对批次都会按时间存进历史回执里，像查账单一样点一下就能回看当时结果，改完问题以后还能直接原样重跑一次复核。",
+                "差异明细下钻与历史回执复核",
+                "存在差异时点击差异明细即可逐行核对来源值与目标值，并导出五页签审计 Excel 或离线 HTML 报告用于项目验收。全部核对批次归档在历史回执列表，点选即可复查历史结论并按原配置重新执行复核。",
                 action=s5_diff_history,
                 extra_hold=0.8,
             ),
@@ -832,7 +862,7 @@ def film_vid_comparator() -> Dict[str, Any]:
 
 
 # =========================================================================
-# 5. 数据探查串讲（覆盖 ch10、ch11，约 2 – 2.5 分钟）
+# 5. 数据探查串讲（覆盖 ch10、ch11，含 v5.1.1 Excel/CSV 多行粘贴新增）
 # =========================================================================
 def film_vid_explorer() -> Dict[str, Any]:
     req = urllib.request.Request(
@@ -865,30 +895,58 @@ def film_vid_explorer() -> Dict[str, Any]:
             cur.click(exec_b, 900)
         prev_b = vis.locator("button", has_text="预览").first
         if prev_b.count() > 0:
-            cur.click(prev_b, 700)
+            cur.click(prev_b, 650)
         struct_tab = vis.locator("button", has_text="结构").first
         if struct_tab.count() > 0:
-            cur.click(struct_tab, 700)
+            cur.click(struct_tab, 650)
         rows_tab = vis.locator("button", has_text="结果").first
         if rows_tab.count() > 0:
             cur.click(rows_tab, 400)
 
-    def s2_inline_edit(page: Any, cur: CursorHelper, _d: float) -> None:
+    def s2_inline_and_paste(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
         _expand_tree_table(vis, cur, "华为", "dwd_bank", "dwd_org_branch_info", mode="dblclick", wait_ms=850)
+        # 1. 双击行内编辑
         cell = vis.locator("tbody tr").first.locator("td").nth(2)
         if cell.count() > 0:
             cur.move_to(cell, steps=14)
             cell.dblclick()
-            page.wait_for_timeout(260)
+            page.wait_for_timeout(240)
             ed_in = vis.locator("tbody input, tbody textarea").first
             if ed_in.count() > 0:
-                ed_in.fill("国发总行营业部(示范校准)")
+                ed_in.fill("国发总行营业部(校准)")
                 page.keyboard.press("Enter")
-                page.wait_for_timeout(450)
+                page.wait_for_timeout(400)
+        # 2. v5.1.1 从 Excel/CSV 批量粘贴新增行
+        paste_btn = vis.locator("button", has_text="粘贴行").first
+        if paste_btn.count() > 0:
+            cur.click(paste_btn, 550)
+            paste_ta = page.locator("#global-modal[open] textarea.de-paste-textarea").first
+            if paste_ta.count() > 0:
+                tsv_data = (
+                    "branch_id\tbranch_name\tparent_branch_id\tbranch_lvl_cd\tregion_cd\tfin_license_no\tvalid_ind\n"
+                    "BR901\t国发银行自贸区支行\tBR002\t4\t120116\tB0001S312000901\t1\n"
+                    "BR902\t国发银行科创园支行\tBR002\t4\t120102\tB0001S312000902\t1"
+                )
+                paste_ta.fill(tsv_data)
+                paste_ta.dispatch_event("input")
+                page.wait_for_timeout(750)
+                apply_b = page.locator("#global-modal[open] button.mac-btn-primary").first
+                if apply_b.count() > 0 and apply_b.is_enabled():
+                    cur.click(apply_b, 650)
+            else:
+                cur.close_modal_if_open(250)
+        adj_btn = vis.locator("button", has_text="调整粘贴").first
+        if adj_btn.count() > 0:
+            cur.click(adj_btn, 750)
+            undo_b = page.locator("#global-modal[open] button", has_text="撤销本次").first
+            if undo_b.count() > 0:
+                cur.click(undo_b, 450)
+            else:
+                cur.close_modal_if_open(250)
         prev_sql_b = vis.locator("button", has_text="预览 SQL").first
         if prev_sql_b.count() > 0:
-            cur.click(prev_sql_b, 750)
+            cur.click(prev_sql_b, 700)
             cur.close_modal_if_open(300)
 
     def s3_commit_rollback(page: Any, cur: CursorHelper, _d: float) -> None:
@@ -903,17 +961,25 @@ def film_vid_explorer() -> Dict[str, Any]:
             if rb_b.count() > 0:
                 cur.click(rb_b, 700)
                 digits_el = page.locator('#global-modal [aria-label*="4 位随机数字验证码"]').first
-                raw_digits = (digits_el.text_content() or "") if digits_el.count() > 0 else (page.locator("#global-modal").text_content() or "")
+                raw_digits = (
+                    (digits_el.text_content() or "")
+                    if digits_el.count() > 0
+                    else (page.locator("#global-modal").text_content() or "")
+                )
                 code_str = "".join(re.findall(r"\d", raw_digits))[:4]
                 if len(code_str) == 4:
-                    code_in = page.locator('#global-modal input[placeholder*="4 位"], #global-modal input[maxlength="4"]').first
+                    code_in = page.locator(
+                        '#global-modal input[placeholder*="4 位"], #global-modal input[maxlength="4"]'
+                    ).first
                     if code_in.count() == 0:
                         code_in = page.locator("#global-modal input").last
                     if code_in.count() > 0:
                         cur.type_text(code_in, code_str, delay_ms=85, pause_ms=300)
                         ok_b = page.locator("#global-modal button", has_text="验证并一键回滚").first
                         if ok_b.count() == 0:
-                            ok_b = page.locator("#global-modal button.btn-danger, #global-modal button.mac-btn-primary").last
+                            ok_b = page.locator(
+                                "#global-modal button.btn-danger, #global-modal button.mac-btn-primary"
+                            ).last
                         if ok_b.count() > 0:
                             cur.click(ok_b, 900)
                 else:
@@ -959,42 +1025,42 @@ def film_vid_explorer() -> Dict[str, Any]:
     return _record_walkthrough(
         video_id="vid-explorer",
         badge="应用串讲 · 数据探查",
-        title="写 SQL、像表格一样改数，还能用大白话查异常",
-        subtitle="日常查表核数 × 安全防手滑编辑 × 强制只读 AI 探查",
+        title="SQL 查询、受控编辑、批量粘贴与 AI 只读探查",
+        subtitle="多库查询与 DDL 查看 × 批量粘贴与验证码回滚 × 强制只读 AI 探查",
         setup_fn=setup,
         scenes=[
             SceneSpec(
                 "exp_sql",
-                "查表结构与在线改数",
-                "日常查数、看表结构，打开数据探查就行。左侧把所有连好的库、模式和表排得清清楚楚，用不到的临时库可以右键忽略，侧栏宽度也能随手拖动。我们在刚改完表的贷款合同表上跑一条统计 SQL，立刻确认一千五百条数据完整无损；下面还能一键切换查看表结构和建表语句，或者把查询结果导出成 Excel。",
+                "目录树检索与 SQL 查询",
+                "数据探查左侧按连接、Schema 与表层级展示对象树，支持拖拽调宽与忽略临时 Schema。我们在贯标后的贷款合同表执行统计 SQL，核实一千五百行数据完整无损；下方页签可随时切换查看字段结构、原始建表 DDL 或导出 CSV、Excel。",
                 action=s1_sql_structure,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
-                "exp_inline_edit",
-                "像改表格一样双击改数据并预览 SQL",
-                "遇到测试库或码表要临时校准一条记录，不用专门手写更新语句。双击打开支行机构表，直接点中单元格改文字，改过的格子会立刻高亮提醒。提交之前点一下预览 SQL，确认只精准改到这一行，心里完全有底。",
-                action=s2_inline_edit,
+                "exp_inline_paste",
+                "行内编辑与 Excel/CSV 多行粘贴",
+                "打开支行机构表可直接双击单元格修改内容，修改项自动高亮待提交。批量补录数据时，可直接按 Command V 或点击粘贴行导入 Excel 与 CSV 多行文本，系统自动匹配英文列名与中文注释表头、跳过自增主键，通过调整粘贴可实时预览前八行或单批次撤销，单批上限提升至两千条。",
+                action=s2_inline_and_paste,
                 extra_hold=0.7,
             ),
             SceneSpec(
                 "exp_rollback",
-                "自动记变更、输四位验证码一键还原",
-                "点保存提交后，刚才改前的原值已经自动记在了变更日志里。要是发现改错了，切到变更日志点一键回滚，弹窗会给你四位随机数字验证码防止手滑误点，输对数字就能瞬间把表里的数据恢复原样。",
+                "变更留痕与四位验证码回滚",
+                "点击预览 SQL 核对基于主键生成的精确更新语句后执行保存提交，修改前的原始记录自动记入本地变更日志。需要撤回时点击一键回滚并输入弹窗中的四位随机数字验证码，即可将记录准确恢复原值。",
                 action=s3_commit_rollback,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "exp_ai_npl",
-                "AI 自然语言只读查数",
-                "如果业务突然让你排查复杂异常，自己写多表关联太费时间，就切到 AI 探查。先在左边勾选要查的表，再用大白话发问，比如让它查借据表里有没有余额为负、或者逾期超过一百八十天却还标着正常的贷款。AI 会自己分步查库汇总，几秒就揪出七笔负余额和十二笔合计一点四八亿元的问题贷款，点开步骤还能看到它跑的每一条真实 SQL。",
+                "AI 只读自然语言查数",
+                "切换至 AI 探查并勾选目标表，直接用中文描述排查口径，例如筛选负余额借据与逾期超一百八十天但五级分类仍标为正常的记录。系统自动拆解多步查询定位出七笔负余额与十二笔合计一点四八亿元的异常借据，每一步实际执行的 SQL 与结果集均可展开复核。",
                 action=s4_ai_npl,
                 extra_hold=0.7,
             ),
             SceneSpec(
                 "exp_ai_aml_readonly",
-                "反洗钱拆单扫描与严防 AI 误改库",
-                "接着再让它扫一遍连续卡在五万元线下的疑似拆单转账，四十八笔可疑流水和背后同一个对手方马上浮出水面。最后我们故意试探它，让它直接用 UPDATE 把那十二笔错标记录改掉——系统立刻硬拦截，因为 AI 探查全程锁死只读权限，只准查、不准改，在生产环境用也能完全放心。",
+                "连续追问与只读防线拦截",
+                "在同一会话中可继续追问排查连续卡在五万元阈值下的疑似拆单流水，快速定位四十八笔汇向同一对手方的异常记录。若要求执行 UPDATE 修改数据，底层词法白名单与只读事务会直接拦截请求，保障生产库零误写风险。",
                 action=s5_ai_aml_readonly,
                 extra_hold=0.8,
             ),
@@ -1003,7 +1069,7 @@ def film_vid_explorer() -> Dict[str, Any]:
 
 
 # =========================================================================
-# 6. 多邻国串讲（覆盖 ch12，约 2 分钟）
+# 6. 多邻国串讲（覆盖 ch12）
 # =========================================================================
 def film_vid_polyglot() -> Dict[str, Any]:
     def setup(page: Any, cur: CursorHelper) -> None:
@@ -1017,14 +1083,14 @@ def film_vid_polyglot() -> Dict[str, Any]:
         page.wait_for_timeout(300)
         run_b = vis.locator("button.mac-btn-primary, button", has_text="开始命名").first
         cur.click(run_b, 1500)
-        cur.move_xy(740, 460, steps=18)
+        cur.move_xy(740, 460, steps=16)
 
     def s2_ddl(page: Any, cur: CursorHelper, _d: float) -> None:
         vis = _active_win(page)
         ddl_b = vis.locator("button", has_text="查看建表 DDL").first
         if ddl_b.count() > 0:
             cur.click(ddl_b, 850)
-            cur.move_xy(720, 440, steps=18)
+            cur.move_xy(720, 440, steps=16)
             page.wait_for_timeout(700)
             cur.close_modal_if_open(300)
 
@@ -1062,41 +1128,41 @@ def film_vid_polyglot() -> Dict[str, Any]:
         map_b = vis.locator("button", has_text="字段映射").first
         if map_b.count() > 0:
             cur.click(map_b, 850)
-        cur.move_xy(740, 560, steps=18)
-        cur.move_xy(740, 680, steps=18)
+        cur.move_xy(740, 560, steps=16)
+        cur.move_xy(740, 680, steps=16)
 
     return _record_walkthrough(
         video_id="vid-polyglot",
         badge="应用串讲 · 多邻国",
-        title="中文一键起规范英文名，跨库翻译复杂视图",
-        subtitle="新表建模省心起名 × 老系统多层视图搬家利器",
+        title="智能命名与跨方言建表/视图转换",
+        subtitle="标准词根批量命名 × 四层嵌套视图血缘穿透转换",
         setup_fn=setup,
         scenes=[
             SceneSpec(
                 "poly_naming",
-                "智能起名与跨库视图翻译",
-                "建新表最头疼的两件事，一是给一堆中文字段起统一好记的英文名，二是把老数据库的表和视图搬到新数据库里改语法。打开多邻国，先看智能命名：把业务需求文档里的中文名称一行一个粘进去，点开始命名，工具会优先对照国发银行已有的标准词根，再结合大模型补充，一次性给出规范的英文列名和建议数据类型。",
+                "标准词根智能命名",
+                "新建模型表时，进入多邻国的智能命名页签，将业务需求中的中文字段清单逐行粘贴并点击开始命名。系统优先检索国发银行标准字典词根，再结合模型规则补齐未命中项，一次性输出风格统一的英文列名与推荐数据类型。",
                 action=s1_naming,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "poly_ddl",
-                "直接拼出带中文注释的建表语句",
-                "名字和类型确认满意后，点一下查看建表 DDL，系统立刻把所有字段、类型和中文注释拼成一份工整的目标库建表语句，复制下来就能直接拿去评审或者执行建表，再也不用自己对着 Excel 手拼逗号和括号。",
+                "生成带注释的目标库建表 DDL",
+                "核对英文列名与精度后点击查看建表 DDL，系统自动按选定的目标数据库方言拼装完整的 CREATE TABLE 与 COMMENT 语句，可直接复制用于模型评审或在数据探查中执行建表。",
                 action=s2_ddl,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "poly_view_trans",
-                "一键翻译星环四层嵌套视图到华为 DWS",
-                "再来看跨库搬家的重头戏：切到方言翻译。国发银行的老星环平台里有一张叠了四层的监管汇总视图，平时人工迁这种视图得一层层往下翻基表查字段类型，少说折腾半小时。这里选好来源库和视图名，目标选华为 DWS，点开始翻译，系统会自动顺着四层视图一直查到最底层的基表，把每一列的真实类型和注释全找齐。",
+                "四层嵌套视图血缘穿透转换",
+                "切换至方言翻译处理异构迁移。选定星环库中的四层嵌套监管汇总视图，并将目标方言设为华为 DWS，启动翻译后系统递归穿透四层视图直达底层基表，还原每一列的真实物理类型与中文注释。",
                 action=s3_translate_setup,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "poly_mapping",
-                "核对字段对照与自动补齐目标库优化语法",
-                "翻译完成后展开底部的字段映射，能清楚看到每一列是怎么从星环类型转成华为 DWS 类型的。同时系统已经自动帮你补上了列存压缩和分布键等新库专属语法，把原本容易踩坑的跨库翻译变成了几秒钟的一键活。",
+                "核对字段映射与 DWS 存储策略",
+                "展开底部字段映射清单，可逐列核对星环原类型到华为 DWS 类型的对应关系。生成的建表语句已自动补齐列存压缩与哈希分布键定义，降低异构迁移过程中的精度丢失与语法返工风险。",
                 action=s4_mapping,
                 extra_hold=0.8,
             ),
@@ -1105,7 +1171,7 @@ def film_vid_polyglot() -> Dict[str, Any]:
 
 
 # =========================================================================
-# 7. Data.O.G 智能助手串讲（覆盖 ch13，约 2 – 2.5 分钟）
+# 7. Data.O.G 智能助手串讲（覆盖 ch13）
 # =========================================================================
 def film_vid_ai_assistant() -> Dict[str, Any]:
     def setup(page: Any, cur: CursorHelper) -> None:
@@ -1180,37 +1246,37 @@ def film_vid_ai_assistant() -> Dict[str, Any]:
     return _record_walkthrough(
         video_id="vid-ai-assistant",
         badge="应用串讲 · 智能助手",
-        title="慢查询调优、建表审批与长脚本自动拆解",
-        subtitle="像一位随叫随到的资深数仓同事，干活有据可查、改库绝不越权",
+        title="执行计划调优、DDL 审批提案与长脚本审计",
+        subtitle="只读实测 EXPLAIN · 本地知识库引用 · 分级确认卡片把关写操作",
         setup_fn=setup,
         scenes=[
             SceneSpec(
                 "ai_explain",
-                "深度思考、方案把关与 Goal 任务",
-                "最后来看 Data.O.G 智能助手。它既能连着真实数据库干活，也能断网纯聊语法问题。平时遇到跑得慢的查询，点一下性能优化场景发问，助手会先亮出思考过程，在只读模式下实跑一遍执行计划，同时去翻内置的华为 DWS 知识库，告诉你瓶颈卡在哪张表、该建什么索引，句句都有真实依据。",
+                "执行计划调优与知识库溯源",
+                "Data.O.G 智能助手支持在线连库分析与离线语法问答。选择性能优化场景并提交慢查询问题后，助手展示推理过程，在只读会话实测 EXPLAIN 执行计划并检索本地华为 DWS 知识库，定位全表顺序扫描根因并给出覆盖组合索引建议。",
                 action=s1_explain,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "ai_drawer",
-                "右侧随时对照表结构与知识库原文",
-                "觉得助手引用的规范想亲自复核一下？点右上角滑出右侧抽屉，当前库的表字段、命中的知识库原文都在手边，不用切窗口到处翻文档，看完随手收起继续对话。",
+                "右侧抽屉随时核验表结构与原文",
+                "需要复核字段定义或知识库条款时，点击右上角滑出库表与智库抽屉即可直接对照当前连接的元数据与命中规范原文，无需切换窗口，查阅完毕随时收起。",
                 action=s2_drawer,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "ai_proposal",
-                "让 AI 起草建表方案，人工卡片把关执行",
-                "如果需要建一张新的反洗钱预警表，切到 DDL 助手提需求就行。助手会按国发银行标准字段和 DWS 规范写好建表语句，但绝不会自己偷偷往库里执行，而是推给你一张清晰的确认卡片：普通建表审完一键确认，真要涉及删改数据还会要求输入确认词，风险完全抓在人手里。",
+                "DDL 变更提案与人工分级审批",
+                "切至 DDL 助手提出建表需求，助手结合标准字段与 DWS 规范生成建表与索引语句。涉及写库或结构变更时不会静默执行，而是输出带风险定级的确认卡片，普通建表需人工审阅点击确认，高危删除或变更需输入确认词后方可放行。",
                 action=s3_proposal,
-                extra_hold=0.7,
+                extra_hold=0.65,
             ),
             SceneSpec(
                 "ai_goal",
-                "上传长存储过程，用 Goal 模式一口气查透",
-                "碰到几百行、绕来绕去的风控存储过程，直接把脚本拖进对话框，助手立刻先画出表之间的上下游依赖和高危雷区。打开 Goal 模式后，它会自己把复杂审计拆成几个小步骤一步步做完，直到全部检查点验收通过才交卷，帮你省下大半天通读老代码的时间。",
+                "长存储过程静态分析与 Goal 审计",
+                "审查长存储过程时可直接上传脚本文件，系统先在本地静态解析上下游表依赖并标出隐式强转与列序风险。开启 Goal 模式后，助手自动拆分多步审计检查点依次核验，输出完整的风险定位表与等价优化 SQL。",
                 action=s4_goal,
-                extra_hold=0.9,
+                extra_hold=0.85,
             ),
         ],
     )
@@ -1228,7 +1294,7 @@ def main() -> None:
     ]
     out_manifest = MANIFESTS_DIR / "manifest_videos.json"
     out_manifest.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"\n[全部 7 支串讲视频完成] {out_manifest}", flush=True)
+    print(f"\n[全部 7 支核心串讲视频完成] {out_manifest}", flush=True)
 
 
 if __name__ == "__main__":

@@ -4,27 +4,27 @@
     "clips": [
       {
         "clip_id": "ch05_step01_search",
-        "title": "按关键字秒搜国发银行 164 条标准",
+        "title": "按关键词检索 164 条标准字典",
         "src": "media/clips/ch05_step01_search.mp4",
         "poster": "media/clips/ch05_step01_search.webp",
         "duration": 3.95,
-        "size_bytes": 283233
+        "size_bytes": 298573
       },
       {
         "clip_id": "ch05_step02_edit_modal",
-        "title": "切换不同数据库格式并打开详情编辑",
+        "title": "切换多方言物理格式并编辑条目",
         "src": "media/clips/ch05_step02_edit_modal.mp4",
         "poster": "media/clips/ch05_step02_edit_modal.webp",
-        "duration": 4.2,
-        "size_bytes": 335104
+        "duration": 4.05,
+        "size_bytes": 338331
       },
       {
         "clip_id": "ch05_step03_import_wizard",
-        "title": "打开两步模板向导批量导入 Excel 字典",
+        "title": "通过两步向导批量导入 Excel 字典",
         "src": "media/clips/ch05_step03_import_wizard.mp4",
         "poster": "media/clips/ch05_step03_import_wizard.webp",
         "duration": 4.0,
-        "size_bytes": 340601
+        "size_bytes": 396755
       }
     ]
   },
@@ -33,43 +33,43 @@
     "clips": [
       {
         "clip_id": "ch06_step01_compliance",
-        "title": "点选左侧表查看字段差异与达标状态",
+        "title": "查看目标表字段落标差异与状态",
         "src": "media/clips/ch06_step01_compliance.mp4",
         "poster": "media/clips/ch06_step01_compliance.webp",
         "duration": 4.85,
-        "size_bytes": 189206
+        "size_bytes": 209743
       },
       {
         "clip_id": "ch06_step02_adaptation",
-        "title": "打开对标设置并实时试算字符扩容适配",
+        "title": "配置库级动态适配并实时试算",
         "src": "media/clips/ch06_step02_adaptation.mp4",
         "poster": "media/clips/ch06_step02_adaptation.webp",
-        "duration": 5.6,
-        "size_bytes": 465625
+        "duration": 5.45,
+        "size_bytes": 466407
       },
       {
         "clip_id": "ch06_step03_queue_verify",
-        "title": "切到执行队列并实时核验所有待改项",
+        "title": "在执行队列运行实时核验与风险分级",
         "src": "media/clips/ch06_step03_queue_verify.mp4",
         "poster": "media/clips/ch06_step03_queue_verify.webp",
-        "duration": 6.5,
-        "size_bytes": 566100
+        "duration": 6.45,
+        "size_bytes": 551841
       },
       {
         "clip_id": "ch06_step04_live_alter",
-        "title": "勾选合同表待改项并安全执行在线改表",
+        "title": "批量执行贷款合同表在线落标改造",
         "src": "media/clips/ch06_step04_live_alter.mp4",
         "poster": "media/clips/ch06_step04_live_alter.webp",
         "duration": 10.9,
-        "size_bytes": 820926
+        "size_bytes": 800257
       },
       {
         "clip_id": "ch06_step05_table_rebuild",
-        "title": "遇到字段互换冲突时一键保序重建表",
+        "title": "改名冲突识别与保序重建执行",
         "src": "media/clips/ch06_step05_table_rebuild.mp4",
         "poster": "media/clips/ch06_step05_table_rebuild.webp",
-        "duration": 7.4,
-        "size_bytes": 459212
+        "duration": 7.25,
+        "size_bytes": 600274
       }
     ]
   },
@@ -78,35 +78,35 @@
     "clips": [
       {
         "clip_id": "ch07_step01_dual_view",
-        "title": "在有效净变更与完整流水之间自由切换",
+        "title": "切换有效变更与完整流水双视图",
         "src": "media/clips/ch07_step01_dual_view.mp4",
         "poster": "media/clips/ch07_step01_dual_view.webp",
-        "duration": 4.3,
-        "size_bytes": 296991
+        "duration": 4.25,
+        "size_bytes": 312241
       },
       {
         "clip_id": "ch07_step02_checkpoint",
-        "title": "随时打一个命名的还原点方便回退",
+        "title": "创建命名还原点留存验收基线",
         "src": "media/clips/ch07_step02_checkpoint.mp4",
         "poster": "media/clips/ch07_step02_checkpoint.webp",
-        "duration": 5.8,
-        "size_bytes": 343526
+        "duration": 5.75,
+        "size_bytes": 379150
       },
       {
         "clip_id": "ch07_step03_export_excel",
-        "title": "打开导出选项生成多页签审计 Excel",
+        "title": "导出 5 页签可编辑审计 Excel",
         "src": "media/clips/ch07_step03_export_excel.mp4",
         "poster": "media/clips/ch07_step03_export_excel.webp",
-        "duration": 2.25,
-        "size_bytes": 149669
+        "duration": 2.2,
+        "size_bytes": 152824
       },
       {
         "clip_id": "ch07_step04_rollback_preview",
-        "title": "点击回滚预览逆向 SQL 核对清单",
+        "title": "预览逆向 SQL 清单并确认回滚",
         "src": "media/clips/ch07_step04_rollback_preview.mp4",
         "poster": "media/clips/ch07_step04_rollback_preview.webp",
         "duration": 1.95,
-        "size_bytes": 136883
+        "size_bytes": 142811
       }
     ]
   },
@@ -114,36 +114,44 @@
     "chapter_id": "ch08-cross-compare",
     "clips": [
       {
-        "clip_id": "ch08_step01_structure_diag",
-        "title": "选中表对直接诊断字段长度与精度风险",
-        "src": "media/clips/ch08_step01_structure_diag.mp4",
-        "poster": "media/clips/ch08_step01_structure_diag.webp",
-        "duration": 4.1,
-        "size_bytes": 173634
+        "clip_id": "ch08_step01_link_banner_inbox",
+        "title": "库对横幅条切换与历史未归属表对自动归组",
+        "src": "media/clips/ch08_step01_link_banner_inbox.mp4",
+        "poster": "media/clips/ch08_step01_link_banner_inbox.webp",
+        "duration": 6.35,
+        "size_bytes": 457661
       },
       {
-        "clip_id": "ch08_step02_ai_lineage",
-        "title": "上传存储过程让 AI 自动梳理血缘并追问上游",
-        "src": "media/clips/ch08_step02_ai_lineage.mp4",
-        "poster": "media/clips/ch08_step02_ai_lineage.webp",
+        "clip_id": "ch08_step02_diff_smart_match",
+        "title": "混合相似度匹配与全左对齐 Diff 结构诊断",
+        "src": "media/clips/ch08_step02_diff_smart_match.mp4",
+        "poster": "media/clips/ch08_step02_diff_smart_match.webp",
+        "duration": 7.9,
+        "size_bytes": 578945
+      },
+      {
+        "clip_id": "ch08_step03_ai_lineage",
+        "title": "四级模板与存储过程 AI 血缘解析追问",
+        "src": "media/clips/ch08_step03_ai_lineage.mp4",
+        "poster": "media/clips/ch08_step03_ai_lineage.webp",
         "duration": 6.6,
-        "size_bytes": 223616
+        "size_bytes": 246366
       },
       {
-        "clip_id": "ch08_step03_reconcile_run",
-        "title": "发起星环与华为 DWS 全量核对并生成回执单",
-        "src": "media/clips/ch08_step03_reconcile_run.mp4",
-        "poster": "media/clips/ch08_step03_reconcile_run.webp",
-        "duration": 6.75,
-        "size_bytes": 195802
+        "clip_id": "ch08_step04_reconcile_run",
+        "title": "配置白名单执行只读全量核对并生成回执",
+        "src": "media/clips/ch08_step04_reconcile_run.mp4",
+        "poster": "media/clips/ch08_step04_reconcile_run.webp",
+        "duration": 7.25,
+        "size_bytes": 207284
       },
       {
-        "clip_id": "ch08_step04_history_wallet",
-        "title": "查看差异明细并浏览账单式历史核对记录",
-        "src": "media/clips/ch08_step04_history_wallet.mp4",
-        "poster": "media/clips/ch08_step04_history_wallet.webp",
-        "duration": 6.45,
-        "size_bytes": 318569
+        "clip_id": "ch08_step05_history_wallet",
+        "title": "查看差异明细并复查历史核对回执",
+        "src": "media/clips/ch08_step05_history_wallet.mp4",
+        "poster": "media/clips/ch08_step05_history_wallet.webp",
+        "duration": 6.35,
+        "size_bytes": 337795
       }
     ]
   },
@@ -152,35 +160,35 @@
     "clips": [
       {
         "clip_id": "ch09_step01_sql_rewrite",
-        "title": "上传旧 SQL 脚本自动同步新字段名与类型",
+        "title": "上传 SQL 脚本同步新列名与类型转换",
         "src": "media/clips/ch09_step01_sql_rewrite.mp4",
         "poster": "media/clips/ch09_step01_sql_rewrite.webp",
-        "duration": 4.35,
-        "size_bytes": 171089
+        "duration": 4.3,
+        "size_bytes": 177488
       },
       {
         "clip_id": "ch09_step02_sql_diff",
-        "title": "逐条核对改写前后差异与变更清单",
+        "title": "逐行审查 Diff 差异与生效变更映射",
         "src": "media/clips/ch09_step02_sql_diff.mp4",
         "poster": "media/clips/ch09_step02_sql_diff.webp",
         "duration": 1.95,
-        "size_bytes": 106975
+        "size_bytes": 113422
       },
       {
         "clip_id": "ch09_step03_xml_jbo",
-        "title": "批量导入 JBO/MyBatis XML 自动同步改写",
+        "title": "批量导入 JBO/MyBatis XML 精准改写",
         "src": "media/clips/ch09_step03_xml_jbo.mp4",
         "poster": "media/clips/ch09_step03_xml_jbo.webp",
         "duration": 5.65,
-        "size_bytes": 233036
+        "size_bytes": 236422
       },
       {
         "clip_id": "ch09_step04_xml_mybatis",
-        "title": "切到 MyBatis 核对差异并查看结构体检",
+        "title": "多文件核对差异与 XML 结构体检",
         "src": "media/clips/ch09_step04_xml_mybatis.mp4",
         "poster": "media/clips/ch09_step04_xml_mybatis.webp",
-        "duration": 4.5,
-        "size_bytes": 209878
+        "duration": 4.45,
+        "size_bytes": 210652
       }
     ]
   }

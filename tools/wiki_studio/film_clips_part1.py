@@ -104,10 +104,10 @@ def record_ch01_desktop_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch01_step01_license", "查看授权有效期与手动锁屏", step1_license, post_hold=1.2),
-            StepClipSpec("ch01_step02_window_dock", "放大窗口、暂存到底部栏并一键还原", step2_window_dock, post_hold=1.4),
-            StepClipSpec("ch01_step03_spotlight", "按 ⌘K 跨库快速搜表和字段", step3_spotlight, post_hold=1.4),
-            StepClipSpec("ch01_step04_system_menu", "查日志、切深浅主题与打开系统菜单", step4_menu_and_theme, post_hold=1.6),
+            StepClipSpec("ch01_step01_license", "查看离线授权有效期与手动锁屏", step1_license, post_hold=1.2),
+            StepClipSpec("ch01_step02_window_dock", "全屏切换、最小化暂存与现场恢复", step2_window_dock, post_hold=1.4),
+            StepClipSpec("ch01_step03_spotlight", "使用 ⌘K 跨库检索表名与字段", step3_spotlight, post_hold=1.4),
+            StepClipSpec("ch01_step04_system_menu", "执行日志、深浅主题与系统菜单", step4_menu_and_theme, post_hold=1.6),
         ],
     )
 
@@ -153,10 +153,10 @@ def record_ch02_connections_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch02_step01_test_conns", "一键测通三套国发银行数据库", step1_test_conns, post_hold=1.6),
-            StepClipSpec("ch02_step02_edit_conn", "编辑连接信息与本机密码隔离", step2_edit_conn, post_hold=1.6),
-            StepClipSpec("ch02_step03_jdbc", "按需上传达梦/Oracle 自定义驱动包", step3_jdbc, post_hold=1.4),
-            StepClipSpec("ch02_step04_appearance", "切换桌面壁纸预设与自定义图标", step4_appearance, post_hold=1.5),
+            StepClipSpec("ch02_step01_test_conns", "连通检测三套国发银行数据源", step1_test_conns, post_hold=1.6),
+            StepClipSpec("ch02_step02_edit_conn", "编辑连接拓扑与本机凭据隔离", step2_edit_conn, post_hold=1.6),
+            StepClipSpec("ch02_step03_jdbc", "按需上传达梦/Oracle 自定义 JDBC 驱动", step3_jdbc, post_hold=1.4),
+            StepClipSpec("ch02_step04_appearance", "切换壁纸预设与自定义工作台图标", step4_appearance, post_hold=1.5),
         ],
     )
 
@@ -203,10 +203,10 @@ def record_ch03_workspaces_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch03_step01_workspaces", "多工作区管理与无密码导出", step1_board, post_hold=1.5),
-            StepClipSpec("ch03_step02_merge_wizard", "打开向导合并同事发来的工作区", step2_merge, post_hold=1.6),
-            StepClipSpec("ch03_step03_vcs_sync", "配置 Git/SVN 团队自动同步", step3_vcs_sync, post_hold=1.6),
-            StepClipSpec("ch03_step04_vcs_history", "查看提交历史并支持按版本回退", step4_vcs_history, post_hold=1.6),
+            StepClipSpec("ch03_step01_workspaces", "多工作区热切换与零密码导出", step1_board, post_hold=1.5),
+            StepClipSpec("ch03_step02_merge_wizard", "三步增量合并同事共享工作区", step2_merge, post_hold=1.6),
+            StepClipSpec("ch03_step03_vcs_sync", "配置 Git/SVN 分片定时自动同步", step3_vcs_sync, post_hold=1.6),
+            StepClipSpec("ch03_step04_vcs_history", "查看提交历史并按版本回退", step4_vcs_history, post_hold=1.6),
         ],
     )
 
@@ -258,10 +258,10 @@ def record_ch04_ai_kb_plugins_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch04_step01_llm_probe", "测试大模型连通并自动识别档位", step1_llm, post_hold=1.6),
-            StepClipSpec("ch04_step02_kb_search", "在离线参考知识库里秒搜语法规范", step2_kb, post_hold=1.6),
-            StepClipSpec("ch04_step03_plugins_sdk", "管理扩展插件与一键创建新工具项目", step3_plugins, post_hold=1.6),
-            StepClipSpec("ch04_step04_updates_diag", "查看增量升级与一键运行系统体检", step4_updates_diag, post_hold=1.6),
+            StepClipSpec("ch04_step01_llm_probe", "配置大模型连通检测与能力探查", step1_llm, post_hold=1.6),
+            StepClipSpec("ch04_step02_kb_search", "在离线参考知识库检索方言语法", step2_kb, post_hold=1.6),
+            StepClipSpec("ch04_step03_plugins_sdk", "管理外置插件与创建新插件工程", step3_plugins, post_hold=1.6),
+            StepClipSpec("ch04_step04_updates_diag", "离线增量升级与性能诊断体检", step4_updates_diag, post_hold=1.6),
         ],
     )
 
