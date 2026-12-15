@@ -14,11 +14,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from tools.wiki_studio.paths import DEMO_FILES_DIR as DEMO_FILES, REPO_ROOT, get_work_root
 WIKI_HOME = get_work_root("wiki_dataog_home")
 VCS_BARE_REPO = Path("/tmp/guofa-bank-git/dataog-workspace.git")
-
-sys.path.insert(0, str(REPO_ROOT))
 
 
 def _write_demo_files() -> None:
@@ -213,6 +214,37 @@ def _setup_git_remote() -> None:
     subprocess.run(["git", "init", "--bare", "--initial-branch=main", str(VCS_BARE_REPO)], check=True, stdout=subprocess.DEVNULL)
 
 
+def _reset_wiki_plugin_schemas() -> None:
+    """清理并重建供插件演示使用的隔离目标 Schema（幂等，避免重复录制残留脏表）."""
+    import psycopg2
+
+    conn = psycopg2.connect(
+        "host=127.0.0.1 port=15432 dbname=guofa_dws user=dws_admin password=DemoDws@2026"
+    )
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DROP SCHEMA IF EXISTS tmp_ddl_sync CASCADE;")
+            cur.execute("CREATE SCHEMA tmp_ddl_sync;")
+            cur.execute("DROP SCHEMA IF EXISTS tmp_wiki_mig CASCADE;")
+            cur.execute("CREATE SCHEMA tmp_wiki_mig;")
+            # 清理历史演示残留的备份表与复制日期数据，保证重录幂等
+            cur.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = 'dwd_bank' AND table_name LIKE 'dwd_acct_swap_demo__bak_%';"
+            )
+            for (bak_tbl,) in cur.fetchall():
+                cur.execute(f'DROP TABLE IF EXISTS dwd_bank."{bak_tbl}" CASCADE;')
+            cur.execute("DELETE FROM dws_bank.dws_branch_deposit_loan_d WHERE stat_dt > DATE '2026-10-15';")
+            cur.execute("DELETE FROM dws_bank.dws_overdue_five_class_d WHERE stat_dt > DATE '2026-10-15';")
+            cur.execute("DROP SCHEMA IF EXISTS core_bank_ods CASCADE;")
+            cur.execute("DROP TABLE IF EXISTS public.t_core_branch CASCADE;")
+            cur.execute("DROP TABLE IF EXISTS public.t_core_customer CASCADE;")
+            cur.execute("DELETE FROM dwd_bank.dwd_org_branch_info WHERE branch_id LIKE 'BR9%';")
+    finally:
+        conn.close()
+
+
 def main() -> None:
     # 1. 复原 3 引擎活库靶表（确保 dwd_loan_contract & dwd_acct_swap_demo 为初始状态）
     print("[1/5] 复原 DWS 活库靶表为干净初始态...", flush=True)
@@ -220,6 +252,7 @@ def main() -> None:
         [sys.executable, str(REPO_ROOT / "demo_sandbox" / "sandbox_ctl.py"), "reset", "--dws-only"],
         check=True,
     )
+    _reset_wiki_plugin_schemas()
 
     # 2. 克隆 demo_sandbox/.demo_home 到完全隔离的 WIKI_HOME
     print("[2/5] 克隆隔离录制私有目录 wiki_dataog_home...", flush=True)
@@ -312,6 +345,29 @@ def main() -> None:
                 ],
             }
         )
+
+        # 准备 v5.1.0「数据比对」演练态：13 对归入默认星环→DWS链路，保留 2 对在「历史未归属收件箱」便于现场演示一键反查归组
+        from modules.cross_comparator.service import CrossComparatorService
+
+        cmp_svc = CrossComparatorService(ctx)
+        cmp_ov = cmp_svc.get_overview_state()
+        act_lk = (cmp_ov.get("active_link") or {}).get("link_id") or "link_default"
+        unassigned = cmp_svc.list_unassigned_pairs() or []
+        if len(unassigned) > 2:
+            priority_keep = ("dwd_loan_receipt", "dwd_cust_base_info", "dwd_loan_contract", "dwd_acct_deposit_info")
+            ordered = sorted(
+                unassigned,
+                key=lambda r: (
+                    0 if any(pk in str(r.get("target_table") or "") for pk in priority_keep) else 1,
+                    str(r.get("std_table_key") or ""),
+                ),
+            )
+            assign_keys = [str(r["std_table_key"]) for r in ordered[:-2]]
+            cmp_svc.batch_move_table_pairs(assign_keys, target_link_id=act_lk)
+            print(
+                f"  [OK] 数据比对链路就绪: {len(assign_keys)} 对已归入 {act_lk}, 保留 2 对在历史未归属收件箱",
+                flush=True,
+            )
 
         # 配置本地 Git 分片版本同步并完成首次初始化提交 + 第 2 次业务基线提交（形成真实可回退版本历史）
         ctx.vcs_sync_hub.save_config(

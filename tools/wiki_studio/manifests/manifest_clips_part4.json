@@ -1,0 +1,113 @@
+[
+  {
+    "chapter_id": "ch14-plugin-toolkit",
+    "clips": [
+      {
+        "clip_id": "ch14_step01_copy_date",
+        "title": "批量日期数据复制：预检、环形进度与回执",
+        "src": "media/clips/ch14_step01_copy_date.mp4",
+        "poster": "media/clips/ch14_step01_copy_date.webp",
+        "duration": 12.05,
+        "size_bytes": 356769
+      },
+      {
+        "clip_id": "ch14_step02_kill_lock",
+        "title": "表锁清场：扫描持锁会话并安全终止",
+        "src": "media/clips/ch14_step02_kill_lock.mp4",
+        "poster": "media/clips/ch14_step02_kill_lock.webp",
+        "duration": 9.85,
+        "size_bytes": 319020
+      },
+      {
+        "clip_id": "ch14_step03_ddl_sync",
+        "title": "表结构同步：跨库建表、快照与备份清理",
+        "src": "media/clips/ch14_step03_ddl_sync.mp4",
+        "poster": "media/clips/ch14_step03_ddl_sync.webp",
+        "duration": 14.1,
+        "size_bytes": 549236
+      },
+      {
+        "clip_id": "ch14_step04_audit_ledger",
+        "title": "审计回执账本与 SQL 存证复核",
+        "src": "media/clips/ch14_step04_audit_ledger.mp4",
+        "poster": "media/clips/ch14_step04_audit_ledger.webp",
+        "duration": 4.65,
+        "size_bytes": 284232
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch15-plugin-data-migrator",
+    "clips": [
+      {
+        "clip_id": "ch15_step01_engine_guards",
+        "title": "Rust Sidecar 握手诊断与环境分级写锁",
+        "src": "media/clips/ch15_step01_engine_guards.mp4",
+        "poster": "media/clips/ch15_step01_engine_guards.webp",
+        "duration": 8.25,
+        "size_bytes": 451481
+      },
+      {
+        "clip_id": "ch15_step02_wizard_preflight",
+        "title": "选定源表、体检预检、脱敏映射与方案保存",
+        "src": "media/clips/ch15_step02_wizard_preflight.mp4",
+        "poster": "media/clips/ch15_step02_wizard_preflight.webp",
+        "duration": 14.0,
+        "size_bytes": 473969
+      },
+      {
+        "clip_id": "ch15_step03_live_transfer",
+        "title": "实时环形进度、完成回执与跨库轧差核对",
+        "src": "media/clips/ch15_step03_live_transfer.mp4",
+        "poster": "media/clips/ch15_step03_live_transfer.webp",
+        "duration": 6.6,
+        "size_bytes": 217063
+      },
+      {
+        "clip_id": "ch15_step04_plans_history",
+        "title": "方案集轻定时、CLI 清单导出与历史回执",
+        "src": "media/clips/ch15_step04_plans_history.mp4",
+        "poster": "media/clips/ch15_step04_plans_history.webp",
+        "duration": 6.6,
+        "size_bytes": 375281
+      }
+    ]
+  },
+  {
+    "chapter_id": "ch16-plugin-cbhb",
+    "clips": [
+      {
+        "clip_id": "ch16_step01_catalog_gov",
+        "title": "Schema 融合落标成果与批量治理配置",
+        "src": "media/clips/ch16_step01_catalog_gov.mp4",
+        "poster": "media/clips/ch16_step01_catalog_gov.webp",
+        "duration": 5.1,
+        "size_bytes": 276164
+      },
+      {
+        "clip_id": "ch16_step02_ai_infer",
+        "title": "AI 批量推断治理属性与前后对比采纳",
+        "src": "media/clips/ch16_step02_ai_infer.mp4",
+        "poster": "media/clips/ch16_step02_ai_infer.webp",
+        "duration": 7.15,
+        "size_bytes": 501462
+      },
+      {
+        "clip_id": "ch16_step03_columns_relations",
+        "title": "字段逻辑/业务主键校准与外键词表维护",
+        "src": "media/clips/ch16_step03_columns_relations.mp4",
+        "poster": "media/clips/ch16_step03_columns_relations.webp",
+        "duration": 5.35,
+        "size_bytes": 261913
+      },
+      {
+        "clip_id": "ch16_step04_export_ddm",
+        "title": "历史 DDM 回导与 PG/DWS 双模板合规导出",
+        "src": "media/clips/ch16_step04_export_ddm.mp4",
+        "poster": "media/clips/ch16_step04_export_ddm.webp",
+        "duration": 6.45,
+        "size_bytes": 487631
+      }
+    ]
+  }
+]

@@ -1,4 +1,4 @@
-# Data.O.G v5.1.1 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.1.2 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -68,9 +68,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.1.1，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.1.2，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.1.1 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.1.2 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -111,8 +111,8 @@ DataOG/
 ├── static/                       # 零 Node 构建链原生 ES Modules macOS 桌面工作台
 │   ├── css/                      # tokens.css（明暗双主题与壁纸令牌）与 workbench.css（macOS 桌面与工作台全局样式表）
 │   └── js/                       # main.js（零业务视图静态依赖）、core/（http / perf_monitor / platform_api / app_registry / dom / state / type_compat）、apps/（3.0 独立懒加载应用含 ai_assistant/）、api/（模块独立 API 客户端）、ui/（底座共享组件）、views/（拆解后的高内聚业务视图含 vcs_sync_view.js、knowledge_view.js、updates_view.js 与 diagnostics_view.js）
-├── wiki/                         # 离线直开 + 内嵌 `/wiki/` 双态平行功能演示手册（13 章详解、14 支高清中文磁性男声配音与磨砂字幕实景短视频、50 张 Retina 截图、同步字幕跳播与 ⌘K 检索）
-├── plugins/                      # 单仓统一托管的官方外置应用插件源码（cbhb / toolkit 等，.dataog_sdk/ 忽略入库由主仓按需派生）
+├── wiki/                         # 离线直开 + 内嵌 `/wiki/` 双态平行功能演示手册（v5.1.2 基线：10 支高清配音与磨砂字幕串讲视频、16 章 66 段步骤轨迹微视频、同步文稿跳播、官方插件专区与 ⌘K 检索）
+├── plugins/                      # 单仓统一托管的官方外置应用插件源码（cbhb / toolkit / data_migrator，.dataog_sdk/ 忽略入库由主仓按需派生）
 ├── docs/                         # 架构与演进文档 (PLUGIN_SDK_4_0.md / MODULE_SDK_3_0.md / archive/AI_ASSISTANT_LONG_SQL_GOAL_PLAN.md [已归档])
 ├── knowledge_packs/              # 离线初始化知识库下载中心（DWS 9.1 / Inceptor 9.x / PGSQL 19 的 .md 源码与 .json.gz 包；绝不打入 .exe）
 ├── installer/                    # Windows x64 纯中文免管理员权限 Inno Setup 6 安装包脚本 (`DataOG.iss`, `ChineseSimplified.isl`, 全屏壁纸与低音量《晨景》音频)
@@ -205,7 +205,8 @@ DataOG/
 | **`v5.0.1`** | `fix/firefox-app-installer-wallpaper` → `main` | **独立应用窗口与火狐品牌化修复、浏览器最低版本提示、原版 3000×1965 壁纸还原与沉浸式 Windows 安装包**：启动器改为版本感知优先调用现代 Chromium (`--app=` 原生独立应用与 Data.O.G 图标，自动避开旧版内核) 并深度加固 Firefox 独立模式（`taskbar.grouping.useprofile` 拆分任务栏分组、全版本无框外壳、子进程追踪 `WM_SETICON` 与标题剥离及 `manifest.webmanifest`）；在安装包欢迎页、控制台横幅、登录页与工作台启动态统一展示浏览器推荐及最低版本 (`Chrome 111+ / FireFox 121+`)；无损还原 3000×1965 原版默认桌面壁纸；Windows 免权限安装包升级为全屏等比铺满默认壁纸 + 低音量公版 CC0《晨景》背景音乐与静音切换（205 项测试全绿） |
 | **`v5.0.2`** | `fix/installer-zh-welcome-and-hide-console` → `main` | **纯中文全屏壁纸欢迎页安装包、作者联系卡片与 Windows 零黑框静默后台运行**：修复 Windows `.NET System.Drawing` `RectangleF` 重载缺失导致的全屏壁纸失效、开启 `DisableWelcomePage=no` 并内置官方简体中文语言表 (`ChineseSimplified.isl`) 与 `Default.isl` 自动键过滤实现 100% 纯中文界面；欢迎页完整呈现欢迎词、浏览器建议与作者联系信息 (`artxom` / 莫政辉 / `131-6111-4561` / `artxom@outlook.com`)；切换 PyInstaller `--noconsole` (`SUBSYSTEM:WINDOWS`) 彻底消除 Windows 10/11 后台黑框，配套单实例端口复用、老底座自动隐窗兜底、`--smoke-test-out` CI 校验与左上角菜单「退出 Data.O.G」安全停服闭环（206 项测试全绿） |
 | **`v5.1.0`** | `feat/comparator-redesign` → `main` | **「数据比对」全链路重设计与 Apple HIG 高可读性升级**：顶部跨 Tab 常驻醒目 **库对横幅条** (`[来源库] ──▶ [目标库]`) 与专注按 Schema 分组/支持批量转移的表对侧栏；拆分独立 **「历史未归属映射对收件箱」**（自动回收旧版无归属表对，基于元数据缓存反查推断归属并一键归组）；升级 **四级库环境 Excel 映射模板**（`库环境 → Schema → 表 → 字段` + 可用数据源下拉校验，支持单表混写多组库对自动归组/新建链路与未识别库名下拉纠偏，100% 兼容老模板）；新增 **表级 + 字段级统一混合相似度匹配引擎**（100% 精确同名默认勾、70%–99% 高相似一键勾、50%–69% 支持 Top-3 候选换选、<50% 过滤）；彻底重写「映射与结构」为 **全左对齐一体化 Diff 结构对照表**（单元格精细着色、未映射半边行行内相似度配对、数据标准/加工逻辑可选扩展列）（209 项测试全绿） |
-| **`v5.1.1`**（当前正式版） | `feat/explorer-paste-rows` → `main` | **「数据探查」在线编辑支持从 Excel / CSV 多行粘贴批量新增**：在可编辑结果网格直接 `⌘V` / `Ctrl+V`（或点 **`粘贴行`**）自动解析 Excel TSV / HTML 表格 / 逗号与分号 CSV 多行数据（含 RFC 4180 引号转义、内嵌换行与 BOM）并按原顺序插入为待提交 `INSERT` 草稿行；智能匹配物理列名与**中文字段注释表头**、自动跳过自增主键列、精确区分 `NULL` / `\N` / `DEFAULT` / 空串、无缝替换 `+ 新增行` 空白行；底部悬浮条新增 **`调整粘贴`** 打开 Apple HIG 列映射预览弹窗（支持实时改绑目标列、切分隔符、前 8 行写效果预览与单批次精准撤销），单次在线编辑批量上限同步提升至 `2000` 条（210 项测试全绿） |
+| **`v5.1.1`** | `feat/explorer-paste-rows` → `main` | **「数据探查」在线编辑支持从 Excel / CSV 多行粘贴批量新增**：在可编辑结果网格直接 `⌘V` / `Ctrl+V`（或点 **`粘贴行`**）自动解析 Excel TSV / HTML 表格 / 逗号与分号 CSV 多行数据（含 RFC 4180 引号转义、内嵌换行与 BOM）并按原顺序插入为待提交 `INSERT` 草稿行；智能匹配物理列名与**中文字段注释表头**、自动跳过自增主键列、精确区分 `NULL` / `\N` / `DEFAULT` / 空串、无缝替换 `+ 新增行` 空白行；底部悬浮条新增 **`调整粘贴`** 打开 Apple HIG 列映射预览弹窗（支持实时改绑目标列、切分隔符、前 8 行写效果预览与单批次精准撤销），单次在线编辑批量上限同步提升至 `2000` 条（210 项测试全绿） |
+| **`v5.1.2`**（当前正式版） | `feat/wiki-full-refresh-with-plugins` → `main` | **全功能实景 Wiki 手册全面刷新与三款官方扩展插件完整入驻**：全面重录核心应用 `v5.0.1–v5.1.2` 最新实景（含新版「数据比对」库对横幅/收件箱/左对齐 Diff 与「数据探查」Excel·CSV 多行粘贴新增），并新增 **便利工具箱 (`v1.2.0`)**、**数据迁移 (`v1.3.0`, Rust Sidecar 实景迁移与跨库轧差验收)**、**渤海银行行内平台对接 (`v1.0.4`)** 三款官方插件串讲视频与专章，总计 **10 支串讲视频 + 16 章 66 段步骤微视频（152 份媒体资产）**；按干练务实同行标准重写全部解说与手册并加固双向红线守卫，修复 macOS `PingFang SC` 简体字幕渲染并完成离线/内嵌双模式 E2E 验收（210 项测试全绿） |
 
 ---
 

@@ -9,6 +9,9 @@ from typing import Any, Dict, List
 
 from playwright.sync_api import sync_playwright
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from tools.wiki_studio.paths import BASE_URL, REPO_ROOT, find_chromium_executable, get_work_root
 
 OUT_DIR = get_work_root("wiki_audit_shots")
@@ -78,8 +81,16 @@ def verify_offline() -> Dict[str, Any]:
         report["checks"]["overview_images_total"] = len(imgs)
         report["checks"]["overview_images_broken"] = broken_overview
 
-        # 2. 进入核心操作页验收静音循环步骤微视频、灯箱播放与「播放本节串讲」跳转
-        for ch_id in ("ch06-std-migrate", "ch08-cross-compare", "ch10-sql-editor", "ch13-ai-assistant"):
+        # 2. 进入核心操作页与官方插件页验收静音循环步骤微视频、灯箱播放与「播放本节串讲」跳转
+        for ch_id in (
+            "ch06-std-migrate",
+            "ch08-cross-compare",
+            "ch10-sql-editor",
+            "ch13-ai-assistant",
+            "ch14-plugin-toolkit",
+            "ch15-plugin-data-migrator",
+            "ch16-plugin-cbhb",
+        ):
             page.evaluate(f"location.hash = '#{ch_id}'")
             page.wait_for_timeout(1100)
 
@@ -112,6 +123,9 @@ def verify_offline() -> Dict[str, Any]:
                 "sample_duration": clips_info[0]["duration"] if clips_info else 0,
             }
 
+            if ch_id in ("ch10-sql-editor", "ch14-plugin-toolkit", "ch15-plugin-data-migrator", "ch16-plugin-cbhb"):
+                page.screenshot(path=str(OUT_DIR / f"wiki_offline_{ch_id}.png"))
+
             if ch_id == "ch08-cross-compare":
                 page.screenshot(path=str(OUT_DIR / "wiki_offline_ch08_steps.png"))
                 # 点击第 1 步「放大细看」验收微视频灯箱
@@ -142,7 +156,7 @@ def verify_offline() -> Dict[str, Any]:
                     page.keyboard.press("Escape")
                     page.wait_for_timeout(300)
 
-        # 3. 切换「视频影院」+ 深色模式验收 7 支串讲视频卡片
+        # 3. 切换「视频影院」+ 深色模式验收 10 支串讲视频卡片与「官方插件」分组筛选
         cinema_btn = page.locator("#topbar-seg button", has_text="视频影院").first
         if cinema_btn.count() > 0:
             cinema_btn.click()
@@ -158,6 +172,15 @@ def verify_offline() -> Dict[str, Any]:
         )
         report["checks"]["cinema_posters"] = cinema_cards
         report["checks"]["cinema_broken"] = broken_cinema
+        plugin_filter = page.locator("main .filter-chip, main button", has_text="官方插件").first
+        if plugin_filter.count() > 0:
+            plugin_filter.click()
+            page.wait_for_timeout(350)
+            report["checks"]["cinema_plugin_filtered"] = page.locator("main .video-card").count()
+            all_filter = page.locator("main .filter-chip, main button", has_text="全部").first
+            if all_filter.count() > 0:
+                all_filter.click()
+                page.wait_for_timeout(200)
 
         # 切回浅色并验收 Spotlight ⌘K 搜索
         if theme_btn.count() > 0:

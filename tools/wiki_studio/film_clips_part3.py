@@ -139,7 +139,37 @@ def record_ch10_sql_editor_clips() -> Dict[str, Any]:
         if prev_sql_b.count() > 0:
             cur.click(prev_sql_b, 850)
 
-    def step4_commit_rollback(page: Any, cur: CursorHelper) -> None:
+    def step4_paste_rows(page: Any, cur: CursorHelper) -> None:
+        cur.close_modal_if_open(250)
+        vis = _active_win(page)
+        paste_btn = vis.locator("button", has_text="粘贴行").first
+        if paste_btn.count() > 0:
+            cur.click(paste_btn, 550)
+            paste_ta = page.locator("#global-modal[open] textarea.de-paste-textarea").first
+            if paste_ta.count() > 0:
+                tsv_data = (
+                    "branch_id\tbranch_name\tparent_branch_id\tbranch_lvl_cd\tregion_cd\tfin_license_no\tvalid_ind\n"
+                    "BR901\t国发银行自贸区支行\tBR002\t4\t120116\tB0001S312000901\t1\n"
+                    "BR902\t国发银行科创园支行\tBR002\t4\t120102\tB0001S312000902\t1"
+                )
+                paste_ta.fill(tsv_data)
+                paste_ta.dispatch_event("input")
+                page.wait_for_timeout(750)
+                apply_b = page.locator("#global-modal[open] button.mac-btn-primary").first
+                if apply_b.count() > 0 and apply_b.is_enabled():
+                    cur.click(apply_b, 650)
+            else:
+                cur.close_modal_if_open(250)
+        adj_btn = vis.locator("button", has_text="调整粘贴").first
+        if adj_btn.count() > 0:
+            cur.click(adj_btn, 950)
+            cur.move_xy(740, 440, steps=14)
+
+    def step5_commit_rollback(page: Any, cur: CursorHelper) -> None:
+        # 先撤销演示用粘贴草稿，再提交机构表行内修改并完成 4 位验证码回滚闭环
+        undo_b = page.locator("#global-modal[open] button", has_text="撤销本次").first
+        if undo_b.count() > 0:
+            cur.click(undo_b, 450)
         cur.close_modal_if_open(250)
         vis = _active_win(page)
         commit_b = vis.locator("button", has_text="保存提交").first
@@ -176,10 +206,11 @@ def record_ch10_sql_editor_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch10_step01_sql_query", "左侧展开库表并写 SQL 核对合同表数据", step1_sql_query, post_hold=1.6),
-            StepClipSpec("ch10_step02_structure_ddl", "一键切看表结构与原始建表语句", step2_structure_ddl, post_hold=1.6),
-            StepClipSpec("ch10_step03_inline_edit", "双击单元格直接改值并先预览更新 SQL", step3_inline_edit, post_hold=1.6),
-            StepClipSpec("ch10_step04_commit_rollback", "提交修改后通过 4 位验证码一键还原", step4_commit_rollback, post_hold=1.6),
+            StepClipSpec("ch10_step01_sql_query", "展开对象目录树并执行 SQL 查询", step1_sql_query, post_hold=1.6),
+            StepClipSpec("ch10_step02_structure_ddl", "切换查看表结构详情与原始建表 DDL", step2_structure_ddl, post_hold=1.6),
+            StepClipSpec("ch10_step03_inline_edit", "表格行内编辑并预览主键定位 SQL", step3_inline_edit, post_hold=1.6),
+            StepClipSpec("ch10_step04_paste_rows", "粘贴 Excel/CSV 多行新增与列映射预览", step4_paste_rows, post_hold=1.6),
+            StepClipSpec("ch10_step05_commit_rollback", "提交留痕并通过 4 位验证码回滚还原", step5_commit_rollback, post_hold=1.6),
         ],
     )
 
@@ -240,10 +271,10 @@ def record_ch11_ai_explorer_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch11_step01_npl_audit", "勾选焦点表并用大白话排查隐匿不良贷款", step1_npl, post_hold=1.6),
-            StepClipSpec("ch11_step02_sql_trace", "展开每一步实际执行的 SQL 与结果明细", step2_sql_trace, post_hold=1.6),
-            StepClipSpec("ch11_step03_aml_scan", "一句话扫描卡在 5 万元线下的高频拆单转账", step3_aml, post_hold=1.6),
-            StepClipSpec("ch11_step04_readonly_block", "要求 AI 执行改数会被只读防线直接拦截", step4_readonly, post_hold=1.6),
+            StepClipSpec("ch11_step01_npl_audit", "勾选焦点表并用自然语言排查隐匿不良", step1_npl, post_hold=1.6),
+            StepClipSpec("ch11_step02_sql_trace", "展开每步实际执行的 SQL 与明细结果", step2_sql_trace, post_hold=1.6),
+            StepClipSpec("ch11_step03_aml_scan", "连续追问扫描高频拆单异常流水", step3_aml, post_hold=1.6),
+            StepClipSpec("ch11_step04_readonly_block", "写操作请求触发只读沙箱拦截", step4_readonly, post_hold=1.6),
         ],
     )
 
@@ -315,10 +346,10 @@ def record_ch12_polyglot_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch12_step01_naming", "粘贴中文业务字段批量生成规范英文名", step1_naming, post_hold=1.6),
-            StepClipSpec("ch12_step02_naming_ddl", "一键拼出带注释的目标库建表语句", step2_naming_ddl, post_hold=1.6),
-            StepClipSpec("ch12_step03_view_translate", "选定星环四层嵌套视图自动翻译成华为 DWS", step3_view_translate, post_hold=1.6),
-            StepClipSpec("ch12_step04_field_mapping", "展开字段映射核对穿透后的每一列类型", step4_col_mapping, post_hold=1.6),
+            StepClipSpec("ch12_step01_naming", "基于标准词根批量生成规范英文列名", step1_naming, post_hold=1.6),
+            StepClipSpec("ch12_step02_naming_ddl", "生成含中文注释的目标方言建表 DDL", step2_naming_ddl, post_hold=1.6),
+            StepClipSpec("ch12_step03_view_translate", "四层嵌套视图血缘穿透并转换至 DWS", step3_view_translate, post_hold=1.6),
+            StepClipSpec("ch12_step04_field_mapping", "展开字段映射核对跨方言类型转换", step4_col_mapping, post_hold=1.6),
         ],
     )
 
@@ -404,10 +435,10 @@ def record_ch13_ai_assistant_clips() -> Dict[str, Any]:
         work_root=WORK_ROOT,
         clips_dir=CLIPS_DIR,
         steps=[
-            StepClipSpec("ch13_step01_thinking_explain", "选性能优化场景实测慢查询并拿索引建议", step1_explain, post_hold=1.6),
-            StepClipSpec("ch13_step02_inspector_drawer", "展开右侧库表与知识库抽屉随时对照查证", step2_drawer, post_hold=1.6),
-            StepClipSpec("ch13_step03_ddl_proposal", "让 AI 起草建表方案并经人工卡片确认把关", step3_proposal, post_hold=1.6),
-            StepClipSpec("ch13_step04_goal_proc", "上传存储过程开启 Goal 模式深度审计隐患", step4_goal, post_hold=1.6),
+            StepClipSpec("ch13_step01_thinking_explain", "实测只读 EXPLAIN 计划并获取索引建议", step1_explain, post_hold=1.6),
+            StepClipSpec("ch13_step02_inspector_drawer", "滑出右侧库表与知识库抽屉对照核验", step2_drawer, post_hold=1.6),
+            StepClipSpec("ch13_step03_ddl_proposal", "生成建表 DDL 提案并经人工确认卡片审批", step3_proposal, post_hold=1.6),
+            StepClipSpec("ch13_step04_goal_proc", "上传存储过程开启 Goal 模式深度审计", step4_goal, post_hold=1.6),
         ],
     )
 

@@ -2,18 +2,21 @@
 
 本目录固化了 Data.O.G 全功能操作手册 (`wiki/`) 的**按需录制、CHANGELOG 变更分析、应用串讲视频 + 步骤轨迹微视频母带与双模式浏览器验收流水线**（严格排除于客户发行包与增量更新包之外）。
 
-## 1. 架构概览（v5.0.0 基线）
+## 1. 架构概览（v5.1.2 基线）
 
-- **7 支场景串讲视频 (`wiki/media/videos/vid-*.mp4`)**：
-  1. `vid-overview`：全景导览——国发银行数据治理全流程（约 3 分钟）
-  2. `vid-settings`：系统配置——离线授权、数据源连接、团队同步与运维工具
+- **10 支场景串讲视频 (`wiki/media/videos/vid-*.mp4`)**：
+  1. `vid-overview`：全景导览——国发银行数据治理全流程与三款官方插件体系（约 3.5 分钟）
+  2. `vid-settings`：系统配置——离线授权、独立窗口运维、数据源连接、团队同步与运维工具
   3. `vid-standard`：数据标准——标准字典维护、落标改造、变更回滚与 SQL/XML 改写
-  4. `vid-comparator`：数据比对——表结构诊断、血缘解析与只读全量核对
-  5. `vid-explorer`：数据探查——SQL 查询、受控数据编辑与 AI 只读探查
+  4. `vid-comparator`：数据比对——库对横幅、未归属收件箱、混合相似度、全左对齐 Diff、血缘解析与全量核对
+  5. `vid-explorer`：数据探查——SQL 查询、行内受控编辑、Excel/CSV 多行粘贴新增与 AI 只读探查
   6. `vid-polyglot`：多邻国——智能命名与跨方言建表/视图转换
   7. `vid-ai-assistant`：Data.O.G 智能助手——执行计划调优、DDL 审批提案与长脚本审计
-- **13 个操作页 × 静音循环操作轨迹微视频 (`wiki/media/clips/chXX_*.mp4`)**：
-  每个操作步骤配有一段 5–10 秒循环微视频，演示鼠标操作轨迹、交互反馈与界面状态变化，支持循环播放、暂停/重播与全屏查看。
+  8. `vid-plugin-toolkit`：官方插件·便利工具箱 (`v1.2.0`)——批量日期复制、表锁清场、结构同步与 SHA-256 审计账本
+  9. `vid-plugin-data-migrator`：官方插件·数据迁移 (`v1.3.0`)——Rust Sidecar 引擎、环境写锁、异构同步、`.dogarc` 归档与跨库轧差验收
+  10. `vid-plugin-cbhb`：官方插件·渤海银行行内平台对接 (`v1.0.4`)——Schema 融合落标、词表硬约束 AI 推断与 PG/DWS 双模板导出
+- **16 个操作页 × 66 段静音循环操作轨迹微视频 (`wiki/media/clips/chXX_*.mp4`)**：
+  含核心应用 `ch01`–`ch13` 与三款官方插件 `ch14`–`ch16`，每个操作步骤配有一段静音循环微视频，演示鼠标操作轨迹、交互反馈与界面状态变化，支持循环播放、暂停/重播与全屏查看。
 
 ## 2. 解说词与手册文案硬性规范（干练务实标准）
 
@@ -41,7 +44,8 @@
      - **偶发歧义内联注音**：可在脚本中写 `{原词|pinyin}`（如 `资深{同行|tong2 hang2}`）或 `{原词=口播词}`，字幕自动剥离、口播按通道编译。
 5. **审稿与发音审计先行门禁**：
    - 严禁未经自检直接跑 `cli.py record`；录制前先运行 `python3 tools/wiki_studio/cli.py audit-pronunciation --strict` 排查未覆盖高危多音字（可附加 `--sample-audio <dir>` 快速试听），涉及重录多支视频或调整整体解说基调时，**必须先将拟录解说词交由用户审阅确认，通过后再合成配音与录屏**。
-   - 下次全量重录刷新 `wiki/assets/js/wiki_data.js` 时，同步将上述典型叫卖/土味禁用词加入 `cli.py` 的 `FORBIDDEN_READER_TOKENS`，纳入 `verify-assets` 长期守卫。
+   - 上述典型叫卖/土味禁用词已全部纳入 `cli.py` 的 `FORBIDDEN_READER_TOKENS`，由 `verify-assets` 与单元测试长期守卫。
+   - 字幕渲染引擎 (`media_engine.py`) 在 macOS 下按字族显式探测 `PingFang SC`（简体中文），杜绝 TTC 索引偏移导致的简体缺字。
 
 ## 3. 触发机制：仅在明确要求更新 Wiki 时按 CHANGELOG 增量重录
 
@@ -61,18 +65,22 @@ python3 tools/wiki_studio/cli.py audit-pronunciation --strict
 python3 tools/wiki_studio/cli.py verify-assets
 
 # 4. 仅刷新手册文案并重新生成 wiki/assets/js/wiki_data.js（不重录媒体）
-python3 tools/wiki_studio/cli.py build-data --version 5.0.0
+python3 tools/wiki_studio/cli.py build-data --version 5.1.2
 ```
 
 ## 4. 录制环境准备与定向重录
 
-1. **启动国发银行三引擎演示沙箱 + 隔离录制服务 + Mock LLM**：
+1. **启动国发银行三引擎演示沙箱 + 隔离录制服务（挂载三款官方插件）+ Mock LLM**：
    ```bash
    python3 demo_sandbox/sandbox_ctl.py up
    python3 tools/wiki_studio/bootstrap_sandbox.py
    # 终端 1：启动隔离 Data.O.G（指向临时沙箱目录，不污染本机 ~/.dataog）
-   DATAOG_HOME=/tmp/dataog_wiki_studio_work/wiki_dataog_home DATAOG_SKIP_SHORTCUT=1 \
-     python3 app.py --port 18088 --no-browser --no-shortcut
+   WIKI_HOME=$(python3 -c 'from tools.wiki_studio.paths import get_work_root; print(get_work_root("wiki_dataog_home"))')
+   DATAOG_HOME="$WIKI_HOME" DATAOG_SKIP_SHORTCUT=1 \
+     python3 app.py --port 18088 --no-browser --no-shortcut \
+       --dev-plugin plugins/toolkit \
+       --dev-plugin plugins/data_migrator \
+       --dev-plugin plugins/cbhb
    # 终端 2：启动本地 Mock LLM
    python3 tools/wiki_studio/mock_llm_server.py
    ```
@@ -82,10 +90,10 @@ python3 tools/wiki_studio/cli.py build-data --version 5.0.0
    /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --stale
 
    # 或手工指定
-   /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --videos vid-comparator --chapters ch08
+   /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --videos vid-comparator,vid-plugin-toolkit --chapters ch08,ch14
 
-   # 全量重建（7 支串讲 + 13 章微视频）
-   /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --all --version 5.0.0
+   # 全量重建（10 支串讲 + 16 章 66 段微视频）
+   /tmp/dataog_wiki_venv/bin/python tools/wiki_studio/cli.py record --all --version 5.1.2
    ```
 3. **双模式（离线 `file://` + 内嵌 `/wiki/`）真实浏览器验收**：
    ```bash

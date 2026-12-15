@@ -1,5 +1,5 @@
 {
-  "schema_version": "2.0",
+  "schema_version": "2.1",
   "ignored_paths": [
     "AGENTS.md",
     "CHANGELOG.md",
@@ -17,12 +17,19 @@
     "requirements.txt",
     "demo_sandbox/**",
     "knowledge_packs/**",
-    "plugins/**"
+    "plugins/*/tests/**",
+    "plugins/*/README.md",
+    "plugins/*/AGENTS.md",
+    "plugins/*/*.md",
+    "plugins/*/.dataog_sdk/**",
+    "plugins/*/.dataog_dev_data/**",
+    "plugins/*/dist/**",
+    "plugins/*/sidecar/target/**"
   ],
   "videos": [
     {
       "id": "vid-overview",
-      "title": "全景导览：国发银行一天的数据治理全流程",
+      "title": "全景导览：国发银行数据治理全流程与官方插件体系",
       "part": "film_videos",
       "function": "film_vid_overview",
       "manifest": "manifest_videos.json",
@@ -37,12 +44,13 @@
         "Dock",
         "主界面重构",
         "桌面布局",
-        "新应用"
+        "新应用",
+        "插件"
       ]
     },
     {
       "id": "vid-settings",
-      "title": "系统配置：连库、工作区协作与平台工具",
+      "title": "系统配置：离线授权、数据源连接、团队同步与运维工具",
       "part": "film_videos",
       "function": "film_vid_settings",
       "manifest": "manifest_videos.json",
@@ -55,7 +63,7 @@
     },
     {
       "id": "vid-standard",
-      "title": "数据标准：管字典、做贯标、查回滚与改代码",
+      "title": "数据标准：标准字典、落标改造、变更回滚与代码改写",
       "part": "film_videos",
       "function": "film_vid_standard",
       "manifest": "manifest_videos.json",
@@ -68,7 +76,7 @@
     },
     {
       "id": "vid-comparator",
-      "title": "数据比对：新旧表结构对照、血缘梳理与全量对数",
+      "title": "数据比对：库对管理、相似度匹配、血缘解析与全量核对",
       "part": "film_videos",
       "function": "film_vid_comparator",
       "manifest": "manifest_videos.json",
@@ -78,7 +86,7 @@
     },
     {
       "id": "vid-explorer",
-      "title": "数据探查：写 SQL、改数据与 AI 自然语言查数",
+      "title": "数据探查：SQL 查询、受控编辑、批量粘贴与 AI 只读探查",
       "part": "film_videos",
       "function": "film_vid_explorer",
       "manifest": "manifest_videos.json",
@@ -89,7 +97,7 @@
     },
     {
       "id": "vid-polyglot",
-      "title": "多邻国：中文起表名与跨库建表/视图转换",
+      "title": "多邻国：智能命名与跨方言建表/视图转换",
       "part": "film_videos",
       "function": "film_vid_polyglot",
       "manifest": "manifest_videos.json",
@@ -99,21 +107,51 @@
     },
     {
       "id": "vid-ai-assistant",
-      "title": "Data.O.G 智能助手：问数、调优、方案确认与自动拆任务",
+      "title": "Data.O.G 智能助手：执行计划调优、DDL 审批提案与长脚本审计",
       "part": "film_videos",
       "function": "film_vid_ai_assistant",
       "manifest": "manifest_videos.json",
       "chapter_ids": [
         "ch13-ai-assistant"
       ]
+    },
+    {
+      "id": "vid-plugin-toolkit",
+      "title": "插件 · 便利工具箱：日期复制、表锁清场、结构同步与审计账本",
+      "part": "film_videos_plugins",
+      "function": "film_vid_plugin_toolkit",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch14-plugin-toolkit"
+      ]
+    },
+    {
+      "id": "vid-plugin-data-migrator",
+      "title": "插件 · 数据迁移：Rust 极速异构迁移、环境写锁与轧差验收",
+      "part": "film_videos_plugins",
+      "function": "film_vid_plugin_data_migrator",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch15-plugin-data-migrator"
+      ]
+    },
+    {
+      "id": "vid-plugin-cbhb",
+      "title": "插件 · 渤海银行行内平台对接：Schema 治理、AI 推断与双模板导出",
+      "part": "film_videos_plugins",
+      "function": "film_vid_plugin_cbhb",
+      "manifest": "manifest_videos.json",
+      "chapter_ids": [
+        "ch16-plugin-cbhb"
+      ]
     }
   ],
   "chapters": [
     {
       "id": "ch01-desktop",
-      "title": "01. 激活软件与桌面快捷操作",
+      "title": "01. 离线激活与桌面快捷操作",
       "app_video_id": "vid-settings",
-      "app_video_scene": "激活与桌面操作",
+      "app_video_scene": "离线激活与桌面操作",
       "part": "film_clips_part1",
       "function": "record_ch01_desktop_clips",
       "manifest": "manifest_clips_part1.json",
@@ -137,15 +175,17 @@
         "Spotlight",
         "快捷键",
         "重启后台",
+        "退出 Data.O.G",
+        "独立应用窗口",
         "Dock",
         "最小化"
       ]
     },
     {
       "id": "ch02-connections",
-      "title": "02. 连接数据库、配驱动与换主题",
+      "title": "02. 数据源连接、JDBC 驱动与外观配置",
       "app_video_id": "vid-settings",
-      "app_video_scene": "连接三套数据库与外观",
+      "app_video_scene": "多引擎数据源连接与凭据隔离",
       "part": "film_clips_part1",
       "function": "record_ch02_connections_clips",
       "manifest": "manifest_clips_part1.json",
@@ -172,7 +212,7 @@
     },
     {
       "id": "ch03-workspaces",
-      "title": "03. 多工作区切换与 Git/SVN 团队同步",
+      "title": "03. 多工作区管理与 Git/SVN 团队同步",
       "app_video_id": "vid-settings",
       "app_video_scene": "团队工作区与版本同步",
       "part": "film_clips_part1",
@@ -201,9 +241,9 @@
     },
     {
       "id": "ch04-ai-kb-plugins",
-      "title": "04. 接大模型、建知识库、装插件与升级诊断",
+      "title": "04. AI 模型、离线知识库、插件与增量诊断",
       "app_video_id": "vid-settings",
-      "app_video_scene": "大模型、知识库与插件运维",
+      "app_video_scene": "AI 模型、知识库与平台运维",
       "part": "film_clips_part1",
       "function": "record_ch04_ai_kb_plugins_clips",
       "manifest": "manifest_clips_part1.json",
@@ -239,9 +279,9 @@
     },
     {
       "id": "ch05-std-dict",
-      "title": "05. 第 1 步：导入与维护数据标准字典",
+      "title": "05. 第 1 步：数据标准字典导入与多方言维护",
       "app_video_id": "vid-standard",
-      "app_video_scene": "导入与检索标准字典",
+      "app_video_scene": "标准字典导入与检索",
       "part": "film_clips_part2",
       "function": "record_ch05_std_dict_clips",
       "manifest": "manifest_clips_part2.json",
@@ -261,9 +301,9 @@
     },
     {
       "id": "ch06-std-migrate",
-      "title": "06. 第 2 步：查落标差异并一键改表",
+      "title": "06. 第 2 步：落标核验、动态适配与在线改造",
       "app_video_id": "vid-standard",
-      "app_video_scene": "检查落标并执行改表",
+      "app_video_scene": "落标核验与动态适配",
       "part": "film_clips_part2",
       "function": "record_ch06_std_migrate_clips",
       "manifest": "manifest_clips_part2.json",
@@ -290,9 +330,9 @@
     },
     {
       "id": "ch07-changelog-rollback",
-      "title": "07. 查改表记录、导审计报表与一键还原",
+      "title": "07. 变更日志审计、命名还原点与逆向回滚",
       "app_video_id": "vid-standard",
-      "app_video_scene": "审计清单与还原点回滚",
+      "app_video_scene": "变更审计与还原点回滚",
       "part": "film_clips_part2",
       "function": "record_ch07_changelog_rollback_clips",
       "manifest": "manifest_clips_part2.json",
@@ -313,9 +353,9 @@
     },
     {
       "id": "ch08-cross-compare",
-      "title": "08. 跨库结构对照、血缘梳理与全量对数",
+      "title": "08. 跨库结构 Diff、相似度匹配、血缘解析与全量核对",
       "app_video_id": "vid-comparator",
-      "app_video_scene": "新建链路与结构诊断",
+      "app_video_scene": "库对横幅条与未归属收件箱",
       "part": "film_clips_part2",
       "function": "record_ch08_cross_compare_clips",
       "manifest": "manifest_clips_part2.json",
@@ -327,6 +367,9 @@
         "数据比对",
         "跨环境比对",
         "comparator",
+        "库对横幅",
+        "相似度",
+        "收件箱",
         "全量核对",
         "一致性核对",
         "白名单",
@@ -336,9 +379,9 @@
     },
     {
       "id": "ch09-code-adjust",
-      "title": "09. 第 3 步：改完表后自动修改 SQL 与 XML 代码",
+      "title": "09. 第 3 步：贯标后 SQL 与 JBO/MyBatis XML 自动改写",
       "app_video_id": "vid-standard",
-      "app_video_scene": "SQL 与 XML 自动改写",
+      "app_video_scene": "SQL 脚本自动改写",
       "part": "film_clips_part2",
       "function": "record_ch09_code_adjust_clips",
       "manifest": "manifest_clips_part2.json",
@@ -361,9 +404,9 @@
     },
     {
       "id": "ch10-sql-editor",
-      "title": "10. 查表写 SQL 与表格直接改数据",
+      "title": "10. SQL 查询、受控行内编辑与 Excel/CSV 批量粘贴新增",
       "app_video_id": "vid-explorer",
-      "app_video_scene": "查表结构与在线改数",
+      "app_video_scene": "目录树检索与 SQL 查询",
       "part": "film_clips_part3",
       "function": "record_ch10_sql_editor_clips",
       "manifest": "manifest_clips_part3.json",
@@ -382,6 +425,8 @@
         "SQL 查询",
         "在线编辑",
         "数据编辑",
+        "粘贴",
+        "RFC 4180",
         "验证码",
         "目录树",
         "建表 DDL"
@@ -389,9 +434,9 @@
     },
     {
       "id": "ch11-ai-explorer",
-      "title": "11. 用大白话让 AI 安全查数",
+      "title": "11. AI 只读自然语言查数与写操作拦截",
       "app_video_id": "vid-explorer",
-      "app_video_scene": "AI 自然语言只读查数",
+      "app_video_scene": "AI 只读自然语言查数",
       "part": "film_clips_part3",
       "function": "record_ch11_ai_explorer_clips",
       "manifest": "manifest_clips_part3.json",
@@ -410,9 +455,9 @@
     },
     {
       "id": "ch12-polyglot",
-      "title": "12. 中文起表名与跨库建表/视图翻译",
+      "title": "12. 智能命名与跨方言建表/视图转换",
       "app_video_id": "vid-polyglot",
-      "app_video_scene": "智能起名与跨库视图翻译",
+      "app_video_scene": "标准词根智能命名",
       "part": "film_clips_part3",
       "function": "record_ch12_polyglot_clips",
       "manifest": "manifest_clips_part3.json",
@@ -431,9 +476,9 @@
     },
     {
       "id": "ch13-ai-assistant",
-      "title": "13. 用智能助手深度分析、改表把关与自动做复杂任务",
+      "title": "13. 智能助手：EXPLAIN 调优、DDL 提案与 Goal 审计",
       "app_video_id": "vid-ai-assistant",
-      "app_video_scene": "深度思考、方案把关与 Goal 任务",
+      "app_video_scene": "执行计划调优与知识库溯源",
       "part": "film_clips_part3",
       "function": "record_ch13_ai_assistant_clips",
       "manifest": "manifest_clips_part3.json",
@@ -450,6 +495,71 @@
         "SQL 诊断",
         "EXPLAIN",
         "审批卡片"
+      ]
+    },
+    {
+      "id": "ch14-plugin-toolkit",
+      "title": "14. 插件 · 便利工具箱：日期复制、表锁清场与结构同步",
+      "app_video_id": "vid-plugin-toolkit",
+      "app_video_scene": "批量日期数据复制",
+      "part": "film_clips_part4",
+      "function": "record_ch14_plugin_toolkit_clips",
+      "manifest": "manifest_clips_part4.json",
+      "watch_patterns": [
+        "plugins/toolkit/backend/**",
+        "plugins/toolkit/frontend/**",
+        "plugins/toolkit/plugin.json"
+      ],
+      "changelog_keywords": [
+        "toolkit",
+        "便利工具箱",
+        "日期复制",
+        "表锁清场",
+        "结构同步",
+        "备份表"
+      ]
+    },
+    {
+      "id": "ch15-plugin-data-migrator",
+      "title": "15. 插件 · 数据迁移：Rust 极速同步、环境写锁与轧差验收",
+      "app_video_id": "vid-plugin-data-migrator",
+      "app_video_scene": "Rust Sidecar 与环境写锁",
+      "part": "film_clips_part4",
+      "function": "record_ch15_plugin_data_migrator_clips",
+      "manifest": "manifest_clips_part4.json",
+      "watch_patterns": [
+        "plugins/data_migrator/backend/**",
+        "plugins/data_migrator/frontend/**",
+        "plugins/data_migrator/sidecar/src/**",
+        "plugins/data_migrator/plugin.json"
+      ],
+      "changelog_keywords": [
+        "data_migrator",
+        "数据迁移",
+        "Sidecar",
+        "dogarc",
+        "轧差",
+        "环境写锁"
+      ]
+    },
+    {
+      "id": "ch16-plugin-cbhb",
+      "title": "16. 插件 · 渤海银行行内平台对接：治理配置与双模板导出",
+      "app_video_id": "vid-plugin-cbhb",
+      "app_video_scene": "Schema 融合与批量治理配置",
+      "part": "film_clips_part4",
+      "function": "record_ch16_plugin_cbhb_clips",
+      "manifest": "manifest_clips_part4.json",
+      "watch_patterns": [
+        "plugins/cbhb/backend/**",
+        "plugins/cbhb/frontend/**",
+        "plugins/cbhb/plugin.json"
+      ],
+      "changelog_keywords": [
+        "cbhb",
+        "渤海银行",
+        "DDM",
+        "双模板导出"
       ]
     }
   ]

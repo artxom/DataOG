@@ -345,6 +345,108 @@ def _handle_polyglot_dialect(messages: List[Dict[str, Any]]) -> str:
     )
 
 
+def _handle_cbhb_ai_infer(messages: List[Dict[str, Any]]) -> str:
+    """为渤海银行插件 AI 批量推断返回严格符合词表与 A5-永久规则的 JSON 提案."""
+    user_txt = "\n".join(_user_texts(messages))
+    try:
+        payload = json.loads(user_txt)
+    except Exception:
+        payload = {}
+    vocab = payload.get("vocab") or {}
+    tables = payload.get("tables") or []
+
+    def _pick(field: str, preferred: List[str], default: str = "") -> str:
+        allowed = [str(v) for v in (vocab.get(field) or []) if str(v).strip()]
+        for cand in preferred:
+            if not allowed or cand in allowed:
+                return cand
+        return allowed[0] if allowed else default
+
+    items: List[Dict[str, Any]] = []
+    for t in tables:
+        tname = str(t.get("table_name") or "").strip()
+        low = tname.lower()
+        cols = [str(c.get("name") or "") for c in (t.get("columns") or []) if str(c.get("name") or "").strip()]
+        has_pk = bool(t.get("has_physical_pk"))
+        phys_pk = list(t.get("physical_pk") or [])
+
+        is_dim = any(k in low for k in ("org_", "emp_", "branch", "manager", "code", "dict", "cfg"))
+        is_txn = any(k in low for k in ("txn", "log", "journal", "flow"))
+        if is_dim:
+            storage_mode = _pick("storage_mode", ["A5"], "A5")
+            retention_period = _pick("retention_period", ["永久"], "永久")
+            cleanup_method = _pick("cleanup_method", ["手工清理"], "手工清理")
+            retention_policy = _pick("retention_policy", ["长期保留历史数据"], "长期保留历史数据")
+            table_type = _pick("table_type", ["技术表-参数配置", "业务表"], "业务表")
+            reason = "机构/人员主数据维表，建议采用 A5 主表装载长期保留"
+        else:
+            storage_mode = _pick("storage_mode", ["A1"], "A1")
+            retention_period = _pick("retention_period", ["3年", "30天"], "3年")
+            cleanup_method = _pick("cleanup_method", ["定期自动删除"], "定期自动删除")
+            retention_policy = _pick("retention_policy", ["近30天 及 近3年月末", "近 30 天"], "近30天 及 近3年月末")
+            table_type = _pick("table_type", ["业务表"], "业务表")
+            reason = "核心信贷/账户业务明细表，按 A1 全量切片留存近三年月末"
+
+        asset_catalog = _pick(
+            "asset_catalog",
+            ["信贷主题", "客户主题", "交易主题", "核心业务主题", "公共基础主题"],
+            "核心业务主题",
+        )
+        if "cust" in low:
+            asset_catalog = _pick("asset_catalog", ["客户主题", "基础客户", "核心业务主题"], asset_catalog)
+        elif "loan" in low or "credit" in low or "coll" in low:
+            asset_catalog = _pick("asset_catalog", ["信贷主题", "贷款业务", "核心业务主题"], asset_catalog)
+        elif "txn" in low or "acct" in low:
+            asset_catalog = _pick("asset_catalog", ["交易主题", "账户主题", "核心业务主题"], asset_catalog)
+
+        nat_pk = phys_pk[:] if phys_pk else ([cols[0]] if cols else [])
+        if nat_pk and nat_pk[0].lower() in ("id", "sid", "serialno", "uuid") and len(cols) >= 2:
+            nat_pk = [cols[1]]
+        logical_pk = [] if has_pk else ([cols[0]] if cols else [])
+
+        items.append(
+            {
+                "table_name": tname,
+                "asset_catalog": asset_catalog,
+                "table_type": table_type,
+                "master_replica_flag": _pick("master_replica_flag", ["主本"], "主本"),
+                "replica_source_system": "",
+                "storage_mode": storage_mode,
+                "retention_period": retention_period,
+                "cleanup_method": cleanup_method,
+                "retention_policy": retention_policy,
+                "is_trade_log": _pick("is_trade_log", ["是" if is_txn else "否"], "否"),
+                "logical_pk": logical_pk,
+                "business_pk": nat_pk,
+                "reason": reason,
+            }
+        )
+    return json.dumps({"items": items}, ensure_ascii=False)
+
+
+def _handle_toolkit_ai_params(messages: List[Dict[str, Any]]) -> str:
+    return json.dumps(
+        {
+            "table_patterns": "dws_bank.dws_branch_deposit_loan_d",
+            "date_column": "stat_dt",
+            "source_date": "2026-10-15",
+            "target_date": "2026-10-16 ~ 2026-10-18",
+            "split_partition_mode": "auto_maxvalue_and_gap",
+            "inceptor_write_mode": "auto",
+            "notes": "按统计日期列 stat_dt 将 2026-10-15 基线数据批量复制至 2026-10-16 ~ 2026-10-18",
+        },
+        ensure_ascii=False,
+    )
+
+
+def _handle_toolkit_ai_plan(_messages: List[Dict[str, Any]]) -> str:
+    return (
+        "1. 目标表结构与日期列格式已校验一致，可安全执行批量日期写入。\n"
+        "2. 建议保留源日期自动跳过与行数校验开关，确保每个目标日写入条数与源日严格一致。\n"
+        "3. 执行完成后可在执行回执中导出 SHA-256 存证与完整 SQL 清单归档。"
+    )
+
+
 def _handle_assistant(messages: List[Dict[str, Any]]) -> Tuple[str, str]:
     """返回 (reasoning_content, content) 给 AI 助手（精确按当前轮次用户消息与【工具 ... 返回结果】计数）."""
     sys_p = _sys_text(messages)
@@ -542,6 +644,17 @@ class MockLLMHandler(BaseHTTPRequestHandler):
         if "金融数据仓库血缘解析专家" in sys_p or "pending_requests" in sys_p:
             reasoning = ""
             content = _handle_lineage_parser(messages)
+        # 1.5 CBHB 插件 AI 批量推断
+        elif "渤海银行企业级数据治理与元数据建模专家" in sys_p:
+            reasoning = ""
+            content = _handle_cbhb_ai_infer(messages)
+        # 1.6 Toolkit 插件 AI 辅助填参 / 预检风险解读
+        elif "数据库运维参数解析器" in sys_p:
+            reasoning = ""
+            content = _handle_toolkit_ai_params(messages)
+        elif "资深国产数仓 DBA" in sys_p:
+            reasoning = ""
+            content = _handle_toolkit_ai_plan(messages)
         # 2. 模型探查探测 (probe-model)
         elif (
             re.search(r"\b(ping|pong)\b", all_p, re.I)

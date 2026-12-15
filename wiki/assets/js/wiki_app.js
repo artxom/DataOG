@@ -4,14 +4,14 @@
  * 设计要点：
  * 1. 经典独立脚本（非 ES Module），100% 兼容离线 file:// 双击直开与 FastAPI /wiki/ 同源访问；
  * 2. 严格零 XSS：全部节点通过安全 DOM 工厂构建，禁用不安全 HTML 注入与阻塞弹窗；
- * 3. 结构：1 支长版全景导览串讲 + 6 支分应用专题串讲 + 13 个通俗化实操章节（静音循环步骤轨迹微视频）；
+ * 3. 结构：1 支全景导览串讲 + 6 支核心应用串讲 + 3 支官方插件串讲 + 16 章分步操作轨迹微视频；
  * 4. 完整支持：视口自动播放/暂停、点击暂停/重播、灯箱放大逐帧查看、分段与字幕点击跳播、⌘K 全局检索与深浅主题切换。
  */
 (function () {
   "use strict";
 
   var DATA = window.DATAOG_WIKI_DATA || {
-    version: "5.0.0",
+    version: "5.1.2",
     groups: [],
     apps: [],
     sandbox: [],
@@ -35,6 +35,9 @@
     swap: "M3 5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5zm10 0a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4a2 2 0 0 1-2-2V5z",
     globe: "M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zM2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z",
     sparkles: "M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4L12 3zm6.5 11l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z",
+    wrench: "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z",
+    transfer: "M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4",
+    table: "M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5zm0 5h18M9 10v11",
     check: "M20 6L9 17l-5-5",
   };
 
@@ -669,6 +672,82 @@
     });
     var totalMin = Math.max(1, Math.round(totalSec / 60));
 
+    var coreApps = (DATA.apps || []).filter(function (a) {
+      return a.category !== "plugin";
+    });
+    var pluginApps = (DATA.apps || []).filter(function (a) {
+      return a.category === "plugin";
+    });
+
+    function buildAppCard(app) {
+      var appVid = getWalkthroughVideo(app.videoId);
+      return el(
+        "article",
+        { className: "app-card" + (app.category === "plugin" ? " is-plugin" : "") },
+        el(
+          "div",
+          { className: "app-card-head" },
+          el(
+            "div",
+            { className: "app-squircle", style: { background: app.gradient } },
+            svgIcon(app.icon, 20)
+          ),
+          el(
+            "div",
+            { style: { minWidth: "0", flex: "1" } },
+            el(
+              "div",
+              { className: "app-card-title-row" },
+              el("span", { className: "app-card-title", text: app.title }),
+              app.pluginVersion
+                ? el("span", { className: "app-card-ver mono", text: app.pluginVersion })
+                : null
+            ),
+            el("div", { className: "app-card-sub", text: app.subtitle })
+          )
+        ),
+        appVid
+          ? el(
+              "button",
+              {
+                type: "button",
+                className: "app-watch-btn",
+                onClick: function () {
+                  openCinemaModal(appVid, 0);
+                },
+              },
+              el(
+                "span",
+                { className: "app-watch-btn-left" },
+                svgIcon("play", 13, true),
+                el("span", { text: app.category === "plugin" ? "观看插件串讲" : "观看应用串讲" })
+              ),
+              el("span", { className: "mono", style: { fontSize: "11px" }, text: formatTime(appVid.duration) })
+            )
+          : null,
+        el(
+          "div",
+          { className: "app-card-links" },
+          app.chapterIds.map(function (cid) {
+            var ch = getChapter(cid);
+            if (!ch) return null;
+            return el(
+              "button",
+              {
+                type: "button",
+                className: "app-chapter-link",
+                onClick: function () {
+                  navigate("chapter", ch.id);
+                },
+              },
+              el("span", { text: ch.shortTitle }),
+              el("span", { className: "nav-dur", text: String((ch.steps || []).length) + " 步" })
+            );
+          })
+        )
+      );
+    }
+
     var hero = el(
       "section",
       { className: "hero-card", style: { gridTemplateColumns: "1fr", gap: "18px" } },
@@ -676,18 +755,25 @@
         "div",
         { className: "hero-copy" },
         el("span", { className: "badge-pill", text: "国发银行实战操作手册" }),
-        el("h1", { text: "Data.O.G v" + DATA.version + " 快速上手指南" }),
+        el("h1", { text: "Data.O.G v" + DATA.version + " 全功能操作手册" }),
         el("p", {
           className: "hero-lead",
-          text: "跟着国发银行的日常数据治理任务，先花 3 分钟看一遍全景串讲摸清全局，再按需要点进 6 个应用的专题串讲或 13 章分步操作演示，每一步都有直观的动态操作轨迹，照着点就能学会。",
+          text:
+            "围绕国发银行多引擎数仓迁移场景，完整覆盖 " +
+            coreApps.length +
+            " 大核心应用与 " +
+            pluginApps.length +
+            " 款官方扩展插件。可先观看全景导览了解整体衔接，再按需切入各模块串讲视频或 " +
+            DATA.chapters.length +
+            " 章分步操作演示。",
         }),
         el(
           "div",
           { className: "hero-metrics", style: { gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))" } },
-          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: String(allVideos.length) + " 支" }), el("div", { className: "metric-lbl", text: "全景与分应用串讲视频" })),
+          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: String(allVideos.length) + " 支" }), el("div", { className: "metric-lbl", text: "核心应用与插件串讲视频" })),
           el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: String(totalClips) + " 段" }), el("div", { className: "metric-lbl", text: "分步操作轨迹微视频" })),
           el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: "约 " + totalMin + " 分钟" }), el("div", { className: "metric-lbl", text: "全套场景串讲总时长" })),
-          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: "离线直开" }), el("div", { className: "metric-lbl", text: "断网可查 · 支持 ⌘K 搜步骤" }))
+          el("div", { className: "metric-chip" }, el("div", { className: "metric-val", text: "离线直开" }), el("div", { className: "metric-lbl", text: "断网可查 · 支持 ⌘K 检索" }))
         ),
         el(
           "div",
@@ -701,7 +787,7 @@
                 if (DATA.chapters[0]) navigate("chapter", DATA.chapters[0].id);
               },
             },
-            el("span", { text: "从第 01 章开始跟着做 →" })
+            el("span", { text: "从第 01 章开始查阅 →" })
           ),
           el(
             "button",
@@ -726,8 +812,8 @@
           el(
             "div",
             { className: "section-heading", style: { marginTop: "28px" } },
-            el("h2", { text: "先看全景串讲：国发银行一天的数据治理主线" }),
-            el("span", { text: "约 " + formatTime(ov.duration) + " · 看完即可了解全部六大模块如何衔接" })
+            el("h2", { text: "全景导览：国发银行数据治理全流程与插件体系" }),
+            el("span", { text: "约 " + formatTime(ov.duration) + " · 覆盖六大核心应用与三款官方扩展插件" })
           ),
           buildVideoTheatre(ov, null).el
         )
@@ -739,75 +825,25 @@
       el(
         "div",
         { className: "section-heading" },
-        el("h2", { text: "六大应用入口：看串讲或直达具体操作" }),
-        el("span", { text: "每个应用均配有完整场景串讲视频和拆解好的分步动图指南" })
+        el("h2", { text: "六大核心应用" }),
+        el("span", { text: "各模块均配专题串讲视频与分步操作微视频" })
       ),
-      el(
-        "div",
-        { className: "app-matrix" },
-        DATA.apps.map(function (app) {
-          var appVid = getWalkthroughVideo(app.videoId);
-          return el(
-            "article",
-            { className: "app-card" },
-            el(
-              "div",
-              { className: "app-card-head" },
-              el(
-                "div",
-                { className: "app-squircle", style: { background: app.gradient } },
-                svgIcon(app.icon, 20)
-              ),
-              el(
-                "div",
-                {},
-                el("div", { className: "app-card-title", text: app.title }),
-                el("div", { className: "app-card-sub", text: app.subtitle })
-              )
-            ),
-            appVid
-              ? el(
-                  "button",
-                  {
-                    type: "button",
-                    className: "app-watch-btn",
-                    onClick: function () {
-                      openCinemaModal(appVid, 0);
-                    },
-                  },
-                  el(
-                    "span",
-                    { className: "app-watch-btn-left" },
-                    svgIcon("play", 13, true),
-                    el("span", { text: "观看本应用串讲" })
-                  ),
-                  el("span", { className: "mono", style: { fontSize: "11px" }, text: formatTime(appVid.duration) })
-                )
-              : null,
-            el(
-              "div",
-              { className: "app-card-links" },
-              app.chapterIds.map(function (cid) {
-                var ch = getChapter(cid);
-                if (!ch) return null;
-                return el(
-                  "button",
-                  {
-                    type: "button",
-                    className: "app-chapter-link",
-                    onClick: function () {
-                      navigate("chapter", ch.id);
-                    },
-                  },
-                  el("span", { text: ch.shortTitle }),
-                  el("span", { className: "nav-dur", text: String((ch.steps || []).length) + " 步" })
-                );
-              })
-            )
-          );
-        })
-      )
+      el("div", { className: "app-matrix" }, coreApps.map(buildAppCard))
     );
+
+    var pluginMatrix = pluginApps.length
+      ? el(
+          "section",
+          {},
+          el(
+            "div",
+            { className: "section-heading" },
+            el("h2", { text: "官方扩展插件" }),
+            el("span", { text: "基于 4.0 Plugin SDK 构建，按需安装并平权共享工作台数据源与 AI 能力" })
+          ),
+          el("div", { className: "app-matrix is-plugins" }, pluginApps.map(buildAppCard))
+        )
+      : null;
 
     var sandboxSec = el(
       "section",
@@ -815,8 +851,8 @@
       el(
         "div",
         { className: "section-heading" },
-        el("h2", { text: "手册演示背景：国发银行数据迁仓项目" }),
-        el("span", { text: "所有案例都围绕这套银行模拟环境展开，方便你把操作直接套用到自己项目里" })
+        el("h2", { text: "演示环境基线：国发银行多引擎数仓项目" }),
+        el("span", { text: "全部实景录制均运行于真实三引擎数据库与离线大模型网关" })
       ),
       el(
         "div",
@@ -836,7 +872,7 @@
       )
     );
 
-    clearEl(host, hero, overviewTheatre, appMatrix, sandboxSec);
+    clearEl(host, hero, overviewTheatre, appMatrix, pluginMatrix, sandboxSec);
   }
 
   /* ---------- 视图 2：具体功能操作页（通俗案例 + 静音循环微视频） ---------- */
@@ -895,10 +931,10 @@
             el(
               "div",
               {},
-              el("div", { className: "chapter-video-title", text: "想先听完整串联讲解？观看「" + appVid.shortTitle + "」串讲视频" }),
+              el("div", { className: "chapter-video-title", text: "对应专题串讲：「" + appVid.shortTitle + "」完整演示" }),
               el("div", {
                 className: "chapter-video-sub",
-                text: "全长 " + formatTime(appVid.duration) + (jumpSec > 0 ? " · 点击将自动定位到本节 (" + formatTime(jumpSec) + ")" : ""),
+                text: "全长 " + formatTime(appVid.duration) + (jumpSec > 0 ? " · 点击将自动定位至本节 (" + formatTime(jumpSec) + ")" : ""),
               })
             )
           ),
@@ -933,8 +969,8 @@
       el(
         "div",
         { className: "section-heading", style: { marginTop: "24px" } },
-        el("h2", { text: "跟着一步步操作" }),
-        el("span", { text: "右侧画面会自动循环演示鼠标轨迹与点击过程，可随时暂停或放大细看" })
+        el("h2", { text: "分步操作指南" }),
+        el("span", { text: "右侧微视频自动循环演示鼠标轨迹与界面反馈，支持暂停、重播与灯箱放大" })
       ),
       el(
         "div",
@@ -967,7 +1003,7 @@
                   return el("li", { text: b });
                 })
               ),
-              st.tip ? el("div", { className: "step-tip", text: "小贴士：" + st.tip }) : null
+              st.tip ? el("div", { className: "step-tip", text: "要点：" + st.tip }) : null
             ),
             mediaEl
           );
@@ -1022,30 +1058,41 @@
     clearEl(host, header, appVideoBanner, caseCard, stepsSection, pager);
   }
 
-  /* ---------- 视图 3：场景串讲视频影院（7 支精品串讲） ---------- */
+  /* ---------- 视图 3：场景串讲视频影院（全景 + 核心应用 + 官方插件） ---------- */
   function renderCinema(host) {
     var allVideos = Array.isArray(DATA.videos) ? DATA.videos : [];
+    var coreCount = allVideos.filter(function (v) {
+      return (v.category || (v.id === "vid-overview" ? "overview" : "core")) === "core";
+    }).length;
+    var pluginCount = allVideos.filter(function (v) {
+      return v.category === "plugin";
+    }).length;
+
     var filterDefs = [
       { id: "all", label: "全部串讲 (" + allVideos.length + ")" },
       { id: "overview", label: "全景导览" },
-      { id: "app", label: "六大应用专题" },
+      { id: "core", label: "核心应用 (" + coreCount + ")" },
     ];
+    if (pluginCount > 0) {
+      filterDefs.push({ id: "plugin", label: "官方插件 (" + pluginCount + ")" });
+    }
 
     var filtered =
       state.cinemaFilter === "all"
         ? allVideos
         : allVideos.filter(function (v) {
-            return state.cinemaFilter === "overview" ? v.id === "vid-overview" : v.id !== "vid-overview";
+            var cat = v.category || (v.id === "vid-overview" ? "overview" : "core");
+            return cat === state.cinemaFilter;
           });
 
     var head = el(
       "header",
       { className: "chapter-header" },
-      el("span", { className: "badge-pill", text: "场景化串讲合集" }),
+      el("span", { className: "badge-pill", text: "场景串讲合集" }),
       el("h1", { style: { margin: "10px 0 6px", fontSize: "28px" }, text: "功能演示视频影院" }),
       el("p", {
         className: "chapter-summary",
-        text: "共 " + allVideos.length + " 支串讲视频：先用全景导览建立全局印象，再按模块看应用串讲。播放时可随时调倍速，点击右侧任意一句文稿即可直接跳到对应操作画面。",
+        text: "共 " + allVideos.length + " 支串讲视频，涵盖全景导览、" + coreCount + " 大核心应用与 " + pluginCount + " 款官方插件。播放时可随时调倍速，点击右侧同步文稿直接跳转对应画面。",
       })
     );
 

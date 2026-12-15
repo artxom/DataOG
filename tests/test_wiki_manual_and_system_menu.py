@@ -55,7 +55,7 @@ class TestWikiManualAndSystemMenu(unittest.TestCase):
                 self.assertEqual(len(r_vid.content), 1024)
 
     def test_wiki_zero_xss_and_media_asset_completeness(self) -> None:
-        """校验 wiki/ 全量 HTML/JS 零 XSS 注入点、零内联脚本、零阻塞弹窗，且 7 支串讲视频与 52 段步骤微视频真实齐备."""
+        """校验 wiki/ 全量 HTML/JS 零 XSS 注入点、零内联脚本、零阻塞弹窗，且 10 支串讲视频与 66 段步骤微视频真实齐备."""
         wiki_dir = resolve_wiki_dir()
         self.assertIsNotNone(wiki_dir)
         assert wiki_dir is not None
@@ -86,14 +86,14 @@ const wikiDir = process.argv[1];
 const sandbox = { window: {} };
 vm.runInNewContext(fs.readFileSync(path.join(wikiDir, "assets/js/wiki_data.js"), "utf8"), sandbox);
 const data = sandbox.window.DATAOG_WIKI_DATA;
-if (!data || !Array.isArray(data.chapters) || data.chapters.length < 13) {
-  throw new Error("Expected at least 13 wiki chapters, got " + (data?.chapters?.length || 0));
+if (!data || !Array.isArray(data.chapters) || data.chapters.length < 16) {
+  throw new Error("Expected at least 16 wiki chapters, got " + (data?.chapters?.length || 0));
 }
 if (!data.overviewVideo || !data.overviewVideo.src) {
   throw new Error("Missing overviewVideo");
 }
-if (!Array.isArray(data.videos) || data.videos.length < 7) {
-  throw new Error("Expected at least 7 walkthrough videos, got " + (data?.videos?.length || 0));
+if (!Array.isArray(data.videos) || data.videos.length < 10) {
+  throw new Error("Expected at least 10 walkthrough videos, got " + (data?.videos?.length || 0));
 }
 const missing = [];
 const checkFile = (rel) => {
@@ -139,10 +139,10 @@ console.log(JSON.stringify({ videos: data.videos.length, chapters: data.chapters
                 f"wiki_data.js 资产完整性校验失败:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}",
             )
             stats = json.loads(proc.stdout.strip().splitlines()[-1])
-            self.assertEqual(stats["videos"], 7)
-            self.assertGreaterEqual(stats["chapters"], 13)
-            self.assertGreaterEqual(stats["clips"], 50)
-            self.assertGreaterEqual(stats["cues"], 100)
+            self.assertEqual(stats["videos"], 10)
+            self.assertGreaterEqual(stats["chapters"], 16)
+            self.assertEqual(stats["clips"], 66)
+            self.assertGreaterEqual(stats["cues"], 180)
 
     def test_system_menu_wiki_entry_and_packaging_isolation(self) -> None:
         """验证左上角系统菜单挂载「功能演示手册 (Wiki)」入口、完整包落盘 wiki/ 且轻量增量包不受大视频体积膨胀影响."""
@@ -368,11 +368,29 @@ console.log("SYSTEM_MENU_WIKI_OK");
         self.assertTrue(stale_rep["needs_rerecord"])
         stale_ids = [x["id"] for x in stale_rep["stale_chapters"]]
         self.assertEqual(stale_ids, ["ch09-code-adjust", "ch10-sql-editor"])
-        self.assertEqual(len(stale_rep["fresh_chapters"]), 11)
+        self.assertEqual(len(stale_rep["fresh_chapters"]), 14)
         stale_vids = [x["id"] for x in stale_rep["stale_videos"]]
         self.assertIn("vid-standard", stale_vids)
         self.assertIn("vid-explorer", stale_vids)
         self.assertIn("vid-overview", stale_vids)
+
+        # 2b. 改动官方扩展插件源码时，精准命中对应插件章节与插件串讲视频
+        plg_rep = ws_cli.compute_stale_report(
+            changed_files=[
+                "plugins/toolkit/backend/service.py",
+                "plugins/data_migrator/frontend/view.js",
+            ],
+            use_changelog=False,
+        )
+        self.assertTrue(plg_rep["needs_rerecord"])
+        self.assertEqual(
+            [x["id"] for x in plg_rep["stale_chapters"]],
+            ["ch14-plugin-toolkit", "ch15-plugin-data-migrator"],
+        )
+        plg_vids = [x["id"] for x in plg_rep["stale_videos"]]
+        self.assertIn("vid-plugin-toolkit", plg_vids)
+        self.assertIn("vid-plugin-data-migrator", plg_vids)
+        self.assertIn("vid-overview", plg_vids)
 
         # 3. 基于近期 CHANGELOG 新增版本条目的智能判定测试（5.0.0 -> 5.1.0）
         fake_cl = (
@@ -400,9 +418,9 @@ console.log("SYSTEM_MENU_WIKI_OK");
         self.assertTrue(audit["ok"], f"wiki 资产自检失败: {audit}")
         self.assertEqual(audit["missing"], [])
         self.assertEqual(audit["orphans"], [])
-        self.assertEqual(audit["videos_count"], 7)
-        self.assertEqual(audit["clips_count"], 52)
-        self.assertEqual(audit["referenced_media"], 118)
+        self.assertEqual(audit["videos_count"], 10)
+        self.assertEqual(audit["clips_count"], 66)
+        self.assertEqual(audit["referenced_media"], 152)
 
         # 4. 校验 tools/wiki_studio/ 严禁硬编码个人目录路径
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -488,7 +506,7 @@ console.log("SYSTEM_MENU_WIKI_OK");
         import io
 
         narrs = extract_film_video_narrations()
-        self.assertGreaterEqual(len(narrs), 35)
+        self.assertGreaterEqual(len(narrs), 50)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = ws_cli.main(["audit-pronunciation", "--strict", "--json"])
