@@ -323,6 +323,10 @@ class VcsSyncDisconnectPayload(BaseModel):
     clear_cache: bool = False
 
 
+class WikiInstallPathPayload(BaseModel):
+    zip_path: str = Field(..., min_length=1, max_length=1024)
+
+
 
 
 

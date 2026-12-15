@@ -19,6 +19,10 @@
   - **渤海银行行内平台对接 (`cbhb v1.0.4`，`vid-plugin-cbhb` + `ch16-plugin-cbhb`)**：实景演示 Schema 融合落标成果与批量治理配置、词表硬约束 AI 批量推断与前后对比采纳、字段逻辑/业务主键校准与外键词表维护、历史 DDM 回导及 PG (29 列) / DWS (28 列) 双模板合规导出。
 - **Wiki 前端插件专区与影院筛选升级 (`wiki/assets/js/wiki_app.js`, `wiki/assets/css/wiki.css`)**：
   - 全景导览页拆分呈现 **「六大核心应用」** 与 **「官方扩展插件」**（带插件版本徽章与专属矢量图标）；视频影院页新增 **`官方插件 (3)`** 分组筛选标签；全量界面文案按干练务实标准精修并维持 100% 零 `innerHTML` / 零内联脚本安全防线。
+- **左上角菜单与系统配置支持人工指定 Wiki `.zip` 压缩包自动解压融合 (`core/platform/wiki_hub.py`, `core/platform/routes/wiki.py`, `static/js/ui/system_menu.js`, `static/js/views/updates_view.js`)**：
+  - 新增平台底座中枢 `WikiHub` 与 `/api/platform/wiki/{status,install-path,upload}` 接口：支持通过本地 `.zip` 文件路径（自动去除 Windows 复制路径自带引号、零拷贝直读）或浏览器文件选择器上传导入 `DataOG-Wiki-Offline-v*.zip`；
+  - 自动探测包内 `wiki/` 根结构（兼容 `wiki/index.html`、双层外包文件夹、扁平根目录，自动跳过 `__MACOSX`/`.DS_Store` 及顶层说明 txt），强制执行 Zip-Slip 目录穿越拦截、符号链接/加密包拒绝、文件数/解压总体积防炸弹守卫与纯静态扩展名白名单，并通过同目录暂存原子替换解压至程序目录 `<install_dir>/wiki/`（失败自动回滚保护既有手册，成功后零重启即刻生效）；
+  - 左上角 `Data.O.G ▾` 系统菜单新增 **「指定 Wiki 压缩包…」**（未安装手册时点击「功能演示手册」亦自动引导打开该弹窗），**「系统配置 → 版本与升级」** 同步内嵌 Apple HIG **「离线功能演示手册 (Wiki)」** 卡片，支持路径输入解压、浏览 `.zip` 上传、实时状态同步与一键打开手册。
 
 ### Changed
 - **六大核心应用实景 Wiki 全面对齐 `v5.0.1–v5.1.2` 最新交互 (`tools/wiki_studio/film_videos.py`, `film_clips_part1/2/3.py`, `bootstrap_sandbox.py`, `mock_llm_server.py`)**：
@@ -28,7 +32,7 @@
 - **Wiki 录制产线工程加固 (`tools/wiki_studio/chapter_map.json`, `cli.py`, `pronunciation.py`, `pronunciation_lexicon.json`, `verify_wiki_e2e.py`, `README.md`)**：
   - `chapter_map.json` 升级至 `schema_version 2.1`（10 支串讲 + 16 章），新增 `plugins/{toolkit,data_migrator,cbhb}/**` 变更感知规则；`cli.py` 将 `wiki-editorial` 双向红线禁用词纳入 `FORBIDDEN_READER_TOKENS` 长期守卫；`pronunciation.py` AST 扫描扩展覆盖 `film_videos_plugins.py` 并补充 `轧差`/`粘贴行`/`总行数`/`命令行`/`重入` 词典规则（53 段解说、49 处自动纠偏、0 处未覆盖风险）；
   - 修复 `media_engine.py` 在 macOS `PingFang.ttc` 下误取 `PingFang TC` 索引导致「杀 / 杂 / 迟」等简体字在字幕中缺字的缺陷，改为按字族显式探测 `PingFang SC`，并为 `compose_final_video` 增加 `poster_scene_idx` 锁定代表封面帧；
-  - 同步升级 `5.1.1 -> 5.1.2` 至全仓版本声明与文档（保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变）；`tests/test_wiki_manual_and_system_menu.py` 同步校验 10 支串讲、16 章 66 段微视频、152 份媒体资产与插件变更感知规则，离线 `file://` 与内嵌 `/wiki/` 双模式真实浏览器 E2E、210 项单元测试与 `--smoke-test` 100% 通过。
+  - 同步升级 `5.1.1 -> 5.1.2` 至全仓版本声明与文档（保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 不变）；`tests/test_wiki_manual_and_system_menu.py` 同步校验 10 支串讲、16 章 66 段微视频、152 份媒体资产、插件变更感知规则及 Wiki `.zip` 多布局解压与安全防线，离线 `file://` 与内嵌 `/wiki/` 双模式真实浏览器 E2E、211 项单元测试与 `--smoke-test` 100% 通过。
 
 ---
 

@@ -59,6 +59,7 @@ class WorkbenchStore {
       plugins: [],
       pluginSummary: null,
       updateSummary: null,
+      wikiStatus: null,
       modules: [],
       logs: [],
 
@@ -160,6 +161,9 @@ class WorkbenchStore {
     }
     if (data.update_summary) {
       this.state.updateSummary = data.update_summary;
+    }
+    if (data.wiki_status && typeof data.wiki_status === "object") {
+      this.state.wikiStatus = data.wiki_status;
     }
     this.state.modules = data.modules || [];
     this.state.logs = data.logs || [];
@@ -275,6 +279,12 @@ class WorkbenchStore {
     if (!summary || typeof summary !== "object") return;
     this.state.updateSummary = summary;
     this.emit("update_summary");
+  }
+
+  updateWikiStatus(wikiStatus) {
+    if (!wikiStatus || typeof wikiStatus !== "object") return;
+    this.state.wikiStatus = wikiStatus;
+    this.emit("wiki_status");
   }
 
   updateLogs(logs) {

@@ -67,6 +67,19 @@ export const platformApi = {
       method: "DELETE",
     }),
 
+  // 离线功能演示手册 (WikiHub)
+  getWikiStatus: () => requestJson("/api/platform/wiki/status", { cache: "no-store" }),
+  installWikiFromPath: (zipPath) =>
+    requestJson("/api/platform/wiki/install-path", {
+      method: "POST",
+      body: { zip_path: String(zipPath || "") },
+    }),
+  uploadWikiPackage: (file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return uploadFormData("/api/platform/wiki/upload", fd);
+  },
+
   // 4.0 外置应用插件中心 (PluginHub)
   getPluginStatus: () => requestJson("/api/platform/plugins/status", { cache: "no-store" }),
   inspectPluginPackage: (file) => {
