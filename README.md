@@ -1,4 +1,4 @@
-# Data.O.G v5.1.2 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.2.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -31,7 +31,7 @@
 1. **系统配置 (`settings`)**（含十大独立侧栏分区）
    - **外观与图标**：内置多款亮暗自适应壁纸预设，支持上传本地自定义桌面壁纸（支持 `铺满` / `适应`）、上传自定义 `Data.O.G` 软件主图标（同步更新浏览器 Favicon）以及五大模块自定义图标，全部安全持久化于本地私有存储。
    - **工作区协作**：支持多工作区新建（空白/克隆）、重命名、热切换、删除与业务统计看板；一键导出零密钥、自包含的 `.dataog.db` 团队共享工作区（可选是否携带元数据缓存），一键导入同事分享的工作区为独立工作区，或启动 **三步引导式「合并同事进度」向导**（同时兼容 `.dataog.db` 与旧版 `dataog_state.db`，严格白名单只读过滤私密表、按端点指纹自动对齐数据源、支持勾选模块与 `仅补充缺失/未绑定` / `按更新时间保留较新` / `覆盖冲突项` 三大策略，并在落盘前提供跨环境映射表对差异预览）。
-   - **版本同步 (`VcsSyncHub`)**：支持配置团队 **Git** 或 **SVN** 仓库（兼容账号密码 / Access Token / Git SSH 密钥 / 系统默认凭据，凭据严格保存在本机私有保险箱、同步工作区保持零密钥）；任意客户端启动自动探测并拉取仓库内最新 `.dataog.db` 工作区，业务操作默认每 **15 分钟**（可自定义周期）自动增量保存提交，双客户端并发修改自动表级合并消除二进制冲突，并支持一键**手动强制提交**与完整历史**手动版本回退**（提交为新版本或仅本地回退暂停自动同步）。
+   - **版本同步 (`VcsSyncHub`)**：支持配置团队 **Git** 或 **SVN** 仓库（兼容账号密码 / Access Token / Git SSH 密钥 / 系统默认凭据，凭据严格保存在本机私有保险箱、同步工作区保持零密钥）；任意客户端启动自动探测并拉取仓库内最新工作区，业务操作默认每 **15 分钟**（可自定义周期）自动增量保存提交，双客户端并发修改自动表级合并消除二进制冲突，支持一键**手动强制提交**与完整历史**手动版本回退**；内置 **「团队分发」(`_dataog_dist/`)** 双轨中枢（应用内验签推送/替换/下架 + TortoiseSVN 手工放包兼容），成员同步时自动筛选同二级版本更新与兼容插件并弹出三态确认窗（立即安装 / 现在不安装 / 不再提示）。
    - **数据库连接**：双轨驱动连接管理——无密码连接拓扑随工作区协同共享，个人账号与密码严格落盘于本机私有凭据库并支持按 `(db_type, host, port, dbname)` / `jdbc_url` 端点指纹跨工作区自动匹配；免 Java 原生支持 **华为云 GaussDB(`DWS`)**、**PostgreSQL**、**星环 `Inceptor`/Hive**、**MySQL / StarRocks / Doris / OceanBase / TiDB**、**SQLite**，并支持通过已挂载 JDBC 驱动建立连接。
    - **JDBC 驱动**：独立驱动管理分区，支持上传 `.jar` 驱动包并通过按需懒加载 JVM 连接达梦 `DM8`、人大金仓 `KingbaseES`、`Oracle`、`DB2`、`GBase` 等任意 JDBC 数据源（无 JRE 时绝不影响原生驱动运行）。
    - **参考知识库 (`KnowledgeHub`)**：零新增依赖离线知识库管理中心，内置 11 篇主流数据库方言速查卡并支持上传 `.md` / `.txt` / `.sql` / `.html` / `.json` / `.csv` / `.docx` / `.xlsx` 参考资料，借助 SQLite FTS5 + BM25 实现中英文与报错码毫秒级离线检索，支持按方言导出/导入轻量 `.json.gz` 知识包与团队分享，并可选接入 OpenAI 兼容 `/embeddings` 接口做混合排序（离线自动退回纯 FTS5）。
@@ -68,9 +68,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.1.2，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.2.0，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.1.2 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.2.0 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -82,7 +82,7 @@ DataOG/
 │   │   ├── storage/              # 双库分离 WAL 引擎包（schema / base / legacy_migration / platform_repos / governance_repos，支持 3.0 插件表自动随工作区流转）
 │   │   ├── storage_paths.py      # 三层分离混淆私有路径解析器（OS 用户隐藏目录、时钟锚点混淆编码与 DATAOG_HOME 隔离）
 │   │   ├── workspace_hub.py      # 团队共享工作区生命周期管理、零密钥 .dataog.db 导出与三步引导式增量合并引擎
-│   │   ├── vcs_sync/             # Git / SVN 分支同名分片增量同步（`sharded_bundle.py`/`backends.py`/`hub.py`）：15 分钟自动保存、并发合并、实时进度与版本回退
+│   │   ├── vcs_sync/             # Git / SVN 分支同名分片增量同步与团队分发中枢（`sharded_bundle.py`/`backends.py`/`distribution.py`/`hub.py`）：15 分钟自动保存、并发合并、版本回退及 `_dataog_dist/` 更新/插件双轨推送与三态提醒
 │   │   ├── license_hub.py        # RFC 8032 Ed25519 离线激活码中枢、Gate 2 能力校验、双位置时钟防回拨与 C 原生护盾桥接
 │   │   ├── _license_native_src/  # 纯标准 C 密码学核心与 _license_shield 原生动态库源码（64 位挑战-应答防补丁）
 │   │   ├── asset_store.py        # 本地桌面壁纸与软件/模块自定义图标安全持久化中心（支持动态注册 3.0 应用图标槽位）
@@ -118,7 +118,7 @@ DataOG/
 ├── installer/                    # Windows x64 纯中文免管理员权限 Inno Setup 6 安装包脚本 (`DataOG.iss`, `ChineseSimplified.isl`, 全屏壁纸与低音量《晨景》音频)
 ├── tools/                        # 官方插件统一 CI/打包/隔离工具 (`ci_plugin_runner.py`)、实景 Wiki 代码变更感知与按章增量录制工作台 (`wiki_studio/`)、本地管理员总控台 (`admin_console/`)、4.0 SDK CLI 导出器 (`export_plugin_sdk.py`) 与零依赖 C 激活码生成器 (`build_keygen.py`)
 ├── demo_sandbox/                 # 独立「启明商业银行」信创数仓治理演示沙箱（Docker 三引擎同源矩阵 + 164 条标准 + 156×162 表工作区 + 演示剧本；绝不打入 .exe）
-├── tests/                        # 210 项全量自动化测试（覆盖离线/内嵌动态融合 Wiki 手册、独立离线 Wiki 包与 Windows 免权限安装包/CI 四产物、`tools/wiki_studio/` 过时章节感知、桌面运行时与后台一键重启、内置精简 SVN CLI 兜底、变更日志 5-Sheet Excel 与回滚、单仓外置插件工作区创建与零漂移校验、Git/SVN 团队工作区分支同名分片同步、Step 4 SQL/XML Exact-Span 改写、数据探查在线编辑与 Excel/CSV 多行粘贴新增及 4 位验证码回滚、数据比对全链路核对与智能匹配、DGP2 增量升级、智能助手 Thinking/Goal 闭环、离线知识库、性能诊断 Benchmark、三层存储分离与离线 Ed25519 授权全栈回归）
+├── tests/                        # 218 项全量自动化测试（覆盖 SVN/Git 团队更新与插件双轨分发、Windows `[WinError 5]` 原子轮换兜底与锁自愈、离线/内嵌动态融合 Wiki 手册、独立离线 Wiki 包与 Windows 免权限安装包/CI 四产物、`tools/wiki_studio/` 过时章节感知、桌面运行时与后台一键重启、内置精简 SVN CLI 兜底、变更日志 5-Sheet Excel 与回滚、单仓外置插件工作区创建与零漂移校验、Git/SVN 团队工作区分支同名分片同步、Step 4 SQL/XML Exact-Span 改写、数据探查在线编辑与 Excel/CSV 多行粘贴新增及 4 位验证码回滚、数据比对全链路核对与智能匹配、DGP2 增量升级、智能助手 Thinking/Goal 闭环、离线知识库、性能诊断 Benchmark、三层存储分离与离线 Ed25519 授权全栈回归）
 ├── build_update_pack.py          # 同二级版本累积增量包 (DataOG-Update-vX.Y.Z.zip) DGP2 加密混淆 + Ed25519 签名构建脚本
 ├── build_exe.py                  # Windows DataOG.exe 精简打包、免权限安装包 (Inno Setup) 与独立离线 Wiki 包 (`DataOG-Wiki-Offline-*.zip`) 一体化构建脚本（内置精简 SVN 1.15.0 CLI、严格剔除 tests/ 与 tools/）
 ├── AGENTS.md                     # 项目架构铁律、会话交接快照与工程协作规范
@@ -206,7 +206,8 @@ DataOG/
 | **`v5.0.2`** | `fix/installer-zh-welcome-and-hide-console` → `main` | **纯中文全屏壁纸欢迎页安装包、作者联系卡片与 Windows 零黑框静默后台运行**：修复 Windows `.NET System.Drawing` `RectangleF` 重载缺失导致的全屏壁纸失效、开启 `DisableWelcomePage=no` 并内置官方简体中文语言表 (`ChineseSimplified.isl`) 与 `Default.isl` 自动键过滤实现 100% 纯中文界面；欢迎页完整呈现欢迎词、浏览器建议与作者联系信息 (`artxom` / 莫政辉 / `131-6111-4561` / `artxom@outlook.com`)；切换 PyInstaller `--noconsole` (`SUBSYSTEM:WINDOWS`) 彻底消除 Windows 10/11 后台黑框，配套单实例端口复用、老底座自动隐窗兜底、`--smoke-test-out` CI 校验与左上角菜单「退出 Data.O.G」安全停服闭环（206 项测试全绿） |
 | **`v5.1.0`** | `feat/comparator-redesign` → `main` | **「数据比对」全链路重设计与 Apple HIG 高可读性升级**：顶部跨 Tab 常驻醒目 **库对横幅条** (`[来源库] ──▶ [目标库]`) 与专注按 Schema 分组/支持批量转移的表对侧栏；拆分独立 **「历史未归属映射对收件箱」**（自动回收旧版无归属表对，基于元数据缓存反查推断归属并一键归组）；升级 **四级库环境 Excel 映射模板**（`库环境 → Schema → 表 → 字段` + 可用数据源下拉校验，支持单表混写多组库对自动归组/新建链路与未识别库名下拉纠偏，100% 兼容老模板）；新增 **表级 + 字段级统一混合相似度匹配引擎**（100% 精确同名默认勾、70%–99% 高相似一键勾、50%–69% 支持 Top-3 候选换选、<50% 过滤）；彻底重写「映射与结构」为 **全左对齐一体化 Diff 结构对照表**（单元格精细着色、未映射半边行行内相似度配对、数据标准/加工逻辑可选扩展列）（209 项测试全绿） |
 | **`v5.1.1`** | `feat/explorer-paste-rows` → `main` | **「数据探查」在线编辑支持从 Excel / CSV 多行粘贴批量新增**：在可编辑结果网格直接 `⌘V` / `Ctrl+V`（或点 **`粘贴行`**）自动解析 Excel TSV / HTML 表格 / 逗号与分号 CSV 多行数据（含 RFC 4180 引号转义、内嵌换行与 BOM）并按原顺序插入为待提交 `INSERT` 草稿行；智能匹配物理列名与**中文字段注释表头**、自动跳过自增主键列、精确区分 `NULL` / `\N` / `DEFAULT` / 空串、无缝替换 `+ 新增行` 空白行；底部悬浮条新增 **`调整粘贴`** 打开 Apple HIG 列映射预览弹窗（支持实时改绑目标列、切分隔符、前 8 行写效果预览与单批次精准撤销），单次在线编辑批量上限同步提升至 `2000` 条（210 项测试全绿） |
-| **`v5.1.2`**（当前正式版） | `feat/wiki-full-refresh-with-plugins` → `main` | **全功能实景 Wiki 手册全面刷新、三款官方扩展插件完整入驻与界面一键指定 Wiki `.zip` 自动解压融合**：全面重录核心应用 `v5.0.1–v5.1.2` 最新实景（含新版「数据比对」库对横幅/收件箱/左对齐 Diff 与「数据探查」Excel·CSV 多行粘贴新增），并新增 **便利工具箱 (`v1.2.0`)**、**数据迁移 (`v1.3.0`, Rust Sidecar 实景迁移与跨库轧差验收)**、**渤海银行行内平台对接 (`v1.0.4`)** 三款官方插件串讲视频与专章，总计 **10 支串讲视频 + 16 章 66 段步骤微视频（152 份媒体资产）**；新增 `WikiHub` 与左上角 `Data.O.G ▾ → 指定 Wiki 压缩包…` 及「系统配置 → 版本与升级」离线手册卡片，支持人工指定本地 `.zip` 路径或浏览上传并智能识别目录结构、安全原子解压至程序目录 `wiki/` 零重启生效；按干练务实同行标准重写全部解说与手册并加固双向红线守卫，修复 macOS `PingFang SC` 简体字幕渲染并完成离线/内嵌双模式 E2E 验收（211 项测试全绿） |
+| **`v5.1.2`** | `feat/wiki-full-refresh-with-plugins` → `main` | **全功能实景 Wiki 手册全面刷新、三款官方扩展插件完整入驻与界面一键指定 Wiki `.zip` 自动解压融合**：全面重录核心应用 `v5.0.1–v5.1.2` 最新实景（含新版「数据比对」库对横幅/收件箱/左对齐 Diff 与「数据探查」Excel·CSV 多行粘贴新增），并新增 **便利工具箱 (`v1.2.0`)**、**数据迁移 (`v1.3.0`, Rust Sidecar 实景迁移与跨库轧差验收)**、**渤海银行行内平台对接 (`v1.0.4`)** 三款官方插件串讲视频与专章，总计 **10 支串讲视频 + 16 章 66 段步骤微视频（152 份媒体资产）**；新增 `WikiHub` 与左上角 `Data.O.G ▾ → 指定 Wiki 压缩包…` 及「系统配置 → 版本与升级」离线手册卡片，支持人工指定本地 `.zip` 路径或浏览上传并智能识别目录结构、安全原子解压至程序目录 `wiki/` 零重启生效；按干练务实同行标准重写全部解说与手册并加固双向红线守卫，修复 macOS `PingFang SC` 简体字幕渲染并完成离线/内嵌双模式 E2E 验收（211 项测试全绿） |
+| **`v5.2.0`**（当前正式版） | `feat/svn-distribution-and-winlock-fix` → `main` | **SVN / Git 团队更新与插件双轨分发中枢、三态静默提醒闭环及 Windows `[WinError 5]` 文件锁根治**：新增 `core/platform/vcs_sync/distribution.py` 与 `/api/platform/vcs/distribution/*` 7 项接口，依托仓库 `_dataog_dist/` 同时支持「应用内验签推送/替换/下架」与「TortoiseSVN / Git 手工放包提交」，按同二级版本 (`X.Y.x`) 与插件 ABI/版本范围精准筛选并通过 Ed25519 + SHA-256 零信任验签；成员端同步自动弹出 Apple HIG 三态确认窗（**立即更新/安装 · 现在不安装 · 不再提示此版本/此插件**），配套顶栏静默胶囊、「版本同步 → 团队分发」管理页与一键重启生效；彻底修复 Windows 下 SVN 同步替换工作区偶发 `[WinError 5] 拒绝访问`（路径归一化、`TRUNCATE` 检查点、消除诊断探针未加锁直连、原子工作区文件名轮换 + 只读复制兜底、SVN `E720005` 自动清理重试、只读分片覆写与双层脱敏消除）（218 项测试全绿） |
 
 ---
 
@@ -217,7 +218,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（211 项，发布前本地执行）
+# 运行全量自动化单元测试（218 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

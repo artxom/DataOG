@@ -33,7 +33,10 @@ from core.platform.plugin_package import (
     verify_installed_plugin_dir,
     verify_plugin_package_bytes,
 )
-from core.platform.storage_paths import redact_private_storage_paths
+from core.platform.storage_paths import (
+    redact_private_storage_paths,
+    replace_file_with_retry,
+)
 import update_bootstrap
 
 logger = logging.getLogger("dataog")
@@ -145,7 +148,7 @@ class PluginHub:
         tmp_path = f"{reg_path}.tmp.{os.getpid()}"
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(registry, fh, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp_path, reg_path)
+        replace_file_with_retry(tmp_path, reg_path)
 
     def _ensure_vendor_finder_registered(self) -> None:
         if self._vendor_finder not in sys.meta_path:
@@ -570,7 +573,7 @@ class PluginHub:
             if os.path.exists(target_dir):
                 shutil.rmtree(target_dir, ignore_errors=True)
             os.makedirs(os.path.dirname(target_dir), exist_ok=True)
-            os.replace(stage_dir, target_dir)
+            replace_file_with_retry(stage_dir, target_dir)
         finally:
             if os.path.exists(stage_dir):
                 shutil.rmtree(stage_dir, ignore_errors=True)

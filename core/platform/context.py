@@ -130,17 +130,11 @@ class PlatformContext:
             workspaces_dir=eff_workspaces_dir,
             tmp_dir=eff_tmp_dir,
         )
-        self.vcs_sync_hub = VcsSyncHub(
-            self.store,
-            self.workspace_hub,
-            vcs_dir=eff_vcs_dir,
-            tmp_dir=eff_tmp_dir,
-        )
         self.import_progress = ImportProgressHub()
         self.task_progress = self.import_progress
         self.module_registry = ModuleRegistry()
         self._registered_modules: List[Dict[str, str]] = []
-        self.app_version = "5.1.2"
+        self.app_version = "5.2.0"
         self.boot_id = secrets.token_hex(8)
         self.update_hub = UpdateHub(
             updates_dir=eff_updates_dir,
@@ -155,6 +149,14 @@ class PlatformContext:
             platform_version=self.app_version,
             install_dir=install_dir,
             verifier_pubkey=verifier_pubkey,
+        )
+        self.vcs_sync_hub = VcsSyncHub(
+            self.store,
+            self.workspace_hub,
+            vcs_dir=eff_vcs_dir,
+            tmp_dir=eff_tmp_dir,
+            update_hub=self.update_hub,
+            plugin_hub=self.plugin_hub,
         )
         self.wiki_hub = WikiHub(
             install_dir=install_dir,
@@ -224,7 +226,7 @@ class PlatformContext:
         return {
             "app_name": "Data.O.G",
             "brand_name": "Data.O.G",
-            "version": "5.1.2",
+            "version": "5.2.0",
             "boot_id": self.boot_id,
             "platform_abi": "4.0",
             "about": {

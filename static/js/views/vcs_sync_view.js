@@ -13,12 +13,21 @@ import {
   clearEl,
   el,
   formatBytes,
+  pickLocalFile,
   statusDot,
   svgIcon,
 } from "../core/dom.js";
 import { store } from "../core/state.js";
 import { Modal } from "../ui/modal.js";
+import {
+  promptRestartAfterInstall,
+  triggerBackendRestart,
+} from "../ui/restart_manager.js";
 import { Toast } from "../ui/toast.js";
+import {
+  clearDistributionSessionSnooze,
+  openVcsDistributionPromptModal,
+} from "../ui/vcs_dist_prompt.js";
 
 const INTERVAL_PRESETS = [5, 15, 30, 60];
 
@@ -178,9 +187,13 @@ function createSvgRing(percent) {
 export class VcsSyncView {
   constructor({ onChange = null } = {}) {
     this.onChange = onChange;
-    this.activeTab = "overview"; // "overview" | "history"
+    this.activeTab = "overview"; // "overview" | "distribution" | "history"
     this.loading = false;
     this.historyLoading = false;
+    this.distLoading = false;
+    this.distData = null;
+    this.distFilter = "all"; // "all" | "update" | "plugin"
+    this.showIgnoredRules = false;
     this.busyAction = "";
     this.showAdvanced = false;
     this.showEvents = false;
@@ -239,6 +252,18 @@ export class VcsSyncView {
       window.addEventListener("pointercancel", this._onWindowPointerUp);
       window.addEventListener("blur", this._onWindowPointerUp);
     }
+  }
+
+  setActiveTab(tabId) {
+    const valid = ["overview", "distribution", "history"];
+    if (!valid.includes(tabId)) return;
+    this.activeTab = tabId;
+    if (tabId === "distribution") {
+      this.refreshDistribution(false);
+    } else if (tabId === "history" && this.statusData?.config?.repo_url) {
+      this.refreshHistory(true);
+    }
+    this.render();
   }
 
   _scheduleDeferredRender() {
@@ -457,6 +482,7 @@ export class VcsSyncView {
           next_auto_sync_at: st.next_auto_sync_at || "",
           next_auto_sync_in_sec: st.next_auto_sync_in_sec ?? null,
           last_error: st.last_error || "",
+          distribution: st.distribution || null,
         },
         { ackDesktopSync }
       );
@@ -490,9 +516,13 @@ export class VcsSyncView {
       (cur.last_sync_at || "") !== (summary.last_sync_at || "") ||
       Boolean(cur.has_local_changes) !== Boolean(summary.has_local_changes) ||
       (cur.local_rollback_revision || "") !== (summary.local_rollback_revision || "") ||
-      (cur.last_error || "") !== (summary.last_error || "");
+      (cur.last_error || "") !== (summary.last_error || "") ||
+      Number(cur.distribution?.pending_count || 0) !== Number(summary.distribution?.pending_count || 0);
     if (differs) {
       this.refreshFromServer({ forceDraft: false, silent: true });
+      if (this.activeTab === "distribution") {
+        this.refreshDistribution(false);
+      }
     }
   }
 
@@ -583,6 +613,9 @@ export class VcsSyncView {
       this._errorPollAttempts = 0;
       this._applyStatusResponse(res, { forceDraft });
       succeeded = true;
+      if (!silent && this.activeTab === "distribution") {
+        this.refreshDistribution(false);
+      }
     } catch (err) {
       if (!silent) {
         Toast.error(err.message || "读取版本同步状态失败");
@@ -630,6 +663,334 @@ export class VcsSyncView {
       Toast.error(err.message || "获取版本历史失败");
     } finally {
       this.historyLoading = false;
+      this.render();
+    }
+  }
+
+  _applyDistributionPayload(res) {
+    if (res?.distribution && typeof res.distribution === "object") {
+      this.distData = res.distribution;
+      if (this.statusData?.state && res.distribution.summary) {
+        this.statusData.state.distribution = res.distribution.summary;
+      }
+    }
+    if (res?.vcs_sync && typeof res.vcs_sync === "object") {
+      this._pushingToStore = true;
+      try {
+        store.updateVcsSync(res.vcs_sync);
+      } finally {
+        this._pushingToStore = false;
+      }
+    }
+    if (res?.update_summary && typeof res.update_summary === "object") {
+      store.updateUpdateSummary(res.update_summary);
+    }
+    if (res?.plugin_summary && typeof res.plugin_summary === "object") {
+      store.updatePluginSummary(res.plugin_summary);
+    }
+  }
+
+  async refreshDistribution(refreshRemote = false) {
+    if (this.distLoading) return;
+    this.distLoading = true;
+    this.render();
+    try {
+      const res = refreshRemote
+        ? await vcsApi.refreshDistribution()
+        : await vcsApi.distribution({ refresh: false });
+      this._applyDistributionPayload(res);
+      if (refreshRemote) {
+        clearDistributionSessionSnooze();
+        Toast.success(res?.message || "已刷新团队分发清单");
+      }
+      this.onChange?.();
+    } catch (err) {
+      Toast.error(err?.message || "读取团队分发清单失败");
+    } finally {
+      this.distLoading = false;
+      this.render();
+    }
+  }
+
+  async handlePublishDistPackage() {
+    if (this.busyAction) return;
+    const cfg = this.statusData?.config || this.draft;
+    if (!cfg.enabled || !cfg.repo_url) {
+      Toast.warn("请先启用并绑定 Git / SVN 仓库");
+      return;
+    }
+    const file = await pickLocalFile(".zip,.dgp,.dogapp,.dat");
+    if (!file) return;
+
+    this.busyAction = "dist_inspect";
+    this.render();
+    let preview = null;
+    try {
+      preview = await vcsApi.inspectDistribution(file);
+    } catch (err) {
+      Toast.error(err?.message || "分发包签名或格式校验失败");
+      return;
+    } finally {
+      this.busyAction = "";
+      this.render();
+    }
+
+    const provLabel = String(cfg.provider || "svn").toUpperCase();
+    const isUpdate = preview.kind === "update";
+    const matches = Array.isArray(preview.existing_matches) ? preview.existing_matches : [];
+    let note = preview.notes || preview.summary || "";
+    let replaceExisting = true;
+
+    const noteInput = el("input", {
+      className: "mac-input",
+      value: note,
+      placeholder: "可选：填写团队推送说明（成员端弹窗直接可见）",
+      maxlength: "240",
+      onInput: (e) => {
+        note = e.target.value;
+      },
+    });
+
+    const compatText = isUpdate
+      ? `同二级版本 ${preview.series ? `${preview.series}.x` : ""} 底座（最低 v${preview.min_base_version || ""}）`
+      : preview.max_platform_version
+      ? `Data.O.G v${preview.min_platform_version} ~ v${preview.max_platform_version} · ABI v${preview.api_version}`
+      : `Data.O.G v${preview.min_platform_version}+ · ABI v${preview.api_version}`;
+
+    const body = el(
+      "div",
+      { className: "vcs-modal-stack" },
+      el(
+        "div",
+        { className: "vcs-modal-summary" },
+        el(
+          "div",
+          { className: "vcs-modal-row" },
+          el("span", { className: "vcs-modal-lbl", text: "分发内容" }),
+          el("strong", { text: preview.name }),
+          badge(isUpdate ? "系统增量更新" : "4.0 应用插件", isUpdate ? "info" : "success"),
+          badge("Ed25519 已验签", "success")
+        ),
+        el(
+          "div",
+          { className: "vcs-modal-row" },
+          el("span", { className: "vcs-modal-lbl", text: "适用范围" }),
+          el("span", { className: "mono", text: compatText })
+        ),
+        el(
+          "div",
+          { className: "vcs-modal-row" },
+          el("span", { className: "vcs-modal-lbl", text: "仓库路径" }),
+          el("span", { className: "mono", text: preview.recommended_rel_path || "_dataog_dist/" })
+        ),
+        el(
+          "div",
+          { className: "vcs-modal-row" },
+          el("span", { className: "vcs-modal-lbl", text: "包体大小" }),
+          el("span", { className: "mono", text: formatBytes(preview.size_bytes || 0) })
+        ),
+        matches.length > 0
+          ? el(
+              "div",
+              { className: "vcs-modal-row" },
+              el("span", { className: "vcs-modal-lbl", text: "已有旧版" }),
+              el("span", {
+                className: "mono",
+                text: matches.map((m) => `v${m.version}`).join(", "),
+              })
+            )
+          : null
+      ),
+      el(
+        "label",
+        { className: "vcs-check-row" },
+        el("input", {
+          type: "checkbox",
+          checked: true,
+          onChange: (e) => {
+            replaceExisting = Boolean(e.target.checked);
+          },
+        }),
+        el(
+          "div",
+          {},
+          el("div", {
+            style: { fontWeight: "600", fontSize: "12.5px" },
+            text: isUpdate ? "替换同系列旧更新包" : "替换同插件旧版本包",
+          }),
+          el("div", {
+            style: { fontSize: "11px", color: "var(--os-muted)" },
+            text: "推荐开启：保持仓库精简，历史版本仍保留在提交记录中",
+          })
+        )
+      ),
+      el(
+        "div",
+        { className: "form-field" },
+        el("label", { className: "form-label", text: "推送说明" }),
+        noteInput
+      )
+    );
+
+    const cancelBtn = el("button", {
+      type: "button",
+      className: "mac-btn",
+      text: "取消",
+      onClick: () => Modal.close("cancel"),
+    });
+    const pushBtn = el("button", {
+      type: "button",
+      className: "mac-btn mac-btn-primary",
+      autofocus: true,
+      text: `推送至 ${provLabel} 仓库`,
+      onClick: async () => {
+        pushBtn.disabled = true;
+        pushBtn.textContent = "推送中...";
+        Modal.setCloseLocked(true);
+        try {
+          const res = await vcsApi.publishDistribution(file, {
+            note: note.trim(),
+            replaceExisting,
+          });
+          this._applyDistributionPayload(res);
+          Modal.setCloseLocked(false);
+          Modal.close("done");
+          Toast.success(res?.message || "已推送至团队仓库");
+          this.render();
+          this.onChange?.();
+        } catch (err) {
+          Modal.setCloseLocked(false);
+          pushBtn.disabled = false;
+          pushBtn.textContent = `推送至 ${provLabel} 仓库`;
+          Toast.error(err?.message || "推送分发包失败");
+        }
+      },
+    });
+
+    Modal.open({
+      title: `推送${isUpdate ? "增量更新" : "应用插件"}至团队仓库`,
+      width: "min(520px, 92vw)",
+      body,
+      footer: [cancelBtn, pushBtn],
+    });
+    setTimeout(() => noteInput.focus(), 40);
+  }
+
+  async handleInstallSingleDistItem(item) {
+    if (!item?.rel_path || this.busyAction) return;
+    this.busyAction = `dist_install:${item.rel_path}`;
+    this.render();
+    let restartPromptInfo = null;
+    try {
+      const res = await vcsApi.installDistribution([
+        { rel_path: item.rel_path, sha256: item.sha256 || "" },
+      ]);
+      this._applyDistributionPayload(res);
+      Toast.success(res?.message || `${item.name} 安装就绪`);
+      this.onChange?.();
+      if (res?.restart_required) {
+        restartPromptInfo = {
+          kind: item.kind === "update" ? "update" : "plugin",
+          itemLabel: item.name || "",
+          version: item.version || "",
+        };
+      }
+    } catch (err) {
+      Toast.error(err?.message || "安装失败");
+    } finally {
+      this.busyAction = "";
+      this.render();
+    }
+    if (restartPromptInfo) {
+      await promptRestartAfterInstall(restartPromptInfo);
+    }
+  }
+
+  async handleDismissDistItem(item) {
+    if (!item || this.busyAction) return;
+    this.busyAction = `dist_pref:${item.item_key}`;
+    this.render();
+    try {
+      const isNewPlugin = item.kind === "plugin" && item.action_kind === "install";
+      const res = await vcsApi.setDistributionPreference({
+        action: isNewPlugin ? "mute_plugin" : "dismiss_version",
+        kind: item.kind,
+        target_id: item.plugin_id || item.target_id,
+        version: item.version,
+        title: item.name,
+      });
+      this._applyDistributionPayload(res);
+      Toast.info(res?.message || "已设置不再提示");
+      this.onChange?.();
+    } catch (err) {
+      Toast.error(err?.message || "保存忽略设置失败");
+    } finally {
+      this.busyAction = "";
+      this.render();
+    }
+  }
+
+  async handleRestoreDistRule(rule) {
+    if (!rule || this.busyAction) return;
+    this.busyAction = `dist_restore:${rule.key || rule.target_id}`;
+    this.render();
+    try {
+      const res = await vcsApi.setDistributionPreference({
+        action: "restore",
+        kind: rule.kind,
+        target_id: rule.target_id,
+        version: rule.version || "",
+      });
+      this._applyDistributionPayload(res);
+      Toast.success(res?.message || "已恢复提醒");
+      this.onChange?.();
+    } catch (err) {
+      Toast.error(err?.message || "恢复提醒失败");
+    } finally {
+      this.busyAction = "";
+      this.render();
+    }
+  }
+
+  async handleClearAllIgnoredRules() {
+    if (this.busyAction) return;
+    this.busyAction = "dist_clear_prefs";
+    this.render();
+    try {
+      const res = await vcsApi.setDistributionPreference({ action: "clear_all" });
+      this._applyDistributionPayload(res);
+      Toast.success(res?.message || "已恢复全部提醒");
+      this.onChange?.();
+    } catch (err) {
+      Toast.error(err?.message || "恢复提醒失败");
+    } finally {
+      this.busyAction = "";
+      this.render();
+    }
+  }
+
+  async handleRemoveDistItem(item) {
+    if (!item?.rel_path || this.busyAction) return;
+    const cfg = this.statusData?.config || this.draft;
+    const provLabel = String(cfg.provider || "svn").toUpperCase();
+    const ok = await Modal.confirm({
+      title: "从仓库下架分发包",
+      message: `确定从 ${provLabel} 仓库移除「${item.name || item.file_name}」(${item.rel_path}) 吗？其他成员下次同步后将不再看到该分发包（历史提交仍可追溯）。`,
+      confirmText: "确认下架",
+      danger: true,
+    });
+    if (!ok) return;
+    this.busyAction = `dist_remove:${item.rel_path}`;
+    this.render();
+    try {
+      const res = await vcsApi.removeDistributionItem(item.rel_path);
+      this._applyDistributionPayload(res);
+      Toast.success(res?.message || "已从仓库下架");
+      this.onChange?.();
+    } catch (err) {
+      Toast.error(err?.message || "下架失败");
+    } finally {
+      this.busyAction = "";
       this.render();
     }
   }
@@ -1226,26 +1587,38 @@ export class VcsSyncView {
   _renderTopBar(st, cfg) {
     const meta = STATUS_META[st.status] || STATUS_META.disabled;
     const busy = Boolean(this.busyAction) || Boolean(st.busy);
+    const pendingDistCount = Number(
+      this.distData?.summary?.pending_count ?? st.distribution?.pending_count ?? 0
+    );
 
     const switcher = el(
       "div",
       { className: "seg-group" },
       [
         { id: "overview", label: "同步与配置" },
+        { id: "distribution", label: "团队分发", count: pendingDistCount },
         { id: "history", label: "版本历史" },
       ].map((tab) =>
-        el("button", {
-          type: "button",
-          className: `seg-btn ${this.activeTab === tab.id ? "is-active" : ""}`,
-          text: tab.label,
-          onClick: () => {
-            this.activeTab = tab.id;
-            if (tab.id === "history" && cfg.repo_url) {
-              this.refreshHistory(true);
-            }
-            this.render();
+        el(
+          "button",
+          {
+            type: "button",
+            className: `seg-btn ${this.activeTab === tab.id ? "is-active" : ""}`,
+            onClick: () => {
+              this.activeTab = tab.id;
+              if (tab.id === "history" && cfg.repo_url) {
+                this.refreshHistory(true);
+              } else if (tab.id === "distribution") {
+                this.refreshDistribution(false);
+              }
+              this.render();
+            },
           },
-        })
+          el("span", { text: tab.label }),
+          tab.count > 0
+            ? el("span", { className: "vcs-tab-count mono", text: String(tab.count) })
+            : null
+        )
       )
     );
 
@@ -1260,11 +1633,13 @@ export class VcsSyncView {
         el("button", {
           type: "button",
           className: "btn btn-xs",
-          disabled: this.loading || busy,
-          text: this.loading ? "刷新中..." : "刷新",
+          disabled: this.loading || this.distLoading || busy,
+          text: this.loading || this.distLoading ? "刷新中..." : "刷新",
           onClick: () => {
             if (this.activeTab === "history") {
               this.refreshHistory(true);
+            } else if (this.activeTab === "distribution") {
+              this.refreshDistribution(Boolean(cfg.enabled && cfg.repo_url));
             } else {
               this.refreshFromServer();
             }
@@ -1424,6 +1799,53 @@ export class VcsSyncView {
         )
       : null;
 
+    const distPending = Number(st.distribution?.pending_count || 0);
+    const distBanner =
+      distPending > 0
+        ? el(
+            "div",
+            { className: "vcs-dist-banner" },
+            el(
+              "div",
+              { style: { display: "flex", alignItems: "center", gap: "8px", minWidth: "0" } },
+              svgIcon("download", 14),
+              el("span", {
+                text: `团队仓库发现 ${distPending} 项与当前版本兼容的新更新或插件`,
+              })
+            ),
+            el(
+              "div",
+              { style: { display: "flex", gap: "6px", flexShrink: "0" } },
+              el("button", {
+                type: "button",
+                className: "btn btn-xs mac-btn-primary",
+                disabled: busy,
+                text: "查看并安装",
+                onClick: () => {
+                  const items = st.distribution?.pending_items || [];
+                  if (items.length) {
+                    clearDistributionSessionSnooze();
+                    openVcsDistributionPromptModal({
+                      items,
+                      provider: cfg.provider || "svn",
+                      autoTriggered: false,
+                      onAfterChange: () => this.refreshFromServer({ forceDraft: false, silent: true }),
+                    });
+                  } else {
+                    this.setActiveTab("distribution");
+                  }
+                },
+              }),
+              el("button", {
+                type: "button",
+                className: "btn btn-xs",
+                text: "管理分发",
+                onClick: () => this.setActiveTab("distribution"),
+              })
+            )
+          )
+        : null;
+
     const errPill = st.last_error
       ? el(
           "div",
@@ -1463,6 +1885,17 @@ export class VcsSyncView {
           type: "button",
           className: "mac-btn",
           disabled: busy,
+          onClick: () => this.setActiveTab("distribution"),
+        },
+        svgIcon("send", 14),
+        el("span", { text: "团队分发" })
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mac-btn",
+          disabled: busy,
           onClick: () => {
             this.activeTab = "history";
             this.refreshHistory(true);
@@ -1482,7 +1915,16 @@ export class VcsSyncView {
       })
     );
 
-    return el("div", { className: "mac-group-box vcs-hero-card" }, bridge, kpis, localRbPill, errPill, actions);
+    return el(
+      "div",
+      { className: "mac-group-box vcs-hero-card" },
+      bridge,
+      kpis,
+      distBanner,
+      localRbPill,
+      errPill,
+      actions
+    );
   }
 
   _renderConfigCard(st, tools) {
@@ -2063,6 +2505,507 @@ export class VcsSyncView {
     );
   }
 
+  _renderDistributionTab(st, cfg) {
+    const busy = Boolean(this.busyAction) || Boolean(st.busy);
+    const provLabel = String(cfg.provider || "svn").toUpperCase();
+    const enabled = Boolean(cfg.enabled && cfg.repo_url);
+    const data = this.distData || {
+      repo_enabled: enabled,
+      provider: cfg.provider || "svn",
+      dist_dir: "_dataog_dist",
+      current_running_version: store.state.version || "",
+      current_base_version: store.state.updateSummary?.base_version || store.state.version || "",
+      current_series: store.state.updateSummary?.series || "",
+      summary: st.distribution || { pending_count: 0, total_count: 0, ignored_count: 0 },
+      pending_items: [],
+      ignored_items: [],
+      all_items: [],
+      invalid_items: [],
+      ignored_rules: [],
+    };
+    const summary = data.summary || {};
+    const pendingItems = Array.isArray(data.pending_items) ? data.pending_items : [];
+    const allItems = Array.isArray(data.all_items) ? data.all_items : [];
+    const invalidItems = Array.isArray(data.invalid_items) ? data.invalid_items : [];
+    const ignoredRules = Array.isArray(data.ignored_rules) ? data.ignored_rules : [];
+    const needRestart = Boolean(data.update_restart_required || data.plugin_restart_required);
+
+    if (!enabled) {
+      return el(
+        "div",
+        { className: "mac-group-box vcs-dist-empty-card" },
+        el("div", { className: "vcs-dist-empty-icon" }, svgIcon("send", 22)),
+        el("div", { className: "vcs-dist-empty-title", text: "启用仓库同步后即可开启团队分发" }),
+        el("div", {
+          className: "vcs-dist-empty-sub",
+          text: "绑定 SVN 或 Git 仓库后，可向同仓库成员一键推送同版本增量更新包与应用插件。",
+        }),
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          text: "前往配置仓库",
+          onClick: () => this.setActiveTab("overview"),
+        })
+      );
+    }
+
+    const kpiGrid = el(
+      "div",
+      { className: "vcs-dist-kpi-grid" },
+      el(
+        "div",
+        { className: "vcs-kpi-tile" },
+        el("div", { className: "vcs-kpi-lbl", text: "待本机安装" }),
+        el("div", { className: "vcs-kpi-val mono", text: String(pendingItems.length) }),
+        el("div", {
+          className: "vcs-kpi-sub",
+          text: pendingItems.length > 0 ? "已通过签名与兼容校验" : "当前已是最新",
+        })
+      ),
+      el(
+        "div",
+        { className: "vcs-kpi-tile" },
+        el("div", { className: "vcs-kpi-lbl", text: "仓库已发布" }),
+        el("div", { className: "vcs-kpi-val mono", text: String(allItems.length) }),
+        el("div", {
+          className: "vcs-kpi-sub mono",
+          text: `${data.dist_dir || "_dataog_dist"}/`,
+        })
+      ),
+      el(
+        "div",
+        { className: "vcs-kpi-tile" },
+        el("div", { className: "vcs-kpi-lbl", text: "当前底座系列" }),
+        el("div", {
+          className: "vcs-kpi-val mono",
+          text: data.current_series
+            ? `${data.current_series}.x`
+            : `v${data.current_base_version || store.state.version || ""}`,
+        }),
+        el("div", {
+          className: "vcs-kpi-sub mono",
+          text: `运行 v${data.current_running_version || store.state.version || ""}`,
+        })
+      )
+    );
+
+    const actionRow = el(
+      "div",
+      { className: "vcs-action-bar" },
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          disabled: busy,
+          onClick: () => this.handlePublishDistPackage(),
+        },
+        svgIcon("upload", 14),
+        el("span", {
+          text: this.busyAction === "dist_inspect" ? "验签中..." : "推送更新 / 插件",
+        })
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          className: "mac-btn",
+          disabled: busy || this.distLoading,
+          onClick: () => this.refreshDistribution(true),
+        },
+        svgIcon("refresh", 14),
+        el("span", { text: this.distLoading ? "检查中..." : "检查远端更新" })
+      ),
+      pendingItems.length > 0
+        ? el(
+            "button",
+            {
+              type: "button",
+              className: "mac-btn",
+              disabled: busy,
+              onClick: () => {
+                clearDistributionSessionSnooze();
+                openVcsDistributionPromptModal({
+                  items: pendingItems,
+                  provider: cfg.provider || "svn",
+                  autoTriggered: false,
+                  onAfterChange: () => this.refreshDistribution(false),
+                });
+              },
+            },
+            svgIcon("download", 14),
+            el("span", {
+              text: pendingItems.length > 1 ? `全部安装 (${pendingItems.length})` : "弹窗安装",
+            })
+          )
+        : null,
+      needRestart
+        ? el(
+            "button",
+            {
+              type: "button",
+              className: "mac-btn",
+              style: { marginLeft: "auto" },
+              onClick: () => triggerBackendRestart({ reason: "vcs_dist_tab_restart" }),
+            },
+            svgIcon("refresh", 13),
+            el("span", { text: "重启生效" })
+          )
+        : null
+    );
+
+    const heroCard = el("div", { className: "mac-group-box vcs-hero-card" }, kpiGrid, actionRow);
+
+    const pendingCard =
+      pendingItems.length > 0
+        ? el(
+            "div",
+            { className: "mac-group-box vcs-history-card" },
+            el(
+              "div",
+              { className: "mac-section-header" },
+              el("h3", { className: "mac-section-title", text: `可安装的更新与插件 (${pendingItems.length})` }),
+              badge("同版本兼容 · 已验签", "success")
+            ),
+            el(
+              "div",
+              { className: "vcs-history-list" },
+              ...pendingItems.map((item) => {
+                const isUpd = item.kind === "update";
+                const isUpg = item.action_kind === "upgrade";
+                const verLabel = item.current_version
+                  ? `v${item.current_version} → v${item.version}`
+                  : `v${item.version}`;
+                const installingThis = this.busyAction === `dist_install:${item.rel_path}`;
+                return el(
+                  "div",
+                  { className: "vcs-history-row vcs-dist-row" },
+                  el(
+                    "span",
+                    {
+                      className: `vcs-dist-type-icon ${isUpd ? "is-update" : "is-plugin"}`,
+                      "aria-hidden": "true",
+                    },
+                    svgIcon(isUpd ? "download" : "plug", 15)
+                  ),
+                  el(
+                    "div",
+                    { className: "vcs-history-main" },
+                    el(
+                      "div",
+                      { className: "vcs-history-top" },
+                      el("strong", { className: "vcs-dist-name", text: item.name }),
+                      badge(isUpd ? "系统更新" : isUpg ? "插件升级" : "新插件", isUpd ? "info" : isUpg ? "warn" : "success"),
+                      badge(verLabel, "neutral")
+                    ),
+                    item.release_note || item.summary
+                      ? el("div", {
+                          className: "vcs-dist-note",
+                          text: item.release_note || item.summary,
+                        })
+                      : null,
+                    el("div", {
+                      className: "vcs-history-sub mono",
+                      text: [
+                        formatBytes(item.size_bytes || 0),
+                        item.published_by ? `推送 ${item.published_by}` : "",
+                        item.published_at ? shortTimeText(item.published_at) : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · "),
+                    })
+                  ),
+                  el(
+                    "div",
+                    { className: "vcs-dist-row-actions" },
+                    el("button", {
+                      type: "button",
+                      className: "btn btn-xs mac-btn-primary",
+                      disabled: busy,
+                      text: installingThis ? "安装中..." : isUpd ? "立即更新" : "立即安装",
+                      onClick: () => this.handleInstallSingleDistItem(item),
+                    }),
+                    el("button", {
+                      type: "button",
+                      className: "btn btn-xs btn-ghost",
+                      disabled: busy,
+                      text: "不再提示",
+                      onClick: () => this.handleDismissDistItem(item),
+                    })
+                  )
+                );
+              })
+            )
+          )
+        : null;
+
+    const filteredItems = allItems.filter((it) => this.distFilter === "all" || it.kind === this.distFilter);
+    const filterSeg = el(
+      "div",
+      { className: "vcs-pill-group" },
+      [
+        { id: "all", label: `全部 (${allItems.length})` },
+        { id: "update", label: `更新 (${allItems.filter((x) => x.kind === "update").length})` },
+        { id: "plugin", label: `插件 (${allItems.filter((x) => x.kind === "plugin").length})` },
+      ].map((f) =>
+        el("button", {
+          type: "button",
+          className: `filter-pill ${this.distFilter === f.id ? "is-active" : ""}`.trim(),
+          text: f.label,
+          onClick: () => {
+            this.distFilter = f.id;
+            this.render();
+          },
+        })
+      )
+    );
+
+    const stateBadgeFor = (item) => {
+      if (item.install_state === "pending_restart") return badge("待重启生效", "warn");
+      if (item.install_state === "up_to_date") return badge("已是最新", "success");
+      if (item.install_state === "incompatible") return badge("跨版本不兼容", "neutral");
+      if (item.install_state === "pending_uninstall") return badge("待卸载", "neutral");
+      if (item.ignored) return badge(item.ignore_scope === "plugin" ? "已忽略此插件" : "已忽略此版本", "neutral");
+      if (item.superseded) return badge("已有更高版", "neutral");
+      return badge(item.kind === "update" ? "可更新" : item.action_kind === "upgrade" ? "可升级" : "可安装", "info");
+    };
+
+    const catalogList = filteredItems.length
+      ? el(
+          "div",
+          { className: "vcs-history-list" },
+          ...filteredItems.map((item) => {
+            const isUpd = item.kind === "update";
+            const canInstall = item.install_state === "available" && item.compatible;
+            const installingThis = this.busyAction === `dist_install:${item.rel_path}`;
+            return el(
+              "div",
+              { className: "vcs-history-row vcs-dist-row" },
+              el(
+                "span",
+                {
+                  className: `vcs-dist-type-icon ${isUpd ? "is-update" : "is-plugin"}`,
+                  "aria-hidden": "true",
+                },
+                svgIcon(isUpd ? "download" : "plug", 14)
+              ),
+              el(
+                "div",
+                { className: "vcs-history-main" },
+                el(
+                  "div",
+                  { className: "vcs-history-top" },
+                  el("span", { className: "vcs-dist-name", text: item.name }),
+                  badge(`v${item.version}`, "neutral"),
+                  stateBadgeFor(item)
+                ),
+                el("div", {
+                  className: "vcs-history-sub mono",
+                  title: item.compatibility_message || item.rel_path,
+                  text: [
+                    item.rel_path,
+                    formatBytes(item.size_bytes || 0),
+                    item.install_state === "incompatible"
+                      ? item.compatibility_message
+                      : item.published_by
+                      ? `推送 ${item.published_by}`
+                      : item.source_channel === "manual_repo"
+                      ? "手工放入仓库"
+                      : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
+                })
+              ),
+              el(
+                "div",
+                { className: "vcs-dist-row-actions" },
+                item.ignored
+                  ? el("button", {
+                      type: "button",
+                      className: "btn btn-xs",
+                      disabled: busy,
+                      text: "恢复提示",
+                      onClick: () =>
+                        this.handleRestoreDistRule({
+                          kind: item.kind,
+                          target_id: item.plugin_id || item.target_id,
+                          version: item.ignore_scope === "plugin" ? "" : item.version,
+                        }),
+                    })
+                  : null,
+                canInstall
+                  ? el("button", {
+                      type: "button",
+                      className: "btn btn-xs",
+                      disabled: busy,
+                      text: installingThis ? "安装中..." : isUpd ? "更新" : "安装",
+                      onClick: () => this.handleInstallSingleDistItem(item),
+                    })
+                  : null,
+                item.install_state === "pending_restart"
+                  ? el("button", {
+                      type: "button",
+                      className: "btn btn-xs mac-btn-primary",
+                      text: "重启",
+                      onClick: () => triggerBackendRestart({ reason: "vcs_dist_item_restart" }),
+                    })
+                  : null,
+                el("button", {
+                  type: "button",
+                  className: "btn btn-xs btn-ghost",
+                  disabled: busy,
+                  title: "从仓库下架此分发包",
+                  text: "下架",
+                  onClick: () => this.handleRemoveDistItem(item),
+                })
+              )
+            );
+          })
+        )
+      : el(
+          "div",
+          { className: "grid-empty", style: { padding: "24px 16px" } },
+          el("div", {
+            style: { marginBottom: "6px", fontWeight: "500" },
+            text: this.distLoading ? "正在扫描仓库分发目录..." : "仓库中暂无已发布的更新包或插件包",
+          }),
+          el("div", {
+            className: "mono muted",
+            style: { fontSize: "11.5px" },
+            text: `点击上方「推送更新 / 插件」，或直接通过 ${provLabel} 将签名包放入 _dataog_dist/updates/、_dataog_dist/plugins/`,
+          })
+        );
+
+    const catalogCard = el(
+      "div",
+      { className: "mac-group-box vcs-history-card" },
+      el(
+        "div",
+        { className: "mac-section-header" },
+        el("h3", { className: "mac-section-title", text: `仓库分发清单 (${allItems.length})` }),
+        filterSeg
+      ),
+      catalogList,
+      el("div", {
+        className: "vcs-dist-convention-foot mono",
+        text: `双轨约定目录：_dataog_dist/updates/（增量包） · _dataog_dist/plugins/（应用插件），手工提交同样自动验签识别`,
+      })
+    );
+
+    const invalidCard =
+      invalidItems.length > 0
+        ? el(
+            "div",
+            { className: "mac-group-box vcs-events-card" },
+            el(
+              "div",
+              { className: "mac-section-header" },
+              el("h3", { className: "mac-section-title", text: `未通过签名校验的文件 (${invalidItems.length})` }),
+              badge("已自动拦截", "danger")
+            ),
+            el(
+              "div",
+              { className: "vcs-history-list" },
+              ...invalidItems.map((inv) =>
+                el(
+                  "div",
+                  { className: "vcs-history-row" },
+                  el(
+                    "div",
+                    { className: "vcs-history-main" },
+                    el("div", { className: "mono", style: { fontSize: "12px", fontWeight: "600" }, text: inv.rel_path }),
+                    el("div", { className: "vcs-history-sub", text: inv.reason || "签名或格式无效" })
+                  ),
+                  el("button", {
+                    type: "button",
+                    className: "btn btn-xs btn-ghost",
+                    disabled: busy,
+                    text: "移除",
+                    onClick: () => this.handleRemoveDistItem(inv),
+                  })
+                )
+              )
+            )
+          )
+        : null;
+
+    const ignoredCard =
+      ignoredRules.length > 0
+        ? el(
+            "div",
+            { className: "mac-group-box vcs-events-card" },
+            el(
+              "div",
+              { className: "mac-section-header" },
+              el("h3", { className: "mac-section-title", text: `已设为不再提示 (${ignoredRules.length})` }),
+              el(
+                "div",
+                { style: { display: "flex", gap: "6px" } },
+                el("button", {
+                  type: "button",
+                  className: "btn btn-xs btn-ghost",
+                  disabled: busy,
+                  text: "全部恢复",
+                  onClick: () => this.handleClearAllIgnoredRules(),
+                }),
+                el("button", {
+                  type: "button",
+                  className: "btn btn-xs btn-ghost",
+                  text: this.showIgnoredRules ? "收起" : "展开",
+                  onClick: () => {
+                    this.showIgnoredRules = !this.showIgnoredRules;
+                    this.render();
+                  },
+                })
+              )
+            ),
+            this.showIgnoredRules
+              ? el(
+                  "div",
+                  { className: "vcs-history-list" },
+                  ...ignoredRules.map((rule) =>
+                    el(
+                      "div",
+                      { className: "vcs-history-row" },
+                      el(
+                        "div",
+                        { className: "vcs-history-main" },
+                        el(
+                          "div",
+                          { className: "vcs-history-top" },
+                          el("span", { style: { fontWeight: "500", fontSize: "12.5px" }, text: rule.title }),
+                          badge(rule.scope === "plugin" ? "整插件静默" : `跳过 v${rule.version}`, "neutral")
+                        ),
+                        rule.dismissed_at
+                          ? el("div", { className: "vcs-history-sub mono", text: `忽略于 ${rule.dismissed_at}` })
+                          : null
+                      ),
+                      el("button", {
+                        type: "button",
+                        className: "btn btn-xs",
+                        disabled: busy,
+                        text: "恢复提示",
+                        onClick: () => this.handleRestoreDistRule(rule),
+                      })
+                    )
+                  )
+                )
+              : null
+          )
+        : null;
+
+    return el(
+      "div",
+      { className: "mac-section", style: { gap: "14px" } },
+      heroCard,
+      pendingCard,
+      catalogCard,
+      invalidCard,
+      ignoredCard
+    );
+  }
+
   _renderHistoryTab(st, cfg) {
     const busy = Boolean(this.busyAction);
     const revs = Array.isArray(this.historyData?.revisions) ? this.historyData.revisions : [];
@@ -2231,6 +3174,13 @@ export class VcsSyncView {
         { className: "mac-section", style: { gap: "14px" } },
         this._progressSlot,
         this._renderHistoryTab(st, cfg)
+      );
+    } else if (this.activeTab === "distribution") {
+      body = el(
+        "div",
+        { className: "mac-section", style: { gap: "14px" } },
+        this._progressSlot,
+        this._renderDistributionTab(st, cfg)
       );
     } else {
       body = el(

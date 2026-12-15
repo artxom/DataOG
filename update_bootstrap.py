@@ -1284,6 +1284,26 @@ def _default_state() -> Dict[str, Any]:
     }
 
 
+def _replace_with_win_retry(src: str, dst: str, retries: int = 6) -> None:
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            win_err = getattr(exc, "winerror", None)
+            if not isinstance(exc, PermissionError) and win_err not in (5, 32, 33):
+                raise
+            if attempt >= retries - 1:
+                raise
+            for p in (src, dst):
+                try:
+                    if os.path.lexists(p):
+                        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                except OSError:
+                    pass
+            time.sleep(0.06 * (attempt + 1))
+
+
 def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
@@ -1292,7 +1312,7 @@ def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
+        _replace_with_win_retry(tmp_path, path)
     except Exception:
         try:
             os.remove(tmp_path)
@@ -1308,7 +1328,7 @@ def _atomic_write_bytes(path: str, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
-        os.replace(tmp_path, path)
+        _replace_with_win_retry(tmp_path, path)
     except Exception:
         try:
             os.remove(tmp_path)

@@ -144,18 +144,34 @@ def _subprocess_creationflags() -> int:
 
 
 def _rmtree_force(path: str) -> None:
-    """跨平台安全删除工作副本目录（自动清除 Windows/Git/SVN 只读对象文件属性）."""
+    """跨平台安全删除工作副本目录（自动清除 Windows/Git/SVN 只读对象文件属性并退避重试瞬时锁）."""
     if not path or not os.path.exists(path):
         return
 
     def _on_rm_error(func: Any, fpath: str, _exc_info: Any) -> None:
-        try:
-            os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-            func(fpath)
-        except Exception:
-            pass
+        for attempt in range(4):
+            try:
+                os.chmod(fpath, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            except OSError:
+                pass
+            try:
+                func(fpath)
+                return
+            except OSError:
+                if attempt < 3:
+                    time.sleep(0.05 * (attempt + 1))
 
-    shutil.rmtree(path, onerror=_on_rm_error)
+    for outer in range(4):
+        if not os.path.exists(path):
+            return
+        try:
+            shutil.rmtree(path, onerror=_on_rm_error)
+            if not os.path.exists(path):
+                return
+        except OSError:
+            if outer >= 3:
+                raise
+        time.sleep(0.08 * (outer + 1))
 
 
 def normalize_provider(provider: str) -> str:
@@ -848,7 +864,7 @@ def _scan_local_sharded_manifests(worktree_dir: str, remote_path: str) -> List[s
 
     found: List[str] = []
     for dirpath, dirnames, filenames in os.walk(search_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".svn"))
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".svn", "_dataog_dist"))
         for fname in sorted(filenames):
             if not fname.lower().endswith(SHARDED_MANIFEST_EXT):
                 continue
@@ -882,7 +898,7 @@ def _scan_local_workspace_files(worktree_dir: str, remote_path: str) -> List[str
 
     found: List[str] = []
     for dirpath, dirnames, filenames in os.walk(search_root):
-        dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".svn"))
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", ".svn", "_dataog_dist"))
         for fname in sorted(filenames):
             if not fname.lower().endswith(".dataog.db"):
                 continue
@@ -2081,16 +2097,38 @@ class SvnBackend(VcsBackendBase):
             _rmtree_force(self.worktree_dir)
             self._run_svn(["checkout", eff_url, self.worktree_dir], timeout=180, check=True, network=True)
         else:
-            # 清理异常中断可能遗留的工作副本锁，还原并彻底清理未纳管残留后再更新至最新
+            # 清理异常中断可能遗留的工作副本锁，还原并彻底清理未纳管残留后再更新至最新；
+            # Windows 下如遇杀毒/EDR 瞬时占用 (.svn/tmp E720005 / E155004) 自动 cleanup + 短退避重试
             self._run_svn(["cleanup", wc_arg], timeout=60, check=False, network=False)
             self._run_svn(["revert", "-R", wc_arg], timeout=60, check=False, network=False)
             self._remove_unversioned_entries()
-            self._run_svn(
-                ["update", "--accept", "theirs-full", wc_arg],
-                timeout=180,
-                check=True,
-                network=True,
-            )
+            for upd_attempt in range(3):
+                try:
+                    self._run_svn(
+                        ["update", "--accept", "theirs-full", wc_arg],
+                        timeout=180,
+                        check=True,
+                        network=True,
+                    )
+                    break
+                except VcsBackendError as exc:
+                    low_err = str(exc or "").lower()
+                    is_transient_lock = any(
+                        tok in low_err
+                        for tok in (
+                            "e720005",
+                            "e155004",
+                            "e155037",
+                            "access is denied",
+                            "拒绝访问",
+                            "working copy",
+                            "locked",
+                        )
+                    )
+                    if not is_transient_lock or upd_attempt >= 2:
+                        raise
+                    time.sleep(0.25 * (upd_attempt + 1))
+                    self._run_svn(["cleanup", wc_arg], timeout=60, check=False, network=False)
             self._remove_unversioned_entries()
 
         head_rev = self.get_head_revision()

@@ -276,8 +276,8 @@ export class UpdatesView {
   render() {
     const bootSummary = store.state.updateSummary || {};
     const st = this.status || {
-      running_version: store.state.version || bootSummary.running_version || "5.1.2",
-      base_version: bootSummary.base_version || store.state.version || "5.1.2",
+      running_version: store.state.version || bootSummary.running_version || "5.2.0",
+      base_version: bootSummary.base_version || store.state.version || "5.2.0",
       series: bootSummary.series || "5.1",
       min_compatible_base: `${bootSummary.series || "5.1"}.0`,
       patch_active: Boolean(bootSummary.patch_active),

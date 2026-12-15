@@ -50,7 +50,12 @@ from core.platform.storage import (
     ensure_columns_for_table,
     init_workspace_schema_on_conn,
 )
-from core.platform.storage_paths import default_workspace_filename
+from core.platform.storage_paths import (
+    clear_readonly_attr,
+    default_workspace_filename,
+    replace_file_with_retry,
+    same_filesystem_path,
+)
 
 WORKSPACE_FORMAT_VERSION = "2.7.0"
 DEFAULT_WORKSPACE_ID = "ws-default"
@@ -674,8 +679,62 @@ class WorkspaceManager:
                 target_path = self._resolve_safe_workspace_path(active_rec["file_name"])
                 if (
                     self.store.is_split_storage or os.path.isfile(target_path)
-                ) and os.path.abspath(self.store.workspace_db_path) != os.path.abspath(target_path):
+                ) and not same_filesystem_path(self.store.workspace_db_path, target_path):
                     self.store.switch_workspace_db(target_path)
+
+            self._gc_orphan_workspace_files()
+
+    def _queue_orphan_workspace_file(self, file_name: str) -> None:
+        """登记因 Windows 外部安全软件短暂占用而暂未删除的旧工作区文件，供后续延迟回收."""
+        clean = str(file_name or "").strip()
+        if not clean or not SAFE_WS_FILENAME_RE.match(clean):
+            return
+        try:
+            raw = self.store.get_meta("ws_orphan_files", [])
+            items = [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()] if isinstance(raw, list) else []
+            if clean not in items:
+                items.append(clean)
+            self.store.save_meta("ws_orphan_files", items[-32:])
+        except Exception:
+            pass
+
+    def _gc_orphan_workspace_files(self) -> None:
+        """尽力回收先前轮换遗留且不再被任何工作区记录引用的孤立旧工作区文件."""
+        try:
+            raw = self.store.get_meta("ws_orphan_files", [])
+            if not isinstance(raw, list) or not raw:
+                return
+            referenced = {
+                str(r.get("file_name") or "").strip()
+                for r in self.store.list_workspace_records()
+                if isinstance(r, dict)
+            }
+            remaining: List[str] = []
+            for fname in raw:
+                clean = str(fname or "").strip()
+                if not clean or not SAFE_WS_FILENAME_RE.match(clean) or clean in referenced:
+                    continue
+                try:
+                    fpath = self._resolve_safe_workspace_path(clean)
+                except ValueError:
+                    continue
+                if same_filesystem_path(fpath, self.store.workspace_db_path):
+                    continue
+                still_exists = False
+                for p in (fpath, fpath + "-wal", fpath + "-shm"):
+                    if os.path.isfile(p):
+                        try:
+                            clear_readonly_attr(p)
+                            os.remove(p)
+                        except OSError:
+                            if p == fpath:
+                                still_exists = True
+                if still_exists:
+                    remaining.append(clean)
+            if remaining != raw:
+                self.store.save_meta("ws_orphan_files", remaining)
+        except Exception:
+            pass
 
     def _get_workspace_file_path_for_record(self, rec: Dict[str, Any]) -> str:
         """解析记录对应的工作区物理文件（兼容单库兼容模式下的默认工作区）."""
@@ -807,7 +866,7 @@ class WorkspaceManager:
                 if not src_rec:
                     raise LookupError("未找到要复制的来源工作区")
                 src_path = self._get_workspace_file_path_for_record(src_rec)
-                if os.path.abspath(src_path) == os.path.abspath(self.store.workspace_db_path):
+                if same_filesystem_path(src_path, self.store.workspace_db_path):
                     self.store.checkpoint_workspace()
                 else:
                     _checkpoint_sqlite_quietly(src_path)
@@ -987,7 +1046,7 @@ class WorkspaceManager:
                 raise LookupError("未找到要导出的工作区")
             src_path = self._get_workspace_file_path_for_record(rec)
 
-            if os.path.abspath(src_path) == os.path.abspath(self.store.workspace_db_path):
+            if same_filesystem_path(src_path, self.store.workspace_db_path):
                 self.store.checkpoint_workspace()
             else:
                 _checkpoint_sqlite_quietly(src_path)
@@ -3535,55 +3594,110 @@ class WorkspaceManager:
                         extra_private_tables=list(self.store.get_private_table_names()),
                     )
 
-                dst_path = self._resolve_safe_workspace_path(rec["file_name"])
+                old_file_name = str(rec["file_name"])
+                dst_path = self._resolve_safe_workspace_path(old_file_name)
+                effective_file_name = old_file_name
+                effective_dst_path = dst_path
+                rotated_from_lock = False
                 is_live_workspace = (
                     self.store.is_split_storage
-                    and os.path.abspath(dst_path) == os.path.abspath(self.store.workspace_db_path)
+                    and same_filesystem_path(dst_path, self.store.workspace_db_path)
                 )
 
                 with self.store._lock:
                     if is_live_workspace:
-                        self.store._drop_persistent_conn("workspace", checkpoint=True)
+                        self.store._drop_persistent_conn(
+                            "workspace",
+                            checkpoint=True,
+                            checkpoint_mode="TRUNCATE",
+                        )
 
                     if os.path.isfile(dst_path):
-                        fd_bk, backup_path = tempfile.mkstemp(
-                            prefix="ws_rep_bk_", suffix=".bin", dir=self.tmp_dir
-                        )
-                        os.close(fd_bk)
-                        shutil.copy2(dst_path, backup_path)
+                        try:
+                            fd_bk, backup_path = tempfile.mkstemp(
+                                prefix="ws_rep_bk_", suffix=".bin", dir=self.tmp_dir
+                            )
+                            os.close(fd_bk)
+                            shutil.copyfile(dst_path, backup_path)
+                        except OSError:
+                            if backup_path and os.path.isfile(backup_path):
+                                try:
+                                    os.remove(backup_path)
+                                except OSError:
+                                    pass
+                            backup_path = ""
 
                     for side in (dst_path + "-wal", dst_path + "-shm"):
                         if os.path.isfile(side):
                             try:
+                                clear_readonly_attr(side)
                                 os.remove(side)
                             except OSError:
                                 pass
 
                     try:
-                        last_err: Optional[OSError] = None
-                        for attempt in range(5):
+                        try:
+                            replace_file_with_retry(
+                                tmp_clean_path,
+                                dst_path,
+                                attempts=6,
+                                base_delay=0.06,
+                                max_delay=0.35,
+                            )
+                        except OSError as exc:
+                            win_err = getattr(exc, "winerror", None)
+                            if not isinstance(exc, PermissionError) and win_err not in (5, 32, 33):
+                                raise
+                            # Windows AV / 企业 EDR / DLP 持续占用旧文件或临时文件导致 MoveFileExW [WinError 5]：
+                            # 切换至全新混淆工作区文件名规避原地替换锁，旧文件随后延迟回收
+                            rotated_file_name = f"s_{uuid.uuid4().hex[:10]}.dat"
+                            rotated_dst_path = self._resolve_safe_workspace_path(rotated_file_name)
                             try:
-                                os.replace(tmp_clean_path, dst_path)
-                                last_err = None
-                                break
-                            except PermissionError as exc:
-                                last_err = exc
-                                time.sleep(0.08 * (attempt + 1))
-                        if last_err is not None:
-                            raise last_err
+                                replace_file_with_retry(
+                                    tmp_clean_path,
+                                    rotated_dst_path,
+                                    attempts=3,
+                                    base_delay=0.05,
+                                    max_delay=0.15,
+                                )
+                            except OSError as rot_exc:
+                                rot_win = getattr(rot_exc, "winerror", None)
+                                if not isinstance(rot_exc, PermissionError) and rot_win not in (5, 32, 33):
+                                    raise
+                                # 若 AV 正在扫描 tmp_clean_path 阻止改名但允许只读打开，则直接复制到新工作区文件
+                                shutil.copyfile(tmp_clean_path, rotated_dst_path)
+                            effective_file_name = rotated_file_name
+                            effective_dst_path = rotated_dst_path
+                            rotated_from_lock = True
 
                         if is_live_workspace or switch_immediately:
-                            self.store.switch_workspace_db(dst_path)
+                            self.store.switch_workspace_db(effective_dst_path)
                             self.store.save_meta("active_workspace_id", target_id)
                         else:
-                            with contextlib.closing(sqlite3.connect(dst_path, timeout=15.0)) as wconn:
+                            with contextlib.closing(sqlite3.connect(effective_dst_path, timeout=15.0)) as wconn:
                                 wconn.execute("PRAGMA journal_mode = WAL;")
                                 init_workspace_schema_on_conn(wconn)
                                 wconn.commit()
                     except Exception:
-                        if backup_path and os.path.isfile(backup_path):
+                        if rotated_from_lock:
+                            for p in (
+                                effective_dst_path,
+                                effective_dst_path + "-wal",
+                                effective_dst_path + "-shm",
+                            ):
+                                if os.path.isfile(p):
+                                    try:
+                                        os.remove(p)
+                                    except OSError:
+                                        pass
+                            if is_live_workspace and os.path.isfile(dst_path):
+                                try:
+                                    self.store.switch_workspace_db(dst_path)
+                                except Exception:
+                                    pass
+                        elif backup_path and os.path.isfile(backup_path):
                             try:
-                                shutil.copy2(backup_path, dst_path)
+                                shutil.copyfile(backup_path, dst_path)
                                 if is_live_workspace:
                                     self.store.switch_workspace_db(dst_path)
                             except Exception:
@@ -3594,10 +3708,28 @@ class WorkspaceManager:
                     workspace_id=target_id,
                     name=eff_name,
                     description=eff_desc,
-                    file_name=rec["file_name"],
+                    file_name=effective_file_name,
                     is_default=bool(rec.get("is_default")),
                     created_at=rec.get("created_at") or "",
                 )
+                if rotated_from_lock:
+                    old_removed = True
+                    for old_p in (dst_path, dst_path + "-wal", dst_path + "-shm"):
+                        if os.path.isfile(old_p):
+                            try:
+                                clear_readonly_attr(old_p)
+                                os.remove(old_p)
+                            except OSError:
+                                if old_p == dst_path:
+                                    old_removed = False
+                    if not old_removed:
+                        self._queue_orphan_workspace_file(old_file_name)
+                    self._gc_orphan_workspace_files()
+                    self.store.add_log(
+                        "INFO",
+                        log_action,
+                        f"工作区 [{eff_name}] 检测到旧文件短暂占用，已通过原子轮换自动避让完成更新",
+                    )
                 if is_live_workspace or switch_immediately:
                     self.connection_hub.close_warm_connections()
                     self.metadata_hub.invalidate_negative_cache()

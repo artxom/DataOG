@@ -35,6 +35,11 @@ import {
 import { bindDialogLightDismissFallback } from "./ui/modal.js";
 import { SystemMenuController } from "./ui/system_menu.js";
 import { Toast } from "./ui/toast.js";
+import {
+  clearDistributionSessionSnooze,
+  maybeAutoPromptVcsDistribution,
+  openVcsDistributionPromptModal,
+} from "./ui/vcs_dist_prompt.js";
 
 const THEME_MODES = [
   { value: "light dark", label: "自动" },
@@ -284,10 +289,34 @@ function syncMenubarIndicators() {
     }
   }
 
-  const wsBtn = document.getElementById("btn-menubar-workspace");
-  const wsLabel = document.getElementById("menubar-workspace-label");
   const activeWs = store.state.activeWorkspace;
   const vcs = store.state.vcsSync;
+  const distBtn = document.getElementById("btn-menubar-dist");
+  const distDot = document.getElementById("menubar-dist-dot");
+  const distLabel = document.getElementById("menubar-dist-label");
+  const distSummary = vcs?.distribution;
+  const distPending = Number(distSummary?.pending_count || 0);
+  if (distBtn && distDot && distLabel) {
+    if (isAuthorized && vcs?.enabled && distPending > 0) {
+      const updCnt = Number(distSummary?.pending_updates || 0);
+      const plgCnt = Number(distSummary?.pending_plugins || 0);
+      distBtn.hidden = false;
+      distDot.className = updCnt > 0 ? "dot dot-info" : "dot dot-success";
+      if (updCnt > 0 && plgCnt > 0) {
+        distLabel.textContent = `团队更新 (${distPending})`;
+      } else if (updCnt > 0) {
+        distLabel.textContent = "新版本可用";
+      } else {
+        distLabel.textContent = `新插件 (${plgCnt})`;
+      }
+      distBtn.title = `来自 ${(vcs.provider || "svn").toUpperCase()} 仓库：${distPending} 项兼容更新或插件可安装`;
+    } else {
+      distBtn.hidden = true;
+    }
+  }
+
+  const wsBtn = document.getElementById("btn-menubar-workspace");
+  const wsLabel = document.getElementById("menubar-workspace-label");
   if (wsBtn && wsLabel) {
     if (isAuthorized && activeWs) {
       const wsName = activeWs.name || "默认工作区";
@@ -1062,6 +1091,7 @@ export async function bootstrapWorkbench() {
           next_auto_sync_at: st.next_auto_sync_at || "",
           next_auto_sync_in_sec: st.next_auto_sync_in_sec ?? null,
           last_error: st.last_error || "",
+          distribution: st.distribution || null,
         });
         const pullTimestampAdvanced = Boolean(nextPull && nextPull !== prevPull);
         const pulledNewRev =
@@ -1198,6 +1228,7 @@ export async function bootstrapWorkbench() {
     }
     syncMenubarIndicators();
     syncVcsWatcher({ startup: true });
+    maybeAutoPromptVcsDistribution(store.state.vcsSync);
     if (!window.__dataogBrowserNoticeShown) {
       window.__dataogBrowserNoticeShown = true;
       const browserCompat = detectBrowserCompatibility();
@@ -1233,6 +1264,21 @@ export async function bootstrapWorkbench() {
     buttonEl: document.getElementById("btn-menubar-home"),
     menuEl: document.getElementById("menubar-apple-menu"),
     isAuthorizedFn: () => isAuthorized,
+  });
+  document.getElementById("btn-menubar-dist")?.addEventListener("click", () => {
+    if (!isAuthorized) return;
+    const vcs = store.state.vcsSync;
+    const items = vcs?.distribution?.pending_items || [];
+    if (items.length > 0) {
+      clearDistributionSessionSnooze();
+      openVcsDistributionPromptModal({
+        items,
+        provider: vcs.provider || "svn",
+        autoTriggered: false,
+      });
+    } else {
+      store.openApp("settings", { section: "vcs_sync", tab: "distribution" });
+    }
   });
   document.getElementById("btn-menubar-workspace")?.addEventListener("click", () => {
     if (!isAuthorized) return;
@@ -1305,6 +1351,7 @@ export async function bootstrapWorkbench() {
         syncVcsWatcher({ fromBootstrap: true });
       } else if (reason === "vcs_sync") {
         syncVcsWatcher();
+        maybeAutoPromptVcsDistribution(store.state.vcsSync);
       }
     }
   });

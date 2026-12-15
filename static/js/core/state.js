@@ -217,9 +217,13 @@ class WorkbenchStore {
       "last_pull_at",
       "last_error",
     ];
+    const prevDistSig = JSON.stringify(prev.distribution?.pending_items || []);
+    const nextDistSig = JSON.stringify(vcsSyncSummary.distribution?.pending_items || []);
     const changed =
       !this.state.vcsSync ||
-      watchedKeys.some((k) => prev[k] !== vcsSyncSummary[k]);
+      watchedKeys.some((k) => prev[k] !== vcsSyncSummary[k]) ||
+      Number(prev.distribution?.pending_count || 0) !== Number(vcsSyncSummary.distribution?.pending_count || 0) ||
+      prevDistSig !== nextDistSig;
     this.state.vcsSync = vcsSyncSummary;
     if (ackDesktopSync) {
       this.emit("vcs_sync_ack");

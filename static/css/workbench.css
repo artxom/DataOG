@@ -10021,3 +10021,229 @@ dialog::backdrop {
   gap: 10px;
   flex-wrap: wrap;
 }
+
+/* =========================================================================
+   SVN / Git 团队分发与静默提醒 — Apple HIG 极简样式 (.menubar-dist-pill / .vcs-dist-*)
+   ========================================================================= */
+
+.menubar-dist-pill {
+  background: color-mix(in srgb, var(--os-accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--os-accent) 34%, transparent);
+}
+
+.menubar-dist-pill:hover {
+  background: color-mix(in srgb, var(--os-accent) 24%, transparent);
+}
+
+.vcs-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  margin-left: 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fff;
+  background: var(--os-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.vcs-dist-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  color: var(--os-text);
+  background: color-mix(in srgb, var(--os-accent) 10%, var(--os-subtle-bg));
+  border: 0.5px solid color-mix(in srgb, var(--os-accent) 32%, var(--os-border));
+}
+
+.vcs-dist-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.vcs-dist-row {
+  align-items: center;
+}
+
+.vcs-dist-row .vcs-history-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vcs-dist-type-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.vcs-dist-type-icon.is-update {
+  color: var(--os-accent);
+  background: color-mix(in srgb, var(--os-accent) 13%, var(--os-subtle-bg));
+}
+
+.vcs-dist-type-icon.is-plugin {
+  color: var(--status-success, #16a34a);
+  background: color-mix(in srgb, var(--status-success, #16a34a) 13%, var(--os-subtle-bg));
+}
+
+.vcs-dist-type-icon.is-success {
+  color: var(--status-success, #16a34a);
+  background: color-mix(in srgb, var(--status-success, #16a34a) 15%, var(--os-subtle-bg));
+}
+
+.vcs-dist-type-icon.is-danger {
+  color: var(--status-danger, #dc2626);
+  background: color-mix(in srgb, var(--status-danger, #dc2626) 15%, var(--os-subtle-bg));
+}
+
+.vcs-dist-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.vcs-dist-note {
+  font-size: 12px;
+  color: var(--os-text-secondary);
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vcs-dist-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.vcs-dist-convention-foot {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--os-muted);
+}
+
+.vcs-dist-empty-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 36px 24px;
+}
+
+.vcs-dist-empty-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--os-accent);
+  background: color-mix(in srgb, var(--os-accent) 12%, var(--os-subtle-bg));
+}
+
+.vcs-dist-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.vcs-dist-empty-sub {
+  font-size: 12px;
+  color: var(--os-muted);
+  max-width: 420px;
+  line-height: 1.5;
+}
+
+.vcs-dist-prompt-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vcs-dist-prompt-sub {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--os-text-secondary);
+}
+
+.vcs-dist-prompt-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: 11px;
+  overflow: hidden;
+  border: 0.5px solid var(--os-border);
+  background: var(--os-subtle-bg);
+}
+
+.vcs-dist-prompt-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 14px;
+  border-bottom: 0.5px solid var(--os-border);
+}
+
+.vcs-dist-prompt-row:last-child {
+  border-bottom: none;
+}
+
+.vcs-dist-prompt-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.vcs-dist-prompt-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.vcs-dist-prompt-desc {
+  font-size: 12px;
+  color: var(--os-text-secondary);
+  line-height: 1.45;
+}
+
+.vcs-dist-prompt-meta {
+  font-size: 11px;
+  color: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.vcs-dist-prompt-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.vcs-dist-receipt-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}

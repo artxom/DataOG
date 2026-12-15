@@ -8,6 +8,33 @@
 
 ---
 
+## [5.2.0] - 2026-12-15
+
+> **SVN / Git 团队软件更新与插件分发中枢、三态静默提醒闭环，以及 Windows `[WinError 5]` 拒绝访问文件锁根治**：新增基于仓库 `_dataog_dist/` 的双轨团队分发能力（支持应用内一键验签推送/替换/下架，亦兼容 TortoiseSVN 等手工提交至 `_dataog_dist/`），成员端同步后自动按同二级版本 (`X.Y.x`) 与插件 ABI/版本范围筛选兼容更新与插件，弹出 Apple HIG 三选项确认窗（**立即更新/安装 · 现在不安装 · 不再提示此版本/此插件**）并提供顶栏静默入口与一键重启生效；同时从根因彻底修复 Windows 下 SVN 同步替换工作区偶发 `[WinError 5] 拒绝访问。: '<private>/<private>' -> '<private>/<private>'` 的历史痛点，引入路径归一化、`TRUNCATE` 检查点、消除诊断探针未加锁直连、退避重试与**原子工作区文件名轮换 + 只读复制兜底**机制。
+
+### Added
+- **SVN / Git 团队软件与插件分发核心引擎 (`core/platform/vcs_sync/distribution.py`, `core/platform/vcs_sync/hub.py`, `core/platform/routes/vcs_sync.py`, `core/platform/schemas.py`, `core/platform/context.py`)**：
+  - 约定仓库分发目录 `_dataog_dist/`（`updates/` 增量更新包 `.zip`/`.dgp`/`.dat`、`plugins/` 4.0 应用插件 `.dogapp`/`.zip`/`.dat` 与自动维护的 `catalog.json`），双轨支持「应用内上传推送」与「TortoiseSVN / Git 手工直接放包提交」；
+  - 零信任安全验签与毫秒级缓存：永不盲信 `catalog.json`，全部候选包经 Ed25519 + SHA-256 真实字节流校验，按 `(rel_path, size, mtime_ns, pubkey_fp)` 缓存验签结果并在每次同步实时评估本机兼容性（增量更新严守同二级版本 `X.Y.x` 且高于当前生效版本，应用插件严守 ABI `4.0` 与 `[min_platform_version, max_platform_version]`），自动拦截未签名/篡改包并静默过滤跨版本不兼容包；
+  - 新增 7 个平台接口：`/api/platform/vcs/distribution`、`POST /refresh`、`POST /inspect`、`POST /publish`（支持默认自动替换同系列/同插件旧版本包并冲突重试提交）、`POST /install`（支持单选与批量验签安装并记录 `source="vcs_dist"`）、`POST /preference`（Layer 2 私有库持久化 `dismiss_version` / `mute_plugin` / `dismiss_batch` / `restore` / `clear_all`）与 `DELETE /item`（严守 `_dataog_dist/` 目录边界防穿越）；
+  - 调整 `PlatformContext` 初始化顺序使 `VcsSyncHub` 在启动同步前即挂接 `UpdateHub` 与 `PluginHub`，并将轻量 `distribution` 摘要纳入 `/api/platform/bootstrap` 与 `/api/platform/vcs/status`。
+- **Apple HIG 成员端三态提醒弹窗、顶栏提示胶囊与「团队分发」管理面板 (`static/js/ui/vcs_dist_prompt.js`, `static/js/views/vcs_sync_view.js`, `static/js/main.js`, `static/js/views/settings_view.js`, `static/index.html`, `static/css/workbench.css`)**：
+  - 成员同步发现兼容的新版本更新或插件时，自动弹出居中 Apple HIG 确认窗（无其他弹窗遮挡时），清晰提供三态选择：**「立即更新 / 立即安装 / 全部安装」**（含平静安装态、清晰完成回执与「立即重启生效 / 稍后重启」）、**「现在不安装」**（本次会话静默，更高版本到达立即重弹，且顶栏保留可随时点开的「团队更新 / 新版本可用 / 新插件」胶囊按钮）、**「不再提示此版本 / 不再提示此插件」**（持久化至本机私有库，更新或插件升级更高版本仍正常提醒，随时可恢复）；
+  - **「系统配置 → 版本同步」** 顶栏升级为三段式切换（`同步与配置 | 团队分发 | 版本历史`），「团队分发」提供 3 格 KPI 瓷砖、一键「推送更新 / 插件」验签确认弹窗、「检查远端更新」、分类筛选、已忽略提醒展开/恢复列表及下架管理。
+
+### Fixed
+- **彻底根治 Windows 下 SVN 同步偶发 `[WinError 5] 拒绝访问。: '<private>/<private>' -> '<private>/<private>'` 缺陷 (`core/platform/storage_paths.py`, `core/platform/workspace_hub.py`, `core/platform/diagnostics_hub.py`, `core/platform/vcs_sync/backends.py`, `core/platform/vcs_sync/sharded_bundle.py`, `core/platform/plugin_hub.py`, `update_bootstrap.py`)**：
+  - 新增 `same_filesystem_path`（`normcase(realpath)` + `samefile`）、`clear_readonly_attr` 与 `replace_file_with_retry`（清只读 + `gc.collect()` + 退避重试），修复 Windows 大小写/短路径差异导致活动工作区持久句柄漏关闭的问题，并在替换前改用 `PRAGMA wal_checkpoint(TRUNCATE)`；
+  - 在 `WorkspaceManager.replace_workspace_from_bytes` 增加**原子文件名轮换 + 只读 `shutil.copyfile` 兜底**：当企业杀毒/EDR/DLP 持续锁定旧工作区文件或临时文件导致 `MoveFileExW` 报 `WinError 5` 时，自动切换至全新混淆文件名 `s_<hex>.dat` 并热切连接、登记旧文件延迟回收，彻底摆脱原地覆写锁阻塞；
+  - 修复 `DiagnosticsHub.collect_environment_snapshot()` 绕过持锁持久连接直接 `sqlite3.connect` 工作区库的竞态；加固 `SvnBackend` 遇 Windows `E720005` / `E155004` 瞬时锁自动 `svn cleanup` 重试、`sharded_bundle.py` 只读文件覆写删除、`_rmtree_force` 退避重试以及 `plugin_hub.py`/`update_bootstrap.py` 原子替换重试；修复脱敏函数双层调用拼出 `<private>/<private>` 的显示问题。
+
+### Changed
+- **全仓版本声明与回归测试同步 (`tests/test_vcs_distribution_and_winlock.py`)**：
+  - 同步升级 `5.1.2 -> 5.2.0` 至全仓版本声明与文档（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 新增 `tests/test_vcs_distribution_and_winlock.py`（7 项专项测试覆盖 `[WinError 5]` 原子轮换/复制兜底、双层脱敏/只读分片/SVN 瞬时锁重试、SVN 与 Git 双轨分发全生命周期、路径穿越防护及 Node.js 三态弹窗与零 XSS 守卫），全量 218 项单元测试与 `--smoke-test` 100% 通过。
+
+---
+
 ## [5.1.2] - 2026-12-15
 
 > **全功能实景 Wiki 操作手册全面刷新与三款官方自研插件完整入驻 (`v5.1.2` 基线)**：依据 `v5.0.1–v5.1.1` 全量新增特性与单仓三款官方自研插件（**便利工具箱 `v1.2.0`**、**数据迁移 `v1.3.0`** 含 macOS Rust Sidecar、**渤海银行行内平台对接 `v1.0.4`**），严格按 `wiki-editorial` 干练务实同行标准全面重录并重构离线/内嵌双态实景操作手册——涵盖 **10 支高清配音与磨砂中文字幕串讲视频（总长约 22 分钟）** 与 **16 章 66 段静音循环步骤轨迹微视频（共 152 份媒体资产，零缺失零孤立）**；同时升级 `tools/wiki_studio/` 支持插件变更感知、强化 `FORBIDDEN_READER_TOKENS` 双向红线门禁与多音字词库，并修复 macOS `PingFang.ttc` 字幕字体索引偏移导致的简体缺字缺陷。

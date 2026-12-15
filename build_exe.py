@@ -619,7 +619,7 @@ def build_windows_setup_installer(
             "未检测到 Inno Setup 6 编译器 (ISCC.exe)。请安装 Inno Setup 6 或设置环境变量 INNO_SETUP_ISCC。"
         )
 
-    clean_ver = str(version or "").strip().lstrip("v") or "5.1.2"
+    clean_ver = str(version or "").strip().lstrip("v") or "5.2.0"
     abs_out_dir = os.path.abspath(output_dir)
     os.makedirs(abs_out_dir, exist_ok=True)
     out_base = (base_filename or f"DataOG-Setup-Windows-x64-v{clean_ver}").strip()
@@ -1209,7 +1209,7 @@ def _detect_app_version(project_dir: str) -> str:
             m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', fh.read(), re.M)
         if m:
             return m.group(1).strip()
-    return "5.1.2"
+    return "5.2.0"
 
 
 if __name__ == "__main__":

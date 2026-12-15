@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import gc
 import hashlib
 import json
 import os
 import re
 import stat
 import sys
+import time
 from typing import Any, Dict, List, Optional, Sequence
 
 # 混淆拆分的内部派生种子（用于生成无品牌字样的确定性目录与文件名，避免明文标识）
@@ -74,6 +76,70 @@ def get_app_install_dir() -> str:
         return os.path.dirname(os.path.abspath(sys.executable))
     # core/platform/storage_paths.py -> 项目根目录
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def clear_readonly_attr(path: str) -> None:
+    """尽力清除 Windows / POSIX 只读文件属性，避免覆写或删除时触发 PermissionError."""
+    if not path:
+        return
+    try:
+        if os.path.lexists(path):
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+    except OSError:
+        pass
+
+
+def same_filesystem_path(path_a: str, path_b: str) -> bool:
+    """跨平台安全判断两路径是否指向同一文件（消除 Windows 盘符大小写、短路径与符号链接差异）."""
+    a = str(path_a or "").strip()
+    b = str(path_b or "").strip()
+    if not a or not b:
+        return False
+    try:
+        if os.path.normcase(os.path.realpath(os.path.abspath(a))) == os.path.normcase(
+            os.path.realpath(os.path.abspath(b))
+        ):
+            return True
+    except OSError:
+        pass
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return False
+
+
+def replace_file_with_retry(
+    src: str,
+    dst: str,
+    *,
+    attempts: int = 8,
+    base_delay: float = 0.08,
+    max_delay: float = 0.5,
+) -> None:
+    """Windows AV/EDR 友好型原子替换：遇瞬时拒绝访问/共享冲突时自动清只读、回收句柄并退避重试."""
+    tries = max(1, int(attempts))
+    last_err: Optional[OSError] = None
+    for idx in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_err = exc
+        except OSError as exc:
+            win_err = getattr(exc, "winerror", None)
+            if win_err not in (5, 32, 33):
+                raise
+            last_err = exc
+        clear_readonly_attr(src)
+        clear_readonly_attr(dst)
+        if idx == 1:
+            gc.collect()
+        if idx < tries - 1:
+            time.sleep(min(max_delay, base_delay * (idx + 1)))
+    if last_err is not None:
+        raise last_err
 
 
 def _apply_hidden_dir_attrs(path: str) -> None:
@@ -331,4 +397,5 @@ def redact_private_storage_paths(
 
     msg = _INTERNAL_STORAGE_SEGMENT_RE.sub("/<private>", msg)
     msg = _OBFUSCATED_FILE_RE.sub("<private>", msg)
+    msg = re.sub(r"<private>(?:[\\/]<private>)+", "<private>", msg)
     return msg

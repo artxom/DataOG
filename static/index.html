@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <meta name="application-name" content="Data.O.G" />
-  <meta name="dataog-ui-version" content="5.1.2" />
+  <meta name="dataog-ui-version" content="5.2.0" />
   <title>Data.O.G</title>
   <link id="dynamic-favicon" rel="icon" type="image/x-icon" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" href="/favicon.ico" />
   <link rel="apple-touch-icon" href="/assets/default_logo.jpg" />
@@ -44,6 +44,10 @@
       </div>
 
       <div class="menubar-right">
+        <button id="btn-menubar-dist" type="button" class="menubar-pill-btn menubar-dist-pill" title="查看团队仓库推送的新版本与插件" hidden>
+          <span id="menubar-dist-dot" class="dot dot-info"></span>
+          <span id="menubar-dist-label">团队更新</span>
+        </button>
         <button id="btn-menubar-workspace" type="button" class="menubar-pill-btn" title="切换、导出或合并团队共享工作区" hidden>
           <span id="menubar-icon-workspace"></span>
           <span id="menubar-workspace-label">默认工作区</span>
