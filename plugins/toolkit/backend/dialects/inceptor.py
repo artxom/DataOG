@@ -52,6 +52,7 @@ def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, 
     table_type = "MANAGED_TABLE"
     table_params: Dict[str, str] = {}
     storage_info: Dict[str, str] = {}
+    col_comments: Dict[str, str] = {}
 
     section = "columns"
     ordinal = 0
@@ -85,10 +86,14 @@ def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, 
             if c0 and c1 and not c0.startswith("#"):
                 ordinal += 1
                 regular_cols.append(ColumnMeta(name=c0, raw_type=c1, ordinal=ordinal))
+                if c2 and c2.lower() != "none":
+                    col_comments[c0.lower()] = c2
         elif section == "hive_part":
             if c0 and c1 and not c0.startswith("#"):
                 ordinal += 1
                 hive_part_cols.append(ColumnMeta(name=c0, raw_type=c1, ordinal=ordinal, is_partition_key=True))
+                if c2 and c2.lower() != "none":
+                    col_comments[c0.lower()] = c2
         elif section == "range_part":
             if c0 and not c0.startswith("#"):
                 range_part_cols.append(c0)
@@ -119,6 +124,18 @@ def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, 
             elif c1:
                 storage_info[c1.strip().lower()] = c2.strip()
 
+    bucket_cols: List[str] = []
+    raw_bcols = str(storage_info.get("bucket columns") or "").strip().strip("[]()")
+    if raw_bcols:
+        for tok in raw_bcols.split(","):
+            bc = tok.strip().strip("`\"' ")
+            if bc:
+                bucket_cols.append(bc)
+    num_buckets = 0
+    raw_nb = str(storage_info.get("num buckets") or "").strip()
+    if raw_nb and re.match(r"^\d+$", raw_nb):
+        num_buckets = int(raw_nb)
+
     return {
         "regular_cols": regular_cols,
         "hive_part_cols": hive_part_cols,
@@ -127,6 +144,9 @@ def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, 
         "table_type": table_type,
         "table_params": table_params,
         "storage_info": storage_info,
+        "col_comments": col_comments,
+        "bucket_cols": bucket_cols,
+        "num_buckets": num_buckets,
     }
 
 
@@ -1030,39 +1050,57 @@ class InceptorDialectAdapter(DialectAdapter):
         table_name: str,
         parsed: Dict[str, Any],
     ) -> str:
-        """当 SHOW CREATE TABLE 不可用时，基于 DESCRIBE FORMATTED 合成标准 Inceptor 建表 DDL."""
+        """当 SHOW CREATE TABLE 不可用时，基于 DESCRIBE FORMATTED 合成标准便携 Inceptor 建表 DDL."""
         reg_cols: List[ColumnMeta] = list(parsed.get("regular_cols") or [])
         part_cols: List[ColumnMeta] = list(parsed.get("hive_part_cols") or [])
         params: Dict[str, str] = dict(parsed.get("table_params") or {})
         sinfo: Dict[str, str] = dict(parsed.get("storage_info") or {})
+        col_comments: Dict[str, str] = dict(parsed.get("col_comments") or {})
+        bucket_cols: List[str] = list(parsed.get("bucket_cols") or [])
+        num_buckets = int(parsed.get("num_buckets") or 0)
         fq = self.format_fq_table(schema_name, table_name)
 
-        col_lines = [f"  {self.quote_ident(c.name)} {c.raw_type or 'STRING'}" for c in reg_cols]
+        def _fmt_col(c: ColumnMeta) -> str:
+            cmt = str(col_comments.get(c.name.lower()) or "").strip()
+            cmt_sql = " COMMENT '" + cmt.replace("'", "''") + "'" if cmt else ""
+            return f"  {self.quote_ident(c.name)} {c.raw_type or 'STRING'}{cmt_sql}"
+
+        col_lines = [_fmt_col(c) for c in reg_cols]
         parts: List[str] = [f"CREATE TABLE {fq} (\n" + ",\n".join(col_lines) + "\n)"]
         tbl_cmt = str(params.get("comment") or "").strip()
         if tbl_cmt:
             parts.append("COMMENT '" + tbl_cmt.replace("'", "''") + "'")
         if part_cols:
-            p_lines = [f"  {self.quote_ident(c.name)} {c.raw_type or 'STRING'}" for c in part_cols]
+            p_lines = [_fmt_col(c) for c in part_cols]
             parts.append("PARTITIONED BY (\n" + ",\n".join(p_lines) + "\n)")
+        if bucket_cols and num_buckets > 0:
+            q_bcols = ", ".join(self.quote_ident(b) for b in bucket_cols)
+            parts.append(f"CLUSTERED BY ({q_bcols}) INTO {num_buckets} BUCKETS")
 
         joined = " ".join(
             [
                 str(params.get("storage_handler") or ""),
+                str(sinfo.get("storage handler") or ""),
+                str(sinfo.get("storage_handler") or ""),
                 str(sinfo.get("inputformat") or ""),
                 str(sinfo.get("outputformat") or ""),
                 str(sinfo.get("serde library") or ""),
+                " ".join(params.keys()),
             ]
         ).lower()
-        if "holodesk" in joined or "argodb" in joined:
+        is_holodesk = any(tok in joined for tok in ("holodesk", "argodb", "memstore2", "stargate", "inceptor.crud", "shiva."))
+        is_orc = (not is_holodesk) and ("orc" in joined)
+        if is_holodesk:
+            # Holodesk 原生支持 CRUD 且由目标集群 Shiva 自动初始化表属性，严禁附加 TBLPROPERTIES ('transactional'='true')
             parts.append("STORED AS HOLODESK")
-        elif "orc" in joined:
+        elif is_orc:
             parts.append("STORED AS ORC")
+            if str(params.get("transactional") or "").strip().lower() == "true":
+                parts.append("TBLPROPERTIES ('transactional'='true')")
         elif "parquet" in joined:
             parts.append("STORED AS PARQUET")
-
-        if str(params.get("transactional") or "").strip().lower() == "true":
-            parts.append("TBLPROPERTIES ('transactional'='true')")
+        elif "textinputformat" in joined:
+            parts.append("STORED AS TEXTFILE")
         return "\n".join(parts)
 
     def extract_table_ddl(
@@ -1122,13 +1160,14 @@ class InceptorDialectAdapter(DialectAdapter):
                 str(sinfo.get("inputformat") or ""),
                 str(sinfo.get("outputformat") or ""),
                 str(sinfo.get("serde library") or ""),
+                " ".join(params.keys()),
                 ddl_text,
             ]
         ).lower()
         is_acid = str(params.get("transactional") or "").strip().lower() == "true" or bool(
             re.search(r"['\"]transactional['\"]\s*=\s*['\"]true['\"]", ddl_text, re.IGNORECASE)
         )
-        if "holodesk" in joined_storage or "argodb" in joined_storage or "inceptor.crud" in joined_storage:
+        if any(tok in joined_storage for tok in ("holodesk", "argodb", "memstore2", "stargate", "inceptor.crud", "shiva.")):
             storage_type = "HOLODESK"
         elif "hyperdrive" in joined_storage:
             storage_type = "HYPERDRIVE"
@@ -1142,11 +1181,16 @@ class InceptorDialectAdapter(DialectAdapter):
             storage_type = "INCEPTOR"
 
         has_range_part = bool(range_part_cols) or bool(re.search(r"\bPARTITIONED\s+BY\s+RANGE\b", ddl_text, re.IGNORECASE))
-        has_hive_part = bool(hive_part_cols) or (
-            not has_range_part and bool(re.search(r"\bPARTITIONED\s+BY\s*\(", ddl_text, re.IGNORECASE))
+        has_list_part = (not has_range_part) and bool(re.search(r"\bPARTITIONED\s+BY\s+LIST\b", ddl_text, re.IGNORECASE))
+        has_hive_part = (not has_range_part) and (not has_list_part) and (
+            bool(hive_part_cols) or bool(re.search(r"\bPARTITIONED\s+BY\s*\(", ddl_text, re.IGNORECASE))
         )
-        is_partitioned = has_range_part or has_hive_part
-        part_type = "Range分区表" if has_range_part else ("Hive分区表" if has_hive_part else "普通表")
+        is_partitioned = has_range_part or has_list_part or has_hive_part
+        part_type = (
+            "Range分区表"
+            if has_range_part
+            else ("List分区表" if has_list_part else ("Hive分区表" if has_hive_part else "普通表"))
+        )
 
         m_clust = re.search(r"\bCLUSTERED\s+BY\s*\(([^)]+)\)", ddl_text, re.IGNORECASE)
         dist_type = f"CLUSTERED({m_clust.group(1).strip()})" if m_clust else "NONE"
@@ -1330,12 +1374,23 @@ class InceptorDialectAdapter(DialectAdapter):
         new_hive_part: List[ColumnMeta] = list(new_parsed.get("hive_part_cols") or [])
         new_range_part: List[ColumnMeta] = list(new_parsed.get("range_part_col_metas") or [])
 
+        # 关键防坑：部分 TDH 版本会将 Range / List 分区键放在 `# Partition Information` 下，
+        # 通过 SHOW CREATE TABLE 核实后，若是 RANGE/LIST 分区则绝不可误拼 Hive 动态 PARTITION(...) 语法
+        new_ddl = self._show_create_table_text(session, new_schema, new_table)
+        is_range_or_list = bool(
+            new_range_part
+            or (new_ddl and re.search(r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\b", new_ddl, re.IGNORECASE))
+        )
+        if is_range_or_list and new_hive_part:
+            new_range_part = list(new_range_part) + list(new_hive_part)
+            new_hive_part = []
+
         executed_sqls: List[str] = []
         new_fq = self.format_fq_table(new_schema, new_table)
         bak_fq = self.format_fq_table(bak_schema, bak_table)
 
         if new_hive_part:
-            # Hive 分区表：分区列必须在 SELECT 末尾，并开启非严格动态分区
+            # Hive 单/多值分区表：分区列必须在 SELECT 末尾，并开启非严格动态分区
             reg_sel: List[str] = []
             part_sel: List[str] = []
             part_names: List[str] = []
@@ -1387,23 +1442,39 @@ class InceptorDialectAdapter(DialectAdapter):
 
             ins_cols: List[str] = []
             sel_exprs: List[str] = []
+            pos_exprs: List[str] = []
             for c in all_new:
                 hit = bak_map.get(c.name.lower())
-                if not hit:
-                    continue
-                expr, _ = build_restore_column_select_expr(
-                    hit[0], hit[1], c.raw_type, target_dialect=self.capabilities.dialect_id, quote_fn=self.quote_ident
-                )
-                ins_cols.append(self.quote_ident(c.name))
-                sel_exprs.append(expr)
+                if hit:
+                    expr, _ = build_restore_column_select_expr(
+                        hit[0], hit[1], c.raw_type, target_dialect=self.capabilities.dialect_id, quote_fn=self.quote_ident
+                    )
+                    ins_cols.append(self.quote_ident(c.name))
+                    sel_exprs.append(expr)
+                    pos_exprs.append(expr)
+                else:
+                    pos_exprs.append(f"CAST(NULL AS {c.raw_type or 'STRING'})")
 
             matched_cnt = len(ins_cols)
             if matched_cnt == 0:
                 return {"restored_rows": 0, "common_col_count": 0, "executed_sqls": [], "resynced_sequences": []}
 
-            ins_sql = f"INSERT INTO TABLE {new_fq} ({', '.join(ins_cols)}) SELECT {', '.join(sel_exprs)} FROM {bak_fq}"
-            session.execute(ins_sql)
-            executed_sqls.append(ins_sql)
+            pos_sql = f"INSERT INTO TABLE {new_fq} SELECT {', '.join(pos_exprs)} FROM {bak_fq}"
+            if matched_cnt == len(all_new):
+                # 全列位置对齐回插：兼容所有 Inceptor/Hive 版本（包括禁止显式列清单的非 ACID 表、ORC ACID 与 Holodesk）
+                session.execute(pos_sql)
+                executed_sqls.append(pos_sql)
+            else:
+                # 存在新增列时优先尝试显式列清单（保留 ArgoDB/Holodesk 新增列 DEFAULT），若低版本非 ACID 表不支持则自动降级位置回插
+                col_list_sql = f"INSERT INTO TABLE {new_fq} ({', '.join(ins_cols)}) SELECT {', '.join(sel_exprs)} FROM {bak_fq}"
+                try:
+                    session.execute(col_list_sql)
+                    executed_sqls.append(col_list_sql)
+                except (TimeoutError, ConnectionError, OSError, EOFError):
+                    raise
+                except Exception:
+                    session.execute(pos_sql)
+                    executed_sqls.append(pos_sql)
 
         cnt_val = session.probe_scalar(f"SELECT COUNT(1) FROM {new_fq}", default=0)
         try:

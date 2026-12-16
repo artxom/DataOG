@@ -412,7 +412,13 @@ class ToolkitAIAssistant:
                 hints.append(f"根因：会话查杀异常（{first_err}）。")
                 hints.append("建议：若目标会话为 idle in transaction，请确认动作模式为「强杀会话 (pg_terminate_backend)」而非温和取消。")
         elif tool_id == "ddl_extract_restore":
-            if "lock" in joined_err or "timeout" in joined_err:
+            if "holodesk" in joined_err or "shiva" in joined_err or "tblproperties" in joined_err:
+                hints.append("根因：星环 Inceptor/ArgoDB Holodesk 表属性或底层 Shiva 存储元数据与目标集群不兼容（如物理表绑定、副本数或介质策略冲突）。")
+                hints.append("建议：确认已剥离源库 TBLPROPERTIES（仅保留 STORED AS HOLODESK），并核查目标集群 Shiva TabletServer 节点数与副本配置。")
+            elif "bucketed" in joined_err or ("transactional" in joined_err and "orc" in joined_err):
+                hints.append("根因：星环 Inceptor ORC ACID 事务表要求 STORED AS ORC 并配合 CLUSTERED BY (...) INTO N BUCKETS 分桶。")
+                hints.append("建议：核查源表 DDL 是否包含分桶声明，或按目标集群规范改用 STORED AS HOLODESK。")
+            elif "lock" in joined_err or "timeout" in joined_err:
                 hints.append("根因：目标表被其他活跃查询或长事务持锁，触发 5s 锁等待超时保护，已安全回滚。")
                 hints.append("建议：先使用「表锁清场」释放目标表锁，或适当调高锁超时后点击「重试失败表」。")
             elif "invalid input syntax" in joined_err or "cannot cast" in joined_err or "数据回插失败" in joined_err:
