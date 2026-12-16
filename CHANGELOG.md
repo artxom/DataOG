@@ -8,6 +8,27 @@
 
 ---
 
+## [5.3.3] - 2026-12-16
+
+> **修复星环 Inceptor `TStatus` 错误正文被吞仅报 `42000` 缺陷，并同步发布 `data_migrator v1.4.2`（Rust Sidecar `v1.3.1`）精确失败 SQL/阶段归因与 Inceptor 分区 `WHERE` 剪枝**：根治底座 `InceptorThriftClient` 与 Rust Sidecar 误读 HiveServer2 `TStatus` 第 3 字段 (`sqlState`) 而丢失第 5 字段 (`errorMessage`)、第 4 字段 (`errorCode`) 与第 2 字段 (`infoMessages`) 的缺陷；同步修复 Rust Sidecar 失败诊断盲目挂接 `sql_proofs[-1]` 导致的“展示 SQL 与实际失败语句不符”问题，并加固 Inceptor 分区 `WHERE` 精准剪枝、范围分区误判防御及跨库轧差无 `.cursor()` 兼容。
+
+### Fixed
+- **星环 Inceptor Thrift `TStatus` 完整错误信息解析 (`core/platform/inceptor_client.py`, `plugins/data_migrator/sidecar/src/inceptor_wire.rs`)**：
+  - 修正 `_check_status` / `check_tstatus` 严格按 `TCLIService.thrift` 读取 `field 5` (`errorMessage`)、`field 4` (`errorCode`)、`field 3` (`sqlState`) 与 `field 2` (`infoMessages` 根因提炼并自动过滤 Java 栈帧)，完整透出 `[SQLSTATE=42000, Code=...] <真实报错详情>`，彻底消除“只剩光秃秃 `42000` 无法排查”的问题；
+  - 对齐 Rust Sidecar `InceptorConn` 默认库解析优先级与底座 `DriverManager` 一致（优先非默认 `default_schema`）。
+- **官方外置插件 `data_migrator v1.4.2`（Rust Sidecar `v1.3.1`）精准失败归因与 Inceptor 分区剪枝 (`plugins/data_migrator/`)**：
+  - 升级 `protocol.rs` / `pipeline.rs` / `service.py`：分片执行失败及 `prepare`/`merge` 失败时精确回传真实失败阶段 (`extract`/`write`/`transform`/`prepare`/`merge`) 与实际失败 SQL（目标写错回传 `COPY`/`INSERT`/`STREAM LOAD`，不再错挂来源 `SELECT`），并彻底移除 `done_errors` 兜底错挂无关 `done_sql_proofs[-1]` 与重复错误卡问题；
+  - 完善 `_SIDECAR_NON_FALLBACK_PATTERNS` 与 `diagnostics.py`：明确识别 Inceptor `42000` / `SemanticException` / `ParseException` / `HiveAccessControlException`（Guardian 权限），杜绝真实业务/权限 SQL 报错被误判为握手不兼容触发无效降级；
+  - 加固 `planner.py` 星环分区探测：当用户 `WHERE` 条件已限定单分区列（`=` / `IN` / `BETWEEN` / 日期范围且无顶层 `OR`）时精准剪枝至命中分区（如指定单日 `dw_snsh_dt = '2026-07-31'` 收敛为 1 片，不再向无关历史分区与 `__HIVE_DEFAULT_PARTITION__` 发起冗余并发查询）；校验每行分区键签名一致以防御范围分区名误解析，支持剥离外层引号与 Hive URL 编码解码，优化含默认分区的分组 `IN (...) OR (...)` 生成；
+  - 修复 `reconciler.py` 跨库轧差在 `InceptorThriftClient`（无 `.cursor()`）下的兼容执行。
+
+### Changed
+- **全仓版本声明与回归测试同步 (`tests/test_core.py`, `plugins/data_migrator/tests/test_plugin.py`)**：
+  - 同步升级主程序 `5.3.2 -> 5.3.3`、插件 `data_migrator 1.4.1 -> 1.4.2` 与 Rust Sidecar `1.3.0 -> 1.3.1`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 新增底座 `TStatus` 全字段提取测试、Rust Sidecar `check_tstatus` 与目标 SQL 归因测试及插件 Inceptor 分区剪枝/范围分区防御/失败 SQL 精准归因/无 cursor 轧差测试，全量 223 项主仓单测、34 项插件单测与 16 项 Rust 单测 100% 通过。
+
+---
+
 ## [5.3.2] - 2026-12-16
 
 > **修复指定默认 Schema 后其余 Schema 表数量显示为 0 的多模式采集缺陷**：彻底解除星环 Inceptor 全库刷新仅扫描单个默认模式的限制，新增自定义 JDBC 驱动在连接串指定 schema/catalog（如 `nullCatalogMeansCurrent=true` 或 `schemaPattern=null` 绑定当前模式）时的两阶段多模式自动补采与单模式刷新回退，统一跨方言大小写不敏感 Schema 归并并优化前端目录树空模式即时刷新体验。

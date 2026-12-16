@@ -44,13 +44,19 @@ def _query_side_metrics(
     sql = f"SELECT {', '.join(exprs)} FROM {fq}{where_clause}"
 
     t0 = time.perf_counter()
+    row = None
     with open_readonly_conn(ctx, connection_id, timeout_sec=120) as conn:
-        cur = conn.cursor()
-        try:
-            cur.execute(sql)
-            row = cur.fetchone()
-        finally:
-            cur.close()
+        if dt == "INCEPTOR" or not hasattr(conn, "cursor"):
+            if hasattr(conn, "execute_query"):
+                rows = conn.execute_query(sql, max_rows=1) or []
+                row = rows[0] if rows else None
+        else:
+            cur = conn.cursor()
+            try:
+                cur.execute(sql)
+                row = cur.fetchone()
+            finally:
+                cur.close()
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
     row_count = int(row[0] or 0) if row else 0

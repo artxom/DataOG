@@ -127,7 +127,14 @@ def classify_error_hint(message: str, sqlstate: str = "", db_detail: str = "") -
             "字符编码或空字节 (0x00) 异常",
             "源数据包含目标库不支持的 NUL (\\x00) 或非法编码字节。建议开启源端清洗表达式或检查数据库字符集编码配置。",
         )
-    if code == "42P01" or "relation" in hay and "does not exist" in hay or "doesn't exist" in hay or "no such table" in hay or "ora-00942" in hay:
+    if (
+        code == "42P01"
+        or ("relation" in hay and "does not exist" in hay)
+        or "doesn't exist" in hay
+        or "no such table" in hay
+        or "table not found" in hay
+        or "ora-00942" in hay
+    ):
         return (
             "库表对象不存在",
             "目标或源端未找到指定 Schema.Table。请核对 Schema 大小写、目标库是否已建表，或在映射弹窗中切换为「新建目标表」。",
@@ -135,21 +142,43 @@ def classify_error_hint(message: str, sqlstate: str = "", db_detail: str = "") -
     if (
         code == "42703"
         or ("column" in hay and ("does not exist" in hay or "unknown column" in hay or "not found" in hay or "has no column" in hay or "no such column" in hay))
+        or "invalid table alias or column reference" in hay
         or "ora-00904" in hay
     ):
         return (
             "字段列不存在或不匹配",
             "目标表或源表缺少对应列名。建议刷新连接元数据缓存，重新进入「映射与切片」点击「智能配对」校正列名。",
         )
-    if code == "42501" or "permission denied" in hay or "access denied" in hay or "insufficient privileges" in hay or "ora-01031" in hay:
+    if (
+        code == "42501"
+        or "permission denied" in hay
+        or "access denied" in hay
+        or "insufficient privileges" in hay
+        or "hiveaccesscontrolexception" in hay
+        or ("does not have" in hay and "privilege" in hay)
+        or "ora-01031" in hay
+    ):
         return (
             "数据库权限不足",
-            "当前连接账号缺少所需操作权限（如 SELECT / INSERT / CREATE / TRUNCATE / COPY）。请联系 DBA 授予权限或更换有写权限的账号。",
+            "当前连接账号缺少所需操作权限（如 SELECT / INSERT / CREATE / TRUNCATE / COPY / Guardian 权限）。请联系 DBA 授予权限或更换有权限账号。",
         )
-    if code == "42601" or "syntax error" in hay or "parseexception" in hay or "ora-00933" in hay or "ora-00936" in hay:
+    if (
+        code == "42601"
+        or "syntax error" in hay
+        or "parseexception" in hay
+        or "semanticexception" in hay
+        or "compile failed" in hay
+        or "ora-00933" in hay
+        or "ora-00936" in hay
+    ):
         return (
-            "SQL 语法不兼容",
-            "请核对下方失败 SQL（重点检查自定义 WHERE 条件、源端列转换表达式、自动生成的建表 DDL 或目标方言关键字转义）。",
+            "SQL 语法或编译异常",
+            "请核对下方失败 SQL（重点检查自定义 WHERE 条件、源端列转换表达式、分区谓词、方言模式或自动生成的建表 DDL）。",
+        )
+    if code == "42000":
+        return (
+            "SQL 编译或引擎执行异常 (42000)",
+            "请结合上方完整错误正文与下方关联失败 SQL 排查：常见原因包括语法/语义校验失败、权限受限、非事务表执行 INSERT/DELETE 或高并发会话触及集群队列限制（可尝试调低读/写并发数）。",
         )
     if code in ("40P01", "55P03") or "deadlock" in hay or "lock timeout" in hay or "lock wait timeout" in hay or "database is locked" in hay:
         return (
