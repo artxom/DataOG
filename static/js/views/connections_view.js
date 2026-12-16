@@ -9,11 +9,11 @@ import { Modal } from "../ui/modal.js";
 import { Toast } from "../ui/toast.js";
 
 const DEFAULT_TEMPLATES = [
-  { db_type: "DWS", label: "GaussDB(DWS)", driver_track: "NATIVE", default_port: 8000, default_schema: "public" },
-  { db_type: "PGSQL", label: "PostgreSQL / openGauss", driver_track: "NATIVE", default_port: 5432, default_schema: "public" },
-  { db_type: "INCEPTOR", label: "Transwarp Inceptor", driver_track: "NATIVE", default_port: 10000, default_schema: "default" },
-  { db_type: "MYSQL", label: "MySQL / OceanBase / StarRocks", driver_track: "NATIVE", default_port: 3306, default_schema: "" },
-  { db_type: "SQLITE", label: "SQLite", driver_track: "NATIVE", default_port: 0, default_schema: "main" },
+  { db_type: "DWS", label: "GaussDB(DWS)", driver_track: "NATIVE", default_port: 8000, default_dbname: "postgres", default_schema: "public" },
+  { db_type: "PGSQL", label: "PostgreSQL / openGauss", driver_track: "NATIVE", default_port: 5432, default_dbname: "postgres", default_schema: "public" },
+  { db_type: "INCEPTOR", label: "Transwarp Inceptor", driver_track: "NATIVE", default_port: 10000, default_dbname: "default", default_schema: "default" },
+  { db_type: "MYSQL", label: "MySQL / OceanBase / StarRocks", driver_track: "NATIVE", default_port: 3306, default_dbname: "", default_schema: "" },
+  { db_type: "SQLITE", label: "SQLite", driver_track: "NATIVE", default_port: 0, default_dbname: "", default_schema: "main" },
   { db_type: "DM8", label: "达梦 DM8 (JDBC)", driver_track: "JDBC", default_port: 5236, default_schema: "SYSDBA", jdbc_url_template: "jdbc:dm://{host}:{port}/{dbname}", driver_class: "dm.jdbc.driver.DmDriver" },
   { db_type: "KINGBASE", label: "人大金仓 KingbaseES (JDBC)", driver_track: "JDBC", default_port: 54321, default_schema: "public", jdbc_url_template: "jdbc:kingbase8://{host}:{port}/{dbname}", driver_class: "com.kingbase8.Driver" },
   { db_type: "ORACLE", label: "Oracle (JDBC)", driver_track: "JDBC", default_port: 1521, default_schema: "", jdbc_url_template: "jdbc:oracle:thin:@//{host}:{port}/{dbname}", driver_class: "oracle.jdbc.OracleDriver" },
@@ -73,6 +73,19 @@ export class ConnectionsView {
     }
     if (tpl.default_schema !== undefined) {
       this.formState.default_schema = tpl.default_schema || "";
+    }
+    if (!this.editingId) {
+      const curDb = String(this.formState.dbname || "").trim().toLowerCase();
+      const isTemplateDefaultDb = !curDb || curDb === "postgres" || curDb === "default";
+      if (isTemplateDefaultDb) {
+        if (dbType === "INCEPTOR") {
+          this.formState.dbname = "default";
+        } else if (dbType === "DWS" || dbType === "PGSQL") {
+          this.formState.dbname = "postgres";
+        } else if (dbType === "MYSQL" || dbType === "SQLITE") {
+          this.formState.dbname = "";
+        }
+      }
     }
     if (this.formState.driver_track === "JDBC") {
       this.formState.jdbc_driver_class =
@@ -276,8 +289,8 @@ export class ConnectionsView {
       dynamicFields.push(
         el("div", { className: "form-field" }, el("label", { className: "form-label", text: "主机" }), bindInput("host", { placeholder: "127.0.0.1" })),
         el("div", { className: "form-field" }, el("label", { className: "form-label", text: "端口" }), bindInput("port", { type: "number" })),
-        el("div", { className: "form-field" }, el("label", { className: "form-label", text: "数据库" }), bindInput("dbname", { placeholder: "postgres" })),
-        el("div", { className: "form-field" }, el("label", { className: "form-label", text: "Schema" }), bindInput("default_schema", { placeholder: "public" })),
+        el("div", { className: "form-field" }, el("label", { className: "form-label", text: "数据库" }), bindInput("dbname", { placeholder: isInceptor ? "default" : "postgres" })),
+        el("div", { className: "form-field" }, el("label", { className: "form-label", text: "默认 Schema" }), bindInput("default_schema", { placeholder: isInceptor ? "default" : "public" })),
         el("div", { className: "form-field" }, el("label", { className: "form-label", text: "用户名" }), bindInput("user", { autocomplete: "username" })),
         el("div", { className: "form-field" }, el("label", { className: "form-label", text: "密码" }), bindInput("password", { type: "password", placeholder: pwdPlaceholder, autocomplete: "new-password" }))
       );

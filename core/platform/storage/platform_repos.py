@@ -501,7 +501,7 @@ class _PlatformReposMixin:
         with self._lock, self._get_conn() as conn:
             if target_schema:
                 conn.execute(
-                    "DELETE FROM meta_schemas WHERE connection_id = ? AND schema_name = ?",
+                    "DELETE FROM meta_schemas WHERE connection_id = ? AND LOWER(schema_name) = LOWER(?)",
                     (connection_id, target_schema),
                 )
             else:
@@ -574,10 +574,11 @@ class _PlatformReposMixin:
                     )
                 )
 
+            target_low = target_schema.lower() if target_schema else ""
             stale_keys = [
                 (connection_id, sch, tbl)
                 for sch, tbl in existing_map.keys()
-                if (not target_schema or sch == target_schema) and (sch, tbl) not in incoming_keys
+                if (not target_low or sch.lower() == target_low) and (sch, tbl) not in incoming_keys
             ]
             if stale_keys:
                 conn.executemany(

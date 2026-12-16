@@ -4347,6 +4347,407 @@ console.log("LARGE_TREE_OK");
             finally:
                 ctx.close()
 
+    def test_inceptor_multi_schema_catalog_scan_and_single_schema_refresh_isolation(self) -> None:
+        """验证 Inceptor 指定默认 Schema 后仍全量扫描其余非忽略模式、容错无权限库且单模式刷新不覆盖其他模式计数."""
+        from core.platform.inceptor_client import InceptorThriftClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctx = PlatformContext(private_root=tmpdir, legacy_data_dir="")
+            try:
+                prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn_inc_multi",
+                        "name": "多库 Inceptor",
+                        "db_type": "INCEPTOR",
+                        "host": "127.0.0.1",
+                        "port": 10000,
+                        "dbname": "postgres",
+                        "default_schema": "ods",
+                        "ignored_schemas": ["tmp_ign"],
+                    }
+                )
+
+                # 验证 DriverManager 打开 Inceptor 时优先采用有效 default_schema 而非残留 postgres
+                captured_init: Dict[str, Any] = {}
+
+                class _FakeInitInceptor(InceptorThriftClient):
+                    def __init__(self, *args: Any, **kwargs: Any) -> None:
+                        super().__init__(*args, **kwargs)
+                        captured_init["dbname"] = self.dbname
+
+                    def connect(self) -> None:
+                        return None
+
+                with mock.patch("core.platform.driver_manager.InceptorThriftClient", _FakeInitInceptor):
+                    c_opened = ctx.driver_manager.open_connection(prof)
+                    self.assertEqual(captured_init.get("dbname"), "ods")
+                    c_opened.close()
+
+                executed_sqls: List[str] = []
+
+                class _FakeIncClient(InceptorThriftClient):
+                    def __init__(self) -> None:
+                        super().__init__("127.0.0.1", 10000, "ods", "hive", "", "NOSASL")
+
+                    def execute_query(self, sql: str, max_rows: Optional[int] = 5000) -> List[List[Any]]:
+                        executed_sqls.append(sql)
+                        up = sql.strip().upper()
+                        if up == "SHOW DATABASES":
+                            return [
+                                ["default"],
+                                ["ods"],
+                                ["dwd"],
+                                ["secret_db"],
+                                ["tmp_ign"],
+                                ["system"],
+                                ["information_schema"],
+                            ]
+                        if up == "SHOW TABLES IN ODS":
+                            return [["ods", "t_order"], ["ods", "t_cust"], ["ods", "v_order_summary"]]
+                        if up == "SHOW VIEWS IN ODS":
+                            return [["ods", "v_order_summary"]]
+                        if up == "SHOW TABLES IN DWD":
+                            return [["dwd_fact_1"], ["dwd_fact_2"]]
+                        if up == "SHOW VIEWS IN DWD":
+                            return []
+                        if up == "SHOW TABLES IN DEFAULT":
+                            return []
+                        if up == "SHOW TABLES IN SECRET_DB" or up == "SHOW TABLES IN `SECRET_DB`":
+                            raise RuntimeError("AccessControlException: Permission denied on secret_db")
+                        return []
+
+                fake_inc = _FakeIncClient()
+
+                @contextlib.contextmanager
+                def _fake_probe(_cid: str, timeout_sec: int = 15):
+                    yield fake_inc
+
+                with mock.patch.object(ctx.connection_hub, "probe_session", side_effect=_fake_probe):
+                    tree = ctx.metadata_hub.refresh_catalog(prof.connection_id)
+
+                sch_map = {s["schema_name"]: (s["table_count"], s["view_count"]) for s in tree["schemas"]}
+                self.assertEqual(sch_map.get("ods"), (2, 1))
+                self.assertEqual(sch_map.get("dwd"), (2, 0))
+                self.assertEqual(sch_map.get("default"), (0, 0))
+                self.assertEqual(sch_map.get("secret_db"), (0, 0))
+                self.assertNotIn("tmp_ign", sch_map)
+                self.assertNotIn("system", sch_map)
+                # 忽略库绝不应被执行 SHOW TABLES；空库 default 不应多发 SHOW VIEWS
+                self.assertFalse(any("tmp_ign" in s.lower() for s in executed_sqls))
+                self.assertFalse(any(s.strip().upper() == "SHOW VIEWS IN DEFAULT" for s in executed_sqls))
+                self.assertEqual(
+                    sorted((t["schema_name"], t["table_name"]) for t in tree["tables"]),
+                    [
+                        ("dwd", "dwd_fact_1"),
+                        ("dwd", "dwd_fact_2"),
+                        ("ods", "t_cust"),
+                        ("ods", "t_order"),
+                        ("ods", "v_order_summary"),
+                    ],
+                )
+
+                # 单模式刷新 dwd 时，不得再执行 SHOW DATABASES，也不得将 ods 的缓存计数清零
+                executed_sqls.clear()
+                with mock.patch.object(ctx.connection_hub, "probe_session", side_effect=_fake_probe):
+                    tree_after = ctx.metadata_hub.refresh_catalog(prof.connection_id, schema_name="dwd")
+                self.assertFalse(any(s.strip().upper() == "SHOW DATABASES" for s in executed_sqls))
+                sch_map_after = {s["schema_name"]: (s["table_count"], s["view_count"]) for s in tree_after["schemas"]}
+                self.assertEqual(sch_map_after.get("ods"), (2, 1))
+                self.assertEqual(sch_map_after.get("dwd"), (2, 0))
+                self.assertEqual(len(tree_after["tables"]), 5)
+            finally:
+                ctx.close()
+
+    def test_jdbc_schema_scoped_driver_multi_schema_recovery_and_case_dedup(self) -> None:
+        """验证 JDBC 驱动因 URL 指定 schema/catalog 导致 getTables(None, None) 仅返回单库时自动补采其余模式及大小写去重."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctx = PlatformContext(private_root=tmpdir, legacy_data_dir="")
+            try:
+                class _ScopedRS:
+                    def __init__(self, rows: List[Dict[str, Any]]) -> None:
+                        self._rows = rows
+                        self._idx = -1
+
+                    def next(self) -> bool:
+                        self._idx += 1
+                        return self._idx < len(self._rows)
+
+                    def getString(self, col: Any) -> Any:
+                        row = self._rows[self._idx]
+                        if isinstance(col, int):
+                            vals = list(row.values())
+                            return vals[col - 1] if 1 <= col <= len(vals) else ""
+                        return row.get(str(col), "")
+
+                    def getInt(self, col: Any) -> int:
+                        v = self.getString(col)
+                        return int(v) if v not in ("", None) else 0
+
+                    def close(self) -> None:
+                        pass
+
+                # 1. Catalog 驱动（模拟 MySQL / GBase 8a JDBC nullCatalogMeansCurrent=true）
+                cat_tables_by_db = {
+                    "biz_a": [
+                        {"TABLE_CAT": "biz_a", "TABLE_SCHEM": "", "TABLE_NAME": "t_a1", "TABLE_TYPE": "TABLE", "REMARKS": "A表"},
+                    ],
+                    "biz_b": [
+                        {"TABLE_CAT": "biz_b", "TABLE_SCHEM": "", "TABLE_NAME": "t_b1", "TABLE_TYPE": "TABLE", "REMARKS": "B表1"},
+                        {"TABLE_CAT": "biz_b", "TABLE_SCHEM": "", "TABLE_NAME": "v_b1", "TABLE_TYPE": "VIEW", "REMARKS": "B视图"},
+                    ],
+                }
+
+                class _CatalogScopedMetaData:
+                    def getSchemas(self) -> _ScopedRS:
+                        return _ScopedRS([])
+
+                    def getCatalogs(self) -> _ScopedRS:
+                        return _ScopedRS(
+                            [
+                                {"TABLE_CAT": "biz_a"},
+                                {"TABLE_CAT": "biz_b"},
+                                {"TABLE_CAT": "information_schema"},
+                            ]
+                        )
+
+                    def getTables(self, cat: Any, _sch_pat: Any, tbl_pat: Any, _types: Any) -> _ScopedRS:
+                        # nullCatalogMeansCurrent=true: cat=None 时仅返回当前库 biz_a
+                        target_cat = cat if cat else "biz_a"
+                        rows = cat_tables_by_db.get(str(target_cat), [])
+                        if tbl_pat not in (None, "%"):
+                            rows = [r for r in rows if r["TABLE_NAME"] == tbl_pat]
+                        return _ScopedRS(rows)
+
+                    def getPrimaryKeys(self, cat: Any, _sch: Any, _tbl: Any) -> _ScopedRS:
+                        return _ScopedRS([{"COLUMN_NAME": "id"}] if cat == "biz_b" else [])
+
+                    def getColumns(self, cat: Any, _sch: Any, _tbl: Any, _cp: Any) -> _ScopedRS:
+                        if cat == "biz_b":
+                            return _ScopedRS(
+                                [
+                                    {
+                                        "COLUMN_NAME": "id",
+                                        "TYPE_NAME": "BIGINT",
+                                        "COLUMN_SIZE": 20,
+                                        "DECIMAL_DIGITS": 0,
+                                        "NULLABLE": 0,
+                                        "COLUMN_DEF": None,
+                                        "REMARKS": "主键",
+                                        "ORDINAL_POSITION": 1,
+                                    }
+                                ]
+                            )
+                        return _ScopedRS([])
+
+                    def getIndexInfo(self, *_args: Any) -> _ScopedRS:
+                        return _ScopedRS([])
+
+                raw_cat_conn = mock.MagicMock()
+                raw_cat_conn.getMetaData.return_value = _CatalogScopedMetaData()
+                gbase_prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn_gbase_cat",
+                        "name": "GBase多库",
+                        "driver_track": "JDBC",
+                        "db_type": "GBASE",
+                        "jdbc_url": "jdbc:gbase://127.0.0.1:5258/biz_a",
+                        "default_schema": "biz_a",
+                    }
+                )
+                cat_adapter = JdbcConnectionAdapter(raw_cat_conn)
+                c_schemas, c_tables = ctx.metadata_hub._probe_jdbc_catalog(cat_adapter, gbase_prof, None)
+                c_sch_map = {s.schema_name: (s.table_count, s.view_count) for s in c_schemas}
+                self.assertEqual(c_sch_map, {"biz_a": (1, 0), "biz_b": (1, 1)})
+                self.assertEqual(
+                    sorted((t["schema_name"], t["table_name"]) for t in c_tables),
+                    [("biz_a", "t_a1"), ("biz_b", "t_b1"), ("biz_b", "v_b1")],
+                )
+                # 单模式刷新 biz_b 及单表探查均走 catalog 回退
+                c_one_s, c_one_t = ctx.metadata_hub._probe_jdbc_catalog(cat_adapter, gbase_prof, "biz_b")
+                self.assertEqual([(s.schema_name, s.table_count, s.view_count) for s in c_one_s], [("biz_b", 1, 1)])
+                self.assertEqual(len(c_one_t), 2)
+                t_b1 = ctx.metadata_hub._probe_jdbc_table(cat_adapter, gbase_prof, "biz_b", "t_b1")
+                self.assertTrue(t_b1.exists)
+                self.assertEqual(t_b1.schema_name, "biz_b")
+                self.assertEqual(t_b1.primary_keys, ["id"])
+
+                # 2. Schema 驱动（模拟 DM8/DB2/自定义 JDBC 指定 schema 后 getTables(None, None) 与 '%' 均只返当前模式）
+                class _SchemaScopedMetaData:
+                    def getSchemas(self) -> _ScopedRS:
+                        return _ScopedRS(
+                            [
+                                {"TABLE_SCHEM": "SCHEMA_A"},
+                                {"TABLE_SCHEM": "SCHEMA_B"},
+                                {"TABLE_SCHEM": "SCHEMA_DENIED"},
+                            ]
+                        )
+
+                    def getCatalogs(self) -> _ScopedRS:
+                        return _ScopedRS([])
+
+                    def getTables(self, _cat: Any, sch_pat: Any, _tbl_pat: Any, _types: Any) -> _ScopedRS:
+                        if sch_pat in (None, "%", "SCHEMA_A"):
+                            return _ScopedRS(
+                                [
+                                    {"TABLE_CAT": "", "TABLE_SCHEM": "SCHEMA_A", "TABLE_NAME": "T_A", "TABLE_TYPE": "TABLE", "REMARKS": ""}
+                                ]
+                            )
+                        if sch_pat == "SCHEMA_B":
+                            return _ScopedRS(
+                                [
+                                    {"TABLE_CAT": "", "TABLE_SCHEM": "SCHEMA_B", "TABLE_NAME": "T_B1", "TABLE_TYPE": "TABLE", "REMARKS": ""},
+                                    {"TABLE_CAT": "", "TABLE_SCHEM": "SCHEMA_B", "TABLE_NAME": "T_B2", "TABLE_TYPE": "TABLE", "REMARKS": ""},
+                                ]
+                            )
+                        if sch_pat == "SCHEMA_DENIED":
+                            raise RuntimeError("ORA-01031: insufficient privileges")
+                        return _ScopedRS([])
+
+                raw_sch_conn = mock.MagicMock()
+                raw_sch_conn.getMetaData.return_value = _SchemaScopedMetaData()
+                dm_prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn_dm_scoped",
+                        "name": "达梦多模式",
+                        "driver_track": "JDBC",
+                        "db_type": "DM8",
+                        "jdbc_url": "jdbc:dm://127.0.0.1:5236/SCHEMA_A",
+                        "default_schema": "SCHEMA_A",
+                    }
+                )
+                sch_adapter = JdbcConnectionAdapter(raw_sch_conn)
+                s_schemas, s_tables = ctx.metadata_hub._probe_jdbc_catalog(sch_adapter, dm_prof, None)
+                s_sch_map = {s.schema_name: (s.table_count, s.view_count) for s in s_schemas}
+                self.assertEqual(s_sch_map, {"SCHEMA_A": (1, 0), "SCHEMA_B": (2, 0), "SCHEMA_DENIED": (0, 0)})
+                self.assertEqual(len(s_tables), 3)
+
+                # 小写单模式刷新 "schema_b" 时，自动匹配大写 "SCHEMA_B" 且不产生 0 表幽灵条目
+                one_s, one_t = ctx.metadata_hub._probe_jdbc_catalog(sch_adapter, dm_prof, "schema_b")
+                self.assertEqual([(s.schema_name, s.table_count) for s in one_s], [("SCHEMA_B", 2)])
+                self.assertEqual(len(one_t), 2)
+                ctx.store.save_catalog_snapshot(dm_prof.connection_id, schemas=s_schemas, tables=s_tables)
+                ctx.store.save_catalog_snapshot(
+                    dm_prof.connection_id, schemas=one_s, tables=one_t, target_schema="schema_b"
+                )
+                cached_after = ctx.metadata_hub.get_catalog_tree(dm_prof.connection_id, auto_refresh=False)
+                self.assertEqual(
+                    sorted(s["schema_name"] for s in cached_after["schemas"]),
+                    ["SCHEMA_A", "SCHEMA_B", "SCHEMA_DENIED"],
+                )
+
+                # 3. 验证前端 DatabaseTree 大小写归并（避免出现 0 表幽灵节点）与空 Schema 展开一键刷新提示
+                import shutil as _shutil
+                import subprocess as _subprocess
+
+                node_bin = _shutil.which("node")
+                if node_bin:
+                    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                    js_check = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class FakeNode {
+  constructor(tag) {
+    this.tagName = String(tag || "DIV").toUpperCase();
+    this.children = [];
+    this.className = "";
+    this.style = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.textContent = "";
+    this.value = "";
+    this.attributes = {};
+    this._cls = new Set();
+    this.classList = {
+      add: (...a) => a.forEach((x) => this._cls.add(x)),
+      remove: (...a) => a.forEach((x) => this._cls.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this._cls.has(x) ? this._cls.delete(x) : this._cls.add(x)) : (f ? this._cls.add(x) : this._cls.delete(x))),
+      contains: (x) => this._cls.has(x),
+    };
+  }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  replaceChildren(...nodes) { this.children = []; for (const n of nodes) this.appendChild(n); }
+  appendChild(ch) {
+    if (!ch) return ch;
+    if (ch.tagName === "FRAGMENT") {
+      for (const item of ch.children) this.children.push(item);
+      ch.children = [];
+      return ch;
+    }
+    this.children.push(ch);
+    return ch;
+  }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  querySelectorAll() { return []; }
+}
+globalThis.Node = FakeNode;
+globalThis.Element = FakeNode;
+globalThis.HTMLElement = FakeNode;
+globalThis.document = {
+  createElement: (t) => new FakeNode(t),
+  createElementNS: (_ns, t) => new FakeNode(t),
+  createTextNode: (txt) => Object.assign(new FakeNode("#TEXT"), { nodeType: 3, textContent: String(txt) }),
+  createDocumentFragment: () => new FakeNode("FRAGMENT"),
+};
+globalThis.window = { localStorage: { getItem: () => null, setItem: () => {} } };
+globalThis.localStorage = globalThis.window.localStorage;
+
+const root = process.argv[1];
+const { store } = await import(pathToFileURL(path.join(root, "static/js/core/state.js")).href);
+const { DatabaseTree } = await import(pathToFileURL(path.join(root, "static/js/ui/database_tree.js")).href);
+
+store.state.connections = [{ connection_id: "c_case", name: "DM8", db_type: "DM8", default_schema: "SCHEMA_A", ignored_schemas: [] }];
+store.state.catalogTrees = {
+  c_case: {
+    schemas: [
+      { schema_name: "SCHEMA_A", table_count: 1, view_count: 0 },
+      { schema_name: "EMPTY_SCH", table_count: 0, view_count: 0 },
+    ],
+    tables: [
+      { schema_name: "schema_a", table_name: "t_one", object_type: "TABLE", table_comment: "" },
+    ],
+  },
+};
+
+function findAll(node, pred, acc = []) {
+  if (!node || typeof node !== "object") return acc;
+  if (pred(node)) acc.push(node);
+  for (const ch of node.children || []) findAll(ch, pred, acc);
+  return acc;
+}
+
+const host = new FakeNode("div");
+const tree = new DatabaseTree(host);
+tree.expandedConns.add("c_case");
+tree.expandedSchemas.add("c_case::SCHEMA_A");
+tree.expandedSchemas.add("c_case::EMPTY_SCH");
+tree.renderTreeBody();
+
+const schNodes = findAll(tree.treeBody, (n) => n.dataset?.schemaKey !== undefined);
+if (schNodes.length !== 2) throw new Error(`Expected 2 deduped schemas, got ${schNodes.length}`);
+const tblNodes = findAll(tree.treeBody, (n) => n.dataset?.tableKey !== undefined);
+if (tblNodes.length !== 1 || tblNodes[0].dataset.tableKey !== "c_case::SCHEMA_A::t_one") {
+  throw new Error(`Expected case-merged table under SCHEMA_A, got ${tblNodes.map((x) => x.dataset.tableKey)}`);
+}
+const emptyRefreshBtns = findAll(tree.treeBody, (n) => n.dataset?.action === "refresh_empty_schema");
+if (emptyRefreshBtns.length !== 1 || emptyRefreshBtns[0].dataset.refreshSchemaKey !== "c_case::EMPTY_SCH") {
+  throw new Error(`Expected 1 empty schema refresh button for EMPTY_SCH, got ${emptyRefreshBtns.length}`);
+}
+tree.destroy();
+console.log("TREE_CASE_AND_EMPTY_OK");
+"""
+                    proc = _subprocess.run(
+                        [node_bin, "--input-type=module", "-e", js_check, project_root],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                    self.assertIn("TREE_CASE_AND_EMPTY_OK", proc.stdout)
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

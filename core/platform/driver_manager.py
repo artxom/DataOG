@@ -713,10 +713,17 @@ class DriverManager:
         if db_type == "INCEPTOR":
             if not profile.host:
                 raise ValueError("星环 Inceptor 主机地址不能为空")
+            raw_inc_sch = (profile.default_schema or "").strip()
+            raw_inc_db = (profile.dbname or "").strip()
+            eff_inc_db = (
+                raw_inc_sch
+                if raw_inc_sch and raw_inc_sch.lower() not in ("default", "public")
+                else (raw_inc_db or raw_inc_sch or "default")
+            )
             client = InceptorThriftClient(
                 host=profile.host.strip(),
                 port=int(profile.port or 10000),
-                dbname=(profile.dbname or profile.default_schema or "default").strip(),
+                dbname=eff_inc_db,
                 user=(profile.user or "hive").strip(),
                 password=profile.password or "",
                 auth_mode=(profile.auth_mode or "LDAP").strip().upper(),
