@@ -518,7 +518,7 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.2.2",
+            version="1.2.3",
             summary=(
                 "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS / 星环 Inceptor / ArgoDB 跨库直连同步与离线快照搬迁、"
                 "目标缺表自动新建、63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"
@@ -956,6 +956,16 @@ class DdlSyncTool(BaseTool):
                 t_blockers: List[str] = []
                 if not san.executable_stmts:
                     t_blockers.append("清洗后无可执行的建表 DDL 语句")
+                elif tgt_dialect_id in ("INCEPTOR", "ARGODB"):
+                    san_low = san.preview_sql.lower()
+                    if (
+                        re.search(r"['\"]transactional['\"]\s*=\s*['\"]true['\"]", san_low)
+                        and "stored as holodesk" not in san_low
+                        and not re.search(r"\bclustered\s+by\b", san_low)
+                    ):
+                        t_warnings.append(
+                            "ORC 事务表未包含 CLUSTERED BY 分桶声明，部分 Inceptor 版本可能要求分桶表才允许开启 transactional=true"
+                        )
 
                 tgt_exists = bool(tgt_info.get("exists"))
                 tgt_schema_exists = bool(tgt_info.get("schema_exists", True))

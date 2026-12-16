@@ -1473,6 +1473,440 @@ TBLPROPERTIES ('transactional'='true')"""
             self.assertIn("t_existing_cust", tgt_thrift.tables["brsk"])
             self.assertEqual(tgt_thrift.tables["brsk"]["t_existing_cust"]["rows"], 5)
 
+    def test_holodesk_strips_all_tblproperties_including_cluster_shiva_and_quoted_values(self) -> None:
+        raw_ddl = """
+        CREATE TABLE `brsk.t_holo_ledger`(
+          `cust_id` string COMMENT '客户号',
+          `biz_dt` string COMMENT '业务日期',
+          `amt` decimal(18,2) COMMENT '金额'
+        )
+        COMMENT '含 LOCATION 和 TBLPROPERTIES (a=1) 的正常中文备注'
+        PARTITIONED BY RANGE (`biz_dt`) (
+          PARTITION `p_202601` VALUES LESS THAN ('20260201'),
+          PARTITION `p_max` VALUES LESS THAN (MAXVALUE)
+        )
+        CLUSTERED BY (`cust_id`) INTO 8 BUCKETS
+        STORED AS HOLODESK
+        LOCATION 'hdfs://uat-nameservice/inceptor1/user/hive/warehouse/brsk.db/t_holo_ledger'
+        TBLPROPERTIES (
+          'holodesk.datablock.path'='/shiva/brsk/t_holo_ledger_1001',
+          'holodesk.shiva.table.name'='inceptor1_brsk_t_holo_ledger_1001',
+          "holodesk.dimension"="cust_id, biz_dt",
+          'holodesk.meta'='{"version":2,"sections":[1,2]}',
+          'holodesk.datablock.replica'='3',
+          'holodesk.storage.policy'='HOT',
+          'holodesk.rowkey.version'='v1',
+          'shiva.table.id'='998877',
+          'stargate.table'='true',
+          'storage_handler'='io.transwarp.inceptor.storagehandler.HolodeskStorageHandler',
+          'transactional'='true',
+          'transient_lastDdlTime'='1734321111'
+        )
+        """
+        plan = sanitize_ddl_for_target(
+            raw_ddl,
+            target_dialect="INCEPTOR",
+            source_schema="brsk",
+            target_schema="prod_brsk",
+        )
+        self.assertEqual(len(plan.executable_stmts), 1)
+        out_sql = plan.executable_stmts[0][1]
+        self.assertIn("CREATE TABLE `prod_brsk`.`t_holo_ledger`", out_sql)
+        self.assertIn("STORED AS HOLODESK", out_sql)
+        self.assertIn("PARTITIONED BY RANGE", out_sql)
+        self.assertIn("CLUSTERED BY (`cust_id`) INTO 8 BUCKETS", out_sql)
+        # 表注释中的字样必须完整保留，不可被 LOCATION/TBLPROPERTIES 清洗误伤
+        self.assertIn("含 LOCATION 和 TBLPROPERTIES (a=1) 的正常中文备注", out_sql)
+        # 所有 TBLPROPERTIES 与源集群 LOCATION 必须整体剥离
+        self.assertNotIn("hdfs://uat-nameservice", out_sql)
+        self.assertNotIn("holodesk.datablock", out_sql.lower())
+        self.assertNotIn("holodesk.shiva", out_sql.lower())
+        self.assertNotIn("holodesk.dimension", out_sql.lower())
+        self.assertNotIn("holodesk.storage.policy", out_sql.lower())
+        self.assertNotIn("shiva.table.id", out_sql.lower())
+        self.assertNotIn("transactional", out_sql.lower())
+        self.assertNotRegex(out_sql, r"\n\s*TBLPROPERTIES\s*\(")
+        self.assertTrue(any("Holodesk" in n and "TBLPROPERTIES" in n for n in plan.transformations))
+
+    def test_holodesk_normalizes_legacy_serde_external_and_implicit_holodesk(self) -> None:
+        # 1) 旧版 TDH Inceptor SHOW CREATE TABLE 吐出的 EXTERNAL + LazySimpleSerDe + HolodeskStorageHandler + SERDEPROPERTIES + 双引号 LOCATION
+        legacy_ddl = """
+        CREATE EXTERNAL TABLE `brsk.t_holo_legacy`(
+          `id` bigint,
+          `val` string
+        )
+        ROW FORMAT SERDE
+          'org.apache.hadoop.hive.serde2.lazy.LazySimpleSerDe'
+        STORED BY
+          'io.transwarp.inceptor.storagehandler.HolodeskStorageHandler'
+        WITH SERDEPROPERTIES (
+          'serialization.format'='1'
+        )
+        LOCATION "hdfs://uat-ns/warehouse/brsk.db/t_holo_legacy"
+        TBLPROPERTIES (
+          'holodesk.datablock.size'='256',
+          'inceptor.crud'='true',
+          'EXTERNAL'='TRUE'
+        )
+        """
+        plan1 = sanitize_ddl_for_target(legacy_ddl, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk")
+        sql1 = plan1.executable_stmts[0][1]
+        self.assertIn("CREATE TABLE `brsk`.`t_holo_legacy`", sql1)
+        self.assertNotIn("EXTERNAL", sql1.upper())
+        self.assertNotIn("ROW FORMAT", sql1.upper())
+        self.assertNotIn("STORED BY", sql1.upper())
+        self.assertNotIn("SERDEPROPERTIES", sql1.upper())
+        self.assertNotIn("LOCATION", sql1.upper())
+        self.assertNotIn("TBLPROPERTIES", sql1.upper())
+        self.assertIn("STORED AS HOLODESK", sql1)
+
+        # 2) 省略 STORED AS、仅在 TBLPROPERTIES 暴露 holodesk.*/shiva.* 的隐式 Holodesk 表：剥离 TBLPROPERTIES 时补齐 STORED AS HOLODESK
+        implicit_ddl = """
+        CREATE TABLE `brsk`.`t_holo_implicit`(
+          `id` bigint
+        )
+        TBLPROPERTIES (
+          'holodesk.datablock.version'='2',
+          'shiva.table.name'='brsk_t_holo_implicit_1'
+        )
+        """
+        plan2 = sanitize_ddl_for_target(implicit_ddl, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk")
+        sql2 = plan2.executable_stmts[0][1]
+        self.assertNotIn("TBLPROPERTIES", sql2.upper())
+        self.assertIn("STORED AS HOLODESK", sql2)
+
+        # 3) CREATE HOLODESK TABLE + 独立 HOLODESK.STORAGE.POLICY = 'HOT'
+        shorthand_ddl = """
+        CREATE HOLODESK TABLE brsk.t_holo_short (
+          `id` int
+        )
+        STORED AS HOLODESK
+        HOLODESK.STORAGE.POLICY = 'HOT'
+        """
+        plan3 = sanitize_ddl_for_target(shorthand_ddl, target_dialect="ARGODB", source_schema="brsk", target_schema="prod")
+        sql3 = plan3.executable_stmts[0][1]
+        self.assertIn("CREATE TABLE `prod`.t_holo_short", sql3)
+        self.assertIn("STORED AS HOLODESK", sql3)
+        self.assertNotIn("STORAGE.POLICY", sql3.upper())
+
+    def test_inceptor_tblproperties_whitelist_per_storage_engine_and_location_safety(self) -> None:
+        # 1) ORC ACID：仅保留 transactional=true / transactional_properties / orc.*，剥离 holodesk.*/stats/EXTERNAL，且保护名为 location 的分桶列
+        orc_ddl = """
+        CREATE TABLE `brsk`.`t_orc_ok`(
+          `id` bigint,
+          `location` string
+        )
+        CLUSTERED BY (id, location) INTO 8 BUCKETS
+        STORED AS ORC
+        LOCATION 'hdfs://uat-ns/warehouse/brsk.db/t_orc_ok'
+        TBLPROPERTIES (
+          'transactional'='true',
+          'transactional_properties'='default',
+          'orc.compress'='SNAPPY',
+          'holodesk.stray'='bad',
+          'EXTERNAL'='FALSE',
+          'compactorthreshold.hive.compactor.delta.num.threshold'='10',
+          'transient_lastDdlTime'='1734321111'
+        )
+        """
+        p_orc = sanitize_ddl_for_target(orc_ddl, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk")
+        s_orc = p_orc.executable_stmts[0][1]
+        self.assertIn("CLUSTERED BY (id, location) INTO 8 BUCKETS", s_orc)
+        self.assertNotIn("hdfs://uat-ns", s_orc)
+        self.assertIn("'transactional'='true'", s_orc)
+        self.assertIn("'transactional_properties'='default'", s_orc)
+        self.assertIn("'orc.compress'='SNAPPY'", s_orc)
+        self.assertNotIn("holodesk.stray", s_orc)
+        self.assertNotIn("compactorthreshold", s_orc)
+        self.assertNotIn("EXTERNAL", s_orc)
+
+        # 2) ORC 非事务（transactional=false）与空 TBLPROPERTIES ()：均整体剥离
+        orc_non_acid = """
+        CREATE TABLE `brsk`.`t_orc_plain`(`id` bigint)
+        STORED AS ORC
+        TBLPROPERTIES ('transactional'='false', 'transactional_properties'='default', 'numFiles'='2')
+        """
+        s_plain = sanitize_ddl_for_target(orc_non_acid, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk").executable_stmts[0][1]
+        self.assertNotIn("TBLPROPERTIES", s_plain.upper())
+
+        empty_tblp = "CREATE TABLE `brsk`.`t_empty_p`(`id` int) STORED AS PARQUET TBLPROPERTIES ()"
+        s_empty = sanitize_ddl_for_target(empty_tblp, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk").executable_stmts[0][1]
+        self.assertNotIn("TBLPROPERTIES", s_empty.upper())
+
+        # 3) PARQUET 与 TEXTFILE 严格白名单（绝不透传 transactional=true）
+        pq_ddl = """
+        CREATE TABLE `brsk`.`t_pq`(`id` int)
+        STORED AS PARQUET
+        TBLPROPERTIES ('parquet.compression'='SNAPPY', 'transactional'='true', 'numRows'='100')
+        """
+        s_pq = sanitize_ddl_for_target(pq_ddl, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk").executable_stmts[0][1]
+        self.assertIn("'parquet.compression'='SNAPPY'", s_pq)
+        self.assertNotIn("transactional", s_pq.lower())
+
+        txt_ddl = """
+        CREATE TABLE `brsk`.`t_csv`(`id` string)
+        ROW FORMAT DELIMITED FIELDS TERMINATED BY ','
+        STORED AS TEXTFILE
+        TBLPROPERTIES ('skip.header.line.count'='1', 'transactional'='true', 'numFiles'='3')
+        """
+        s_txt = sanitize_ddl_for_target(txt_ddl, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk").executable_stmts[0][1]
+        self.assertIn("'skip.header.line.count'='1'", s_txt)
+        self.assertNotIn("transactional", s_txt.lower())
+
+    def test_pg_dws_to_inceptor_cross_dialect_constraints_types_and_column_safety(self) -> None:
+        pg_ddl = """
+        CREATE TABLE public.t_orders (
+          order_id bigserial PRIMARY KEY,
+          cust_code character varying(64) NOT NULL,
+          memo character varying DEFAULT ''::character varying,
+          big_vc varchar(100000),
+          long_ch char(300),
+          raw_num numeric,
+          huge_num numeric(50, 4),
+          payload jsonb,
+          tags text[],
+          "text" text NOT NULL,
+          created_at timestamp(6) without time zone DEFAULT pg_systimestamp(),
+          CONSTRAINT pk_orders PRIMARY KEY (order_id),
+          CONSTRAINT chk_amt CHECK (raw_num >= 0)
+        )
+        WITH (orientation=row, compression=no)
+        DISTRIBUTE BY HASH (order_id)
+        PARTITION BY RANGE (created_at);
+        """
+        plan = sanitize_ddl_for_target(
+            pg_ddl,
+            target_dialect="ARGODB",
+            source_schema="public",
+            target_schema="ods_fin",
+        )
+        sql = plan.executable_stmts[0][1]
+        self.assertIn("CREATE TABLE `ods_fin`.t_orders", sql)
+        self.assertIn("`order_id` BIGINT", sql)
+        self.assertIn("`cust_code` VARCHAR(64)", sql)
+        # 裸 character varying / 超 65535 varchar 必须转 STRING（Inceptor 禁止裸 VARCHAR）
+        self.assertIn("`memo` STRING", sql)
+        self.assertIn("`big_vc` STRING", sql)
+        # 超 255 CHAR 必须升 VARCHAR（Inceptor CHAR 上限 255）
+        self.assertIn("`long_ch` VARCHAR(300)", sql)
+        # 裸 numeric 必须转 DECIMAL(38,10)（避免 Hive 默认 DECIMAL(10,0) 静默截断）；超 38 位钳位 38
+        self.assertIn("`raw_num` DECIMAL(38,10)", sql)
+        self.assertIn("`huge_num` DECIMAL(38,4)", sql)
+        self.assertIn("`payload` STRING", sql)
+        self.assertIn("`tags` STRING", sql)
+        # 列名本身为 "text" 时绝不可被误改
+        self.assertIn("`text` STRING", sql)
+        self.assertIn("`created_at` TIMESTAMP", sql)
+        self.assertIn("STORED AS HOLODESK", sql)
+        for forbidden in ("PRIMARY KEY", "CONSTRAINT", "CHECK", "DEFAULT", "NOT NULL", "DISTRIBUTE BY", "PARTITION BY", "WITH ("):
+            self.assertNotIn(forbidden, sql.upper())
+
+    def test_inceptor_synthesize_ddl_and_restore_range_and_non_acid_fallback(self) -> None:
+        from backend.db_session import ManagedDbSession
+        from backend.dialects.inceptor import InceptorDialectAdapter, parse_describe_formatted_rows
+
+        adapter = InceptorDialectAdapter(db_type="INCEPTOR", default_schema="brsk")
+
+        # 1) _synthesize_create_table_ddl: Holodesk 表即使 table_params 含 transactional=true 也绝不拼 TBLPROPERTIES
+        holo_desc = [
+            ("# col_name", "data_type", "comment"),
+            ("cust_id", "string", "客户号"),
+            ("amt", "decimal(18,2)", "金额"),
+            ("# Detailed Table Information", "", ""),
+            ("Table Type:", "MANAGED_TABLE", ""),
+            ("Table Parameters:", "transactional", "true"),
+            ("", "holodesk.datablock.replica", "3"),
+            ("# Storage Information", "", ""),
+            ("Storage Handler:", "io.transwarp.inceptor.storagehandler.HolodeskStorageHandler", ""),
+        ]
+        holo_ddl = adapter._synthesize_create_table_ddl("brsk", "t_holo_syn", parse_describe_formatted_rows(holo_desc))
+        self.assertIn("STORED AS HOLODESK", holo_ddl)
+        self.assertIn("COMMENT '客户号'", holo_ddl)
+        self.assertNotIn("TBLPROPERTIES", holo_ddl)
+
+        # 2) _synthesize_create_table_ddl: ORC ACID 表保留分桶声明与 transactional=true
+        orc_desc = [
+            ("# col_name", "data_type", "comment"),
+            ("cust_id", "string", ""),
+            ("# Detailed Table Information", "", ""),
+            ("Table Type:", "MANAGED_TABLE", ""),
+            ("Table Parameters:", "transactional", "true"),
+            ("# Storage Information", "", ""),
+            ("InputFormat:", "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat", ""),
+            ("Num Buckets:", "8", ""),
+            ("Bucket Columns:", "[cust_id]", ""),
+        ]
+        orc_ddl = adapter._synthesize_create_table_ddl("brsk", "t_orc_syn", parse_describe_formatted_rows(orc_desc))
+        self.assertIn("CLUSTERED BY (`cust_id`) INTO 8 BUCKETS", orc_ddl)
+        self.assertIn("STORED AS ORC", orc_ddl)
+        self.assertIn("TBLPROPERTIES ('transactional'='true')", orc_ddl)
+
+        # 3) restore_data_from_backup: Range 分区 Holodesk 表（即便 DESCRIBE 把 Range 键归入 # Partition Information）不可误拼 Hive PARTITION(...)
+        class _RangeAndNonAcidClient:
+            def __init__(self) -> None:
+                self.sqls: List[str] = []
+                self.reject_col_list_once = True
+
+            def execute_query(self, sql: str, max_rows: int = 0) -> List[List[Any]]:
+                s = sql.strip()
+                self.sqls.append(s)
+                up = s.upper()
+                if up.startswith("DESCRIBE FORMATTED") and "T_RANGE_HOLO" in up:
+                    return [
+                        ["# col_name", "data_type", "comment"],
+                        ["id", "bigint", ""],
+                        ["# Partition Information", "", ""],
+                        ["# col_name", "data_type", "comment"],
+                        ["biz_dt", "string", ""],
+                    ]
+                if up.startswith("SHOW CREATE TABLE") and "T_RANGE_HOLO" in up:
+                    return [[
+                        "CREATE TABLE `brsk`.`t_range_holo` (`id` bigint, `biz_dt` string) "
+                        "PARTITIONED BY RANGE (`biz_dt`) (PARTITION `p_max` VALUES LESS THAN (MAXVALUE)) "
+                        "STORED AS HOLODESK"
+                    ]]
+                if up.startswith("DESCRIBE FORMATTED") and "T_NON_ACID_NEW" in up:
+                    return [
+                        ["# col_name", "data_type", "comment"],
+                        ["id", "bigint", ""],
+                        ["new_col", "string", ""],
+                    ]
+                if up.startswith("DESCRIBE FORMATTED") and "T_NON_ACID_BAK" in up:
+                    return [
+                        ["# col_name", "data_type", "comment"],
+                        ["id", "bigint", ""],
+                    ]
+                if up.startswith("SHOW CREATE TABLE") and "T_NON_ACID_NEW" in up:
+                    return [["CREATE TABLE `brsk`.`t_non_acid_new` (`id` bigint, `new_col` string) STORED AS ORC"]]
+                if up.startswith("INSERT INTO TABLE") and "(`ID`)" in up and self.reject_col_list_once:
+                    self.reject_col_list_once = False
+                    raise RuntimeError("ParseException: Column list in INSERT is not supported for non-ACID table")
+                if up.startswith("SELECT COUNT(1)"):
+                    return [[42]]
+                return []
+
+        cli = _RangeAndNonAcidClient()
+        sess = ManagedDbSession(cli, db_type="INCEPTOR", writable=True, supports_savepoint=False)
+
+        r_range = adapter.restore_data_from_backup(sess, "brsk", "t_range_holo", "brsk", "t_range_holo_bak")
+        self.assertEqual(r_range["restored_rows"], 42)
+        range_ins = [x for x in r_range["executed_sqls"] if x.upper().startswith("INSERT INTO")]
+        self.assertEqual(len(range_ins), 1)
+        self.assertNotIn("PARTITION (", range_ins[0].upper())
+        self.assertIn("SELECT `id`, `biz_dt` FROM `brsk`.`t_range_holo_bak`", range_ins[0])
+
+        # 4) 非 ACID 表新增列显式列清单被拒时，自动降级为位置回插 + CAST(NULL AS string)
+        r_non_acid = adapter.restore_data_from_backup(sess, "brsk", "t_non_acid_new", "brsk", "t_non_acid_bak")
+        self.assertEqual(r_non_acid["restored_rows"], 42)
+        self.assertTrue(
+            any("SELECT `id`, CAST(NULL AS string) FROM `brsk`.`t_non_acid_bak`" in s for s in r_non_acid["executed_sqls"])
+        )
+
+    def test_holodesk_e2e_target_rejects_holodesk_tblproperties(self) -> None:
+        """端到端模拟真实星环集群：目标库严格拒绝含 holodesk/shiva TBLPROPERTIES 的 CREATE TABLE，验证同步一次成功."""
+        import contextlib
+        import tempfile
+
+        src_holo_ddl = """CREATE TABLE `brsk.t_holo_prod`(
+  `acct_no` string COMMENT '账号',
+  `bal` decimal(18,2) COMMENT '余额'
+)
+STORED AS HOLODESK
+LOCATION 'hdfs://uat-ns/inceptor1/user/hive/warehouse/brsk.db/t_holo_prod'
+TBLPROPERTIES (
+  'holodesk.datablock.path'='/shiva/uat/t_holo_prod',
+  'holodesk.shiva.table.name'='uat_brsk_t_holo_prod_001',
+  'holodesk.replica'='1',
+  'holodesk.storage.policy'='HOT',
+  'transient_lastDdlTime'='1734300000'
+)"""
+
+        class _StrictHolodeskTargetClient(_FakeInceptorThriftClient):
+            def execute_query(self, sql: str, max_rows: int = 0) -> List[List[Any]]:
+                s_low = sql.lower()
+                if s_low.strip().startswith("create ") and "tblproperties" in s_low and ("holodesk" in s_low or "shiva" in s_low):
+                    raise RuntimeError("Execution Error: invalid holodesk TBLPROPERTIES in CREATE TABLE")
+                return super().execute_query(sql, max_rows=max_rows)
+
+        src_thrift = _FakeInceptorThriftClient(
+            current_db="brsk",
+            databases=["default", "brsk"],
+            tables_by_db={
+                "brsk": {
+                    "t_holo_prod": {
+                        "name": "t_holo_prod",
+                        "columns": [("acct_no", "string"), ("bal", "decimal(18,2)")],
+                        "part_columns": [],
+                        "ddl": src_holo_ddl,
+                        "inputformat": "io.transwarp.inceptor.holodesk.HolodeskInputFormat",
+                        "acid": True,
+                        "rows": 8,
+                    }
+                }
+            },
+        )
+        tgt_thrift = _StrictHolodeskTargetClient(
+            current_db="brsk",
+            databases=["default", "brsk"],
+            tables_by_db={"brsk": {}},
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmpdir)
+            ctx = app.state.platform_ctx
+            for cid, name, host in (("conn_src_h", "UAT-HOLO", "10.0.1.1"), ("conn_tgt_h", "PROD-HOLO", "10.0.1.2")):
+                ctx.connection_hub._profiles[cid] = types.SimpleNamespace(
+                    connection_id=cid,
+                    name=name,
+                    db_type="INCEPTOR",
+                    host=host,
+                    port=10000,
+                    dbname="brsk",
+                    default_schema="brsk",
+                    sqlite_path="",
+                    standard_format="AUTO",
+                )
+            clients = {"conn_src_h": src_thrift, "conn_tgt_h": tgt_thrift}
+
+            @contextlib.contextmanager
+            def _open_inc(cid: str, timeout_sec: int = 60):
+                _ = timeout_sec
+                yield clients[cid]
+
+            ctx.connection_hub.readonly_session = _open_inc
+            ctx.connection_hub.session = _open_inc
+
+            from backend.tools.ddl_sync import DdlSyncTool
+
+            tool = DdlSyncTool()
+            plan = tool.plan(
+                ctx,
+                {
+                    "mode": "direct_sync",
+                    "source_connection_id": "conn_src_h",
+                    "target_connection_id": "conn_tgt_h",
+                    "selected_tables": ["brsk.t_holo_prod"],
+                },
+            )
+            self.assertEqual(plan["summary"]["create_new"], 1)
+            san_sql = plan["tables"][0]["sanitized_ddl"]
+            self.assertIn("STORED AS HOLODESK", san_sql)
+            self.assertNotIn("TBLPROPERTIES", san_sql.upper())
+
+            res = tool.execute(
+                ctx,
+                {
+                    "mode": "direct_sync",
+                    "source_connection_id": "conn_src_h",
+                    "target_connection_id": "conn_tgt_h",
+                    "selected_tables": ["brsk.t_holo_prod"],
+                    "confirm_restore": True,
+                },
+            )
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertEqual(res["summary"]["created_count"], 1)
+            self.assertIn("t_holo_prod", tgt_thrift.tables["brsk"])
+
 
 if __name__ == "__main__":
     unittest.main()
