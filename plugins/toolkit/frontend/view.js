@@ -67,7 +67,9 @@ export class PluginView {
           const nextTables = this.databaseTree.getFocusTables(connId) || [];
           this.copyDatePanel.handleConnectionChanged(connId, nextTables);
           this.killLockPanel.handleConnectionChanged(connId, nextTables);
-          this.ddlSyncPanel.handleConnectionChanged(connId, nextTables);
+          this.ddlSyncPanel.handleConnectionChanged(connId, nextTables, {
+            fromSidebarBrowse: this.activeTab === "ddl_extract_restore",
+          });
           this.refreshHeader?.();
         }
       },
@@ -76,12 +78,12 @@ export class PluginView {
           this.selectedConnId = connectionId;
           this.copyDatePanel.handleConnectionChanged(connectionId, focusTables || []);
           this.killLockPanel.handleConnectionChanged(connectionId, focusTables || []);
-          this.ddlSyncPanel.handleConnectionChanged(connectionId, focusTables || []);
+          this.ddlSyncPanel.handleTreeFocusChanged(connectionId, focusTables || []);
           this.refreshHeader?.();
         } else {
           this.copyDatePanel.setSelectedTablesFromTree(focusTables || []);
           this.killLockPanel.setSelectedTablesFromTree(focusTables || []);
-          this.ddlSyncPanel.setSelectedTablesFromTree(focusTables || []);
+          this.ddlSyncPanel.handleTreeFocusChanged(connectionId || this.selectedConnId, focusTables || []);
         }
       },
       onIgnoreSchema: ({ connectionId, schemaName }) => this._handleIgnoreSchemas(connectionId, schemaName),
@@ -162,6 +164,7 @@ export class PluginView {
     this.ddlSyncPanel = new DdlSyncPanel({
       getConnections: () => this.connections,
       getActiveConnectionId: () => this.selectedConnId,
+      getTreeFocusTables: (connId) => (connId ? this.databaseTree.getFocusTables(connId) || [] : []),
       onSelectConnection: (connId, opts = {}) => this._setSelectedConnection(connId, opts),
       onSyncTreeSelection: (connId, tables) => {
         if (connId) this.databaseTree.setFocusTables(connId, tables || []);
@@ -170,8 +173,9 @@ export class PluginView {
       onPresetsChanged: () => this._reloadPresets(),
       getSnapshots: () => this.ddlSnapshots,
       onSnapshotsChanged: () => this._reloadDdlSnapshots(),
-      onRunCompleted: () => {
+      onRunCompleted: (res) => {
         this._refreshAuditCount();
+        this._handleDdlSyncCompleted(res);
       },
       onCleanupBackupsCompleted: (res) => this._handleBackupsCleaned(res),
       onOpenAuditDetail: (runId) => {
@@ -256,7 +260,11 @@ export class PluginView {
   }
 
   getHeaderParts() {
-    const conn = this.connections.find((c) => c.connection_id === this.selectedConnId);
+    const activeConnId =
+      this.activeTab === "ddl_extract_restore"
+        ? this.ddlSyncPanel.getDisplayedConnectionId?.() || this.selectedConnId
+        : this.selectedConnId;
+    const conn = this.connections.find((c) => c.connection_id === activeConnId);
     store.setAppSummary("toolkit", `${conn ? conn.name : "便利工具箱"} · 回执 ${this.totalRuns}`);
 
     const tabs = [
@@ -298,7 +306,7 @@ export class PluginView {
             const hasTag = dbTag && String(c.name || "").toLowerCase().includes(dbTag.toLowerCase());
             return el("option", {
               value: c.connection_id,
-              selected: c.connection_id === this.selectedConnId,
+              selected: c.connection_id === activeConnId,
               text: hasTag || !dbTag ? c.name : `${c.name} (${dbTag})`,
             });
           })
@@ -444,20 +452,50 @@ export class PluginView {
     }
   }
 
-  _setSelectedConnection(connId, { syncTablesFromTree = false } = {}) {
+  async _handleDdlSyncCompleted(res) {
+    const cid = String(res?.target_connection_id || "").trim();
+    const created = Number(res?.summary?.created_count || 0);
+    const rebuilt = Number(res?.summary?.rebuilt_count || 0);
+    if (!cid || (created <= 0 && rebuilt <= 0)) return;
+    try {
+      let treeRes = null;
+      try {
+        treeRes = await platformApi.refreshMetadataTree(cid);
+      } catch (_refreshErr) {
+        treeRes = await platformApi.getMetadataTree(cid, true);
+      }
+      if (treeRes) {
+        store.updateCatalogTree(cid, treeRes);
+        this.databaseTree.renderTreeBody();
+      }
+    } catch (_err) {
+      // 静默刷新目标库目录失败不影响同步回执
+    }
+  }
+
+  _setSelectedConnection(connId, { syncTablesFromTree = false, fromDdlPanel = false } = {}) {
     if (!connId) return;
     const changed = connId !== this.selectedConnId;
     this.selectedConnId = connId;
     this.databaseTree.setActiveConnection(connId);
-    if (changed && syncTablesFromTree) {
+    if (syncTablesFromTree) {
       const nextTables = this.databaseTree.getFocusTables(connId) || [];
-      this.copyDatePanel.handleConnectionChanged(connId, nextTables);
-      this.killLockPanel.handleConnectionChanged(connId, nextTables);
-      this.ddlSyncPanel.handleConnectionChanged(connId, nextTables);
+      if (changed) {
+        this.copyDatePanel.handleConnectionChanged(connId, nextTables);
+        this.killLockPanel.handleConnectionChanged(connId, nextTables);
+      } else {
+        this.copyDatePanel.render();
+        this.killLockPanel.render();
+      }
+      if (!fromDdlPanel) {
+        this.ddlSyncPanel.handleConnectionChanged(connId, nextTables, { fromSidebarBrowse: false });
+      }
     } else {
       this.copyDatePanel.render();
       this.killLockPanel.render();
-      this.ddlSyncPanel.render();
+      if (!fromDdlPanel) {
+        this.ddlSyncPanel.render();
+      }
     }
     this.refreshHeader?.();
   }
@@ -485,7 +523,9 @@ export class PluginView {
         if (connectionId === this.selectedConnId) {
           this.copyDatePanel.setSelectedTablesFromTree(prunedFocus);
           this.killLockPanel.setSelectedTablesFromTree(prunedFocus);
-          this.ddlSyncPanel.setSelectedTablesFromTree(prunedFocus);
+        }
+        if (connectionId === this.ddlSyncPanel.form.sourceConnectionId) {
+          this.ddlSyncPanel.handleTreeFocusChanged(connectionId, prunedFocus);
         }
       }
 

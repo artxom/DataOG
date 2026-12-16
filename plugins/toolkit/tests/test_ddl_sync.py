@@ -854,6 +854,145 @@ class TestDdlSyncEndToEndAsgi(unittest.TestCase):
             'DROP TABLE IF EXISTS "rdam"."fact_sales_bak_20261211_175500" CASCADE',
         )
 
+    def test_direct_sync_creates_missing_target_table_and_detects_reversed_direction(self) -> None:
+        # 1. 目标库缺少 fact_transactions：即使选择 skip_existing 策略，缺失表仍必须走 CREATE_NEW 并成功新建表
+        plan_missing = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/plan",
+            json={
+                "mode": "direct_sync",
+                "source_connection_id": "conn_demo_sqlite",
+                "target_connection_id": "conn_target_sqlite",
+                "table_patterns": "fact_transactions, dim_customer",
+                "options": {"existing_table_policy": "skip_existing"},
+            },
+        )
+        self.assertEqual(plan_missing.status_code, 200)
+        pm = plan_missing.json()
+        self.assertEqual(pm["unmatched_rules"], [])
+        self.assertEqual(pm["reversed_hits"], [])
+        by_tbl = {t["table_name"]: t for t in pm["tables"]}
+        self.assertEqual(by_tbl["fact_transactions"]["action"], "CREATE_NEW")
+        self.assertFalse(by_tbl["fact_transactions"]["target_exists"])
+        self.assertEqual(by_tbl["dim_customer"]["action"], "SKIP_EXISTING")
+        self.assertTrue(by_tbl["dim_customer"]["target_exists"])
+
+        # 2. 若用户误把来源与目标选反（来源=target 库无 fact_transactions，目标=demo 库有该表），预检应给出反向命中预警
+        plan_rev = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/plan",
+            json={
+                "mode": "direct_sync",
+                "source_connection_id": "conn_target_sqlite",
+                "target_connection_id": "conn_demo_sqlite",
+                "table_patterns": "fact_transactions",
+            },
+        )
+        self.assertEqual(plan_rev.status_code, 200)
+        pr = plan_rev.json()
+        self.assertEqual(pr["summary"]["total"], 0)
+        self.assertEqual(pr["unmatched_rules"], ["fact_transactions"])
+        self.assertEqual(pr["reversed_hits"], ["main.fact_transactions"])
+        self.assertTrue(any("对调来源与目标数据源" in w for w in pr["warnings"]))
+
+        # 3. 执行跨库直连：自动在目标库新建缺失的 fact_transactions，并跳过已存在的 dim_customer
+        exec_res = self.client.post(
+            "/api/modules/toolkit/tools/ddl-sync/execute",
+            json={
+                "mode": "direct_sync",
+                "source_connection_id": "conn_demo_sqlite",
+                "target_connection_id": "conn_target_sqlite",
+                "table_patterns": "fact_transactions, dim_customer",
+                "confirm_restore": True,
+                "options": {"existing_table_policy": "skip_existing"},
+            },
+        ).json()
+        self.assertEqual(exec_res["status"], "SUCCESS")
+        self.assertEqual(exec_res["summary"]["created_count"], 1)
+        self.assertEqual(exec_res["summary"]["skipped_tables"], 1)
+
+        with contextlib.closing(sqlite3.connect(self.target_db_path)) as conn:
+            created = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='fact_transactions'"
+            ).fetchone()
+            self.assertIsNotNone(created)
+
+    def test_schemaless_fallback_and_explicit_backup_name_resolution(self) -> None:
+        from backend.tools.ddl_sync import (
+            _collect_explicit_table_keys,
+            _collect_schemaless_fallback_rules,
+            _find_unmatched_ddl_rules,
+        )
+
+        # 1. 裸表名在默认 Schema (public) 未命中时自动回退至 %.<table>，带 Schema 的规则不盲目回退
+        exact_fb, wild_fb = _collect_schemaless_fallback_rules(
+            ["rdam.fixed_tbl"],
+            "new_tbl, fact_%, all",
+            resolved=[("rdam", "fixed_tbl")],
+            default_schema="public",
+            escape_underscore=True,
+        )
+        self.assertEqual(exact_fb, ["%.new_tbl"])
+        self.assertEqual(wild_fb, ["%.fact_%"])
+
+        exact_all, wild_all = _collect_schemaless_fallback_rules(
+            [],
+            "all",
+            resolved=[],
+            default_schema="public",
+            escape_underscore=True,
+        )
+        self.assertEqual(exact_all, [])
+        self.assertEqual(wild_all, ["%.%"])
+
+        # 2. 精确输入的 *_bak_* 表名进入显式白名单，不会被 exclude_backup_tables 误滤
+        exp_keys = _collect_explicit_table_keys(
+            [],
+            "rdam.order_bak_v1, fact_%, all",
+            escape_underscore=True,
+        )
+        self.assertIn("rdam.order_bak_v1", exp_keys)
+        self.assertIn("order_bak_v1", exp_keys)
+        self.assertNotIn("fact_%", exp_keys)
+
+        # 3. 未命中规则精准识别
+        unmatched = _find_unmatched_ddl_rules(
+            [],
+            "new_tbl, missing_tbl",
+            resolved=[("rdam", "new_tbl")],
+            default_schema="public",
+            escape_underscore=True,
+        )
+        self.assertEqual(unmatched, ["missing_tbl"])
+
+        # 4. DWS resolve_tables 支持 relkind='p' 并能在旧版缺 relispartition 时自动降级回退
+        dws = DwsDialectAdapter(db_type="DWS", default_schema="public")
+
+        class _MultiSchemaDwsSess(_MockPgSession):
+            def __init__(self, has_relispart: bool) -> None:
+                super().__init__(is_dws=True)
+                self._has_relispart = has_relispart
+
+            def probe_all(self, sql: str, params: Optional[Sequence[Any]] = None) -> Optional[List[Tuple[Any, ...]]]:
+                _ = params
+                if "relispartition" in sql:
+                    if not self._has_relispart:
+                        return None
+                    return [("rdam", "fact_part_new", "p"), ("rdam", "dim_plain", "r")]
+                return super().probe_all(sql, params)
+
+            def query_all(self, sql: str, params: Optional[Sequence[Any]] = None) -> List[Tuple[Any, ...]]:
+                _ = params
+                if "from pg_class c" in sql.lower():
+                    return [("rdam", "dim_legacy", "r")]
+                return super().query_all(sql, params)
+
+        sess_new = _MultiSchemaDwsSess(has_relispart=True)
+        hits_new = dws.resolve_tables(sess_new, selected_tables=(), table_patterns="%.fact_part_new, %.dim_%")
+        self.assertEqual(hits_new, [("rdam", "dim_plain"), ("rdam", "fact_part_new")])
+
+        sess_old = _MultiSchemaDwsSess(has_relispart=False)
+        hits_old = dws.resolve_tables(sess_old, selected_tables=(), table_patterns="%.dim_legacy")
+        self.assertEqual(hits_old, [("rdam", "dim_legacy")])
+
 
 if __name__ == "__main__":
     unittest.main()
