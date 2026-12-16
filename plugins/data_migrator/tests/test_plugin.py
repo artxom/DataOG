@@ -5211,6 +5211,67 @@ class TestDataMigratorPlugin(unittest.TestCase):
             finally:
                 ctx.metadata_hub.get_catalog_tree = orig_get_tree  # type: ignore[method-assign]
 
+    def test_33_python311_syntax_compatibility(self) -> None:
+        """守卫插件全部后端源码 100% 兼容 Windows DataOG.exe 内嵌的 Python 3.11 语法（严禁 PEP 701 f-string 反斜杠等 3.12+ 专属语法）."""
+        import ast
+        import io
+        import tokenize
+        from pathlib import Path
+
+        fstr_start = getattr(tokenize, "FSTRING_START", None)
+        fstr_end = getattr(tokenize, "FSTRING_END", None)
+        root_path = Path(_ROOT)
+        backend_dir = root_path / "backend"
+        violations: list[str] = []
+
+        for py_file in sorted(backend_dir.rglob("*.py")):
+            src = py_file.read_text(encoding="utf-8")
+            rel = py_file.relative_to(root_path)
+            try:
+                ast.parse(src, filename=str(rel), feature_version=(3, 11))
+            except SyntaxError as exc:
+                violations.append(f"{rel}:{exc.lineno}: AST(3.11) {exc.msg}")
+                continue
+
+            if fstr_start is None or fstr_end is None:
+                continue
+
+            fstack: list[list[object]] = []
+            for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                tt = tok.type
+                ts = tok.string
+                if tt == fstr_start:
+                    q = ts.lstrip("rRbBuUfF")
+                    is_triple = len(q) == 3
+                    qchar = q[0]
+                    if fstack:
+                        outer_q, outer_triple, _ = fstack[-1]
+                        if not outer_triple and not is_triple and qchar == outer_q:
+                            violations.append(f"{rel}:{tok.start[0]}: nested f-string reuses outer quote {qchar!r}")
+                    fstack.append([qchar, is_triple, 0])
+                elif tt == fstr_end:
+                    if fstack:
+                        fstack.pop()
+                elif fstack:
+                    qchar, is_triple, depth = fstack[-1]
+                    if tt == tokenize.OP and ts == "{":
+                        fstack[-1][2] = int(depth) + 1
+                    elif tt == tokenize.OP and ts == "}":
+                        fstack[-1][2] = max(0, int(depth) - 1)
+                    elif int(depth) > 0:
+                        if "\\" in ts:
+                            violations.append(f"{rel}:{tok.start[0]}: backslash inside f-string expression ({ts!r})")
+                        if tt == tokenize.STRING:
+                            sq = ts.lstrip("rRbBuUfF")
+                            if sq and sq[0] == qchar and not is_triple:
+                                violations.append(f"{rel}:{tok.start[0]}: same quote {qchar!r} inside f-string expression")
+                        if tt == tokenize.COMMENT:
+                            violations.append(f"{rel}:{tok.start[0]}: comment inside f-string expression")
+                        if tt in (tokenize.NL, tokenize.NEWLINE) and not is_triple:
+                            violations.append(f"{rel}:{tok.start[0]}: newline inside single-quoted f-string expression")
+
+        self.assertEqual(violations, [], "发现不兼容 Python 3.11 的语法：\n" + "\n".join(violations))
+
 
 if __name__ == "__main__":
     unittest.main()

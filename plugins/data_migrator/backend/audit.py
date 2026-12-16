@@ -265,10 +265,15 @@ def render_receipt_html(receipt: Dict[str, Any]) -> str:
             extra_blocks.append(f"<details class='sql-det' open><summary>关联失败 SQL</summary><pre>{esc(str(ed['sql']))}</pre></details>")
         if ed.get("traceback_tail"):
             extra_blocks.append(f"<details class='sql-det'><summary>调用栈尾部</summary><pre>{esc(str(ed['traceback_tail']))}</pre></details>")
+        scope_html = (
+            f"<div class='err-scope'>{esc(' · '.join(scope_parts))}</div>"
+            if scope_parts
+            else ""
+        )
         err_cards_html.append(
             f"<div class='err-card'>"
             f"<div class='err-hd'><b>#{idx}</b> {''.join(badges)}</div>"
-            f"{('<div class=\"err-scope\">' + esc(' · '.join(scope_parts)) + '</div>') if scope_parts else ''}"
+            f"{scope_html}"
             f"<pre class='err-msg'>{esc(str(ed.get('message') or ''))}</pre>"
             f"{''.join(extra_blocks)}"
             f"</div>"
