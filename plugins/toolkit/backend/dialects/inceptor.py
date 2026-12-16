@@ -14,6 +14,13 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..db_session import ManagedDbSession
+from ..ddl_sanitizer import (
+    build_restore_column_select_expr,
+    is_ddl_sync_backup_table,
+    is_system_schema,
+    make_safe_backup_name,
+    parse_ddl_sync_backup_table,
+)
 from .base import (
     SYSTEM_SCHEMAS,
     ColumnMeta,
@@ -247,6 +254,117 @@ class InceptorDialectAdapter(DialectAdapter):
             return f"CAST(FROM_UNIXTIME(UNIX_TIMESTAMP({qcol}) {sign} {abs(delta_sec)}) AS TIMESTAMP)"
         return self.format_date_literal(target_date, fmt, col_raw_type)
 
+    _PLAIN_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+
+    def _safe_plain_or_quoted(self, ident: str) -> str:
+        clean = str(ident or "").strip().strip("`").strip('"')
+        if self._PLAIN_IDENT_RE.match(clean):
+            return clean
+        return self.quote_ident(clean)
+
+    def _query_show_databases(self, session: ManagedDbSession) -> List[str]:
+        rows = session.query_all("SHOW DATABASES")
+        out: List[str] = []
+        seen: set[str] = set()
+        for r in rows or ():
+            if not r or not r[0]:
+                continue
+            db = str(r[0]).strip()
+            if db and db.lower() not in seen:
+                seen.add(db.lower())
+                out.append(db)
+        return out
+
+    def _query_show_tables(self, session: ManagedDbSession, db: str) -> List[str]:
+        """兼容多版本 Inceptor / Hive `SHOW TABLES IN db`（优先自然标识符，失败回退反引号，严禁吞掉底层驱动异常）."""
+        clean_db = str(db or "").strip().strip("`").strip('"')
+        if not clean_db:
+            return []
+        plain = self._safe_plain_or_quoted(clean_db)
+        quoted = self.quote_ident(clean_db)
+        candidates = [plain] if plain == quoted else [plain, quoted]
+        trows: Optional[List[Tuple[Any, ...]]] = None
+        last_exc: Optional[Exception] = None
+        for expr in candidates:
+            try:
+                trows = session.query_all(f"SHOW TABLES IN {expr}")
+                break
+            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+        if trows is None:
+            if last_exc is not None:
+                raise last_exc
+            return []
+
+        names: List[str] = []
+        seen: set[str] = set()
+        db_low = clean_db.lower()
+        for tr in trows:
+            if not tr:
+                continue
+            c0 = str(tr[0] if tr[0] is not None else "").strip()
+            if len(tr) >= 2 and (c0.lower() == db_low or not c0):
+                tname = str(tr[1] if tr[1] is not None else "").strip()
+            else:
+                tname = c0
+            if tname and tname.lower() not in seen:
+                seen.add(tname.lower())
+                names.append(tname)
+        return names
+
+    def _describe_formatted_rows(
+        self,
+        session: ManagedDbSession,
+        db: str,
+        tbl: str,
+    ) -> Optional[List[Tuple[Any, ...]]]:
+        """探测单表 DESCRIBE FORMATTED（自然标识符优先，失败回退反引号；表不存在返回 None，连接/驱动异常直抛）."""
+        clean_db = str(db or "").strip().strip("`").strip('"')
+        clean_tbl = str(tbl or "").strip().strip("`").strip('"')
+        if not clean_tbl:
+            return None
+        plain_fq = f"{self._safe_plain_or_quoted(clean_db)}.{self._safe_plain_or_quoted(clean_tbl)}" if clean_db else self._safe_plain_or_quoted(clean_tbl)
+        quoted_fq = self.format_fq_table(clean_db, clean_tbl)
+        candidates = [plain_fq] if plain_fq == quoted_fq else [plain_fq, quoted_fq]
+        for fq in candidates:
+            try:
+                rows = session.query_all(f"DESCRIBE FORMATTED {fq}")
+                if rows:
+                    return rows
+            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
+            except Exception:
+                continue
+        return None
+
+    def _show_create_table_text(
+        self,
+        session: ManagedDbSession,
+        db: str,
+        tbl: str,
+    ) -> str:
+        """执行 SHOW CREATE TABLE 并拼接完整建表 DDL."""
+        clean_db = str(db or "").strip().strip("`").strip('"')
+        clean_tbl = str(tbl or "").strip().strip("`").strip('"')
+        if not clean_tbl:
+            return ""
+        plain_fq = f"{self._safe_plain_or_quoted(clean_db)}.{self._safe_plain_or_quoted(clean_tbl)}" if clean_db else self._safe_plain_or_quoted(clean_tbl)
+        quoted_fq = self.format_fq_table(clean_db, clean_tbl)
+        candidates = [plain_fq] if plain_fq == quoted_fq else [plain_fq, quoted_fq]
+        for fq in candidates:
+            try:
+                rows = session.query_all(f"SHOW CREATE TABLE {fq}")
+                text = "\n".join(str(r[0]) for r in (rows or ()) if r and r[0] is not None).strip()
+                if text:
+                    return text
+            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
+            except Exception:
+                continue
+        return ""
+
     def resolve_tables(
         self,
         session: ManagedDbSession,
@@ -272,39 +390,45 @@ class InceptorDialectAdapter(DialectAdapter):
         if not rules:
             return []
 
+        explicit_dbs_low = {sp.lower() for sp, _, is_wild in rules if sp and not is_wild}
+
         # 确定需要扫描的数据库清单（无库名通配符时仅扫描规则指明的库，避免全集群 SHOW TABLES 慢）
         need_all_dbs = any(("%" in sp or "*" in sp or (not escape_underscore and "_" in sp)) for sp, _, _ in rules)
         if need_all_dbs:
             try:
-                all_dbs = [str(r[0]).strip() for r in session.query_all("SHOW DATABASES") if r and r[0]]
+                all_dbs = self._query_show_databases(session)
+            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
             except Exception:
                 all_dbs = [cur_db]
             target_dbs = [
                 db
                 for db in all_dbs
-                if db.lower() not in SYSTEM_SCHEMAS
+                if (db.lower() not in SYSTEM_SCHEMAS or db.lower() in explicit_dbs_low)
                 and any(
                     pattern_matches(db, sp, escape_underscore=(True if not iw else escape_underscore))
                     for sp, _, iw in rules
                 )
             ]
         else:
-            target_dbs = sorted({sp for sp, _, _ in rules if sp and sp.lower() not in SYSTEM_SCHEMAS})
+            target_dbs = sorted(
+                {
+                    sp
+                    for sp, _, is_wild in rules
+                    if sp and (not is_wild or sp.lower() not in SYSTEM_SCHEMAS)
+                }
+            )
 
         matched: List[Tuple[str, str]] = []
         seen: set[Tuple[str, str]] = set()
         for db in target_dbs:
             try:
-                trows = session.query_all(f"SHOW TABLES IN {self.quote_ident(db)}")
+                table_names = self._query_show_tables(session, db)
+            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
             except Exception:
                 continue
-            for tr in trows:
-                if not tr:
-                    continue
-                # Inceptor 某些版本返回 (tab_name,) 或 (database, tableName, isTemporary)
-                tname = str(tr[1] if len(tr) >= 2 and str(tr[0]).lower() == db.lower() else tr[0]).strip()
-                if not tname:
-                    continue
+            for tname in table_names:
                 for sp, tp, is_wild in rules:
                     eff_esc = True if not is_wild else escape_underscore
                     if pattern_matches(db, sp, escape_underscore=eff_esc) and pattern_matches(
@@ -315,6 +439,22 @@ class InceptorDialectAdapter(DialectAdapter):
                             seen.add(key)
                             matched.append(key)
                         break
+
+        # 对精确点选/点名的表做直连 DESCRIBE / SHOW CREATE 兜底核实（防止部分集群权限限制 SHOW TABLES 列库或大小写差异）
+        matched_low = {(s.lower(), t.lower()) for s, t in matched}
+        for sp, tp, is_wild in rules:
+            if is_wild or not sp or not tp:
+                continue
+            if (sp.lower(), tp.lower()) in matched_low:
+                continue
+            desc = self._describe_formatted_rows(session, sp, tp)
+            if desc or self._show_create_table_text(session, sp, tp):
+                key = (sp, tp)
+                if key not in seen:
+                    seen.add(key)
+                    matched.append(key)
+                    matched_low.add((sp.lower(), tp.lower()))
+
         matched.sort(key=lambda x: (x[0].lower(), x[1].lower()))
         return matched
 
@@ -855,3 +995,497 @@ class InceptorDialectAdapter(DialectAdapter):
         # 纯非分区 ORC ACID / ArgoDB Holodesk 表
         prep = self._build_session_prep_steps(options, need_dynamic_partition=False)
         return prep + self.build_standard_delete_insert_steps(meta, source_date, target_date)
+
+    # ------------------------------------------------------------------
+    # 星环 Inceptor / ArgoDB DDL 结构化提取、目标探查、安全备份与数据回插
+    # ------------------------------------------------------------------
+
+    def probe_ddl_env(self, session: ManagedDbSession) -> Dict[str, Any]:
+        is_argo = self.db_type == "ARGODB"
+        known_dbs: Dict[str, str] = {}
+        try:
+            for db in self._query_show_databases(session):
+                known_dbs[db.lower()] = db
+        except Exception:
+            pass
+        return {
+            "is_dws": False,
+            "is_inceptor": True,
+            "is_argodb": is_argo,
+            "has_tabledef_func": False,
+            "has_relispartition": False,
+            "has_attidentity": False,
+            "has_attgenerated": False,
+            "has_partkeydef": False,
+            "has_jsonb": False,
+            "pg_version": self.server_version,
+            "pg_ver_num": 0,
+            "env_name": "星环 ArgoDB (Holodesk)" if is_argo else "星环 Inceptor (TDH / Hive)",
+            "known_databases": known_dbs,
+        }
+
+    def _synthesize_create_table_ddl(
+        self,
+        schema_name: str,
+        table_name: str,
+        parsed: Dict[str, Any],
+    ) -> str:
+        """当 SHOW CREATE TABLE 不可用时，基于 DESCRIBE FORMATTED 合成标准 Inceptor 建表 DDL."""
+        reg_cols: List[ColumnMeta] = list(parsed.get("regular_cols") or [])
+        part_cols: List[ColumnMeta] = list(parsed.get("hive_part_cols") or [])
+        params: Dict[str, str] = dict(parsed.get("table_params") or {})
+        sinfo: Dict[str, str] = dict(parsed.get("storage_info") or {})
+        fq = self.format_fq_table(schema_name, table_name)
+
+        col_lines = [f"  {self.quote_ident(c.name)} {c.raw_type or 'STRING'}" for c in reg_cols]
+        parts: List[str] = [f"CREATE TABLE {fq} (\n" + ",\n".join(col_lines) + "\n)"]
+        tbl_cmt = str(params.get("comment") or "").strip()
+        if tbl_cmt:
+            parts.append("COMMENT '" + tbl_cmt.replace("'", "''") + "'")
+        if part_cols:
+            p_lines = [f"  {self.quote_ident(c.name)} {c.raw_type or 'STRING'}" for c in part_cols]
+            parts.append("PARTITIONED BY (\n" + ",\n".join(p_lines) + "\n)")
+
+        joined = " ".join(
+            [
+                str(params.get("storage_handler") or ""),
+                str(sinfo.get("inputformat") or ""),
+                str(sinfo.get("outputformat") or ""),
+                str(sinfo.get("serde library") or ""),
+            ]
+        ).lower()
+        if "holodesk" in joined or "argodb" in joined:
+            parts.append("STORED AS HOLODESK")
+        elif "orc" in joined:
+            parts.append("STORED AS ORC")
+        elif "parquet" in joined:
+            parts.append("STORED AS PARQUET")
+
+        if str(params.get("transactional") or "").strip().lower() == "true":
+            parts.append("TBLPROPERTIES ('transactional'='true')")
+        return "\n".join(parts)
+
+    def extract_table_ddl(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = env
+        act_schema = str(schema_name or self.default_schema or "default").strip()
+        act_table = str(table_name or "").strip()
+
+        desc_rows = self._describe_formatted_rows(session, act_schema, act_table)
+        parsed = parse_describe_formatted_rows(desc_rows) if desc_rows else {
+            "regular_cols": [],
+            "hive_part_cols": [],
+            "range_part_cols": [],
+            "range_part_col_metas": [],
+            "table_type": "MANAGED_TABLE",
+            "table_params": {},
+            "storage_info": {},
+        }
+        table_type = str(parsed.get("table_type") or "MANAGED_TABLE").upper()
+        if "VIEW" in table_type:
+            raise ValueError(f"对象 [{act_schema}.{act_table}] 为视图而非物理表，无法提取建表 DDL")
+
+        ddl_text = self._show_create_table_text(session, act_schema, act_table)
+        if ddl_text and re.match(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW\b", ddl_text, re.IGNORECASE):
+            raise ValueError(f"对象 [{act_schema}.{act_table}] 为视图而非物理表，无法提取建表 DDL")
+
+        if not ddl_text:
+            if not desc_rows:
+                raise ValueError(f"物理表 [{act_schema}.{act_table}] 不存在或无访问权限")
+            ddl_text = self._synthesize_create_table_ddl(act_schema, act_table, parsed)
+
+        reg_cols: List[ColumnMeta] = list(parsed.get("regular_cols") or [])
+        hive_part_cols: List[ColumnMeta] = list(parsed.get("hive_part_cols") or [])
+        range_part_cols: List[str] = list(parsed.get("range_part_cols") or [])
+        range_part_metas: List[ColumnMeta] = list(parsed.get("range_part_col_metas") or [])
+        params: Dict[str, str] = dict(parsed.get("table_params") or {})
+        sinfo: Dict[str, str] = dict(parsed.get("storage_info") or {})
+
+        all_col_names: List[str] = []
+        seen_cols: set[str] = set()
+        for c in reg_cols + hive_part_cols + range_part_metas:
+            if c.name and c.name.lower() not in seen_cols:
+                seen_cols.add(c.name.lower())
+                all_col_names.append(c.name)
+
+        joined_storage = " ".join(
+            [
+                str(params.get("storage_handler") or ""),
+                str(sinfo.get("storage handler") or ""),
+                str(sinfo.get("storage_handler") or ""),
+                str(sinfo.get("inputformat") or ""),
+                str(sinfo.get("outputformat") or ""),
+                str(sinfo.get("serde library") or ""),
+                ddl_text,
+            ]
+        ).lower()
+        is_acid = str(params.get("transactional") or "").strip().lower() == "true" or bool(
+            re.search(r"['\"]transactional['\"]\s*=\s*['\"]true['\"]", ddl_text, re.IGNORECASE)
+        )
+        if "holodesk" in joined_storage or "argodb" in joined_storage or "inceptor.crud" in joined_storage:
+            storage_type = "HOLODESK"
+        elif "hyperdrive" in joined_storage:
+            storage_type = "HYPERDRIVE"
+        elif "orc" in joined_storage:
+            storage_type = "ORC ACID" if is_acid else "ORC"
+        elif "parquet" in joined_storage:
+            storage_type = "PARQUET"
+        elif "textinputformat" in joined_storage or "stored as textfile" in joined_storage:
+            storage_type = "TEXTFILE"
+        else:
+            storage_type = "INCEPTOR"
+
+        has_range_part = bool(range_part_cols) or bool(re.search(r"\bPARTITIONED\s+BY\s+RANGE\b", ddl_text, re.IGNORECASE))
+        has_hive_part = bool(hive_part_cols) or (
+            not has_range_part and bool(re.search(r"\bPARTITIONED\s+BY\s*\(", ddl_text, re.IGNORECASE))
+        )
+        is_partitioned = has_range_part or has_hive_part
+        part_type = "Range分区表" if has_range_part else ("Hive分区表" if has_hive_part else "普通表")
+
+        m_clust = re.search(r"\bCLUSTERED\s+BY\s*\(([^)]+)\)", ddl_text, re.IGNORECASE)
+        dist_type = f"CLUSTERED({m_clust.group(1).strip()})" if m_clust else "NONE"
+        comment_count = len(re.findall(r"\bCOMMENT\s+'", ddl_text, re.IGNORECASE))
+
+        return {
+            "schema_name": act_schema,
+            "table_name": act_table,
+            "col_count": len(all_col_names),
+            "storage_type": storage_type,
+            "dist_type": dist_type,
+            "part_type": part_type,
+            "ddl_content": ddl_text.strip().rstrip(";") + ";\n",
+            "export_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "is_partitioned": is_partitioned,
+            "has_fk": False,
+            "index_count": 0,
+            "comment_count": comment_count,
+            "columns": all_col_names,
+        }
+
+    def inspect_target_table_for_sync(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        req_sch = str(schema_name or self.default_schema or "default").strip()
+        req_tbl = str(table_name or "").strip()
+
+        known_dbs: Dict[str, str] = {}
+        if isinstance(env, dict) and isinstance(env.get("known_databases"), dict):
+            known_dbs = dict(env["known_databases"])
+        if not known_dbs:
+            try:
+                for db in self._query_show_databases(session):
+                    known_dbs[db.lower()] = db
+            except Exception:
+                known_dbs = {}
+
+        matched_db = known_dbs.get(req_sch.lower())
+        schema_exists = matched_db is not None
+        act_schema = matched_db or req_sch
+
+        # 若目标库不存在（或已知库列表不含该库且 DESCRIBE 亦未命中），直接判定目标表不存在，走 CREATE_NEW 全新创建
+        desc_rows = self._describe_formatted_rows(session, act_schema, req_tbl)
+        if not desc_rows:
+            return {
+                "exists": False,
+                "schema_exists": schema_exists,
+                "actual_schema": act_schema,
+                "actual_table": req_tbl,
+                "oid": None,
+                "relkind": "r",
+                "has_data": False,
+                "columns": [],
+            }
+
+        parsed = parse_describe_formatted_rows(desc_rows)
+        all_cols: List[ColumnMeta] = []
+        seen_c: set[str] = set()
+        for c in (
+            list(parsed.get("regular_cols") or [])
+            + list(parsed.get("hive_part_cols") or [])
+            + list(parsed.get("range_part_col_metas") or [])
+        ):
+            if c.name and c.name.lower() not in seen_c:
+                seen_c.add(c.name.lower())
+                all_cols.append(c)
+
+        plain_fq = f"{self._safe_plain_or_quoted(act_schema)}.{self._safe_plain_or_quoted(req_tbl)}"
+        has_data_row = session.probe_one(f"SELECT 1 FROM {plain_fq} LIMIT 1")
+        if has_data_row is None and plain_fq != self.format_fq_table(act_schema, req_tbl):
+            has_data_row = session.probe_one(f"SELECT 1 FROM {self.format_fq_table(act_schema, req_tbl)} LIMIT 1")
+
+        return {
+            "exists": True,
+            "schema_exists": True,
+            "actual_schema": act_schema,
+            "actual_table": req_tbl,
+            "oid": None,
+            "relkind": "r",
+            "has_data": has_data_row is not None,
+            "columns": [{"name": c.name, "raw_type": c.raw_type} for c in all_cols],
+        }
+
+    def ensure_schema_exists(self, session: ManagedDbSession, schema_name: str) -> Tuple[str, Optional[str]]:
+        clean = str(schema_name or self.default_schema or "default").strip().strip("`").strip('"')
+        if not clean:
+            return ("default", None)
+        try:
+            for db in self._query_show_databases(session):
+                if db.lower() == clean.lower():
+                    return (db, None)
+        except Exception:
+            pass
+        sql_quoted = f"CREATE DATABASE IF NOT EXISTS {self.quote_ident(clean)}"
+        sql_plain = f"CREATE DATABASE IF NOT EXISTS {self._safe_plain_or_quoted(clean)}"
+        try:
+            session.execute(sql_quoted)
+            return (clean, sql_quoted)
+        except Exception:
+            if sql_plain != sql_quoted:
+                session.execute(sql_plain)
+                return (clean, sql_plain)
+            raise
+
+    def backup_existing_table(
+        self,
+        session: ManagedDbSession,
+        target_info: Dict[str, Any],
+        bak_suffix: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = env
+        act_schema = str(target_info.get("actual_schema") or self.default_schema or "default").strip()
+        act_table = str(target_info.get("actual_table") or "").strip()
+        existing_low: set[str] = set()
+        try:
+            existing_low = {t.lower() for t in self._query_show_tables(session, act_schema)}
+        except Exception:
+            existing_low = {act_table.lower()}
+
+        bak_table = make_safe_backup_name(act_table, bak_suffix, existing_low, max_bytes=128)
+        fq_orig = self.format_fq_table(act_schema, act_table)
+        fq_bak = self.format_fq_table(act_schema, bak_table)
+        sql_quoted = f"ALTER TABLE {fq_orig} RENAME TO {fq_bak}"
+        plain_orig = f"{self._safe_plain_or_quoted(act_schema)}.{self._safe_plain_or_quoted(act_table)}"
+        plain_bak = f"{self._safe_plain_or_quoted(act_schema)}.{self._safe_plain_or_quoted(bak_table)}"
+        sql_plain = f"ALTER TABLE {plain_orig} RENAME TO {plain_bak}"
+        try:
+            session.execute(sql_quoted)
+            used_sql = sql_quoted
+        except Exception:
+            if sql_plain != sql_quoted:
+                session.execute(sql_plain)
+                used_sql = sql_plain
+            else:
+                raise
+        return {
+            "backup_schema": act_schema,
+            "backup_table_name": bak_table,
+            "executed_sqls": [used_sql],
+            "renamed_sequences": [],
+            "renamed_indexes": [],
+            "renamed_partitions": [],
+        }
+
+    def restore_data_from_backup(
+        self,
+        session: ManagedDbSession,
+        new_schema: str,
+        new_table: str,
+        bak_schema: str,
+        bak_table: str,
+        *,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = env
+        new_desc = self._describe_formatted_rows(session, new_schema, new_table)
+        bak_desc = self._describe_formatted_rows(session, bak_schema, bak_table)
+        if not new_desc or not bak_desc:
+            raise RuntimeError(f"无法定位新建表 [{new_schema}.{new_table}] 或备份表 [{bak_schema}.{bak_table}]")
+
+        new_parsed = parse_describe_formatted_rows(new_desc)
+        bak_parsed = parse_describe_formatted_rows(bak_desc)
+
+        bak_map: Dict[str, Tuple[str, str]] = {}
+        for c in (
+            list(bak_parsed.get("regular_cols") or [])
+            + list(bak_parsed.get("hive_part_cols") or [])
+            + list(bak_parsed.get("range_part_col_metas") or [])
+        ):
+            if c.name and c.name.lower() not in bak_map:
+                bak_map[c.name.lower()] = (c.name, c.raw_type)
+
+        new_reg: List[ColumnMeta] = list(new_parsed.get("regular_cols") or [])
+        new_hive_part: List[ColumnMeta] = list(new_parsed.get("hive_part_cols") or [])
+        new_range_part: List[ColumnMeta] = list(new_parsed.get("range_part_col_metas") or [])
+
+        executed_sqls: List[str] = []
+        new_fq = self.format_fq_table(new_schema, new_table)
+        bak_fq = self.format_fq_table(bak_schema, bak_table)
+
+        if new_hive_part:
+            # Hive 分区表：分区列必须在 SELECT 末尾，并开启非严格动态分区
+            reg_sel: List[str] = []
+            part_sel: List[str] = []
+            part_names: List[str] = []
+            matched_cnt = 0
+            for c in new_reg:
+                hit = bak_map.get(c.name.lower())
+                if hit:
+                    expr, _ = build_restore_column_select_expr(
+                        hit[0], hit[1], c.raw_type, target_dialect=self.capabilities.dialect_id, quote_fn=self.quote_ident
+                    )
+                    reg_sel.append(expr)
+                    matched_cnt += 1
+                else:
+                    reg_sel.append(f"CAST(NULL AS {c.raw_type or 'STRING'})")
+            for c in new_hive_part:
+                hit = bak_map.get(c.name.lower())
+                if not hit:
+                    raise RuntimeError(f"备份表缺少目标分区列 [{c.name}]，无法自动动态分区回插")
+                expr, _ = build_restore_column_select_expr(
+                    hit[0], hit[1], c.raw_type, target_dialect=self.capabilities.dialect_id, quote_fn=self.quote_ident
+                )
+                part_sel.append(expr)
+                part_names.append(self.quote_ident(c.name))
+                matched_cnt += 1
+
+            if matched_cnt == 0:
+                return {"restored_rows": 0, "common_col_count": 0, "executed_sqls": [], "resynced_sequences": []}
+
+            for prep_sql in (
+                "SET hive.exec.dynamic.partition = true",
+                "SET hive.exec.dynamic.partition.mode = nonstrict",
+            ):
+                session.probe_one(prep_sql)
+                executed_sqls.append(prep_sql)
+
+            ins_sql = (
+                f"INSERT INTO TABLE {new_fq} PARTITION ({', '.join(part_names)}) "
+                f"SELECT {', '.join(reg_sel + part_sel)} FROM {bak_fq}"
+            )
+            session.execute(ins_sql)
+            executed_sqls.append(ins_sql)
+        else:
+            all_new: List[ColumnMeta] = []
+            seen_n: set[str] = set()
+            for c in new_reg + new_range_part:
+                if c.name and c.name.lower() not in seen_n:
+                    seen_n.add(c.name.lower())
+                    all_new.append(c)
+
+            ins_cols: List[str] = []
+            sel_exprs: List[str] = []
+            for c in all_new:
+                hit = bak_map.get(c.name.lower())
+                if not hit:
+                    continue
+                expr, _ = build_restore_column_select_expr(
+                    hit[0], hit[1], c.raw_type, target_dialect=self.capabilities.dialect_id, quote_fn=self.quote_ident
+                )
+                ins_cols.append(self.quote_ident(c.name))
+                sel_exprs.append(expr)
+
+            matched_cnt = len(ins_cols)
+            if matched_cnt == 0:
+                return {"restored_rows": 0, "common_col_count": 0, "executed_sqls": [], "resynced_sequences": []}
+
+            ins_sql = f"INSERT INTO TABLE {new_fq} ({', '.join(ins_cols)}) SELECT {', '.join(sel_exprs)} FROM {bak_fq}"
+            session.execute(ins_sql)
+            executed_sqls.append(ins_sql)
+
+        cnt_val = session.probe_scalar(f"SELECT COUNT(1) FROM {new_fq}", default=0)
+        try:
+            restored_rows = int(cnt_val or 0)
+        except Exception:
+            restored_rows = 0
+
+        return {
+            "restored_rows": restored_rows,
+            "common_col_count": matched_cnt,
+            "executed_sqls": executed_sqls,
+            "resynced_sequences": [],
+        }
+
+    def list_backup_tables(
+        self,
+        session: ManagedDbSession,
+        *,
+        schema_filter: str = "",
+        env: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        _ = env
+        sch_flt = str(schema_filter or "").strip().strip("`").strip('"')
+        dbs = [sch_flt] if sch_flt else [db for db in self._query_show_databases(session) if db.lower() not in SYSTEM_SCHEMAS]
+        out: List[Dict[str, Any]] = []
+        for db in dbs:
+            if is_system_schema(db):
+                continue
+            try:
+                tlist = self._query_show_tables(session, db)
+            except Exception:
+                continue
+            for tbl in tlist:
+                parsed = parse_ddl_sync_backup_table(tbl)
+                if not parsed:
+                    continue
+                out.append(
+                    {
+                        "schema_name": db,
+                        "table_name": tbl,
+                        "fq_name": f"{db}.{tbl}",
+                        "origin_table_hint": parsed["base_hint"],
+                        "backup_time": parsed["backup_time"],
+                        "size_bytes": 0,
+                        "size_pretty": "-",
+                        "row_estimate": -1,
+                        "is_partitioned": False,
+                    }
+                )
+        out.sort(key=lambda x: (x["backup_time"], x["fq_name"].lower()), reverse=True)
+        return out
+
+    def drop_backup_table(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+        *,
+        cascade: bool = False,
+        env: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        _ = (cascade, env)
+        sch_in = str(schema_name or self.default_schema or "default").strip().strip("`").strip('"')
+        tbl_in = str(table_name or "").strip().strip("`").strip('"')
+        if not is_ddl_sync_backup_table(tbl_in):
+            raise ValueError(f"安全护栏拦截：[{tbl_in}] 不是结构同步生成的 *_bak_YYYYMMDD_HHMMSS 备份表，禁止清理")
+        if is_system_schema(sch_in):
+            raise ValueError(f"安全护栏拦截：禁止清理系统库 [{sch_in}] 下的对象")
+        fq = self.format_fq_table(sch_in, tbl_in)
+        drop_sql = f"DROP TABLE IF EXISTS {fq}"
+        session.execute(drop_sql)
+        return {
+            "exists": True,
+            "dropped": True,
+            "already_gone": False,
+            "schema_name": sch_in,
+            "table_name": tbl_in,
+            "actual_schema": sch_in,
+            "actual_table": tbl_in,
+            "fq_name": f"{sch_in}.{tbl_in}",
+            "size_bytes": 0,
+            "executed_sql": drop_sql,
+            "executed_sqls": [drop_sql],
+            "message": "已安全清理",
+        }

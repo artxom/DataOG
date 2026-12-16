@@ -232,6 +232,29 @@ export class DdlSyncPanel {
     this.render();
   }
 
+  setTargetConnection(connId) {
+    if (this.busyExec || !connId) return;
+    const conns = this.getConnections() || [];
+    if (!conns.some((c) => c.connection_id === connId)) return;
+    const prevTgt = this.form.targetConnectionId;
+    this.form.targetConnectionId = connId;
+    if (
+      this.form.mode === "direct_sync" &&
+      this.form.sourceConnectionId === connId &&
+      prevTgt &&
+      prevTgt !== connId &&
+      conns.some((c) => c.connection_id === prevTgt)
+    ) {
+      this.form.sourceConnectionId = prevTgt;
+      this.form.selectedTables = this.getTreeFocusTables ? [...(this.getTreeFocusTables(prevTgt) || [])] : [];
+      this.onSelectConnection(prevTgt, { syncTablesFromTree: false, fromDdlPanel: true });
+    }
+    this.planResult = null;
+    this.selectedPlanKeys.clear();
+    if (this.step === 2) this._setStep(1);
+    this.render();
+  }
+
   swapSourceAndTarget({ rerunPlan = false } = {}) {
     if (this.busyExec || this.busyPlan || this.form.mode !== "direct_sync") return;
     const srcId = this._activeConnection()?.connection_id || "";
@@ -1463,8 +1486,7 @@ export class DdlSyncPanel {
           "aria-label": "选择目标数据源",
           onChange: (e) => {
             syncSelectTitle(e.target);
-            this.form.targetConnectionId = e.target.value;
-            this.render();
+            this.setTargetConnection(e.target.value);
           },
         },
         conns.length
@@ -1643,9 +1665,14 @@ export class DdlSyncPanel {
           )
         : null;
 
+    const isInceptorTgt = ["INCEPTOR", "ARGODB", "TRANSWARP_INCEPTOR", "TDH", "HOLODESK", "HIVE"].includes(
+      String(tgtConn?.db_type || "").trim().toUpperCase()
+    );
     const footMeta =
       mode === "extract_only"
         ? "导出工作区快照 · 兼容 ddl_sync_meta CSV"
+        : isInceptorTgt
+        ? "目标缺表自动新建 · 已有表安全备份重建"
         : `目标缺表自动新建 · ${opts.lock_timeout_sec}s 锁超时 · 延迟外键`;
 
     return el(
@@ -1756,6 +1783,9 @@ export class DdlSyncPanel {
     const tables = plan.tables || [];
     const pickedCnt = tables.filter((t) => t.status !== "BLOCKED" && this.selectedPlanKeys.has(t.fq_name)).length;
 
+    const isInceptorPlan = ["INCEPTOR", "ARGODB", "TRANSWARP_INCEPTOR", "TDH", "HOLODESK", "HIVE"].includes(
+      String(plan.target_db_type || "").trim().toUpperCase()
+    );
     const kpis = isExtract
       ? [
           ["命中表数", `${summary.executable || 0} / ${summary.total || 0}`],
@@ -1768,8 +1798,12 @@ export class DdlSyncPanel {
             `${pickedCnt} / ${summary.total || 0}`,
             `新 ${summary.create_new || 0} · 建 ${summary.backup_rebuild || 0}`,
           ],
-          ["延迟外键", `${summary.fk_count || 0} 条`, "Pass 2 应用"],
-          ["方言适配", `${summary.transformed_count || 0} 表清洗`, `${this.form.options.lock_timeout_sec}s 锁超时`],
+          isInceptorPlan
+            ? ["分区表", `${summary.partitioned_count || 0} 表`, "保留原分区定义"]
+            : ["延迟外键", `${summary.fk_count || 0} 条`, "Pass 2 应用"],
+          isInceptorPlan
+            ? ["方言适配", `${summary.transformed_count || 0} 表清洗`, "目标缺表自动新建"]
+            : ["方言适配", `${summary.transformed_count || 0} 表清洗`, `${this.form.options.lock_timeout_sec}s 锁超时`],
         ];
 
     const listRows = tables.length

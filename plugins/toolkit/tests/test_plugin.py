@@ -260,6 +260,7 @@ class TestPluginStandalone(unittest.TestCase):
 
         # 8. DDL direct-sync source/target decoupling, swap button, restore_snapshot isolation & target tree refresh
         self.assertIn("sourceConnectionId", ddl_src)
+        self.assertIn("setTargetConnection", ddl_src)
         self.assertIn("swapSourceAndTarget", ddl_src)
         self.assertIn("fromSidebarBrowse", ddl_src)
         self.assertIn("handleTreeFocusChanged", ddl_src)
@@ -269,6 +270,7 @@ class TestPluginStandalone(unittest.TestCase):
         self.assertIn('mode === "restore_snapshot" ? [] : [...this.form.selectedTables]', ddl_src)
         self.assertIn("_handleDdlSyncCompleted", view_src)
         self.assertIn("fromSidebarBrowse", view_src)
+        self.assertIn('this.activeTab !== "ddl_extract_restore"', view_src)
 
 
 if __name__ == "__main__":

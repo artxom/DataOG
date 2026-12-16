@@ -7,6 +7,7 @@ import csv
 import io
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -981,7 +982,7 @@ class TestDdlSyncEndToEndAsgi(unittest.TestCase):
 
             def query_all(self, sql: str, params: Optional[Sequence[Any]] = None) -> List[Tuple[Any, ...]]:
                 _ = params
-                if "from pg_class c" in sql.lower():
+                if "pg_class c" in sql.lower():
                     return [("rdam", "dim_legacy", "r")]
                 return super().query_all(sql, params)
 
@@ -992,6 +993,485 @@ class TestDdlSyncEndToEndAsgi(unittest.TestCase):
         sess_old = _MultiSchemaDwsSess(has_relispart=False)
         hits_old = dws.resolve_tables(sess_old, selected_tables=(), table_patterns="%.dim_legacy")
         self.assertEqual(hits_old, [("rdam", "dim_legacy")])
+
+
+class _FakeInceptorThriftClient:
+    """模拟 Data.O.G 原生 InceptorThriftClient（无 .cursor()/.commit()/.rollback()，仅暴露 execute_query）."""
+
+    def __init__(
+        self,
+        *,
+        current_db: str = "default",
+        databases: Optional[List[str]] = None,
+        tables_by_db: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None,
+        deny_show_tables_dbs: Optional[set[str]] = None,
+        fail_create_table: bool = False,
+    ) -> None:
+        self.current_db = current_db
+        self.databases: List[str] = list(databases or ["default"])
+        self.tables: Dict[str, Dict[str, Dict[str, Any]]] = {
+            db.lower(): {t.lower(): dict(meta) for t, meta in tbls.items()}
+            for db, tbls in (tables_by_db or {}).items()
+        }
+        self.deny_show_tables_dbs = {d.lower() for d in (deny_show_tables_dbs or set())}
+        self.fail_create_table = fail_create_table
+        self.executed_sqls: List[str] = []
+        self.last_max_rows: Optional[int] = None
+
+    def _split_fq(self, raw: str) -> Tuple[str, str]:
+        clean = raw.strip().rstrip(";").strip()
+        if "." in clean:
+            d, t = clean.split(".", 1)
+            return d.strip().strip("`").strip('"'), t.strip().strip("`").strip('"')
+        return self.current_db, clean.strip("`").strip('"')
+
+    def execute_query(self, sql: str, max_rows: Optional[int] = 5000) -> List[List[Any]]:
+        self.last_max_rows = max_rows
+        s = sql.strip().rstrip(";").strip()
+        self.executed_sqls.append(s)
+        up = s.upper()
+
+        if up == "SELECT VERSION()":
+            return [["Transwarp Inceptor 9.3.2"]]
+        if up == "SELECT CURRENT_DATABASE()":
+            return [[self.current_db]]
+        if up == "SHOW DATABASES":
+            return [[db] for db in self.databases]
+
+        m_show_t = re.match(r"^SHOW\s+TABLES\s+IN\s+(.+)$", s, re.IGNORECASE)
+        if m_show_t:
+            db = m_show_t.group(1).strip().strip("`").strip('"')
+            if db.lower() in self.deny_show_tables_dbs:
+                raise RuntimeError(f"Permission denied: SHOW TABLES IN {db}")
+            if db.lower() not in self.tables:
+                if not any(d.lower() == db.lower() for d in self.databases):
+                    raise RuntimeError(f"Database does not exist: {db}")
+                return []
+            return [[t_meta["name"]] for t_meta in self.tables[db.lower()].values()]
+
+        m_desc = re.match(r"^DESCRIBE\s+FORMATTED\s+(.+)$", s, re.IGNORECASE)
+        if m_desc:
+            db, tbl = self._split_fq(m_desc.group(1))
+            t_meta = self.tables.get(db.lower(), {}).get(tbl.lower())
+            if not t_meta:
+                raise RuntimeError(f"Table not found: {db}.{tbl}")
+            rows: List[List[Any]] = [["# col_name", "data_type", "comment"]]
+            for cname, ctype in t_meta.get("columns", []):
+                rows.append([cname, ctype, ""])
+            if t_meta.get("part_columns"):
+                rows.append(["# Partition Information", "", ""])
+                rows.append(["# col_name", "data_type", "comment"])
+                for cname, ctype in t_meta["part_columns"]:
+                    rows.append([cname, ctype, ""])
+            rows.append(["# Detailed Table Information", "", ""])
+            rows.append(["Table Type:", t_meta.get("table_type", "MANAGED_TABLE"), ""])
+            rows.append(["Table Parameters:", "transactional", "true" if t_meta.get("acid") else "false"])
+            rows.append(["# Storage Information", "", ""])
+            rows.append(["InputFormat:", t_meta.get("inputformat", "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"), ""])
+            return rows
+
+        m_show_c = re.match(r"^SHOW\s+CREATE\s+TABLE\s+(.+)$", s, re.IGNORECASE)
+        if m_show_c:
+            db, tbl = self._split_fq(m_show_c.group(1))
+            t_meta = self.tables.get(db.lower(), {}).get(tbl.lower())
+            if not t_meta:
+                raise RuntimeError(f"Table not found: {db}.{tbl}")
+            return [[line] for line in str(t_meta["ddl"]).splitlines()]
+
+        m_create_db = re.match(r"^CREATE\s+DATABASE\s+(?:IF\s+NOT\s+EXISTS\s+)?(.+)$", s, re.IGNORECASE)
+        if m_create_db:
+            db = m_create_db.group(1).strip().strip("`").strip('"')
+            if not any(d.lower() == db.lower() for d in self.databases):
+                self.databases.append(db)
+            self.tables.setdefault(db.lower(), {})
+            return []
+
+        m_create_tbl = re.match(
+            r"^CREATE\s+(?:(?:EXTERNAL|TEMPORARY|TRANSACTIONAL)\s+)*TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(`[^`]+`|[a-zA-Z0-9_]+)(?:\s*\.\s*(`[^`]+`|[a-zA-Z0-9_]+))?",
+            s,
+            re.IGNORECASE,
+        )
+        if m_create_tbl:
+            if self.fail_create_table:
+                raise RuntimeError("Simulated Inceptor CREATE TABLE failure")
+            if m_create_tbl.group(2):
+                db = m_create_tbl.group(1).strip("`")
+                tbl = m_create_tbl.group(2).strip("`")
+            else:
+                db, tbl = self._split_fq(m_create_tbl.group(1))
+            if not any(d.lower() == db.lower() for d in self.databases):
+                raise RuntimeError(f"Database does not exist: {db}")
+            cols = [(c, "string") for c in extract_ddl_column_names(s)]
+            part_cols: List[Tuple[str, str]] = []
+            mp = re.search(r"PARTITIONED\s+BY\s*\(([^)]+)\)", s, re.IGNORECASE)
+            if mp:
+                for p_line in mp.group(1).split(","):
+                    toks = p_line.strip().split()
+                    if len(toks) >= 2:
+                        part_cols.append((toks[0].strip("`"), toks[1]))
+            self.tables.setdefault(db.lower(), {})[tbl.lower()] = {
+                "name": tbl,
+                "columns": cols,
+                "part_columns": part_cols,
+                "ddl": s,
+                "rows": 0,
+                "acid": "transactional" in s.lower(),
+            }
+            return []
+
+        m_ren = re.match(r"^ALTER\s+TABLE\s+([^\s]+)\s+RENAME\s+TO\s+([^\s]+)$", s, re.IGNORECASE)
+        if m_ren:
+            src_db, src_tbl = self._split_fq(m_ren.group(1))
+            dst_db, dst_tbl = self._split_fq(m_ren.group(2))
+            t_meta = self.tables.get(src_db.lower(), {}).pop(src_tbl.lower(), None)
+            if not t_meta:
+                raise RuntimeError(f"Table not found for rename: {src_db}.{src_tbl}")
+            t_meta = dict(t_meta)
+            t_meta["name"] = dst_tbl
+            self.tables.setdefault(dst_db.lower(), {})[dst_tbl.lower()] = t_meta
+            return []
+
+        m_drop = re.match(r"^DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^\s]+)$", s, re.IGNORECASE)
+        if m_drop:
+            db, tbl = self._split_fq(m_drop.group(1))
+            self.tables.get(db.lower(), {}).pop(tbl.lower(), None)
+            return []
+
+        m_sel1 = re.match(r"^SELECT\s+1\s+FROM\s+([^\s]+)\s+LIMIT\s+1$", s, re.IGNORECASE)
+        if m_sel1:
+            db, tbl = self._split_fq(m_sel1.group(1))
+            t_meta = self.tables.get(db.lower(), {}).get(tbl.lower())
+            return [[1]] if (t_meta and int(t_meta.get("rows") or 0) > 0) else []
+
+        m_cnt = re.match(r"^SELECT\s+COUNT\(1\)\s+FROM\s+([^\s]+)$", s, re.IGNORECASE)
+        if m_cnt:
+            db, tbl = self._split_fq(m_cnt.group(1))
+            t_meta = self.tables.get(db.lower(), {}).get(tbl.lower())
+            return [[int(t_meta.get("rows") or 0)]] if t_meta else [[0]]
+
+        m_ins = re.match(r"^INSERT\s+INTO\s+TABLE\s+([^\s(]+).*?\bFROM\s+([^\s]+)$", s, re.IGNORECASE | re.DOTALL)
+        if m_ins:
+            dst_db, dst_tbl = self._split_fq(m_ins.group(1))
+            src_db, src_tbl = self._split_fq(m_ins.group(2))
+            src_meta = self.tables.get(src_db.lower(), {}).get(src_tbl.lower())
+            dst_meta = self.tables.get(dst_db.lower(), {}).get(dst_tbl.lower())
+            if src_meta and dst_meta:
+                dst_meta["rows"] = int(dst_meta.get("rows") or 0) + int(src_meta.get("rows") or 0)
+            return []
+
+        if up.startswith("SET "):
+            return []
+
+        return []
+
+    def close(self) -> None:
+        return None
+
+
+class TestInceptorDdlSync(unittest.TestCase):
+    """星环 Inceptor (Thrift 无 .cursor()) 跨环境表结构同步全链路测试."""
+
+    def test_managed_session_supports_inceptor_thrift_without_cursor(self) -> None:
+        from backend.db_session import ManagedDbSession
+
+        thrift = _FakeInceptorThriftClient(
+            current_db="brsk",
+            databases=["default", "brsk"],
+            tables_by_db={
+                "brsk": {
+                    "t_cust": {
+                        "name": "t_cust",
+                        "columns": [("id", "bigint")],
+                        "ddl": "CREATE TABLE `brsk`.`t_cust` (`id` bigint) STORED AS ORC",
+                    }
+                }
+            },
+        )
+        self.assertFalse(hasattr(thrift, "cursor"))
+        sess = ManagedDbSession(thrift, db_type="INCEPTOR", writable=True, supports_savepoint=True)
+        self.assertTrue(sess.is_thrift)
+        self.assertFalse(sess.supports_savepoint)
+        self.assertEqual(sess.query_scalar("SELECT current_database()"), "brsk")
+        rows = sess.query_all("SHOW TABLES IN brsk")
+        self.assertEqual(rows, [("t_cust",)])
+        # query_all 必须传 max_rows=0，严防 5000 行截断漏表
+        self.assertEqual(thrift.last_max_rows, 0)
+        # 非事务 Thrift 下 begin/commit/rollback/cleanup 均安全空操作不报错
+        sess.begin()
+        sess.commit()
+        sess.rollback()
+        sess.cleanup_for_pool()
+
+    def test_inceptor_ddl_sanitizer_handles_single_backtick_location_and_tblprops(self) -> None:
+        raw_ddl = """
+        CREATE TABLE `brsk.t_cust_info`(
+          `cust_id` string COMMENT '客户号;主键',
+          `remark` string COMMENT '客户\\'备注'
+        )
+        COMMENT '客户基础表'
+        PARTITIONED BY (
+          `etl_dt` string COMMENT '日期'
+        )
+        CLUSTERED BY (`cust_id`) INTO 8 BUCKETS
+        ROW FORMAT SERDE 'org.apache.hadoop.hive.ql.io.orc.OrcSerde'
+        STORED AS INPUTFORMAT 'org.apache.hadoop.hive.ql.io.orc.OrcInputFormat'
+        OUTPUTFORMAT 'org.apache.hadoop.hive.ql.io.orc.OrcOutputFormat'
+        LOCATION 'hdfs://uat-nameservice/inceptor1/user/hive/warehouse/brsk.db/t_cust_info'
+        TBLPROPERTIES (
+          'COLUMN_STATS_ACCURATE'='true',
+          'numFiles'='14',
+          'numRows'='12000',
+          'rawDataSize'='999999',
+          'totalSize'='123456',
+          'transient_lastDdlTime'='1734321111',
+          'transactional'='true'
+        )
+        """
+        plan = sanitize_ddl_for_target(
+            raw_ddl,
+            target_dialect="INCEPTOR",
+            source_schema="brsk",
+            target_schema="prod_brsk",
+        )
+        self.assertEqual(len(plan.executable_stmts), 1)
+        out_sql = plan.executable_stmts[0][1]
+        # 正确拆开 Hive 单反引号 `db.tbl` 并用反引号重写目标库前缀（严禁生成 `prod_brsk`.`brsk.t_cust_info`）
+        self.assertIn("CREATE TABLE `prod_brsk`.`t_cust_info`", out_sql)
+        self.assertNotIn("`brsk.t_cust_info`", out_sql)
+        self.assertNotIn("LOCATION", out_sql.upper())
+        self.assertNotIn("transient_lastDdlTime", out_sql)
+        self.assertNotIn("numFiles", out_sql)
+        self.assertIn("'transactional'='true'", out_sql)
+        self.assertIn("PARTITIONED BY", out_sql)
+        self.assertIn("CLUSTERED BY", out_sql)
+        self.assertIn("客户号;主键", out_sql)
+
+    def test_inceptor_to_inceptor_create_new_and_backup_rebuild_e2e(self) -> None:
+        import contextlib
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        src_ddl_new = """CREATE TABLE `brsk.t_new_policy`(
+  `policy_id` string COMMENT '保单号',
+  `amt` decimal(18,2) COMMENT '金额'
+)
+PARTITIONED BY (
+  `etl_dt` string COMMENT '日期'
+)
+STORED AS ORC
+LOCATION 'hdfs://uat-ns/warehouse/brsk.db/t_new_policy'
+TBLPROPERTIES (
+  'transactional'='true',
+  'numRows'='888',
+  'transient_lastDdlTime'='1734300000'
+)"""
+        src_ddl_existing = """CREATE TABLE `brsk`.`t_existing_cust`(
+  `cust_id` string COMMENT '客户号',
+  `cust_name` string COMMENT '姓名',
+  `grade` string COMMENT '等级'
+)
+STORED AS ORC
+LOCATION 'hdfs://uat-ns/warehouse/brsk.db/t_existing_cust'
+TBLPROPERTIES ('transactional'='true', 'numFiles'='3')"""
+
+        tgt_ddl_old = """CREATE TABLE `brsk`.`t_existing_cust`(
+  `cust_id` string,
+  `cust_name` string
+)
+STORED AS ORC
+TBLPROPERTIES ('transactional'='true')"""
+
+        src_thrift = _FakeInceptorThriftClient(
+            current_db="brsk",
+            databases=["default", "brsk", "restricted_db"],
+            tables_by_db={
+                "brsk": {
+                    "t_new_policy": {
+                        "name": "t_new_policy",
+                        "columns": [("policy_id", "string"), ("amt", "decimal(18,2)")],
+                        "part_columns": [("etl_dt", "string")],
+                        "ddl": src_ddl_new,
+                        "acid": True,
+                        "rows": 10,
+                    },
+                    "t_existing_cust": {
+                        "name": "t_existing_cust",
+                        "columns": [("cust_id", "string"), ("cust_name", "string"), ("grade", "string")],
+                        "part_columns": [],
+                        "ddl": src_ddl_existing,
+                        "acid": True,
+                        "rows": 20,
+                    },
+                },
+                "restricted_db": {
+                    "t_exact_only": {
+                        "name": "t_exact_only",
+                        "columns": [("k", "string")],
+                        "part_columns": [],
+                        "ddl": "CREATE TABLE `restricted_db`.`t_exact_only` (`k` string) STORED AS ORC",
+                        "acid": False,
+                        "rows": 1,
+                    }
+                },
+            },
+            deny_show_tables_dbs={"restricted_db"},
+        )
+        # 下游目标环境：缺少 brsk.t_new_policy，且尚未建 restricted_db 库，仅有旧版 brsk.t_existing_cust (含 5 行数据)
+        tgt_thrift = _FakeInceptorThriftClient(
+            current_db="default",
+            databases=["default", "brsk"],
+            tables_by_db={
+                "brsk": {
+                    "t_existing_cust": {
+                        "name": "t_existing_cust",
+                        "columns": [("cust_id", "string"), ("cust_name", "string")],
+                        "part_columns": [],
+                        "ddl": tgt_ddl_old,
+                        "acid": True,
+                        "rows": 5,
+                    }
+                }
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmpdir)
+            ctx = app.state.platform_ctx
+            ctx.connection_hub._profiles["conn_uat"] = types.SimpleNamespace(
+                connection_id="conn_uat",
+                name="UAT-BRSK",
+                db_type="INCEPTOR",
+                host="10.0.0.1",
+                port=10000,
+                dbname="brsk",
+                default_schema="brsk",
+                sqlite_path="",
+                standard_format="AUTO",
+            )
+            ctx.connection_hub._profiles["conn_prod"] = types.SimpleNamespace(
+                connection_id="conn_prod",
+                name="PROD-BRSK",
+                db_type="INCEPTOR",
+                host="10.0.0.2",
+                port=10000,
+                dbname="brsk",
+                default_schema="brsk",
+                sqlite_path="",
+                standard_format="AUTO",
+            )
+            clients = {"conn_uat": src_thrift, "conn_prod": tgt_thrift}
+            orig_ro = ctx.connection_hub.readonly_session
+
+            @contextlib.contextmanager
+            def _inceptor_ro(cid: str, timeout_sec: int = 30):
+                if cid in clients:
+                    yield clients[cid]
+                    return
+                with orig_ro(cid, timeout_sec=timeout_sec) as c:
+                    yield c
+
+            @contextlib.contextmanager
+            def _inceptor_rw(cid: str, timeout_sec: int = 120):
+                if cid in clients:
+                    yield clients[cid]
+                    return
+                with orig_ro(cid, timeout_sec=timeout_sec) as c:
+                    yield c
+
+            ctx.connection_hub.readonly_session = _inceptor_ro
+            ctx.connection_hub.session = _inceptor_rw
+
+            from backend.tools.ddl_sync import DdlSyncTool
+
+            tool = DdlSyncTool()
+
+            # 1. 预检：来源库 UAT-BRSK 选中 3 张表（含目标库完全不存在的表、SHOW TABLES 受限库里的精确表、以及目标已有旧表）
+            plan_res = tool.plan(
+                ctx,
+                {
+                    "mode": "direct_sync",
+                    "source_connection_id": "conn_uat",
+                    "target_connection_id": "conn_prod",
+                    "selected_tables": [
+                        "brsk.t_new_policy",
+                        "brsk.t_existing_cust",
+                        "restricted_db.t_exact_only",
+                    ],
+                },
+            )
+            self.assertTrue(plan_res["ok"])
+            self.assertEqual(plan_res["unmatched_rules"], [])
+            self.assertEqual(plan_res["summary"]["total"], 3)
+            self.assertEqual(plan_res["summary"]["create_new"], 2)
+            self.assertEqual(plan_res["summary"]["backup_rebuild"], 1)
+
+            by_fq = {t["fq_name"]: t for t in plan_res["tables"]}
+            self.assertEqual(by_fq["brsk.t_new_policy"]["action"], "CREATE_NEW")
+            self.assertFalse(by_fq["brsk.t_new_policy"]["target_exists"])
+            self.assertNotIn("LOCATION", by_fq["brsk.t_new_policy"]["sanitized_ddl"].upper())
+            self.assertEqual(by_fq["restricted_db.t_exact_only"]["action"], "CREATE_NEW")
+            self.assertFalse(by_fq["restricted_db.t_exact_only"]["target_schema_exists"])
+            self.assertEqual(by_fq["brsk.t_existing_cust"]["action"], "BACKUP_REBUILD")
+
+            # 2. 执行同步：缺失表直接按上游新建（含自动建 restricted_db 库），已有表备份重建并回插 5 行数据
+            exec_res = tool.execute(
+                ctx,
+                {
+                    "mode": "direct_sync",
+                    "source_connection_id": "conn_uat",
+                    "target_connection_id": "conn_prod",
+                    "selected_tables": [
+                        "brsk.t_new_policy",
+                        "brsk.t_existing_cust",
+                        "restricted_db.t_exact_only",
+                    ],
+                    "confirm_restore": True,
+                },
+            )
+            self.assertEqual(exec_res["status"], "SUCCESS")
+            self.assertEqual(exec_res["summary"]["created_count"], 2)
+            self.assertEqual(exec_res["summary"]["rebuilt_count"], 1)
+            self.assertEqual(exec_res["summary"]["total_inserted_rows"], 5)
+            # 确认目标环境真实创建了两张新表及新库，且旧表数据完整回插
+            self.assertIn("t_new_policy", tgt_thrift.tables["brsk"])
+            self.assertIn("t_exact_only", tgt_thrift.tables["restricted_db"])
+            self.assertEqual(tgt_thrift.tables["brsk"]["t_existing_cust"]["rows"], 5)
+
+            # 3. 备份表扫描与一键安全清理
+            baks = tool.list_backups(ctx, connection_id="conn_prod")
+            self.assertEqual(len(baks["items"]), 1)
+            bak_item = baks["items"][0]
+            clean_res = tool.cleanup_backups(
+                ctx,
+                {
+                    "connection_id": "conn_prod",
+                    "backup_tables": [
+                        {"schema_name": bak_item["schema_name"], "table_name": bak_item["table_name"]}
+                    ],
+                    "confirm_drop": True,
+                },
+            )
+            self.assertEqual(clean_res["status"], "SUCCESS")
+            self.assertEqual(clean_res["summary"]["dropped_count"], 1)
+
+            # 4. 非事务 Inceptor 建表失败时的补偿回滚：老表被备份后新表建表失败，应自动把备份表还原回原表名
+            tgt_thrift.fail_create_table = True
+            rb_res = tool.execute(
+                ctx,
+                {
+                    "mode": "direct_sync",
+                    "source_connection_id": "conn_uat",
+                    "target_connection_id": "conn_prod",
+                    "selected_tables": ["brsk.t_existing_cust"],
+                    "confirm_restore": True,
+                    "options": {"on_restore_error": "rollback"},
+                },
+            )
+            self.assertEqual(rb_res["status"], "FAILED")
+            self.assertIn("已自动还原原表", rb_res["tables"][0]["message"])
+            self.assertIn("t_existing_cust", tgt_thrift.tables["brsk"])
+            self.assertEqual(tgt_thrift.tables["brsk"]["t_existing_cust"]["rows"], 5)
 
 
 if __name__ == "__main__":
