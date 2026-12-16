@@ -290,29 +290,33 @@ export class PluginView {
       )
     );
 
-    const connSelect = el(
-      "select",
-      {
-        className: "mac-input tk-header-conn-select",
-        "aria-label": "切换数据源",
-        onChange: (e) => {
-          syncSelectTitle(e.target);
-          this._setSelectedConnection(e.target.value, { syncTablesFromTree: true });
+    const showHeaderConnSelect = this.activeTab !== "ddl_extract_restore";
+    let connSelect = null;
+    if (showHeaderConnSelect) {
+      connSelect = el(
+        "select",
+        {
+          className: "mac-input tk-header-conn-select",
+          "aria-label": "切换数据源",
+          onChange: (e) => {
+            syncSelectTitle(e.target);
+            this._setSelectedConnection(e.target.value, { syncTablesFromTree: true });
+          },
         },
-      },
-      this.connections.length
-        ? this.connections.map((c) => {
-            const dbTag = String(c.db_type || "").trim();
-            const hasTag = dbTag && String(c.name || "").toLowerCase().includes(dbTag.toLowerCase());
-            return el("option", {
-              value: c.connection_id,
-              selected: c.connection_id === activeConnId,
-              text: hasTag || !dbTag ? c.name : `${c.name} (${dbTag})`,
-            });
-          })
-        : el("option", { value: "", text: "暂无数据源" })
-    );
-    syncSelectTitle(connSelect);
+        this.connections.length
+          ? this.connections.map((c) => {
+              const dbTag = String(c.db_type || "").trim();
+              const hasTag = dbTag && String(c.name || "").toLowerCase().includes(dbTag.toLowerCase());
+              return el("option", {
+                value: c.connection_id,
+                selected: c.connection_id === activeConnId,
+                text: hasTag || !dbTag ? c.name : `${c.name} (${dbTag})`,
+              });
+            })
+          : el("option", { value: "", text: "暂无数据源" })
+      );
+      syncSelectTitle(connSelect);
+    }
 
     return {
       center: seg,

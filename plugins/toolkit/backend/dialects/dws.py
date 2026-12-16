@@ -204,8 +204,8 @@ class DwsDialectAdapter(DialectAdapter):
         rows = session.probe_all(
             """
             SELECT n.nspname, c.relname, c.relkind
-            FROM pg_class c
-            JOIN pg_namespace n ON c.relnamespace = n.oid
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
             WHERE c.relkind IN ('r', 'p', 'v', 'm')
               AND NOT COALESCE(c.relispartition, false)
               AND n.nspname NOT LIKE 'pg_temp_%'
@@ -217,23 +217,30 @@ class DwsDialectAdapter(DialectAdapter):
             rows = session.query_all(
                 """
                 SELECT n.nspname, c.relname, c.relkind
-                FROM pg_class c
-                JOIN pg_namespace n ON c.relnamespace = n.oid
+                FROM pg_catalog.pg_class c
+                JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
                 WHERE c.relkind IN ('r', 'v', 'm')
                   AND n.nspname NOT LIKE 'pg_temp_%'
                   AND n.nspname NOT LIKE 'pg_toast%'
                 ORDER BY 1, 2
                 """
             )
+        explicit_schemas_low = {sp.lower() for sp, _, is_wild in rules if sp and not is_wild}
         matched: List[Tuple[str, str]] = []
         seen: set[Tuple[str, str]] = set()
         for r in rows:
             nsp = str(r[0] or "")
             rel = str(r[1] or "")
-            relkind = str(r[2] or "r").lower() if len(r) > 2 else "r"
-            if nsp.lower() in SYSTEM_SCHEMAS:
+            raw_rk = r[2] if len(r) > 2 else "r"
+            relkind = (
+                raw_rk.decode("ascii", "ignore") if isinstance(raw_rk, (bytes, bytearray)) else str(raw_rk or "r")
+            ).lower()
+            is_sys_sch = nsp.lower() in SYSTEM_SCHEMAS
+            if is_sys_sch and nsp.lower() not in explicit_schemas_low:
                 continue
             for sp, tp, is_wild in rules:
+                if is_sys_sch and is_wild:
+                    continue
                 # 通配符仅匹配物理表（含分区父表）；显式精确点名的视图仍纳入以便预检显式标红阻断
                 if is_wild and relkind not in ("r", "p"):
                     continue

@@ -518,13 +518,13 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.2.1",
+            version="1.2.2",
             summary=(
-                "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS 双向方言清洗、双库直连同步与离线快照搬迁、"
-                "63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"
+                "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS / 星环 Inceptor / ArgoDB 跨库直连同步与离线快照搬迁、"
+                "目标缺表自动新建、63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"
             ),
             status="active",
-            supported_dialects=("DWS", "POSTGRESQL", "SQLITE"),
+            supported_dialects=("DWS", "POSTGRESQL", "INCEPTOR", "ARGODB", "SQLITE"),
             requires_write_access=True,
             supports_plan=True,
             supports_cancel=True,
@@ -1500,6 +1500,7 @@ class DdlSyncTool(BaseTool):
                 tgt_dialect_id = "DWS" if tgt_env.get("is_dws") else tgt_dialect.capabilities.dialect_id
                 tgt_default_schema = tgt_dialect.get_current_schema(sess) or tgt_snap["default_schema"] or "public"
                 is_pg_family = tgt_dialect_id in ("POSTGRESQL", "DWS")
+                use_tx = bool(tgt_dialect.capabilities.supports_transactional_ddl) and not getattr(sess, "is_thrift", False)
 
                 orig_app_name = ""
                 orig_search_path = ""
@@ -1603,13 +1604,16 @@ class DdlSyncTool(BaseTool):
 
                         executed_sqls: List[str] = []
                         backup_name = ""
+                        bak_info: Optional[Dict[str, Any]] = None
+                        act_sch = eff_sch
                         restored_rows = 0
                         restore_note = ""
                         table_status = "SUCCESS"
                         action_kind = "NEW"
 
                         try:
-                            sess.begin()
+                            if use_tx:
+                                sess.begin()
                             lt_sql = tgt_dialect.apply_lock_timeout(sess, options["lock_timeout_sec"])
                             if lt_sql:
                                 executed_sqls.append(lt_sql)
@@ -1651,7 +1655,8 @@ class DdlSyncTool(BaseTool):
 
                             tgt_info = tgt_dialect.inspect_target_table_for_sync(sess, act_sch, tbl, env=tgt_env)
                             if tgt_info.get("exists") and options["existing_table_policy"] == "skip_existing":
-                                sess.rollback()
+                                if use_tx:
+                                    sess.rollback()
                                 skipped_cnt += 1
                                 dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
                                 msg = "目标表已存在，按策略跳过"
@@ -1690,7 +1695,6 @@ class DdlSyncTool(BaseTool):
                                 continue
 
                             # Stage 1: 安全备份老表（目标库无此表则直接新建）
-                            bak_info: Optional[Dict[str, Any]] = None
                             if tgt_info.get("exists"):
                                 action_kind = "REBUILD"
                                 bak_info = tgt_dialect.backup_existing_table(sess, tgt_info, bak_suffix, env=tgt_env)
@@ -1746,7 +1750,8 @@ class DdlSyncTool(BaseTool):
                                         table_status = "PARTIAL"
                                         restore_note = f"，但数据回插失败({rest_exc})，原数据安全保留在备份表 [{backup_name}]"
 
-                            sess.commit()
+                            if use_tx:
+                                sess.commit()
 
                             # 仅在表提交成功后，才将其延迟外键加入 Pass 2 队列（修复原存储过程隐患）
                             for fk_sql in san.deferred_fk_stmts:
@@ -1820,14 +1825,29 @@ class DdlSyncTool(BaseTool):
                                 },
                             )
                         except Exception as exc:
-                            try:
-                                sess.rollback()
-                            except Exception:
-                                pass
+                            err_str = str(exc)
+                            if use_tx:
+                                try:
+                                    sess.rollback()
+                                except Exception:
+                                    pass
+                            elif bak_info is not None and options["on_restore_error"] == "rollback" and backup_name:
+                                # 非事务 DDL 方言（如 Inceptor/ArgoDB）补偿回滚：清理半成品新表并将备份表还原回原名
+                                try:
+                                    b_sch = str(bak_info.get("backup_schema") or act_sch or eff_sch)
+                                    new_fq_rb = tgt_dialect.format_fq_table(act_sch or eff_sch, tbl)
+                                    bak_fq_rb = tgt_dialect.format_fq_table(b_sch, backup_name)
+                                    drop_rb = f"DROP TABLE IF EXISTS {new_fq_rb}"
+                                    ren_rb = f"ALTER TABLE {bak_fq_rb} RENAME TO {new_fq_rb}"
+                                    sess.execute(drop_rb)
+                                    sess.execute(ren_rb)
+                                    executed_sqls.extend([drop_rb, ren_rb])
+                                    err_str = f"{err_str}（已自动还原原表 {act_sch or eff_sch}.{tbl}）"
+                                except Exception:
+                                    err_str = f"{err_str}（原表备份保留为 {backup_name}）"
                             dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
                             failed_cnt += 1
                             failed_table_names.append(fq_disp)
-                            err_str = str(exc)
                             seq += 1
                             audit.append_item(
                                 run_id=run_id,
@@ -1886,7 +1906,8 @@ class DdlSyncTool(BaseTool):
                                 break
                             fk_t0 = time.perf_counter()
                             try:
-                                sess.begin()
+                                if use_tx:
+                                    sess.begin()
                                 tgt_dialect.apply_lock_timeout(sess, options["lock_timeout_sec"])
                                 if is_pg_family:
                                     _apply_local_search_path(
@@ -1896,7 +1917,8 @@ class DdlSyncTool(BaseTool):
                                         savepoint_name="sp_fk_sp",
                                     )
                                 sess.execute(fk_sql)
-                                sess.commit()
+                                if use_tx:
+                                    sess.commit()
                                 fk_succ += 1
                                 seq += 1
                                 audit.append_item(
@@ -1911,10 +1933,11 @@ class DdlSyncTool(BaseTool):
                                     executed_sql=fk_sql,
                                 )
                             except Exception as fk_exc:
-                                try:
-                                    sess.rollback()
-                                except Exception:
-                                    pass
+                                if use_tx:
+                                    try:
+                                        sess.rollback()
+                                    except Exception:
+                                        pass
                                 fk_fail += 1
                                 seq += 1
                                 audit.append_item(
@@ -2302,6 +2325,7 @@ class DdlSyncTool(BaseTool):
             ) as sess:
                 dialect.probe_runtime_mode(sess)
                 env = dialect.probe_ddl_env(sess)
+                use_tx = bool(dialect.capabilities.supports_transactional_ddl) and not getattr(sess, "is_thrift", False)
                 total = len(targets)
 
                 for idx, (sch, tbl) in enumerate(targets, start=1):
@@ -2316,14 +2340,16 @@ class DdlSyncTool(BaseTool):
                     t_item = time.perf_counter()
                     executed_sqls: List[str] = []
                     try:
-                        sess.begin()
+                        if use_tx:
+                            sess.begin()
                         lt_sql = dialect.apply_lock_timeout(sess, lock_timeout_sec)
                         if lt_sql:
                             executed_sqls.append(lt_sql)
                         res = dialect.drop_backup_table(sess, sch, tbl, cascade=cascade, env=env)
                         if res.get("executed_sql"):
                             executed_sqls.append(str(res["executed_sql"]))
-                        sess.commit()
+                        if use_tx:
+                            sess.commit()
 
                         dur_ms = int(round((time.perf_counter() - t_item) * 1000.0))
                         act_sch = str(res.get("actual_schema") or sch or "")
@@ -2368,10 +2394,11 @@ class DdlSyncTool(BaseTool):
                             }
                         )
                     except Exception as exc:
-                        try:
-                            sess.rollback()
-                        except Exception:
-                            pass
+                        if use_tx:
+                            try:
+                                sess.rollback()
+                            except Exception:
+                                pass
                         dur_ms = int(round((time.perf_counter() - t_item) * 1000.0))
                         failed_cnt += 1
                         failed_tables.append(fq_disp)

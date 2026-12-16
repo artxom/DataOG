@@ -115,7 +115,7 @@ class SqlExecResult:
 
 
 class ManagedDbSession:
-    """屏蔽 psycopg2 / jaydebeapi(JDBC) / sqlite3 等驱动差异的统一会话封装."""
+    """屏蔽 psycopg2 / jaydebeapi(JDBC) / InceptorThriftClient / sqlite3 等驱动差异的统一会话封装."""
 
     def __init__(
         self,
@@ -128,10 +128,14 @@ class ManagedDbSession:
         self.raw_conn = raw_conn
         self.db_type = str(db_type or "").upper()
         self.writable = bool(writable)
-        self.supports_savepoint = bool(supports_savepoint)
         self._is_sqlite = isinstance(raw_conn, sqlite3.Connection)
         self._jdbc_conn = getattr(raw_conn, "jconn", None) or getattr(raw_conn, "raw_jdbc_conn", None)
         self._is_jdbc = self._jdbc_conn is not None
+        self._is_thrift = (
+            not callable(getattr(raw_conn, "cursor", None))
+            and callable(getattr(raw_conn, "execute_query", None))
+        )
+        self.supports_savepoint = False if self._is_thrift else bool(supports_savepoint)
         self._param_style = self._detect_param_style()
         self._in_transaction = False
         self._probe_seq = 0
@@ -139,7 +143,101 @@ class ManagedDbSession:
         self._orig_isolation_level: Any = None
         self._capture_initial_state()
 
+    @property
+    def is_thrift(self) -> bool:
+        return self._is_thrift
+
+    @staticmethod
+    def _format_sql_literal(val: Any) -> str:
+        if val is None:
+            return "NULL"
+        if isinstance(val, bool):
+            return "TRUE" if val else "FALSE"
+        if isinstance(val, (int, float)):
+            return str(val)
+        return "'" + str(val).replace("'", "''") + "'"
+
+    @classmethod
+    def _inline_params_for_thrift(cls, sql: str, params: Sequence[Any]) -> str:
+        """为无 DB-API 绑定接口的 Thrift 客户端安全展开占位符（仅替换引号外 `%s` / `?`）."""
+        p_list = list(params)
+        p_idx = 0
+        out: List[str] = []
+        i = 0
+        n = len(sql)
+        in_sq = False
+        in_dq = False
+        in_bt = False
+        while i < n:
+            ch = sql[i]
+            if in_sq:
+                out.append(ch)
+                if ch == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        out.append("'")
+                        i += 2
+                        continue
+                    in_sq = False
+                i += 1
+                continue
+            if in_dq:
+                out.append(ch)
+                if ch == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        out.append('"')
+                        i += 2
+                        continue
+                    in_dq = False
+                i += 1
+                continue
+            if in_bt:
+                out.append(ch)
+                if ch == "`":
+                    in_bt = False
+                i += 1
+                continue
+            if ch == "'":
+                in_sq = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "`":
+                in_bt = True
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "%" and i + 1 < n and sql[i + 1] == "%":
+                out.append("%")
+                i += 2
+                continue
+            if ((ch == "%" and i + 1 < n and sql[i + 1] == "s") or ch == "?") and p_idx < len(p_list):
+                out.append(cls._format_sql_literal(p_list[p_idx]))
+                p_idx += 1
+                i += 2 if ch == "%" else 1
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    def _execute_thrift_query(self, sql: str, *, max_rows: int) -> List[Any]:
+        """兼容 Data.O.G 原生 InceptorThriftClient(sql, max_rows=...) 与轻量 mock(sql) 接口."""
+        try:
+            res = self.raw_conn.execute_query(sql, max_rows=max_rows)
+        except TypeError as exc:
+            if "max_rows" in str(exc):
+                res = self.raw_conn.execute_query(sql)
+            else:
+                raise
+        return list(res or [])
+
     def _detect_param_style(self) -> str:
+        if self._is_thrift:
+            return "pyformat"
         if self._is_jdbc or self._is_sqlite:
             return "qmark"
         mod_name = type(self.raw_conn).__module__ or ""
@@ -153,6 +251,8 @@ class ManagedDbSession:
         return "pyformat"
 
     def _capture_initial_state(self) -> None:
+        if self._is_thrift:
+            return
         try:
             if self._is_jdbc and self._jdbc_conn is not None:
                 self._orig_autocommit = bool(self._jdbc_conn.getAutoCommit())
@@ -165,7 +265,7 @@ class ManagedDbSession:
 
     def _rollback_implicit_tx(self) -> None:
         """清理非显式事务状态下的底层隐式事务或已中止事务（防 PG/DWS INERROR 事务污染）."""
-        if self._is_sqlite or self._in_transaction:
+        if self._is_thrift or self._is_sqlite or self._in_transaction:
             return
         try:
             self.raw_conn.rollback()
@@ -182,6 +282,8 @@ class ManagedDbSession:
 
     def set_autocommit(self, enabled: bool, *, strict: bool = False) -> bool:
         flag = bool(enabled)
+        if self._is_thrift:
+            return True
         if self._is_sqlite:
             # SQLite 在 isolation_level=None 模式下为自动提交，显式 BEGIN 开启事务
             try:
@@ -221,6 +323,8 @@ class ManagedDbSession:
     def begin(self) -> None:
         if not self.writable:
             raise RuntimeError("只读会话不允许开启写入事务")
+        if self._is_thrift:
+            return
         if self._in_transaction:
             return
         if self._is_sqlite:
@@ -237,6 +341,9 @@ class ManagedDbSession:
         self._in_transaction = True
 
     def commit(self) -> None:
+        if self._is_thrift:
+            self._in_transaction = False
+            return
         if not self._in_transaction:
             return
         if self._is_sqlite:
@@ -258,6 +365,9 @@ class ManagedDbSession:
             self._in_transaction = False
 
     def rollback(self) -> None:
+        if self._is_thrift:
+            self._in_transaction = False
+            return
         if not self._in_transaction:
             # 即便未显式标记，也尝试清理底层可能存在的隐式事务
             self._rollback_implicit_tx()
@@ -282,6 +392,9 @@ class ManagedDbSession:
 
     def cleanup_for_pool(self) -> None:
         """归还底座暖连接池前强制回滚未提交事务并恢复原始 autocommit，严防污染连接池."""
+        if self._is_thrift:
+            self._in_transaction = False
+            return
         try:
             if self._in_transaction:
                 self.rollback()
@@ -309,6 +422,23 @@ class ManagedDbSession:
         if not clean_sql:
             return SqlExecResult(rowcount=0)
         t0 = time.perf_counter()
+        if self._is_thrift:
+            exec_sql = self._inline_params_for_thrift(clean_sql, params) if params is not None else clean_sql
+            max_rows = 0 if fetch == "all" else 1
+            raw_rows = self._execute_thrift_query(exec_sql, max_rows=max_rows)
+            rows: List[Tuple[Any, ...]] = []
+            if fetch == "one":
+                if raw_rows:
+                    first = raw_rows[0]
+                    rows = [tuple(normalize_db_value(v) for v in (first if isinstance(first, (list, tuple)) else (first,)))]
+            elif fetch == "all":
+                rows = [
+                    tuple(normalize_db_value(v) for v in (r if isinstance(r, (list, tuple)) else (r,)))
+                    for r in raw_rows
+                ]
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+            return SqlExecResult(rowcount=-1, columns=[], rows=rows, elapsed_ms=elapsed_ms)
+
         cur = self.raw_conn.cursor()
         try:
             if params is not None:
@@ -317,7 +447,7 @@ class ManagedDbSession:
             else:
                 cur.execute(clean_sql)
             cols = [str(d[0]) for d in (cur.description or [])]
-            rows: List[Tuple[Any, ...]] = []
+            rows = []
             if fetch == "one":
                 one = cur.fetchone()
                 if one is not None:

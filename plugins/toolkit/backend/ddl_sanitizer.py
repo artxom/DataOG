@@ -73,10 +73,28 @@ _PARTITION_OF_RE = re.compile(
     re.IGNORECASE,
 )
 _CREATE_TABLE_RE = re.compile(
-    r"^CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\b",
+    r"^CREATE\s+(?:(?:EXTERNAL|UNLOGGED|GLOBAL\s+TEMP|TEMP|TEMPORARY|TRANSACTIONAL)\s+)*TABLE\b",
     re.IGNORECASE,
 )
 _CREATE_INDEX_RE = re.compile(r"^CREATE\s+(?:UNIQUE\s+)?INDEX\b", re.IGNORECASE)
+
+INCEPTOR_DIALECTS: FrozenSet[str] = frozenset({"INCEPTOR", "ARGODB"})
+INCEPTOR_VOLATILE_TBLPROPERTIES: FrozenSet[str] = frozenset(
+    {
+        "transient_lastddltime",
+        "numfiles",
+        "numrows",
+        "rawdatasize",
+        "totalsize",
+        "column_stats_accurate",
+        "last_modified_by",
+        "last_modified_time",
+        "stats_generated_via_stats_task",
+        "numpartitions",
+        "totalnumberfiles",
+        "bucketing_version",
+    }
+)
 
 _EXCLUDED_BACKUP_PATTERNS = (
     re.compile(r"^ddl_sync_meta$", re.IGNORECASE),
@@ -104,7 +122,7 @@ _SYSTEM_SCHEMAS_LOWER = frozenset(
     }
 )
 
-_IDENT_PART = r'(?:"(?:[^"]|"")+"|[a-zA-Z_][a-zA-Z0-9_$]*)'
+_IDENT_PART = r'(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|[a-zA-Z_][a-zA-Z0-9_$]*)'
 
 
 def is_excluded_backup_table(table_name: str) -> bool:
@@ -117,7 +135,7 @@ def is_excluded_backup_table(table_name: str) -> bool:
 
 def is_system_schema(schema_name: str) -> bool:
     """判断 Schema 是否属于数据库系统目录（严禁执行清理/删除）."""
-    low = str(schema_name or "").strip().strip('"').lower()
+    low = str(schema_name or "").strip().strip('"').strip("`").lower()
     if not low:
         return False
     return low in _SYSTEM_SCHEMAS_LOWER or low.startswith("pg_toast") or low.startswith("pg_temp")
@@ -148,8 +166,8 @@ def is_ddl_sync_backup_table(table_name: str) -> bool:
     return parse_ddl_sync_backup_table(table_name) is not None
 
 
-def split_sql_statements(sql_text: str) -> List[str]:
-    """引号/注释/美元引号感知的 SQL 语句切分器（修复原版非 E'...' 字符串反斜杠误判）."""
+def split_sql_statements(sql_text: str, *, backslash_escapes: bool = False) -> List[str]:
+    """引号/注释/美元引号感知的 SQL 语句切分器（默认保护 PG 标准 'C:\\'，Inceptor/Hive 模式启用反斜杠转义）."""
     src = str(sql_text or "")
     n = len(src)
     if n == 0:
@@ -161,6 +179,7 @@ def split_sql_statements(sql_text: str) -> List[str]:
     in_squote = False
     in_squote_escape = False
     in_dquote = False
+    in_bquote = False
     in_line_cmt = False
     block_cmt_depth = 0
     dollar_tag: Optional[str] = None
@@ -234,6 +253,19 @@ def split_sql_statements(sql_text: str) -> List[str]:
                 pos += 1
             continue
 
+        if in_bquote:
+            buf.append(ch)
+            if ch == "`":
+                if pos + 1 < n and src[pos + 1] == "`":
+                    buf.append("`")
+                    pos += 2
+                else:
+                    in_bquote = False
+                    pos += 1
+            else:
+                pos += 1
+            continue
+
         # 顶层 SQL 语境
         if ch2 == "--":
             in_line_cmt = True
@@ -245,14 +277,18 @@ def split_sql_statements(sql_text: str) -> List[str]:
             pos += 2
         elif ch == "'":
             in_squote = True
-            # 仅对 PostgreSQL 显式 E'...' / e'...' 启用反斜杠转义，保护标准 'C:\' 字面量
+            # 默认仅对 PostgreSQL 显式 E'...' / e'...' 启用反斜杠转义，保护标准 'C:\' 字面量；Hive/Inceptor 模式按参数开启
             prev_is_e = pos > 0 and src[pos - 1] in ("E", "e")
             before_e_ok = pos < 2 or not (src[pos - 2].isalnum() or src[pos - 2] in ("_", "$"))
-            in_squote_escape = bool(prev_is_e and before_e_ok)
+            in_squote_escape = bool(backslash_escapes or (prev_is_e and before_e_ok))
             buf.append(ch)
             pos += 1
         elif ch == '"':
             in_dquote = True
+            buf.append(ch)
+            pos += 1
+        elif ch == "`":
+            in_bquote = True
             buf.append(ch)
             pos += 1
         elif ch == "$":
@@ -336,15 +372,19 @@ def classify_ddl_statement(stmt: str) -> str:
 
 
 def _scan_balanced_paren(sql: str, open_paren_idx: int) -> int:
-    """从 '(' 位置扫描到配对 ')' 的下一个索引（感知单双引号）; 若未闭合则返回 len(sql)."""
+    """从 '(' 位置扫描到配对 ')' 的下一个索引（感知单双引号与反引号）; 若未闭合则返回 len(sql)."""
     n = len(sql)
     pos = open_paren_idx + 1
     depth = 1
     in_sq = False
     in_dq = False
+    in_bt = False
     while pos < n and depth > 0:
         ch = sql[pos]
         if in_sq:
+            if ch == "\\":
+                pos += 2
+                continue
             if ch == "'":
                 if pos + 1 < n and sql[pos + 1] == "'":
                     pos += 2
@@ -356,11 +396,19 @@ def _scan_balanced_paren(sql: str, open_paren_idx: int) -> int:
                     pos += 2
                     continue
                 in_dq = False
+        elif in_bt:
+            if ch == "`":
+                if pos + 1 < n and sql[pos + 1] == "`":
+                    pos += 2
+                    continue
+                in_bt = False
         else:
             if ch == "'":
                 in_sq = True
             elif ch == '"':
                 in_dq = True
+            elif ch == "`":
+                in_bt = True
             elif ch == "(":
                 depth += 1
             elif ch == ")":
@@ -510,8 +558,14 @@ def _make_schema_prefix_re(old_schema: str) -> re.Pattern[str]:
     return re.compile(rf'(?:"{esc}"|{esc})\s*\.', re.IGNORECASE)
 
 
-def _should_replace_schema_token(raw_schema_tok: str, old_clean: str, new_clean: str) -> bool:
-    """判断已有 Schema 前缀是否需要重写为目标 Schema（含跨 Schema 映射与大小写精确对齐）."""
+def _should_replace_schema_token(
+    raw_schema_tok: str,
+    old_clean: str,
+    new_clean: str,
+    *,
+    quote_char: str = '"',
+) -> bool:
+    """判断已有 Schema 前缀是否需要重写为目标 Schema（含跨 Schema 映射、引号方言转换与大小写精确对齐）."""
     if not new_clean:
         return False
     found_clean = _unquote_ident(raw_schema_tok)
@@ -522,10 +576,14 @@ def _should_replace_schema_token(raw_schema_tok: str, old_clean: str, new_clean:
     )
     if not matches_source:
         return False
+    # 跨引号方言转换（如 PG/DWS "..." 与 Inceptor `...` 互转）
+    other_q = "`" if quote_char == '"' else '"'
+    if len(raw_schema_tok) >= 2 and raw_schema_tok[0] == other_q and raw_schema_tok[-1] == other_q:
+        return True
     if found_clean != new_clean:
         return True
-    # 目标 Schema 含大写或特殊字符而源码未加双引号时，必须补引号防止 PG/DWS 自动折叠小写
-    is_quoted = len(raw_schema_tok) >= 2 and raw_schema_tok[0] == '"' and raw_schema_tok[-1] == '"'
+    # 目标 Schema 含大写或特殊字符而源码未加引号时，必须补引号防止自动折叠小写
+    is_quoted = len(raw_schema_tok) >= 2 and raw_schema_tok[0] == quote_char and raw_schema_tok[-1] == quote_char
     if not is_quoted and (new_clean != new_clean.lower()):
         return True
     return False
@@ -538,9 +596,10 @@ def _rewrite_or_qualify_two_part(
     new_clean: str,
     *,
     suffix_lookahead: str = "",
+    quote_char: str = '"',
 ) -> Tuple[str, bool]:
-    """重写已有 Schema 前缀，或为无 Schema 前缀对象补齐 `"new_clean".`；返回 (new_stmt, qualified_unprefixed)."""
-    q_new = f"{_quote_ident(new_clean)}."
+    """重写已有 Schema 前缀，或为无 Schema 前缀对象补齐 `<q>new_clean<q>.`；返回 (new_stmt, qualified_unprefixed)."""
+    q_new = f"{_quote_ident(new_clean, quote_char)}."
     pat = re.compile(
         prefix_pat + rf"({_IDENT_PART})(?:\s*\.\s*({_IDENT_PART}))?" + suffix_lookahead,
         re.IGNORECASE,
@@ -551,9 +610,26 @@ def _rewrite_or_qualify_two_part(
         nonlocal qualified
         lead, tok1, tok2 = m.group(1), m.group(2), m.group(3)
         if tok2 is not None:
-            if _should_replace_schema_token(tok1, old_clean, new_clean):
+            if _should_replace_schema_token(tok1, old_clean, new_clean, quote_char=quote_char):
                 return f"{lead}{q_new}{tok2}"
             return m.group(0)
+        # 兼容 Hive / Inceptor SHOW CREATE TABLE 常见的单反引号合并写法 `db.tbl`
+        if quote_char == "`" and len(tok1) >= 2 and tok1[0] == "`" and tok1[-1] == "`":
+            unq1 = _unquote_ident(tok1)
+            if "." in unq1:
+                inner_sch, inner_tbl = unq1.split(".", 1)
+                inner_sch_c = inner_sch.strip()
+                inner_tbl_c = inner_tbl.strip()
+                if inner_sch_c and inner_tbl_c:
+                    target_sch = (
+                        new_clean
+                        if (
+                            (old_clean and inner_sch_c.lower() == old_clean.lower())
+                            or inner_sch_c.lower() == new_clean.lower()
+                        )
+                        else inner_sch_c
+                    )
+                    return f"{lead}{_quote_ident(target_sch, '`')}.{_quote_ident(inner_tbl_c, '`')}"
         qualified = True
         return f"{lead}{q_new}{tok1}"
 
@@ -630,27 +706,32 @@ def rewrite_statement_schema(
     if not new_clean:
         return stmt
 
+    q_ch = "`" if norm_dialect in INCEPTOR_DIALECTS else '"'
+
     if kind == "CREATE_TABLE":
         out, _ = _rewrite_or_qualify_two_part(
             stmt,
-            r"^(CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)",
+            r"^(CREATE\s+(?:(?:EXTERNAL|UNLOGGED|GLOBAL\s+TEMP|TEMP|TEMPORARY|TRANSACTIONAL)\s+)*TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)",
             old_clean,
             new_clean,
+            quote_char=q_ch,
         )
         return out
 
     if kind == "PARTITION_OF":
         out, _ = _rewrite_or_qualify_two_part(
             stmt,
-            r"^(CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)",
+            r"^(CREATE\s+(?:(?:EXTERNAL|UNLOGGED|GLOBAL\s+TEMP|TEMP|TEMPORARY|TRANSACTIONAL)\s+)*TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?)",
             old_clean,
             new_clean,
+            quote_char=q_ch,
         )
         out, _ = _rewrite_or_qualify_two_part(
             out,
             r"(\bPARTITION\s+OF\s+)",
             old_clean,
             new_clean,
+            quote_char=q_ch,
         )
         return out
 
@@ -660,6 +741,7 @@ def rewrite_statement_schema(
             rf"^(CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:(?!ON\b){_IDENT_PART}\s+)?ON\s+(?:ONLY\s+)?)",
             old_clean,
             new_clean,
+            quote_char=q_ch,
         )
         return out
 
@@ -906,6 +988,242 @@ def _sanitize_create_table_to_dws(sql: str, *, has_jsonb: bool, notes: List[str]
     return out
 
 
+def _convert_dquotes_to_backticks(sql: str) -> str:
+    """将 SQL 中引号外的双引号标识符 `"ident"` 转为反引号 `` `ident` ``（保护单引号字面量）."""
+    out: List[str] = []
+    i = 0
+    n = len(sql)
+    in_sq = False
+    while i < n:
+        ch = sql[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "\\":
+                if i + 1 < n:
+                    out.append(sql[i + 1])
+                    i += 2
+                    continue
+            elif ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    out.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            j = i + 1
+            buf: List[str] = []
+            while j < n:
+                if sql[j] == '"':
+                    if j + 1 < n and sql[j + 1] == '"':
+                        buf.append('"')
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                buf.append(sql[j])
+                j += 1
+            ident = "".join(buf).replace("`", "``")
+            out.append(f"`{ident}`")
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_csv_quoted(text: str) -> List[str]:
+    """按顶层逗号拆分参数列表（感知单引号与括号）."""
+    parts: List[str] = []
+    buf: List[str] = []
+    in_sq = False
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "\\":
+                if i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+            elif ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+        else:
+            if ch == "'":
+                in_sq = True
+                buf.append(ch)
+            elif ch == "(":
+                depth += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                piece = "".join(buf).strip()
+                if piece:
+                    parts.append(piece)
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _filter_inceptor_tblproperties(sql: str, volatile_keys: FrozenSet[str]) -> Tuple[str, List[str]]:
+    """过滤 Inceptor / Hive `TBLPROPERTIES (...)` 中的源集群统计类动态属性，保留事务/压缩/存储关键属性."""
+    open_col_idx = sql.find("(")
+    search_start = _scan_balanced_paren(sql, open_col_idx) if open_col_idx != -1 else 0
+    m = re.search(r"(\s*)\bTBLPROPERTIES\s*\(", sql[search_start:], re.IGNORECASE)
+    if not m:
+        return sql, []
+    abs_start = search_start + m.start()
+    open_p = search_start + m.end() - 1
+    close_p = _scan_balanced_paren(sql, open_p)
+    inner = sql[open_p + 1 : max(open_p + 1, close_p - 1)]
+
+    entries = _split_top_level_csv_quoted(inner)
+    kept: List[str] = []
+    removed: List[str] = []
+    for entry in entries:
+        if "=" not in entry:
+            kept.append(entry)
+            continue
+        k_raw = entry.split("=", 1)[0].strip()
+        k_clean = k_raw.strip("'\"` ").lower()
+        if k_clean in volatile_keys:
+            removed.append(k_clean)
+        else:
+            kept.append(entry)
+
+    if not removed:
+        return sql, []
+    if kept:
+        replacement = "\nTBLPROPERTIES (\n  " + ",\n  ".join(kept) + "\n)"
+    else:
+        replacement = ""
+    updated = sql[:abs_start] + replacement + sql[close_p:]
+    return updated, removed
+
+
+def _strip_inceptor_location(sql: str) -> Tuple[str, bool]:
+    """剥离列定义区之后的 `LOCATION '...'`（避免跨集群同步指向源集群 HDFS Nameservice 路径）."""
+    open_col_idx = sql.find("(")
+    if open_col_idx == -1:
+        return sql, False
+    tail_start = _scan_balanced_paren(sql, open_col_idx)
+    head = sql[:tail_start]
+    tail = sql[tail_start:]
+    loc_re = re.compile(r"\s+\bLOCATION\s+'(?:[^'\\]|\\.|'')*'", re.IGNORECASE)
+    new_tail, cnt = loc_re.subn("", tail)
+    if cnt <= 0:
+        return sql, False
+    return head + new_tail, True
+
+
+def _sanitize_create_table_to_inceptor(sql: str, *, include_partitions: bool, notes: List[str]) -> str:
+    """将 Inceptor/ArgoDB（或跨方言 PG/DWS）CREATE TABLE 清洗为目标 Inceptor/ArgoDB 可执行 DDL."""
+    out = sql.strip()
+    is_hive_style = bool(
+        re.search(
+            r"\b(?:STORED\s+AS|ROW\s+FORMAT|TBLPROPERTIES|CLUSTERED\s+BY|PARTITIONED\s+BY|STORED\s+BY)\b",
+            out,
+            re.IGNORECASE,
+        )
+        or "`" in out
+    )
+
+    if not is_hive_style:
+        # 跨方言（如 PG/DWS → Inceptor）基础语法适配
+        out = _strip_common_env_clauses(out, notes)
+        for pat, label in (
+            (r"^CREATE\s+UNLOGGED\s+TABLE\b", "移除 UNLOGGED 修饰"),
+            (r",\s*PARTIAL\s+CLUSTER\s+KEY\s*\([^\)]+\)", "剥离 PARTIAL CLUSTER KEY"),
+            (
+                r"\s+DISTRIBUTE\s+BY\s+(?:HASH\s*\([^\)]+\)|MODULO\s*\([^\)]+\)|REPLICATION|ROUND\s*ROBIN|RANGE\s*\([^\)]+\)\s*\([^\)]+\)|LIST\s*\([^\)]+\)\s*\([^\)]+\))",
+                "剥离 DISTRIBUTE BY",
+            ),
+            (r"\s+(?:ENABLE|DISABLE)\s+ROW\s+MOVEMENT\s*$", "剥离 ROW MOVEMENT"),
+            (r"\s+NOT\s+ENFORCED\b", "剥离 NOT ENFORCED"),
+        ):
+            repl = "CREATE TABLE" if "UNLOGGED" in pat else ""
+            nxt = re.sub(pat, repl, out, flags=re.IGNORECASE)
+            if nxt != out:
+                out = nxt
+                _add_note(notes, label)
+        out, stripped_part = strip_dws_inline_partition_clause(out)
+        if stripped_part:
+            _add_note(notes, "剥离 DWS 内联分区定义")
+        out = re.sub(r"\s*\bWITH\s*\([^()]*\)", "", out, flags=re.IGNORECASE)
+        out = re.sub(
+            r"\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT)\s+AS\s+IDENTITY(?:\s*\([^\)]*\))?",
+            "",
+            out,
+            flags=re.IGNORECASE,
+        )
+        out = re.sub(r"::[a-zA-Z0-9_ \"()]+", "", out)
+        for pat, repl in (
+            (r"\bcharacter\s+varying\b", "VARCHAR"),
+            (r"\bcharacter\b", "CHAR"),
+            (r"\btimestamp(?:\s*\(\s*\d+\s*\))?\s+(?:without|with)\s+time\s+zone\b", "TIMESTAMP"),
+            (r"\bdouble\s+precision\b", "DOUBLE"),
+            (r"\bsmallserial\b", "SMALLINT"),
+            (r"\bbigserial\b", "BIGINT"),
+            (r"\bserial\b", "INT"),
+            (r"\binteger\b", "INT"),
+            (r"\bnumeric\b", "DECIMAL"),
+            (r"\btext\b", "STRING"),
+            (r"\bbytea\b", "BINARY"),
+        ):
+            out = re.sub(pat, repl, out, flags=re.IGNORECASE)
+        if '"' in out:
+            out = _convert_dquotes_to_backticks(out)
+        _add_note(notes, "跨方言适配 Inceptor/Hive 建表语法")
+        return out.strip()
+
+    # 原生 Inceptor / ArgoDB DDL 清洗：完整保留列定义、注释、分区、分桶与存储格式，仅剥离源集群路径与动态统计属性
+    out, stripped_loc = _strip_inceptor_location(out)
+    if stripped_loc:
+        _add_note(notes, "剥离源集群 LOCATION（由目标库自动分配存储路径）")
+
+    out, removed_props = _filter_inceptor_tblproperties(out, INCEPTOR_VOLATILE_TBLPROPERTIES)
+    if removed_props:
+        sample = ", ".join(removed_props[:3]) + ("…" if len(removed_props) > 3 else "")
+        _add_note(notes, f"清理源库动态统计属性 ({sample})")
+
+    if not include_partitions:
+        open_col = out.find("(")
+        if open_col != -1:
+            tail_start = _scan_balanced_paren(out, open_col)
+            head, tail = out[:tail_start], out[tail_start:]
+            pm = re.search(r"\s+PARTITIONED\s+BY\s+(?:RANGE\s*)?\(", tail, re.IGNORECASE)
+            if pm:
+                end_p = _scan_balanced_paren(tail, pm.end() - 1)
+                # 兼容 RANGE 分区后紧跟的分区定义括号 (...)
+                m_extra = re.match(r"^\s*\(", tail[end_p:])
+                if m_extra:
+                    end_p = _scan_balanced_paren(tail, end_p + m_extra.end() - 1)
+                out = head + tail[: pm.start()] + tail[end_p:]
+                _add_note(notes, "按策略剥离 PARTITIONED BY 分区定义")
+
+    return out.strip()
+
+
 def _sanitize_create_table_to_sqlite(sql: str, notes: List[str]) -> str:
     """将 PG/DWS/SQLite CREATE TABLE 适配为 SQLite 可执行语法（用于离线沙箱与本地测试）."""
     out = _sanitize_create_table_to_pg(sql, pg_ver_num=160000, notes=notes)
@@ -981,10 +1299,15 @@ def sanitize_ddl_for_target(
 ) -> SanitizedDdlPlan:
     """将源表 DDL 文本按目标数据库方言与同步策略清洗为结构化可执行计划."""
     norm_target = str(target_dialect or "POSTGRESQL").strip().upper()
-    if norm_target in ("PG", "POSTGRES"):
+    if norm_target in ("PG", "POSTGRES", "PGSQL"):
         norm_target = "POSTGRESQL"
+    elif norm_target in ("TRANSWARP_INCEPTOR", "TDH", "HIVE"):
+        norm_target = "INCEPTOR"
+    elif norm_target == "HOLODESK":
+        norm_target = "ARGODB"
+    is_inceptor_target = norm_target in INCEPTOR_DIALECTS
 
-    stmts = split_sql_statements(ddl_content)
+    stmts = split_sql_statements(ddl_content, backslash_escapes=is_inceptor_target)
     plan = SanitizedDdlPlan()
     eff_source_schema = str(source_schema or "").strip()
     eff_target_schema = str(target_schema or "").strip() or eff_source_schema
@@ -1006,11 +1329,17 @@ def sanitize_ddl_for_target(
             continue
 
         if kind == "COMMENT":
-            if not include_comments or norm_target == "SQLITE":
-                reason = "SQLite 不支持 COMMENT ON" if norm_target == "SQLITE" else "已关闭注释同步"
+            if not include_comments or norm_target == "SQLITE" or is_inceptor_target:
+                reason = (
+                    "Inceptor 表/列注释内联于 CREATE TABLE，跳过 PG COMMENT ON"
+                    if is_inceptor_target
+                    else ("SQLite 不支持 COMMENT ON" if norm_target == "SQLITE" else "已关闭注释同步")
+                )
                 plan.skipped_stmts.append((reason, raw_stmt))
                 if norm_target == "SQLITE":
                     _add_note(plan.transformations, "跳过 COMMENT ON (SQLite)")
+                elif is_inceptor_target:
+                    _add_note(plan.transformations, "跳过 PG COMMENT ON (Inceptor)")
                 continue
             cleaned = strip_leading_comments(raw_stmt)
             remapped = rewrite_statement_schema(
@@ -1022,9 +1351,15 @@ def sanitize_ddl_for_target(
             continue
 
         if kind == "FOREIGN_KEY":
-            if not include_foreign_keys or norm_target == "SQLITE":
-                reason = "SQLite 不支持 ALTER TABLE ADD FOREIGN KEY" if norm_target == "SQLITE" else "已关闭外键同步"
+            if not include_foreign_keys or norm_target == "SQLITE" or is_inceptor_target:
+                reason = (
+                    "Inceptor 不支持延迟 ALTER TABLE ADD FOREIGN KEY"
+                    if is_inceptor_target
+                    else ("SQLite 不支持 ALTER TABLE ADD FOREIGN KEY" if norm_target == "SQLITE" else "已关闭外键同步")
+                )
                 plan.skipped_stmts.append((reason, raw_stmt))
+                if is_inceptor_target:
+                    _add_note(plan.transformations, "跳过外键约束 (Inceptor)")
                 continue
             cleaned = strip_leading_comments(raw_stmt)
             remapped = rewrite_statement_schema(
@@ -1036,10 +1371,10 @@ def sanitize_ddl_for_target(
             continue
 
         if kind == "PARTITION_OF":
-            if not include_partitions or norm_target in ("DWS", "SQLITE"):
+            if not include_partitions or norm_target in ("DWS", "SQLITE") or is_inceptor_target:
                 reason = (
                     f"{norm_target} 不支持 PG 声明式 PARTITION OF"
-                    if norm_target in ("DWS", "SQLITE")
+                    if (norm_target in ("DWS", "SQLITE") or is_inceptor_target)
                     else "已关闭声明式子分区同步"
                 )
                 plan.skipped_stmts.append((reason, raw_stmt))
@@ -1061,6 +1396,10 @@ def sanitize_ddl_for_target(
                 cleaned = _sanitize_create_table_to_dws(cleaned, has_jsonb=target_has_jsonb, notes=plan.transformations)
             elif norm_target == "SQLITE":
                 cleaned = _sanitize_create_table_to_sqlite(cleaned, notes=plan.transformations)
+            elif is_inceptor_target:
+                cleaned = _sanitize_create_table_to_inceptor(
+                    cleaned, include_partitions=include_partitions, notes=plan.transformations
+                )
             else:
                 cleaned = _sanitize_create_table_to_pg(cleaned, pg_ver_num=target_pg_ver_num, notes=plan.transformations)
             remapped = rewrite_statement_schema(
@@ -1072,8 +1411,11 @@ def sanitize_ddl_for_target(
             continue
 
         if kind == "CREATE_INDEX":
-            if not include_indexes:
-                plan.skipped_stmts.append(("已关闭索引同步", raw_stmt))
+            if not include_indexes or is_inceptor_target:
+                reason = "Inceptor 跳过通用 CREATE INDEX 语句" if is_inceptor_target else "已关闭索引同步"
+                plan.skipped_stmts.append((reason, raw_stmt))
+                if is_inceptor_target:
+                    _add_note(plan.transformations, "跳过 CREATE INDEX (Inceptor)")
                 continue
             cleaned = strip_leading_comments(raw_stmt)
             cleaned = _sanitize_create_index(cleaned, target_dialect=norm_target, notes=plan.transformations)
@@ -1159,6 +1501,8 @@ def build_restore_column_select_expr(
     norm_d = str(target_dialect or "POSTGRESQL").strip().upper()
     if norm_d == "SQLITE":
         return q_old, True
+    if norm_d in INCEPTOR_DIALECTS:
+        return f"CAST({q_old} AS {new_type})", True
 
     if n_low == "date":
         return f"NULLIF(trim({q_old}::text), '')::date", True
@@ -1193,12 +1537,18 @@ def extract_ddl_column_names(ddl_content: str) -> List[str]:
         depth = 0
         in_sq = False
         in_dq = False
+        in_bt = False
         i = 0
         while i < len(body):
             ch = body[i]
             if in_sq:
                 buf.append(ch)
-                if ch == "'":
+                if ch == "\\":
+                    if i + 1 < len(body):
+                        buf.append(body[i + 1])
+                        i += 2
+                        continue
+                elif ch == "'":
                     if i + 1 < len(body) and body[i + 1] == "'":
                         buf.append("'")
                         i += 2
@@ -1212,12 +1562,23 @@ def extract_ddl_column_names(ddl_content: str) -> List[str]:
                         i += 2
                         continue
                     in_dq = False
+            elif in_bt:
+                buf.append(ch)
+                if ch == "`":
+                    if i + 1 < len(body) and body[i + 1] == "`":
+                        buf.append("`")
+                        i += 2
+                        continue
+                    in_bt = False
             else:
                 if ch == "'":
                     in_sq = True
                     buf.append(ch)
                 elif ch == '"':
                     in_dq = True
+                    buf.append(ch)
+                elif ch == "`":
+                    in_bt = True
                     buf.append(ch)
                 elif ch == "(":
                     depth += 1
@@ -1244,7 +1605,7 @@ def extract_ddl_column_names(ddl_content: str) -> List[str]:
             if not m:
                 continue
             ident = _unquote_ident(m.group(1))
-            if ident.lower() in skip_heads and not m.group(1).startswith('"'):
+            if ident.lower() in skip_heads and not m.group(1).startswith(('"', "`")):
                 continue
             if ident and ident not in cols:
                 cols.append(ident)
@@ -1258,14 +1619,20 @@ def extract_table_target_from_statement(stmt: str, default_schema: str = "public
     head = strip_leading_comments(stmt)
     if kind in ("CREATE_TABLE", "PARTITION_OF"):
         m = re.search(
-            rf"^CREATE\s+(?:UNLOGGED\s+|GLOBAL\s+TEMP\s+|TEMP\s+|TEMPORARY\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({_IDENT_PART})(?:\s*\.\s*({_IDENT_PART}))?",
+            rf"^CREATE\s+(?:(?:EXTERNAL|UNLOGGED|GLOBAL\s+TEMP|TEMP|TEMPORARY|TRANSACTIONAL)\s+)*TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({_IDENT_PART})(?:\s*\.\s*({_IDENT_PART}))?",
             head,
             re.IGNORECASE,
         )
         if m:
             if m.group(2):
                 return _unquote_ident(m.group(1)), _unquote_ident(m.group(2))
-            return default_schema, _unquote_ident(m.group(1))
+            tok1 = m.group(1)
+            unq1 = _unquote_ident(tok1)
+            if len(tok1) >= 2 and tok1[0] == "`" and tok1[-1] == "`" and "." in unq1:
+                s_p, t_p = unq1.split(".", 1)
+                if s_p.strip() and t_p.strip():
+                    return s_p.strip(), t_p.strip()
+            return default_schema, unq1
     elif kind == "CREATE_INDEX":
         m = re.search(
             rf"\bON\s+(?:ONLY\s+)?({_IDENT_PART})(?:\s*\.\s*({_IDENT_PART}))?",
@@ -1275,7 +1642,13 @@ def extract_table_target_from_statement(stmt: str, default_schema: str = "public
         if m:
             if m.group(2):
                 return _unquote_ident(m.group(1)), _unquote_ident(m.group(2))
-            return default_schema, _unquote_ident(m.group(1))
+            tok1 = m.group(1)
+            unq1 = _unquote_ident(tok1)
+            if len(tok1) >= 2 and tok1[0] == "`" and tok1[-1] == "`" and "." in unq1:
+                s_p, t_p = unq1.split(".", 1)
+                if s_p.strip() and t_p.strip():
+                    return s_p.strip(), t_p.strip()
+            return default_schema, unq1
     elif kind == "COMMENT":
         m = re.search(
             rf"^COMMENT\s+ON\s+(?:TABLE|COLUMN)\s+({_IDENT_PART})(?:\s*\.\s*({_IDENT_PART}))?(?:\s*\.\s*({_IDENT_PART}))?",
@@ -1301,5 +1674,11 @@ def extract_table_target_from_statement(stmt: str, default_schema: str = "public
         if m:
             if m.group(2):
                 return _unquote_ident(m.group(1)), _unquote_ident(m.group(2))
-            return default_schema, _unquote_ident(m.group(1))
+            tok1 = m.group(1)
+            unq1 = _unquote_ident(tok1)
+            if len(tok1) >= 2 and tok1[0] == "`" and tok1[-1] == "`" and "." in unq1:
+                s_p, t_p = unq1.split(".", 1)
+                if s_p.strip() and t_p.strip():
+                    return s_p.strip(), t_p.strip()
+            return default_schema, unq1
     return "", ""
