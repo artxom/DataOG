@@ -721,17 +721,28 @@ export class DatabaseTree {
 
         const tables = tree.tables || [];
         const bySchema = new Map();
+        const schemaKeyByLow = new Map();
         for (const s of tree.schemas || []) {
-          const sn = typeof s === "string" ? s : s.schema_name;
-          if (sn && !ignoredSet.has(sn.trim().toLowerCase())) bySchema.set(sn, []);
+          const sn = String(typeof s === "string" ? s : s.schema_name || "").trim();
+          const snLow = sn.toLowerCase();
+          if (sn && !ignoredSet.has(snLow) && !schemaKeyByLow.has(snLow)) {
+            schemaKeyByLow.set(snLow, sn);
+            bySchema.set(sn, []);
+          }
         }
         for (const t of tables) {
-          const sn = t.schema_name || conn.default_schema || "default";
-          if (ignoredSet.has(String(sn || "").trim().toLowerCase())) continue;
-          if (!bySchema.has(sn)) bySchema.set(sn, []);
+          const rawSn = String(t.schema_name || conn.default_schema || "default").trim();
+          const snLow = rawSn.toLowerCase();
+          if (!rawSn || ignoredSet.has(snLow)) continue;
+          let sn = schemaKeyByLow.get(snLow);
+          if (!sn) {
+            sn = rawSn;
+            schemaKeyByLow.set(snLow, sn);
+            bySchema.set(sn, []);
+          }
           if (
             !this.filterText ||
-            sn.toLowerCase().includes(this.filterText) ||
+            snLow.includes(this.filterText) ||
             (t.table_name || "").toLowerCase().includes(this.filterText) ||
             (t.table_comment || "").toLowerCase().includes(this.filterText)
           ) {
@@ -978,6 +989,30 @@ export class DatabaseTree {
                 );
                 tableListNodes.push(el("div", { className: "tree-children" }, colChildren));
               }
+            }
+
+            if (schemaTables.length === 0 && !this.filterText) {
+              tableListNodes.push(
+                el(
+                  "div",
+                  {
+                    className: "tree-load-more-row",
+                    dataset: { emptySchema: skey },
+                  },
+                  el("span", {
+                    className: "tree-load-more-text",
+                    text: "暂无缓存库表",
+                  }),
+                  el("button", {
+                    type: "button",
+                    className: "btn btn-xs btn-ghost",
+                    dataset: { action: "refresh_empty_schema", refreshSchemaKey: skey },
+                    text: "↻ 刷新",
+                    title: `立即扫描 Schema「${schemaName}」的库表清单`,
+                    onClick: (e) => this._refreshSchema(conn, schemaName, e),
+                  })
+                )
+              );
             }
 
             if (schemaTables.length > visibleTables.length) {

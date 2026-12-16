@@ -136,6 +136,40 @@ class MetadataHub:
         return cls._normalize_unique_keys(groups, pk_cols=pk_cols)
 
     @staticmethod
+    def _record_schema_object_count(
+        counts: Dict[str, List[int]],
+        canon_by_low: Dict[str, str],
+        schema_name: str,
+        is_view: bool,
+    ) -> str:
+        """按大小写不敏感归并 Schema 计数并返回规范 Schema 名，避免因大小写差异产生 0 表幽灵条目."""
+        raw = str(schema_name or "").strip()
+        if not raw:
+            return raw
+        low = raw.lower()
+        existing = canon_by_low.get(low)
+        if existing is None:
+            canon_by_low[low] = raw
+            counts[raw] = [0, 0]
+            key = raw
+        elif existing != raw:
+            prev = counts.get(existing, [0, 0])
+            if prev[0] == 0 and prev[1] == 0:
+                rebuilt = {
+                    (raw if k == existing else k): v for k, v in counts.items()
+                }
+                counts.clear()
+                counts.update(rebuilt)
+                canon_by_low[low] = raw
+                key = raw
+            else:
+                key = existing
+        else:
+            key = existing
+        counts[key][1 if is_view else 0] += 1
+        return key
+
+    @staticmethod
     def _finalize_table_meta(meta: TableMeta) -> TableMeta:
         pk_lower = {k.lower() for k in (meta.primary_keys or [])}
         for col in meta.columns:
@@ -278,9 +312,13 @@ class MetadataHub:
                     1,
                 )
                 if isinstance(conn, InceptorThriftClient):
-                    schemas, tables = self._probe_inceptor_catalog(conn, profile, clean_schema)
+                    schemas, tables = self._probe_inceptor_catalog(
+                        conn, profile, clean_schema, progress_cb=progress_cb
+                    )
                 elif isinstance(conn, JdbcConnectionAdapter):
-                    schemas, tables = self._probe_jdbc_catalog(conn, profile, clean_schema)
+                    schemas, tables = self._probe_jdbc_catalog(
+                        conn, profile, clean_schema, progress_cb=progress_cb
+                    )
                 elif profile.db_type == "SQLITE":
                     schemas, tables = self._probe_sqlite_catalog(conn)
                 elif profile.db_type in ("MYSQL", "MARIADB", "OCEANBASE", "DORIS", "STARROCKS", "TIDB"):
@@ -1017,6 +1055,7 @@ class MetadataHub:
             )
             tables: List[Dict[str, Any]] = []
             counts: Dict[str, List[int]] = {s: [0, 0] for s in schema_names}
+            canon_by_low: Dict[str, str] = {s.lower(): s for s in schema_names}
             for row in cur.fetchall():
                 sch = str(row[0])
                 tbl = str(row[1])
@@ -1024,14 +1063,12 @@ class MetadataHub:
                 relopts = str(row[3] or "").lower()
                 rk = str(row[4] or "r")
                 obj_type = "VIEW" if rk == "v" else ("MATVIEW" if rk == "m" else "TABLE")
-                counts.setdefault(sch, [0, 0])
-                if obj_type in ("VIEW", "MATVIEW"):
-                    counts[sch][1] += 1
-                else:
-                    counts[sch][0] += 1
+                canon_sch = self._record_schema_object_count(
+                    counts, canon_by_low, sch, obj_type in ("VIEW", "MATVIEW")
+                )
                 tables.append(
                     {
-                        "schema_name": sch,
+                        "schema_name": canon_sch,
                         "table_name": tbl,
                         "table_comment": comm,
                         "orientation": "COLUMN" if "orientation=column" in relopts else "ROW",
@@ -1801,52 +1838,147 @@ class MetadataHub:
         client: InceptorThriftClient,
         profile: ConnectionProfile,
         target_schema: Optional[str],
+        progress_cb: ProgressCallback = noop_progress,
     ) -> Tuple[List[SchemaMeta], List[Dict[str, Any]]]:
-        db_rows = client.execute_query("SHOW DATABASES", max_rows=0)
-        schema_names = [
-            str(r[0]).strip()
-            for r in db_rows
-            if r and r[0] and str(r[0]).strip().lower() not in ("system", "information_schema")
-        ]
-        eff_db = target_schema or profile.default_schema or profile.dbname or "default"
-        if eff_db not in schema_names:
-            schema_names.insert(0, eff_db)
+        excluded_sys = {"system", "information_schema"}
+        ignored_set = set() if target_schema else profile.ignored_schema_set()
 
-        schemas_to_scan = [target_schema] if target_schema else [eff_db]
+        if target_schema:
+            schema_names = [target_schema]
+        else:
+            db_rows = client.execute_query("SHOW DATABASES", max_rows=0)
+            schema_names = []
+            seen_sch_low: Set[str] = set()
+            for r in db_rows:
+                if not r or not r[0]:
+                    continue
+                sn = str(r[0]).strip()
+                sn_low = sn.lower()
+                if (
+                    not sn
+                    or sn_low in excluded_sys
+                    or sn_low in ignored_set
+                    or sn_low in seen_sch_low
+                ):
+                    continue
+                seen_sch_low.add(sn_low)
+                schema_names.append(sn)
+
+            raw_def = (profile.default_schema or "").strip()
+            raw_dbn = (profile.dbname or "").strip()
+            eff_db = (
+                raw_def
+                if raw_def and raw_def.lower() not in ("default", "public")
+                else (raw_dbn or raw_def or "default")
+            )
+            eff_low = eff_db.lower()
+            if eff_low not in excluded_sys and eff_low not in ignored_set:
+                existing_idx = next(
+                    (i for i, s in enumerate(schema_names) if s.lower() == eff_low),
+                    None,
+                )
+                if existing_idx is not None:
+                    if existing_idx > 0:
+                        schema_names.insert(0, schema_names.pop(existing_idx))
+                else:
+                    schema_names.insert(0, eff_db)
+
+        schemas_to_scan = list(schema_names)
         tables: List[Dict[str, Any]] = []
         counts: Dict[str, List[int]] = {s: [0, 0] for s in schema_names}
+        canon_by_low: Dict[str, str] = {s.lower(): s for s in schema_names}
+        total_sch = len(schemas_to_scan)
 
-        for sch in schemas_to_scan:
+        for idx, sch in enumerate(schemas_to_scan, start=1):
             if not sch:
                 continue
-            safe_db = validate_identifier(sch, "Inceptor库名")
-            tbl_rows = client.execute_query(f"SHOW TABLES IN {safe_db}", max_rows=0)
-            view_names_lower: set[str] = set()
+            if total_sch > 1:
+                pct = 45.0 + 35.0 * ((idx - 1) / max(1, total_sch))
+                progress_cb(
+                    pct,
+                    "扫描系统目录",
+                    f"正在扫描 Inceptor 模式 {sch} ({idx}/{total_sch})...",
+                    idx - 1,
+                    total_sch,
+                )
             try:
-                v_rows = client.execute_query(f"SHOW VIEWS IN {safe_db}", max_rows=0)
+                safe_db = validate_identifier(sch, "Inceptor库名")
+            except Exception as id_exc:
+                if target_schema:
+                    raise
+                logger.debug("跳过非标准 Inceptor 库名 [%s]: %s", sch, id_exc)
+                continue
+
+            try:
+                tbl_rows = client.execute_query(f"SHOW TABLES IN {safe_db}", max_rows=0)
+            except (TimeoutError, ConnectionError, OSError, EOFError):
+                raise
+            except Exception as first_exc:
+                try:
+                    tbl_rows = client.execute_query(
+                        f"SHOW TABLES IN {quote_backtick_str(safe_db)}", max_rows=0
+                    )
+                except (TimeoutError, ConnectionError, OSError, EOFError):
+                    raise
+                except Exception:
+                    if target_schema:
+                        raise first_exc
+                    logger.warning("跳过无权限或暂不可读的 Inceptor 库 [%s]: %s", sch, first_exc)
+                    continue
+
+            view_names_lower: Set[str] = set()
+            if tbl_rows:
+                try:
+                    v_rows = client.execute_query(f"SHOW VIEWS IN {safe_db}", max_rows=0)
+                except (TimeoutError, ConnectionError, OSError, EOFError):
+                    raise
+                except Exception:
+                    try:
+                        v_rows = client.execute_query(
+                            f"SHOW VIEWS IN {quote_backtick_str(safe_db)}", max_rows=0
+                        )
+                    except (TimeoutError, ConnectionError, OSError, EOFError):
+                        raise
+                    except Exception:
+                        v_rows = []
                 for vr in v_rows:
                     if vr:
-                        v_nm = str(vr[1] if len(vr) >= 2 and str(vr[0]).lower() == safe_db.lower() else vr[0]).strip()
+                        v_nm = str(
+                            vr[1]
+                            if len(vr) >= 2
+                            and (
+                                str(vr[0]).strip().lower() == safe_db.lower()
+                                or not str(vr[0]).strip()
+                            )
+                            else vr[0]
+                        ).strip()
                         if v_nm:
                             view_names_lower.add(v_nm.lower())
-            except Exception:
-                pass
 
-            seen: set[str] = set()
+            seen: Set[str] = set()
             for r in tbl_rows:
                 if not r:
                     continue
-                t_name = str(r[1] if len(r) >= 2 and str(r[0]).lower() == safe_db.lower() else r[0]).strip()
+                t_name = str(
+                    r[1]
+                    if len(r) >= 2
+                    and (
+                        str(r[0]).strip().lower() == safe_db.lower()
+                        or not str(r[0]).strip()
+                    )
+                    else r[0]
+                ).strip()
                 if not t_name or t_name.lower() in seen:
                     continue
                 seen.add(t_name.lower())
                 is_v = t_name.lower() in view_names_lower or t_name.lower().startswith("v_")
                 obj_type = "VIEW" if is_v else "TABLE"
-                counts.setdefault(safe_db, [0, 0])
-                counts[safe_db][1 if is_v else 0] += 1
+                canon_sch = self._record_schema_object_count(
+                    counts, canon_by_low, safe_db, is_v
+                )
                 tables.append(
                     {
-                        "schema_name": safe_db,
+                        "schema_name": canon_sch,
                         "table_name": t_name,
                         "table_comment": "[视图]" if is_v else "",
                         "object_type": obj_type,
@@ -1855,7 +1987,7 @@ class MetadataHub:
 
         schemas = [
             SchemaMeta(schema_name=s, table_count=counts.get(s, [0, 0])[0], view_count=counts.get(s, [0, 0])[1])
-            for s in schema_names
+            for s in counts.keys()
         ]
         return schemas, tables
 
@@ -2062,15 +2194,17 @@ class MetadataHub:
                     tuple(excl_list),
                 )
             counts: Dict[str, List[int]] = {s: [0, 0] for s in schema_names}
+            canon_by_low: Dict[str, str] = {s.lower(): s for s in schema_names}
             tables: List[Dict[str, Any]] = []
             for r in cur.fetchall():
                 sch, tbl, t_type, comm, t_rows = str(r[0]), str(r[1]), str(r[2] or ""), str(r[3] or ""), int(r[4] or 0)
                 obj_type = "VIEW" if "VIEW" in t_type.upper() else "TABLE"
-                counts.setdefault(sch, [0, 0])
-                counts[sch][1 if obj_type == "VIEW" else 0] += 1
+                canon_sch = self._record_schema_object_count(
+                    counts, canon_by_low, sch, obj_type == "VIEW"
+                )
                 tables.append(
                     {
-                        "schema_name": sch,
+                        "schema_name": canon_sch,
                         "table_name": tbl,
                         "table_comment": comm,
                         "object_type": obj_type,
@@ -2543,21 +2677,39 @@ class MetadataHub:
         conn: JdbcConnectionAdapter,
         profile: ConnectionProfile,
         target_schema: Optional[str],
+        progress_cb: ProgressCallback = noop_progress,
     ) -> Tuple[List[SchemaMeta], List[Dict[str, Any]]]:
         dbmd = conn.raw_jdbc_conn.getMetaData()
         schema_names: List[str] = []
+        schema_cat_map: Dict[str, str] = {}
+        using_catalogs = False
+        mysql_sys_catalogs = {"information_schema", "performance_schema", "mysql", "sys"}
 
         ignored_set = set() if target_schema else profile.ignored_schema_set()
         if target_schema:
             schema_names = [target_schema]
         else:
+            seen_sch_low: Set[str] = set()
             try:
                 rs_sch = dbmd.getSchemas()
                 try:
                     while rs_sch.next():
                         sn = str(rs_sch.getString(1) or "").strip()
-                        if sn and sn.lower() not in SYSTEM_SCHEMAS and sn.lower() not in ignored_set:
+                        sn_low = sn.lower()
+                        if (
+                            sn
+                            and sn_low not in SYSTEM_SCHEMAS
+                            and sn_low not in ignored_set
+                            and sn_low not in seen_sch_low
+                        ):
+                            seen_sch_low.add(sn_low)
                             schema_names.append(sn)
+                            try:
+                                cat_v = str(rs_sch.getString(2) or "").strip()
+                                if cat_v:
+                                    schema_cat_map[sn_low] = cat_v
+                            except Exception:
+                                pass
                 finally:
                     rs_sch.close()
             except Exception:
@@ -2568,10 +2720,20 @@ class MetadataHub:
                     try:
                         while rs_cat.next():
                             cn = str(rs_cat.getString(1) or "").strip()
-                            if cn and cn.lower() not in ignored_set:
+                            cn_low = cn.lower()
+                            if (
+                                cn
+                                and cn_low not in SYSTEM_SCHEMAS
+                                and cn_low not in mysql_sys_catalogs
+                                and cn_low not in ignored_set
+                                and cn_low not in seen_sch_low
+                            ):
+                                seen_sch_low.add(cn_low)
                                 schema_names.append(cn)
                     finally:
                         rs_cat.close()
+                    if schema_names:
+                        using_catalogs = True
                 except Exception:
                     pass
             if not schema_names:
@@ -2605,51 +2767,158 @@ class MetadataHub:
                 pg_child_partitions = set()
 
         counts: Dict[str, List[int]] = {s: [0, 0] for s in schema_names}
+        canon_by_low: Dict[str, str] = {s.lower(): s for s in schema_names}
         tables: List[Dict[str, Any]] = []
-        sch_pattern = target_schema if target_schema else None
+        seen_jdbc_tbls: Set[Tuple[str, str]] = set()
         table_types = (
             ["TABLE", "PARTITIONED TABLE", "VIEW", "MATERIALIZED VIEW"]
             if pg_family_jdbc
             else ["TABLE", "VIEW", "MATERIALIZED VIEW"]
         )
-        try:
-            rs_tbl = dbmd.getTables(None, sch_pattern, "%", table_types)
-        except Exception:
-            rs_tbl = dbmd.getTables(None, sch_pattern, "%", ["TABLE", "VIEW", "MATERIALIZED VIEW"])
-        try:
+
+        def _collect_jdbc_tables(
+            cat_arg: Optional[str],
+            sch_arg: Optional[str],
+            *,
+            expected_schema_low: Optional[str] = None,
+        ) -> int:
             try:
-                if hasattr(rs_tbl, "setFetchSize"):
-                    rs_tbl.setFetchSize(1000)
+                rs_tbl = dbmd.getTables(cat_arg, sch_arg, "%", table_types)
             except Exception:
-                pass
-            seen_jdbc_tbls: Set[Tuple[str, str]] = set()
-            while rs_tbl.next():
-                t_cat = str(rs_tbl.getString("TABLE_CAT") or "").strip()
-                t_sch = str(rs_tbl.getString("TABLE_SCHEM") or t_cat or profile.default_schema or "PUBLIC").strip()
-                if t_sch.lower() in SYSTEM_SCHEMAS or t_sch.lower() in ignored_set:
-                    continue
-                t_name = str(rs_tbl.getString("TABLE_NAME") or "").strip()
-                t_type_raw = str(rs_tbl.getString("TABLE_TYPE") or "TABLE").upper()
-                remarks = str(rs_tbl.getString("REMARKS") or "").strip()
-                if not t_name:
-                    continue
-                key_low = (t_sch.lower(), t_name.lower())
-                if key_low in pg_child_partitions or key_low in seen_jdbc_tbls:
-                    continue
-                seen_jdbc_tbls.add(key_low)
-                obj_type = "MATVIEW" if "MATERIALIZED" in t_type_raw else ("VIEW" if "VIEW" in t_type_raw else "TABLE")
-                counts.setdefault(t_sch, [0, 0])
-                counts[t_sch][1 if obj_type in ("VIEW", "MATVIEW") else 0] += 1
-                tables.append(
-                    {
-                        "schema_name": t_sch,
-                        "table_name": t_name,
-                        "table_comment": remarks,
-                        "object_type": obj_type,
-                    }
+                rs_tbl = dbmd.getTables(
+                    cat_arg, sch_arg, "%", ["TABLE", "VIEW", "MATERIALIZED VIEW"]
                 )
-        finally:
-            rs_tbl.close()
+            added = 0
+            try:
+                try:
+                    if hasattr(rs_tbl, "setFetchSize"):
+                        rs_tbl.setFetchSize(1000)
+                except Exception:
+                    pass
+                fallback_hint = (
+                    str(sch_arg).strip()
+                    if (sch_arg and sch_arg != "%")
+                    else (str(cat_arg).strip() if cat_arg else "")
+                )
+                while rs_tbl.next():
+                    t_cat = str(rs_tbl.getString("TABLE_CAT") or "").strip()
+                    t_schem = str(rs_tbl.getString("TABLE_SCHEM") or "").strip()
+                    t_sch = (
+                        t_schem
+                        or t_cat
+                        or fallback_hint
+                        or profile.default_schema
+                        or "PUBLIC"
+                    ).strip()
+                    t_sch_low = t_sch.lower()
+                    if (
+                        t_sch_low in SYSTEM_SCHEMAS
+                        or (using_catalogs and t_sch_low in mysql_sys_catalogs)
+                        or t_sch_low in ignored_set
+                    ):
+                        continue
+                    if expected_schema_low and t_sch_low != expected_schema_low:
+                        continue
+                    t_name = str(rs_tbl.getString("TABLE_NAME") or "").strip()
+                    t_type_raw = str(rs_tbl.getString("TABLE_TYPE") or "TABLE").upper()
+                    remarks = str(rs_tbl.getString("REMARKS") or "").strip()
+                    if not t_name:
+                        continue
+                    key_low = (t_sch_low, t_name.lower())
+                    if key_low in pg_child_partitions or key_low in seen_jdbc_tbls:
+                        continue
+                    seen_jdbc_tbls.add(key_low)
+                    obj_type = (
+                        "MATVIEW"
+                        if "MATERIALIZED" in t_type_raw
+                        else ("VIEW" if "VIEW" in t_type_raw else "TABLE")
+                    )
+                    canon_sch = self._record_schema_object_count(
+                        counts,
+                        canon_by_low,
+                        t_sch,
+                        obj_type in ("VIEW", "MATVIEW"),
+                    )
+                    tables.append(
+                        {
+                            "schema_name": canon_sch,
+                            "table_name": t_name,
+                            "table_comment": remarks,
+                            "object_type": obj_type,
+                        }
+                    )
+                    added += 1
+            finally:
+                rs_tbl.close()
+            return added
+
+        if target_schema:
+            target_low = target_schema.lower()
+            added = _collect_jdbc_tables(None, target_schema, expected_schema_low=target_low)
+            if added == 0 and target_schema.upper() != target_schema:
+                added = _collect_jdbc_tables(
+                    None, target_schema.upper(), expected_schema_low=target_low
+                )
+            if added == 0:
+                added = _collect_jdbc_tables(target_schema, None, expected_schema_low=target_low)
+            if added == 0 and target_schema.upper() != target_schema:
+                _collect_jdbc_tables(
+                    target_schema.upper(), None, expected_schema_low=target_low
+                )
+        else:
+            try:
+                _collect_jdbc_tables(None, None)
+            except Exception as bulk_exc:
+                if len(schema_names) <= 1:
+                    raise
+                logger.debug(
+                    "JDBC 全库 getTables(None, None) 异常，改走按 Schema 分段扫描: %s",
+                    bulk_exc,
+                )
+
+            def _populated_lows() -> Set[str]:
+                return {s.lower() for s, c in counts.items() if (c[0] + c[1]) > 0}
+
+            pop_low = _populated_lows()
+            # 部分 JDBC 驱动在连接串指定 schema/database 时（如 MySQL/GBase nullCatalogMeansCurrent=true、
+            # DM8/DB2/Inceptor JDBC schemaPattern=null 绑定当前模式）仅返回当前单个模式，
+            # 导致其余模式表数量显示为 0：优先尝试 schemaPattern='%' 单次补采，若仍不足则逐个模式补采。
+            if len(schema_names) > 1 and len(pop_low) <= 1:
+                if not using_catalogs:
+                    try:
+                        _collect_jdbc_tables(None, "%")
+                    except Exception:
+                        pass
+                    pop_low = _populated_lows()
+
+                if len(pop_low) <= 1:
+                    remaining = [s for s in schema_names if s.lower() not in pop_low]
+                    total_rem = len(remaining)
+                    for idx_r, sch in enumerate(remaining, start=1):
+                        pct = 45.0 + 35.0 * ((idx_r - 1) / max(1, total_rem))
+                        progress_cb(
+                            pct,
+                            "扫描系统目录",
+                            f"正在扫描 JDBC 模式 {sch} ({idx_r}/{total_rem})...",
+                            idx_r - 1,
+                            total_rem,
+                        )
+                        sch_low = sch.lower()
+                        try:
+                            if using_catalogs:
+                                _collect_jdbc_tables(sch, None, expected_schema_low=sch_low)
+                            else:
+                                cat_hint = schema_cat_map.get(sch_low) or None
+                                got = _collect_jdbc_tables(
+                                    cat_hint, sch, expected_schema_low=sch_low
+                                )
+                                if got == 0 and cat_hint is not None:
+                                    _collect_jdbc_tables(
+                                        None, sch, expected_schema_low=sch_low
+                                    )
+                        except Exception as sch_exc:
+                            logger.debug("跳过无权限或不可读的 JDBC 模式 [%s]: %s", sch, sch_exc)
+                            continue
 
         schemas = [
             SchemaMeta(schema_name=s, table_count=counts.get(s, [0, 0])[0], view_count=counts.get(s, [0, 0])[1])
@@ -2666,13 +2935,16 @@ class MetadataHub:
     ) -> TableMeta:
         dbmd = conn.raw_jdbc_conn.getMetaData()
 
-        # 支持大小写自适应匹配（Oracle/DM8 常存储为大写表名）
-        candidates = [(schema_name, table_name), (schema_name.upper(), table_name.upper())]
+        # 支持大小写自适应匹配（Oracle/DM8 常存储为大写表名）及 catalog 驱动回退
+        candidates = [(schema_name, table_name)]
+        if (schema_name.upper(), table_name.upper()) != (schema_name, table_name):
+            candidates.append((schema_name.upper(), table_name.upper()))
         actual_sch = schema_name
         actual_tbl = table_name
         obj_type = "TABLE"
         tbl_comm = ""
         found_tbl = False
+        use_catalog_lookup = False
 
         table_types_probe = (
             ["TABLE", "PARTITIONED TABLE", "VIEW", "MATERIALIZED VIEW"]
@@ -2683,15 +2955,34 @@ class MetadataHub:
             )
             else ["TABLE", "VIEW", "MATERIALIZED VIEW"]
         )
-        for cand_s, cand_t in candidates:
+        probe_attempts: List[Tuple[Optional[str], Optional[str], str]] = [
+            (None, cand_s or None, cand_t) for cand_s, cand_t in candidates
+        ]
+        if schema_name:
+            probe_attempts.extend(
+                (cand_s, None, cand_t) for cand_s, cand_t in candidates if cand_s
+            )
+
+        for cand_cat, cand_sch, cand_t in probe_attempts:
             try:
-                rs_t = dbmd.getTables(None, cand_s or None, cand_t, table_types_probe)
+                rs_t = dbmd.getTables(cand_cat, cand_sch, cand_t, table_types_probe)
             except Exception:
-                rs_t = dbmd.getTables(None, cand_s or None, cand_t, ["TABLE", "VIEW", "MATERIALIZED VIEW"])
+                rs_t = dbmd.getTables(
+                    cand_cat, cand_sch, cand_t, ["TABLE", "VIEW", "MATERIALIZED VIEW"]
+                )
             try:
                 if rs_t.next():
                     found_tbl = True
-                    actual_sch = str(rs_t.getString("TABLE_SCHEM") or rs_t.getString("TABLE_CAT") or cand_s or "PUBLIC")
+                    raw_t_schem = str(rs_t.getString("TABLE_SCHEM") or "").strip()
+                    raw_t_cat = str(rs_t.getString("TABLE_CAT") or "").strip()
+                    use_catalog_lookup = bool(not raw_t_schem and raw_t_cat)
+                    actual_sch = (
+                        raw_t_schem
+                        or raw_t_cat
+                        or cand_sch
+                        or cand_cat
+                        or "PUBLIC"
+                    )
                     actual_tbl = str(rs_t.getString("TABLE_NAME") or cand_t)
                     tp_raw = str(rs_t.getString("TABLE_TYPE") or "TABLE").upper()
                     obj_type = "MATVIEW" if "MATERIALIZED" in tp_raw else ("VIEW" if "VIEW" in tp_raw else "TABLE")
@@ -2703,9 +2994,12 @@ class MetadataHub:
         if not found_tbl:
             return TableMeta(schema_name=schema_name, table_name=table_name, exists=False)
 
+        meta_cat_arg = actual_sch if use_catalog_lookup else None
+        meta_sch_arg = None if use_catalog_lookup else actual_sch
+
         pk_cols: List[str] = []
         try:
-            rs_pk = dbmd.getPrimaryKeys(None, actual_sch, actual_tbl)
+            rs_pk = dbmd.getPrimaryKeys(meta_cat_arg, meta_sch_arg, actual_tbl)
             try:
                 while rs_pk.next():
                     pk_nm = str(rs_pk.getString("COLUMN_NAME") or "").strip()
@@ -2717,7 +3011,7 @@ class MetadataHub:
             pass
 
         cols: List[ColumnMeta] = []
-        rs_col = dbmd.getColumns(None, actual_sch, actual_tbl, "%")
+        rs_col = dbmd.getColumns(meta_cat_arg, meta_sch_arg, actual_tbl, "%")
         try:
             while rs_col.next():
                 c_name = str(rs_col.getString("COLUMN_NAME") or "").strip()
@@ -2753,7 +3047,7 @@ class MetadataHub:
         uk_cols_list: List[List[str]] = []
         if obj_type == "TABLE":
             try:
-                rs_idx = dbmd.getIndexInfo(None, actual_sch, actual_tbl, True, True)
+                rs_idx = dbmd.getIndexInfo(meta_cat_arg, meta_sch_arg, actual_tbl, True, True)
                 try:
                     by_idx: Dict[str, List[Tuple[int, str]]] = {}
                     invalid_idx: Set[str] = set()

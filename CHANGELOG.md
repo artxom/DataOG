@@ -8,6 +8,29 @@
 
 ---
 
+## [5.3.2] - 2026-12-16
+
+> **修复指定默认 Schema 后其余 Schema 表数量显示为 0 的多模式采集缺陷**：彻底解除星环 Inceptor 全库刷新仅扫描单个默认模式的限制，新增自定义 JDBC 驱动在连接串指定 schema/catalog（如 `nullCatalogMeansCurrent=true` 或 `schemaPattern=null` 绑定当前模式）时的两阶段多模式自动补采与单模式刷新回退，统一跨方言大小写不敏感 Schema 归并并优化前端目录树空模式即时刷新体验。
+
+### Fixed
+- **星环 Inceptor 全模式采集与单模式刷新隔离 (`core/platform/metadata_hub.py`, `core/platform/driver_manager.py`)**：
+  - 修复 `_probe_inceptor_catalog` 在全库刷新时仅扫描 `[eff_db]` 单个默认模式、导致 `SHOW DATABASES` 返回的其余全部 Schema 表数量均为 `0` 的缺陷；现置顶用户配置的默认 Schema 并全量扫描其余所有非忽略、非系统 Schema；
+  - 逐库扫描自动跳过 `ignored_schemas`、空库跳过多余 `SHOW VIEWS` RPC、支持保留字库名反引号重试与无权限库优雅跳过（仅记录告警不阻断其余库），并实时上报扫描进度；
+  - 修复 Inceptor 单模式刷新 (`target_schema`) 时仍调用 `SHOW DATABASES` 并将其余模式计数清零覆盖缓存的问题；优化 `DriverManager` 打开 Inceptor 连接时优先采用有效 `default_schema`，避免误用表单残留 `postgres` 或 `default`。
+- **自定义 JDBC 多模式自动补采、单表跨 Catalog 探查与大小写去重 (`core/platform/metadata_hub.py`, `core/platform/storage/platform_repos.py`)**：
+  - 增强 `_probe_jdbc_catalog`：识别 MySQL / GBase 8a / DM8 / DB2 / Inceptor JDBC 等驱动在连接串指定 schema/catalog 时 `getTables(None, None, "%", ...)` 仅返回单个当前模式的场景，自动执行 `schemaPattern="%"` 单次补采或逐模式/逐 Catalog 补采其余非忽略模式，并排除 `getCatalogs()` 中的系统目录；
+  - 增强 JDBC 单模式刷新与 `_probe_jdbc_table` 的大小写自适应及 Catalog 回退查询；在 PG/DWS、MySQL、Inceptor、JDBC 与 `save_catalog_snapshot` 中统一按大小写不敏感归并 Schema 计数，杜绝大小写差异导致的 `0` 表幽灵条目。
+
+### Changed
+- **前端连接配置默认值联动与空 Schema 即时刷新 (`static/js/views/connections_view.js`, `static/js/ui/database_tree.js`)**：
+  - 新建连接切换数据库类型时自动联动默认数据库名与「默认 Schema」标签/占位符，避免切换至 Inceptor/MySQL 时残留 `postgres`；
+  - `DatabaseTree` 同步按大小写不敏感归并 Schema 节点，并在展开 `0` 表 Schema 时提供安静的内联 `↻ 刷新` 快捷操作。
+- **全仓版本声明与回归测试同步 (`tests/test_platform.py`)**：
+  - 同步升级 `5.3.1 -> 5.3.2` 至全仓版本声明与文档（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 新增 Inceptor 多模式全扫/权限跳过/单模式隔离刷新与 JDBC Catalog/Schema 受限自动补采/前端树大小写去重测试，全量 222 项单元测试与 `--smoke-test` 100% 通过。
+
+---
+
 ## [5.3.1] - 2026-12-16
 
 > **全面解除数据源目录 3000 张表采集上限、超大 Schema 目录树渐进渲染与单 Schema 按需刷新**：根除 `MetadataHub` 在 PostgreSQL / 华为 DWS / openGauss / 金仓、MySQL / OceanBase / Doris / StarRocks / TiDB、星环 Inceptor 及自定义 JDBC 通道中硬编码的 `3000` 表截断上限，升级 `InceptorThriftClient` 支持真分页循环拉取，优化 `DatabaseTree` 万级库表的分批渐进渲染、防抖全量搜索与单 Schema 刷新，同步随单仓一并发布官方插件 `data_migrator v1.4.0`（数据对比映射复用、自由异构目标表智能配对、全阶段结构化失败诊断日志弹窗与 `.log`/`.md`/`.html`/`.json` 多格式导出）。
