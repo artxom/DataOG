@@ -752,7 +752,7 @@ export class VcsSyncView {
     });
 
     const compatText = isUpdate
-      ? `同二级版本 ${preview.series ? `${preview.series}.x` : ""} 底座（最低 v${preview.min_base_version || ""}）`
+      ? `同大版本 ${preview.series ? `${preview.series}.x` : ""} 底座（最低 v${preview.min_base_version || ""}）`
       : preview.max_platform_version
       ? `Data.O.G v${preview.min_platform_version} ~ v${preview.max_platform_version} · ABI v${preview.api_version}`
       : `Data.O.G v${preview.min_platform_version}+ · ABI v${preview.api_version}`;
@@ -816,7 +816,7 @@ export class VcsSyncView {
           {},
           el("div", {
             style: { fontWeight: "600", fontSize: "12.5px" },
-            text: isUpdate ? "替换同系列旧更新包" : "替换同插件旧版本包",
+            text: isUpdate ? "替换同大版本旧更新包" : "替换同插件旧版本包",
           }),
           el("div", {
             style: { fontSize: "11px", color: "var(--os-muted)" },

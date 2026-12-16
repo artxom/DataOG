@@ -1,4 +1,4 @@
-"""Data.O.G 同二级版本累积增量更新包加密签名构建工具 (build_update_pack.py).
+"""Data.O.G 同大版本累积增量更新包加密签名构建工具 (build_update_pack.py).
 
 产出结构：
 - `<output_dir>/DataOG-Update-vX.Y.Z.zip` (~0.9~1.2 MB，兼容银行邮件网关安全扫描)
@@ -289,13 +289,22 @@ def _build_readme_text(manifest: Dict[str, Any]) -> str:
     series = manifest["series"]
     min_base = manifest["min_base_version"]
     built_at = manifest["built_at"]
+    v_tup = update_bootstrap.parse_semver(ver)
+    m_tup = update_bootstrap.parse_semver(min_base)
+    legacy_transition_line = ""
+    if v_tup[0] == 5 and m_tup < (5, 3, 0):
+        legacy_transition_line = (
+            f"- 历史底座提示 : 若当前客户端为早期 v5.0.0 ~ v5.2.0 完整安装包（旧版引导器仅识别同二级版本），\n"
+            f"                 请先覆盖安装一次 v5.3.0+ 完整包升级引导器，后续同 5.x 大版本均可直接增量直升\n"
+        )
     return (
-        f"Data.O.G v{ver} 同系列累积增量更新包（加密混淆安全封装版）\n"
+        f"Data.O.G v{ver} 同大版本累积增量更新包（加密混淆安全封装版）\n"
         f"============================================================\n"
         f"- 目标版本     : v{ver}\n"
-        f"- 适用底座范围 : DataOG.exe v{min_base} 及以上同 {series}.x 系列客户端\n"
-        f"                 （例如 {min_base} ~ {ver} 均可用本包直接平滑升级）\n"
-        f"- 跨版本提示   : 若当前客户端低于 v{min_base}（例如 {series} 之前的老版本），请直接下载完整安装包\n"
+        f"- 适用底座范围 : DataOG.exe v{min_base} 及以上同 {series}.x 大版本客户端\n"
+        f"                 （例如 v{min_base} ~ v{ver} 均可用本包直接平滑升级）\n"
+        f"- 跨版本提示   : 若当前客户端低于 v{min_base}（例如 {series}.x 之前的旧大版本），请直接下载完整安装包\n"
+        f"{legacy_transition_line}"
         f"- 构建时间     : {built_at}\n"
         f"- 封装安全机制 : DGP2 加密混淆载荷 (BLAKE2b-512-CTR + HMAC-SHA256) + RFC 8032 Ed25519 双层签名\n"
         f"                 （包内不含任何明文可执行程序、脚本或源码，适配企业/银行邮件安全网关传输）\n\n"
@@ -306,6 +315,17 @@ def _build_readme_text(manifest: Dict[str, Any]) -> str:
         f"   直接选择本压缩包 DataOG-Update-v{ver}.zip（或内部 .dgp / 改名 .dat 文件），重启 DataOG 后生效。\n\n"
         f"说明：本升级包仅更新核心业务逻辑与前端界面，100% 保留原有激活授权、数据库连接、AI 密钥与工作区数据。\n"
     )
+
+
+def resolve_min_base_version(ver_norm: str, min_base_version: Optional[str] = None) -> str:
+    """解析增量包最低兼容底座版本：优先显式参数 -> 环境变量 DATAOG_UPDATE_MIN_BASE_VERSION -> 默认同大版本起点 X.0.0."""
+    raw = (
+        str(min_base_version or "").strip()
+        or str(os.environ.get("DATAOG_UPDATE_MIN_BASE_VERSION") or "").strip()
+    )
+    if raw:
+        return update_bootstrap.normalize_semver(raw)
+    return update_bootstrap.compute_min_base_version(ver_norm)
 
 
 def build_update_pack(
@@ -321,21 +341,19 @@ def build_update_pack(
     notes: str = "",
     nonce: Optional[bytes] = None,
 ) -> Dict[str, Any]:
-    """构建并自检 DGP2 加密混淆签名增量更新包 DataOG-Update-vX.Y.Z.zip，返回构建统计元数据."""
+    """构建并自检 DGP2 加密混淆签名同大版本累计更新包 DataOG-Update-vX.Y.Z.zip，返回构建统计元数据."""
     eff_source = os.path.abspath(source_dir or os.path.dirname(os.path.abspath(__file__)))
     eff_output = os.path.abspath(output_dir or os.path.join(eff_source, "dist"))
     os.makedirs(eff_output, exist_ok=True)
 
     ver_norm = update_bootstrap.normalize_semver(version or _detect_source_version(eff_source))
     series = update_bootstrap.format_series(ver_norm)
-    min_base_norm = update_bootstrap.normalize_semver(
-        min_base_version or update_bootstrap.compute_min_base_version(ver_norm)
-    )
+    min_base_norm = resolve_min_base_version(ver_norm, min_base_version)
     v_tup = update_bootstrap.parse_semver(ver_norm)
     m_tup = update_bootstrap.parse_semver(min_base_norm)
-    if (v_tup[0], v_tup[1]) != (m_tup[0], m_tup[1]) or m_tup > v_tup:
+    if v_tup[0] != m_tup[0] or m_tup > v_tup:
         raise ValueError(
-            f"min_base_version (v{min_base_norm}) 必须与目标版本 (v{ver_norm}) 属于同一 X.Y 二级系列且 <= 目标版本"
+            f"min_base_version (v{min_base_norm}) 必须与目标版本 (v{ver_norm}) 属于同一 {v_tup[0]}.x 大版本系列且 <= 目标版本"
         )
 
     eff_seed = resolve_signing_seed(seed=seed, seed_file=seed_file, source_dir=eff_source)
@@ -373,7 +391,7 @@ def build_update_pack(
         "series": series,
         "min_base_version": min_base_norm,
         "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "summary": (summary or f"Data.O.G v{ver_norm} 同系列累积增量更新包 (适用 v{min_base_norm}+)").strip(),
+        "summary": (summary or f"Data.O.G v{ver_norm} 同大版本累积增量更新包 (适用 v{min_base_norm}+，{series}.x 系列)").strip(),
         "notes": (notes or "").strip(),
         "packaging": {
             "envelope": "DGP2",
@@ -418,13 +436,19 @@ def build_update_pack(
         _zip_writestr(ozf, "UPDATE_README.txt", readme_bytes)
     outer_bytes = outer_buf.getvalue()
 
-    # 构建后闭环检查：零明文暴露 + 全包 Ed25519/HMAC 解密验签自检
+    # 构建后闭环检查：零明文暴露 + 起点底座 (min_base) 与目标底座双重 Ed25519/HMAC 解密验签自检
     _assert_gateway_safe_update_zip(outer_bytes, dgp_bytes, ver_norm)
     verified = update_bootstrap.verify_update_package_bytes(
         outer_bytes,
         base_version=min_base_norm,
         verifier_pubkey=derived_pk,
     )
+    if min_base_norm != ver_norm:
+        update_bootstrap.verify_update_package_bytes(
+            outer_bytes,
+            base_version=ver_norm,
+            verifier_pubkey=derived_pk,
+        )
     if verified.get("format_version") != update_bootstrap.UPDATE_FORMAT_VERSION or not verified.get("encrypted"):
         raise RuntimeError("增量包闭环自检未命中预期的 DGP2 加密格式")
 
@@ -462,9 +486,13 @@ def build_update_pack(
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="构建 Data.O.G DGP2 加密混淆 Ed25519 签名同系列累积增量更新包")
+    parser = argparse.ArgumentParser(description="构建 Data.O.G DGP2 加密混淆 Ed25519 签名同大版本累积增量更新包")
     parser.add_argument("--version", default="", help="目标版本号 (默认读取 core/app_kernel.py APP_VERSION)")
-    parser.add_argument("--min-base-version", default="", help="最低兼容底座版本 (默认 X.Y.0)")
+    parser.add_argument(
+        "--min-base-version",
+        default="",
+        help="最低兼容底座版本 (默认同大版本起点 X.0.0，如 5.0.0；亦可通过 DATAOG_UPDATE_MIN_BASE_VERSION 覆盖)",
+    )
     parser.add_argument("--output-dir", default="dist", help="产物输出目录 (默认 dist)")
     parser.add_argument("--source-dir", default="", help="源代码根目录 (默认脚本所在目录)")
     parser.add_argument("--seed-file", default="", help="64 位十六进制 Ed25519 私钥种子文件路径")
@@ -497,7 +525,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     print(f"  [*] 产物路径     : {res['zip_path']}")
     print(f"  [*] 压缩包体积   : {size_kb:.1f} KB ({res['zip_size']} bytes)")
     print(f"  [*] 封装安全格式 : DGP2 ({res['cipher']} + Ed25519，零明文源码/脚本)")
-    print(f"  [*] 适用底座范围 : v{res['min_base_version']}+ (系列 {res['series']}.x)")
+    print(f"  [*] 适用底座范围 : v{res['min_base_version']}+ (同大版本 {res['series']}.x 累计更新)")
     print(f"  [*] 载荷统计     : core/modules {res['code_file_count']} 个 .py + static {res['static_file_count']} 项资源")
     print(f"  [*] 外层 ZIP SHA : {res['zip_sha256']}")
     print("=" * 72)

@@ -2494,7 +2494,7 @@ class VcsSyncHub:
         return None
 
     def _get_runtime_versions(self) -> Tuple[str, str]:
-        base_ver = str(getattr(self.update_hub, "base_version", "") or "5.2.0")
+        base_ver = str(getattr(self.update_hub, "base_version", "") or "5.3.0")
         running_ver = str(
             getattr(self.update_hub, "running_version", "")
             or getattr(self.plugin_hub, "platform_version", "")
@@ -2576,8 +2576,17 @@ class VcsSyncHub:
                     )
         return self._scan_distribution_internal(cfg, persist_cache=False)
 
+    @staticmethod
+    def _same_update_major_series(item_a: Dict[str, Any], item_b: Dict[str, Any]) -> bool:
+        try:
+            return update_bootstrap.format_series(str(item_a.get("version") or "")) == update_bootstrap.format_series(
+                str(item_b.get("version") or "")
+            )
+        except ValueError:
+            return str(item_a.get("series") or "") == str(item_b.get("series") or "")
+
     def inspect_distribution_upload(self, raw_bytes: bytes, filename: str = "") -> Dict[str, Any]:
-        """验签并预检待推送至团队仓库的更新包或插件包，返回是否会替换现有同系列/同插件包."""
+        """验签并预检待推送至团队仓库的更新包或插件包，返回是否会替换现有同大版本系列/同插件包."""
         base_ver, running_ver = self._get_runtime_versions()
         info = inspect_distribution_package_bytes(
             raw_bytes,
@@ -2595,7 +2604,7 @@ class VcsSyncHub:
                     if item["kind"] != info["kind"]:
                         continue
                     same_group = (
-                        item.get("series") == info.get("series")
+                        self._same_update_major_series(item, info)
                         if info["kind"] == "update"
                         else item.get("target_id") == info.get("target_id")
                     )
@@ -2674,11 +2683,11 @@ class VcsSyncHub:
                         for item in pre_dist.get("all_items") or []:
                             if item["kind"] != kind or item["rel_path"] == target_rel:
                                 continue
-                            # 仅替换默认根 _dataog_dist 内的同系列/同插件旧包
+                            # 仅替换默认根 _dataog_dist 内的同大版本系列/同插件旧包
                             if not str(item["rel_path"]).startswith(f"{DIST_DIR_NAME}/"):
                                 continue
                             same_group = (
-                                item.get("series") == info.get("series")
+                                self._same_update_major_series(item, info)
                                 if kind == "update"
                                 else item.get("target_id") == target_id
                             )

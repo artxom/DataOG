@@ -194,6 +194,7 @@ class UpdateHub:
             "running_version": self.running_version,
             "base_version": self.base_version,
             "series": update_bootstrap.format_series(self.base_version),
+            "min_compatible_base": update_bootstrap.compute_min_base_version(self.base_version),
             "patch_active": running_patch is not None,
             "running_patch_version": running_patch,
             "active_patch_version": active_patch,

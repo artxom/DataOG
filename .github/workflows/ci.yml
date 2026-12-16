@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      min_base_version:
+        description: "可选：自定义增量更新包最低兼容底座版本（留空默认取同大版本起点 X.0.0，如 5.0.0）"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -15,7 +21,7 @@ env:
 
 jobs:
   build-windows-exe:
-    name: 打包 DataOG Windows 独立客户端与同系列增量更新包
+    name: 打包 DataOG Windows 独立客户端与同大版本累计更新包
     runs-on: windows-latest
     steps:
       - name: Checkout 代码
@@ -63,10 +69,11 @@ jobs:
             throw "基础包冻结态冒烟测试未检测到内置 SVN 就绪: $baseJoined"
           }
 
-      - name: 打包精简版 (ZIP + 免权限安装包)、独立离线 Wiki 包与加密增量升级包
+      - name: 打包精简版 (ZIP + 免权限安装包)、独立离线 Wiki 包与同大版本累计更新包
         shell: pwsh
         env:
           DATAOG_UPDATE_SIGNING_KEY: ${{ secrets.DATAOG_UPDATE_SIGNING_KEY }}
+          CUSTOM_MIN_BASE_VERSION: ${{ github.event.inputs.min_base_version }}
         run: |
           if (Test-Path "dist/DataOG/data") {
             Remove-Item -Path "dist/DataOG/data" -Recurse -Force -ErrorAction SilentlyContinue
@@ -101,13 +108,18 @@ jobs:
           }
           echo "WIKI_ZIP_PATH=$wikiZipName" >> $env:GITHUB_ENV
 
-          # 4. 同系列签名加密增量升级包 (~1 MB)
+          # 4. 同大版本起点至今的签名加密累计更新包 (~1 MB，默认 X.0.0 -> X.Y.Z，例如 5.0.0 -> 5.3.0)
           if ([string]::IsNullOrWhiteSpace($env:DATAOG_UPDATE_SIGNING_KEY)) {
             Write-Error "::error::缺少仓库 Secret DATAOG_UPDATE_SIGNING_KEY。请在 GitHub 仓库 Settings -> Secrets and variables -> Actions 中新增 Secret DATAOG_UPDATE_SIGNING_KEY（值为本地 .keygen_secrets/master_ed25519.key 的 64 位十六进制 Ed25519 私钥种子），然后重新运行工作流。"
             exit 1
           }
 
-          python build_update_pack.py --version $codeVer --output-dir .
+          $majorStartVer = (python -c 'import sys, update_bootstrap as u; print(u.compute_min_base_version(sys.argv[1]))' $codeVer).Trim()
+          $customMinBase = if ($env:CUSTOM_MIN_BASE_VERSION) { $env:CUSTOM_MIN_BASE_VERSION.Trim() } else { "" }
+          $effectiveMinBase = if (-not [string]::IsNullOrWhiteSpace($customMinBase)) { $customMinBase } else { $majorStartVer }
+          Write-Host "[*] 构建同大版本累计更新包: v$effectiveMinBase -> v$codeVer"
+
+          python build_update_pack.py --version $codeVer --min-base-version $effectiveMinBase --output-dir .
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
@@ -115,6 +127,15 @@ jobs:
           $updateZipName = "DataOG-Update-$version.zip"
           if ($builtUpdateZip -ne $updateZipName) {
             Move-Item -Path $builtUpdateZip -Destination $updateZipName -Force
+          }
+
+          # 强校验累计更新包清单覆盖 [min_base_version, target_version] 且严格拒绝跨大版本
+          $env:CHECK_UPDATE_ZIP = $updateZipName
+          $env:CHECK_CODE_VER = $codeVer
+          $env:CHECK_MIN_BASE = $effectiveMinBase
+          python -c 'import os, update_bootstrap as u; z=os.environ["CHECK_UPDATE_ZIP"]; cv=os.environ["CHECK_CODE_VER"]; mb=os.environ["CHECK_MIN_BASE"]; v=u.verify_update_package_bytes(open(z,"rb").read(), base_version=mb); m=v["manifest"]; assert m["version"]==cv and m["min_base_version"]==mb and m["series"]==u.format_series(cv), m; maj=u.parse_semver(cv)[0]; assert not u.check_version_compatibility(cv, f"{maj+1}.0.0", mb)[0]; print("[OK] 同大版本累计更新包校验通过:", m["series"] + ".x", f"v{mb} -> v{cv}")'
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
           }
           echo "UPDATE_ZIP_PATH=$updateZipName" >> $env:GITHUB_ENV
 

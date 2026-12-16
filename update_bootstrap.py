@@ -3,7 +3,7 @@
 设计原则：
 1. 纯 Python 标准库零第三方/零业务依赖（严禁导入 core.* 或 modules.*），在 app.py 启动极早期执行；
 2. 采用 RFC 8032 Ed25519（独立签名域隔离前缀）+ BLAKE2b-512-CTR 加密混淆封装 + HMAC-SHA256 密封认证 (`DGP2`) + 全量 SHA-256 清单核验，彻底消除更新包内明文源码/脚本（兼容银行企业邮件网关安全扫描）；
-3. 同二级版本累积增量兼容（如 3.5.0+ 均可直接应用 3.5.x 任意后续增量包），跨二级版本明确拦截引导全量包；
+3. 同大版本累积增量兼容（如 5.0.0+ 均可直接应用 5.x 任意后续增量包，并支持显式 `min_base_version` 安全底线），跨大版本明确拦截引导全量包；
 4. 通过 `sys.meta_path.insert(0, _VerifiedPatchMetaPathFinder)` + stdlib `zipimport` 优先挂载补丁 `code.zip`
    中的 `core.*` 与 `modules.*`，克服 PyInstaller `PyiFrozenImporter` 先于 `PathFinder` 的机制限制；
 5. 内置启动健康守护 (`boot_guard.json`) 与异常自愈自动回退，补丁崩溃时无缝退回上一稳定补丁或内置基础底座。
@@ -349,7 +349,7 @@ def resolve_install_dir(install_dir_override: Optional[str] = None) -> str:
 
 
 # =========================================================================
-# SemVer 与同二级版本兼容性判定
+# SemVer 与同大版本兼容性判定
 # =========================================================================
 
 
@@ -369,15 +369,15 @@ def normalize_semver(ver: str) -> str:
 
 
 def format_series(ver: str) -> str:
-    """返回二级版本系列标识 X.Y."""
-    maj, minor, _ = parse_semver(ver)
-    return f"{maj}.{minor}"
+    """返回大版本系列标识 X（例如 5.3.0 -> '5'）."""
+    maj, _, _ = parse_semver(ver)
+    return str(maj)
 
 
 def compute_min_base_version(ver: str) -> str:
-    """根据目标版本计算同二级版本系列最低底座版本 X.Y.0."""
-    maj, minor, _ = parse_semver(ver)
-    return f"{maj}.{minor}.0"
+    """根据目标版本计算同大版本系列默认最低底座版本 X.0.0（例如 5.3.0 -> '5.0.0'）."""
+    maj, _, _ = parse_semver(ver)
+    return f"{maj}.0.0"
 
 
 def check_version_compatibility(
@@ -385,7 +385,7 @@ def check_version_compatibility(
     base_version: str,
     min_base_version: Optional[str] = None,
 ) -> Tuple[bool, str]:
-    """判定增量包是否适用于当前客户端底座版本（同二级版本 X.Y.0+ 累积兼容）."""
+    """判定增量包是否适用于当前客户端底座版本（同大版本 X.0.0+ 累积兼容）."""
     try:
         p = parse_semver(patch_version)
         b = parse_semver(base_version)
@@ -398,13 +398,13 @@ def check_version_compatibility(
     b_str = f"{b[0]}.{b[1]}.{b[2]}"
     m_str = f"{m[0]}.{m[1]}.{m[2]}"
 
-    if (p[0], p[1]) != (m[0], m[1]) or m > p:
+    if p[0] != m[0] or m > p:
         return False, f"增量包最低底座声明 (v{m_str}) 与目标版本 (v{p_str}) 不一致"
 
-    if (p[0], p[1]) != (b[0], b[1]):
+    if p[0] != b[0]:
         return (
             False,
-            f"增量包系列 ({p[0]}.{p[1]}.x) 与当前客户端底座系列 ({b[0]}.{b[1]}.x) 不匹配，跨二级版本请下载完整客户端安装。",
+            f"增量包大版本系列 ({p[0]}.x) 与当前客户端底座系列 ({b[0]}.x) 不匹配，跨大版本请下载完整客户端安装。",
         )
 
     if b < m:
@@ -865,23 +865,25 @@ def _validate_manifest_dict(
     except ValueError as exc:
         raise UpdateVerificationError("INVALID_ARCHIVE", f"manifest 版本号声明无效: {exc}") from exc
 
+    p_tup = parse_semver(ver)
+    m_tup = parse_semver(min_base)
     series = str(manifest.get("series") or "").strip()
-    if series != format_series(ver):
+    expected_major_series = format_series(ver)
+    legacy_minor_series = f"{p_tup[0]}.{p_tup[1]}"
+    if series not in (expected_major_series, legacy_minor_series):
         raise UpdateVerificationError(
             "INVALID_ARCHIVE",
             f"manifest 系列号 ({series}) 与版本 ({ver}) 不匹配",
         )
-    p_tup = parse_semver(ver)
-    m_tup = parse_semver(min_base)
     if p_tup >= MIN_V2_ENFORCED_VERSION and fmt_ver < UPDATE_FORMAT_VERSION:
         raise UpdateVerificationError(
             "INVALID_ARCHIVE",
             f"v{ver} 及以上增量更新包必须采用加密混淆格式 (DGP2)",
         )
-    if (p_tup[0], p_tup[1]) != (m_tup[0], m_tup[1]) or m_tup > p_tup:
+    if p_tup[0] != m_tup[0] or m_tup > p_tup:
         raise UpdateVerificationError(
             "INVALID_ARCHIVE",
-            f"manifest min_base_version ({min_base}) 不属于同二级系列或高于目标版本 ({ver})",
+            f"manifest min_base_version ({min_base}) 不属于同大版本系列或高于目标版本 ({ver})",
         )
 
     code_zip_meta = manifest.get("code_zip")

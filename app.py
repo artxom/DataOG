@@ -2,7 +2,7 @@
 
 职责：
 1. 自动禁用 Windows CMD 快速编辑模式并启用 UTF-8 控制台输出流；
-2. 通过纯标准库引导器 `update_bootstrap` 扫描/验签并优先挂载已签名同系列增量补丁；
+2. 通过纯标准库引导器 `update_bootstrap` 扫描/验签并优先挂载已签名同大版本增量补丁；
 3. 从 `core.app_kernel` 加载并重导出 FastAPI 微内核全部公开入口，保持 100% 向后兼容；
 4. 若增量补丁导入或初始化异常，自动执行崩溃自愈回退并无缝切回内置基础版本底座运行。
 """
@@ -14,7 +14,7 @@ import sys
 import time
 import traceback
 
-BASE_APP_VERSION = "5.2.0"
+BASE_APP_VERSION = "5.3.0"
 
 
 def disable_windows_console_quick_edit() -> None:

@@ -1,4 +1,4 @@
-"""Data.O.G Ed25519 签名同系列累积增量升级体系与双渠道端到端自动化测试."""
+"""Data.O.G Ed25519 签名同大版本累积增量升级体系与双渠道端到端自动化测试."""
 
 from __future__ import annotations
 
@@ -108,10 +108,11 @@ def _rewrite_dgp2_inside_zip(outer_zip_bytes: bytes, seed: bytes, mutator) -> by
 
 
 def _build_legacy_v1_outer_zip(source_dir: str, version: str, seed: bytes) -> bytes:
-    """构造历史 v1 明文嵌套 ZIP 增量包（用于测试防降级保护与旧版本兼容诊断）."""
+    """构造历史 v1 明文嵌套 ZIP 增量包（保留旧版 X.Y 系列号以验证向后兼容与防降级拦截）."""
     ver_norm = update_bootstrap.normalize_semver(version)
-    series = update_bootstrap.format_series(ver_norm)
-    min_base = update_bootstrap.compute_min_base_version(ver_norm)
+    maj, minor, _ = update_bootstrap.parse_semver(ver_norm)
+    series = f"{maj}.{minor}"
+    min_base = f"{maj}.{minor}.0"
     code_entries = build_update_pack._collect_code_entries(source_dir)
     static_entries = build_update_pack._collect_static_entries(source_dir)
 
@@ -199,31 +200,45 @@ class TestIncrementalUpdates(unittest.TestCase):
                 update_bootstrap.reconstruct_prod_pubkey(),
             )
 
-    def test_same_minor_series_version_compatibility(self) -> None:
-        """验证同二级版本 X.Y.0+ 累积增量兼容性、降级拒绝与跨二级系列拒绝策略."""
-        for base_ver in ("3.3.0", "3.3.1", "3.3.3", "3.3.4"):
-            ok, msg = update_bootstrap.check_version_compatibility("3.3.4", base_ver)
-            self.assertTrue(ok, f"3.3.4 应兼容底座 {base_ver}: {msg}")
+    def test_same_major_series_version_compatibility(self) -> None:
+        """验证同大版本 X.0.0+ 累积增量兼容性（跨二级版本直升）、自定义底线、降级拒绝与跨大版本拒绝策略."""
+        self.assertEqual(update_bootstrap.format_series("5.2.0"), "5")
+        self.assertEqual(update_bootstrap.compute_min_base_version("5.2.0"), "5.0.0")
+        self.assertEqual(update_bootstrap.format_series("5.3.4"), "5")
+        self.assertEqual(update_bootstrap.compute_min_base_version("5.3.4"), "5.0.0")
 
-        ok_same, _ = update_bootstrap.check_version_compatibility("3.3.0", "3.3.0")
+        for base_ver in ("5.0.0", "5.0.2", "5.1.0", "5.1.2", "5.2.0", "5.3.0", "5.3.4"):
+            ok, msg = update_bootstrap.check_version_compatibility("5.3.4", base_ver)
+            self.assertTrue(ok, f"5.3.4 应兼容同大版本底座 {base_ver}: {msg}")
+
+        ok_same, _ = update_bootstrap.check_version_compatibility("5.0.0", "5.0.0")
         self.assertTrue(ok_same)
 
-        for cross_base in ("3.2.4", "3.4.0", "4.0.0"):
-            ok_cross, msg_cross = update_bootstrap.check_version_compatibility("3.3.4", cross_base)
+        for cross_base in ("4.9.9", "4.0.0", "6.0.0", "6.1.0"):
+            ok_cross, msg_cross = update_bootstrap.check_version_compatibility("5.3.4", cross_base)
             self.assertFalse(ok_cross)
-            self.assertIn("跨二级版本", msg_cross)
+            self.assertIn("跨大版本", msg_cross)
 
-        ok_down, msg_down = update_bootstrap.check_version_compatibility("3.3.1", "3.3.5")
-        self.assertFalse(ok_down)
-        self.assertIn("低于当前客户端底座版本", msg_down)
+        for patch_ver, base_ver in (("5.1.9", "5.2.0"), ("5.3.1", "5.3.5")):
+            ok_down, msg_down = update_bootstrap.check_version_compatibility(patch_ver, base_ver)
+            self.assertFalse(ok_down)
+            self.assertIn("低于当前客户端底座版本", msg_down)
 
-        ok_min, _ = update_bootstrap.check_version_compatibility("3.3.4", "3.3.2", min_base_version="3.3.2")
-        self.assertTrue(ok_min)
-        ok_below_min, msg_below = update_bootstrap.check_version_compatibility(
-            "3.3.4", "3.3.1", min_base_version="3.3.2"
-        )
-        self.assertFalse(ok_below_min)
-        self.assertIn("最低要求", msg_below)
+        # 自定义抬高最低底座底线（例如 5.2.0 起引入新二进制依赖）
+        for ok_base in ("5.2.0", "5.2.3", "5.3.0"):
+            ok_min, msg_min = update_bootstrap.check_version_compatibility("5.3.4", ok_base, min_base_version="5.2.0")
+            self.assertTrue(ok_min, msg_min)
+        for low_base in ("5.0.0", "5.1.9"):
+            ok_below_min, msg_below = update_bootstrap.check_version_compatibility(
+                "5.3.4", low_base, min_base_version="5.2.0"
+            )
+            self.assertFalse(ok_below_min)
+            self.assertIn("最低要求", msg_below)
+
+        # min_base_version 跨大版本或高于目标版本必须拒绝
+        for bad_min in ("4.9.0", "6.0.0", "5.4.0"):
+            ok_bad, _ = update_bootstrap.check_version_compatibility("5.3.4", "5.3.0", min_base_version=bad_min)
+            self.assertFalse(ok_bad)
 
     def test_build_update_pack_and_tamper_defenses(self) -> None:
         """验证 build_update_pack DGP2 加密构建、双层签名域隔离、防篡改、防未签名多余文件与防路径穿越."""
@@ -238,12 +253,32 @@ class TestIncrementalUpdates(unittest.TestCase):
                 allow_custom_seed=True,
             )
             self.assertTrue(res["ok"])
+            maj_cur, _, _ = update_bootstrap.parse_semver(APP_VERSION)
+            self.assertEqual(res["series"], str(maj_cur))
+            self.assertEqual(res["min_base_version"], f"{maj_cur}.0.0")
             self.assertEqual(res["format_version"], 2)
             self.assertTrue(res["encrypted"])
             # 含 5.93 MB 无损原版 3000x1965 默认壁纸（确保增量包用户同步获益），同时严格排除 wiki/ 与 installer/ 音频保持 <10MB
             self.assertLess(res["zip_size"], 10_000_000, "增量包体积应控制在轻量范围 (<10MB，严禁混入 wiki/ 与安装包媒体)")
             with open(res["zip_path"], "rb") as fh:
                 outer_bytes = fh.read()
+
+            # 验证支持环境变量覆盖最低底座版本与非法跨大版本底线拦截
+            with mock.patch.dict(os.environ, {"DATAOG_UPDATE_MIN_BASE_VERSION": f"{maj_cur}.1.0"}, clear=False):
+                if update_bootstrap.parse_semver(APP_VERSION) >= (maj_cur, 1, 0):
+                    env_res = build_update_pack.build_update_pack(
+                        output_dir=os.path.join(tmp, "env_override"),
+                        seed=seed,
+                        allow_custom_seed=True,
+                    )
+                    self.assertEqual(env_res["min_base_version"], f"{maj_cur}.1.0")
+            with self.assertRaises(ValueError):
+                build_update_pack.build_update_pack(
+                    output_dir=os.path.join(tmp, "bad_min"),
+                    min_base_version=f"{maj_cur - 1}.9.0",
+                    seed=seed,
+                    allow_custom_seed=True,
+                )
 
             # 校验不包含开发/测试/秘密路径，外层仅含 DGP2 .dgp + UPDATE_README.txt，且 .dgp 不再是 ZIP
             with zipfile.ZipFile(io.BytesIO(outer_bytes), "r") as ozf:
@@ -262,14 +297,46 @@ class TestIncrementalUpdates(unittest.TestCase):
                     for forbidden in ("tests/", "tools/", "demo_sandbox/", ".keygen_secrets/", "__pycache__/"):
                         self.assertNotIn(forbidden, entry)
 
-            # 同时支持外层 .zip 与直接 .dgp 验签
-            verified_outer = update_bootstrap.verify_update_package_bytes(outer_bytes, verifier_pubkey=pk)
-            verified_dgp = update_bootstrap.verify_update_package_bytes(dgp_bytes, verifier_pubkey=pk)
+            # 同时支持外层 .zip 与直接 .dgp 验签，且默认对同大版本起点 X.0.0 兼容
+            verified_outer = update_bootstrap.verify_update_package_bytes(
+                outer_bytes, base_version=f"{maj_cur}.0.0", verifier_pubkey=pk
+            )
+            verified_dgp = update_bootstrap.verify_update_package_bytes(
+                dgp_bytes, base_version=f"{maj_cur}.0.0", verifier_pubkey=pk
+            )
             self.assertEqual(verified_outer["manifest"]["version"], APP_VERSION)
+            self.assertEqual(verified_outer["manifest"]["series"], str(maj_cur))
+            self.assertEqual(verified_outer["manifest"]["min_base_version"], f"{maj_cur}.0.0")
             self.assertEqual(verified_outer["format_version"], 2)
             self.assertTrue(verified_outer["encrypted"])
             self.assertEqual(verified_dgp["container_type"], "dgp")
             self.assertEqual(verified_dgp["format_version"], 2)
+
+            # 向后兼容校验：携带旧版 X.Y 系列号且合法签名的包可正常验签，错系列号必须拒绝
+            def _rewrite_series(items: dict, new_series: str) -> None:
+                m = json.loads(items["manifest.json"].decode("utf-8"))
+                m["series"] = new_series
+                m_raw = json.dumps(m, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                items["manifest.json"] = m_raw
+                items["manifest.sig"] = build_update_pack.ed25519_sign_deterministic(
+                    update_bootstrap.UPDATE_SIG_DOMAIN_V2_MANIFEST + m_raw, seed
+                )
+
+            cur_maj, cur_minor, _ = update_bootstrap.parse_semver(APP_VERSION)
+            legacy_series_zip = _rewrite_dgp2_inside_zip(
+                outer_bytes, seed, lambda items: _rewrite_series(items, f"{cur_maj}.{cur_minor}")
+            )
+            v_legacy_ser = update_bootstrap.verify_update_package_bytes(
+                legacy_series_zip, base_version=f"{cur_maj}.0.0", verifier_pubkey=pk
+            )
+            self.assertEqual(v_legacy_ser["manifest"]["series"], f"{cur_maj}.{cur_minor}")
+
+            bad_series_zip = _rewrite_dgp2_inside_zip(
+                outer_bytes, seed, lambda items: _rewrite_series(items, f"{cur_maj + 1}")
+            )
+            with self.assertRaises(update_bootstrap.UpdateVerificationError) as cm_ser:
+                update_bootstrap.verify_update_package_bytes(bad_series_zip, verifier_pubkey=pk)
+            self.assertEqual(cm_ser.exception.code, "INVALID_ARCHIVE")
 
             # 错公钥拒绝
             with self.assertRaises(update_bootstrap.UpdateVerificationError) as cm_pk:
@@ -462,13 +529,27 @@ class TestIncrementalUpdates(unittest.TestCase):
                 self.assertEqual(ins["format_version"], 1)
                 self.assertFalse(ins["encrypted"])
                 self.assertFalse(ins["compatible"])
-                self.assertIn("跨二级版本", ins["compatibility_message"])
+                self.assertIn("低于当前客户端底座版本", ins["compatibility_message"])
 
                 with self.assertRaises(update_bootstrap.UpdateVerificationError) as cm_incompat:
                     ctx.update_hub.install_update_bytes(v1_legacy_342, "DataOG-Update-v3.4.2.zip")
                 self.assertEqual(cm_incompat.exception.code, "INCOMPATIBLE_VERSION")
             finally:
                 ctx.close()
+
+            ctx_cross = PlatformContext(
+                db_path=os.path.join(tmp, "hub_vault_cross", "idx.dat"),
+                verifier_pubkey=pk,
+                install_dir=install_dir,
+                base_version="4.0.0",
+            )
+            try:
+                ins_cross_maj = ctx_cross.update_hub.inspect_update_bytes(v1_legacy_342, "DataOG-Update-v3.4.2.zip")
+                self.assertTrue(ins_cross_maj["ok"])
+                self.assertFalse(ins_cross_maj["compatible"])
+                self.assertIn("跨大版本", ins_cross_maj["compatibility_message"])
+            finally:
+                ctx_cross.close()
 
     def test_dgp2_envelope_tamper_and_zlib_bomb_defenses(self) -> None:
         """验证 DGP2 140 字节信封逐字段篡改、截断、尾字节、错误签名域及 Signed Zlib-Bomb 防御."""
@@ -575,8 +656,9 @@ class TestIncrementalUpdates(unittest.TestCase):
         pk = build_update_pack.ed25519_derive_pubkey(seed)
         pk_hex = pk.hex()
         maj, minor, _ = update_bootstrap.parse_semver(APP_VERSION)
-        patched_ver = f"{maj}.{minor}.9"
-        broken_ver = f"{maj}.{minor}.8"
+        # 验证同大版本跨小版本平滑热加载（例如 5.3.0 底座直接加载 5.4.2 累计更新包）
+        patched_ver = f"{maj}.{minor + 1}.2"
+        broken_ver = f"{maj}.{minor + 1}.1"
 
         with tempfile.TemporaryDirectory() as tmp:
             clone_src = os.path.join(tmp, "src_clone")
@@ -703,8 +785,8 @@ class TestIncrementalUpdates(unittest.TestCase):
             )
             self.assertEqual(proc_re.returncode, 0, proc_re.stderr)
 
-            # 2. 验证当客户端底座升级到更高版本时自动退役旧补丁
-            next_base = f"{maj}.{minor + 1}.0"
+            # 2. 验证当客户端底座升级到更高版本时自动退役旧补丁（包括同大版本更高版与跨大版本）
+            next_base = f"{maj}.{minor + 2}.0"
             retire_script = (
                 "import update_bootstrap\n"
                 f"st = update_bootstrap.bootstrap_runtime_patch(base_version={next_base!r}, force_enable=True)\n"
@@ -773,12 +855,12 @@ class TestIncrementalUpdates(unittest.TestCase):
         project_root = os.path.dirname(resolve_static_dir())
         seed = secrets.token_bytes(32)
         pk = build_update_pack.ed25519_derive_pubkey(seed)
-        maj, minor, _ = update_bootstrap.parse_semver(APP_VERSION)
-        base_ver = f"{maj}.{minor}.0"
-        v1 = f"{maj}.{minor}.1"
-        v2 = f"{maj}.{minor}.2"
-        v3 = f"{maj}.{minor}.3"
-        cross_ver = f"{maj}.{minor + 1}.0"
+        maj, _, _ = update_bootstrap.parse_semver(APP_VERSION)
+        base_ver = f"{maj}.0.0"
+        v1 = f"{maj}.1.0"
+        v2 = f"{maj}.2.0"
+        v3 = f"{maj}.3.1"
+        cross_ver = f"{maj + 1}.0.0"
 
         with tempfile.TemporaryDirectory() as tmp:
             clone_src = os.path.join(tmp, "src_clone")
@@ -828,15 +910,17 @@ class TestIncrementalUpdates(unittest.TestCase):
                 self.assertEqual(st_res.status_code, 200)
                 st_json = st_res.json()
                 self.assertEqual(st_json["update"]["base_version"], base_ver)
-                self.assertEqual(st_json["update"]["series"], f"{maj}.{minor}")
+                self.assertEqual(st_json["update"]["series"], f"{maj}")
+                self.assertEqual(st_json["update"]["min_compatible_base"], f"{maj}.0.0")
 
-                # 预检兼容 & 跨二级系列拒收诊断
+                # 预检同大版本跨小版本兼容 & 跨大版本拒收诊断
                 ins_ok = client.post(
                     "/api/platform/updates/inspect",
                     files={"file": (packs[v1][0], packs[v1][1], "application/zip")},
                 ).json()
                 self.assertTrue(ins_ok["ok"])
                 self.assertTrue(ins_ok["compatible"])
+                self.assertEqual(ins_ok["min_base_version"], f"{maj}.0.0")
 
                 ins_cross = client.post(
                     "/api/platform/updates/inspect",
@@ -844,7 +928,7 @@ class TestIncrementalUpdates(unittest.TestCase):
                 ).json()
                 self.assertTrue(ins_cross["ok"])
                 self.assertFalse(ins_cross["compatible"])
-                self.assertIn("跨二级版本", ins_cross["compatibility_message"])
+                self.assertIn("跨大版本", ins_cross["compatibility_message"])
 
                 # 上传跨系列包必须拒绝 400
                 bad_up = client.post(
@@ -992,28 +1076,28 @@ globalThis.fetch = async (url) => ({
       return {
         ok: true,
         update: {
-          running_version: "3.5.0",
-          base_version: "3.5.0",
-          series: "3.5",
-          min_compatible_base: "3.5.0",
+          running_version: "5.0.0",
+          base_version: "5.0.0",
+          series: "5",
+          min_compatible_base: "5.0.0",
           patch_active: false,
           running_patch_version: null,
-          active_patch_version: "3.5.1",
+          active_patch_version: "5.3.0",
           previous_version: null,
           restart_required: true,
-          pending_target_version: "3.5.1",
+          pending_target_version: "5.3.0",
           can_rollback: false,
           can_reset_to_base: true,
           install_dir_pending_count: 1,
           installed_releases: [
             {
-              version: "3.5.1",
-              series: "3.5",
-              min_base_version: "3.5.0",
+              version: "5.3.0",
+              series: "5",
+              min_base_version: "5.0.0",
               format_version: 2,
               encrypted: true,
-              built_at: "2026-11-25T08:00:00Z",
-              summary: "DGP2 加密混淆同系列累积更新测试",
+              built_at: "2026-12-16T08:00:00Z",
+              summary: "DGP2 加密混淆同大版本累积更新测试",
               code_file_count: 86,
               static_file_count: 54,
               is_active: true,
@@ -1039,7 +1123,7 @@ sv.mount(host, { section: "updates" }, () => {});
 await sv.updatesPane.refreshFromServer();
 
 const renderedText = host.collectText();
-for (const expected of ["版本与升级", "v3.5.0", "v3.5.1", "加密混淆包", "上传增量更新包", "扫描安装目录", "同系列"]) {
+for (const expected of ["版本与升级", "v5.0.0", "v5.3.0", "系列 5.x", "同大版本", "加密混淆包", "上传增量更新包", "扫描安装目录", "同系列"]) {
   if (!renderedText.includes(expected)) {
     throw new Error(`UpdatesView missing expected text: ${expected}\nGot: ${renderedText}`);
   }
@@ -1062,6 +1146,146 @@ process.exit(0);
             f"Node UpdatesView 渲染验证失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
         self.assertIn("FRONTEND_UPDATES_VIEW_OK", proc.stdout)
+
+    def test_ci_cli_major_cumulative_build_and_legacy_series_dedup(self) -> None:
+        """验证 CI 同款 build_update_pack.py CLI 构建同大版本累计包 (X.0.0 -> X.Y.Z) 及团队分发新旧系列号去重替换."""
+        from core.platform.vcs_sync.distribution import scan_worktree_distribution
+
+        project_root = os.path.dirname(resolve_static_dir())
+        seed = secrets.token_bytes(32)
+        pk = build_update_pack.ed25519_derive_pubkey(seed)
+        maj, minor, _ = update_bootstrap.parse_semver(APP_VERSION)
+        major_start = f"{maj}.0.0"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seed_path = os.path.join(tmp, "test_seed.hex")
+            with open(seed_path, "w", encoding="utf-8") as fh:
+                fh.write(seed.hex())
+
+            out_dir = os.path.join(tmp, "ci_out")
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(project_root, "build_update_pack.py"),
+                    "--version",
+                    APP_VERSION,
+                    "--min-base-version",
+                    major_start,
+                    "--output-dir",
+                    out_dir,
+                    "--seed-file",
+                    seed_path,
+                    "--allow-custom-seed",
+                ],
+                cwd=project_root,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            self.assertEqual(
+                cli_proc.returncode,
+                0,
+                f"build_update_pack.py CLI 失败:\nSTDOUT:\n{cli_proc.stdout}\nSTDERR:\n{cli_proc.stderr}",
+            )
+            self.assertIn(f"v{major_start}+ (同大版本 {maj}.x 累计更新)", cli_proc.stdout)
+
+            built_zip = os.path.join(out_dir, f"DataOG-Update-v{APP_VERSION}.zip")
+            self.assertTrue(os.path.isfile(built_zip))
+            with open(built_zip, "rb") as fh:
+                zip_raw = fh.read()
+
+            # 1. 校验 README 说明与各底座版本兼容性
+            with zipfile.ZipFile(io.BytesIO(zip_raw), "r") as ozf:
+                readme_txt = ozf.read("UPDATE_README.txt").decode("utf-8")
+            self.assertIn("同大版本累积增量更新包", readme_txt)
+            self.assertIn(f"v{major_start} ~ v{APP_VERSION}", readme_txt)
+            self.assertIn(f"{maj}.x", readme_txt)
+
+            for ok_base in (major_start, f"{maj}.1.0", f"{maj}.2.0", APP_VERSION):
+                v_ok = update_bootstrap.verify_update_package_bytes(
+                    zip_raw, base_version=ok_base, verifier_pubkey=pk
+                )
+                self.assertEqual(v_ok["manifest"]["min_base_version"], major_start)
+                self.assertEqual(v_ok["manifest"]["series"], str(maj))
+
+            for bad_base in (f"{maj - 1}.9.9", f"{maj + 1}.0.0"):
+                with self.assertRaises(update_bootstrap.UpdateVerificationError) as cm_bad:
+                    update_bootstrap.verify_update_package_bytes(
+                        zip_raw, base_version=bad_base, verifier_pubkey=pk
+                    )
+                self.assertEqual(cm_bad.exception.code, "INCOMPATIBLE_VERSION")
+
+            # 2. 团队分发目录同时存在旧版 X.Y 系列号更新包 (5.2.1, series="5.2", min_base="5.2.0")
+            #    与新版 X.0.0 起点累计包 (5.3.0, series="5", min_base="5.0.0") 时：
+            #    - 5.0.0 客户端仅识别 5.3.0 为兼容候选；
+            #    - 5.2.0 客户端自动按同大版本 5.x 去重，仅推最新 5.3.0 并将旧 5.2.1 标记 superseded。
+            clone_src = os.path.join(tmp, "src_clone")
+            _clone_minimal_source(project_root, clone_src)
+            _stamp_cloned_version(clone_src, f"{maj}.2.1")
+            pack_521 = build_update_pack.build_update_pack(
+                source_dir=clone_src,
+                output_dir=os.path.join(tmp, "p521"),
+                version=f"{maj}.2.1",
+                min_base_version=f"{maj}.2.0",
+                seed=seed,
+                allow_custom_seed=True,
+            )
+            with open(pack_521["zip_path"], "rb") as fh:
+                raw_521 = fh.read()
+
+            # 模拟历史老版本打出的 series="5.2" 包
+            def _to_legacy_minor_series(items: dict) -> None:
+                m = json.loads(items["manifest.json"].decode("utf-8"))
+                m["series"] = f"{maj}.2"
+                m_raw = json.dumps(m, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                items["manifest.json"] = m_raw
+                items["manifest.sig"] = build_update_pack.ed25519_sign_deterministic(
+                    update_bootstrap.UPDATE_SIG_DOMAIN_V2_MANIFEST + m_raw, seed
+                )
+
+            legacy_521_zip = _rewrite_dgp2_inside_zip(raw_521, seed, _to_legacy_minor_series)
+
+            wt_dir = os.path.join(tmp, "dist_wt")
+            upd_sub = os.path.join(wt_dir, "_dataog_dist", "updates")
+            os.makedirs(upd_sub, exist_ok=True)
+            with open(os.path.join(upd_sub, f"DataOG-Update-v{maj}.2.1.zip"), "wb") as fh:
+                fh.write(legacy_521_zip)
+            with open(os.path.join(upd_sub, f"DataOG-Update-v{APP_VERSION}.zip"), "wb") as fh:
+                fh.write(zip_raw)
+
+            class _FakeUpdateHub:
+                def __init__(self, base_v: str) -> None:
+                    self.base_version = base_v
+                    self.running_version = base_v
+                    self.verifier_pubkey = pk
+
+                def get_status(self) -> dict:
+                    return {"running_patch_version": "", "active_patch_version": "", "restart_required": False}
+
+            # 5.0.0 底座：仅 5.3.0 兼容
+            res_500, _ = scan_worktree_distribution(
+                worktree_dir=wt_dir,
+                update_hub=_FakeUpdateHub(major_start),
+                repo_enabled=True,
+                provider="svn",
+            )
+            self.assertEqual([x["item_key"] for x in res_500["pending_items"]], [f"update:{APP_VERSION}"])
+            self.assertEqual(len(res_500["incompatible_items"]), 1)
+            self.assertEqual(res_500["incompatible_items"][0]["version"], f"{maj}.2.1")
+
+            # 5.2.0 底座：5.2.1 与 5.3.0 均兼容，去重后仅推最高版本 5.3.0
+            res_520, _ = scan_worktree_distribution(
+                worktree_dir=wt_dir,
+                update_hub=_FakeUpdateHub(f"{maj}.2.0"),
+                repo_enabled=True,
+                provider="svn",
+            )
+            self.assertEqual([x["item_key"] for x in res_520["pending_items"]], [f"update:{APP_VERSION}"])
+            by_ver = {it["version"]: it for it in res_520["all_items"]}
+            self.assertTrue(by_ver[APP_VERSION]["is_latest_candidate"])
+            self.assertTrue(by_ver[f"{maj}.2.1"]["superseded"])
 
 
 if __name__ == "__main__":

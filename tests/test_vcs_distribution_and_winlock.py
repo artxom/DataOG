@@ -306,11 +306,11 @@ class TestVcsTeamDistribution(unittest.TestCase):
         cls.upd_521 = _build_signed_update_zip(
             cls._pkg_tmp.name, "5.2.1", summary="5.2.1 紧急修复", notes="修复 SVN 文件锁与并发问题"
         )
-        cls.upd_522 = _build_signed_update_zip(
-            cls._pkg_tmp.name, "5.2.2", summary="5.2.2 性能优化", notes="提升大表探查速度"
-        )
         cls.upd_530 = _build_signed_update_zip(
-            cls._pkg_tmp.name, "5.3.0", summary="5.3.0 跨二级版本", notes="需升级完整客户端"
+            cls._pkg_tmp.name, "5.3.0", summary="5.3.0 同大版本累计更新", notes="从 5.0.0 起累计平滑直升 5.3.0"
+        )
+        cls.upd_600 = _build_signed_update_zip(
+            cls._pkg_tmp.name, "6.0.0", summary="6.0.0 跨大版本", notes="需升级完整客户端"
         )
         cls.plug_v110 = _build_signed_plugin_dogapp(
             cls._pkg_tmp.name,
@@ -361,8 +361,8 @@ class TestVcsTeamDistribution(unittest.TestCase):
             svn_cli = _create_svn_shim_executable(tmp, svn_store)
             svn_url = "https://svn.company.local/svn/dataog/trunk"
 
-            ctx_admin, api_admin = self._make_client_app(os.path.join(tmp, "admin_vault"), base_version="5.2.0")
-            ctx_member, api_member = self._make_client_app(os.path.join(tmp, "member_vault"), base_version="5.2.0")
+            ctx_admin, api_admin = self._make_client_app(os.path.join(tmp, "admin_vault"), base_version="5.0.0")
+            ctx_member, api_member = self._make_client_app(os.path.join(tmp, "member_vault"), base_version="5.0.0")
             try:
                 # 1. 管理员与成员分别接入同一个 SVN 仓库
                 for api_cli, user in ((api_admin, "admin_user"), (api_member, "member_user")):
@@ -382,7 +382,7 @@ class TestVcsTeamDistribution(unittest.TestCase):
                     )
                     self.assertEqual(r.status_code, 200, r.text)
 
-                # 2. 管理员预检并推送 5.2.1 增量更新 + 团队小助手 v1.1.0 + 跨二级版本 5.3.0 + 未来插件 9.0+
+                # 2. 管理员预检并推送 5.2.1 同大版本增量更新 + 团队小助手 v1.1.0 + 跨大版本 6.0.0 + 未来插件 9.0+
                 r_insp = api_admin.post(
                     "/api/platform/vcs/distribution/inspect",
                     files={"file": ("DataOG-Update-v5.2.1.zip", self.upd_521, "application/zip")},
@@ -391,6 +391,8 @@ class TestVcsTeamDistribution(unittest.TestCase):
                 insp = r_insp.json()
                 self.assertEqual(insp["kind"], "update")
                 self.assertEqual(insp["version"], "5.2.1")
+                self.assertEqual(insp["series"], "5")
+                self.assertEqual(insp["min_base_version"], "5.0.0")
                 self.assertTrue(insp["compatible_with_self"])
 
                 r_pub_upd = api_admin.post(
@@ -408,11 +410,11 @@ class TestVcsTeamDistribution(unittest.TestCase):
                 )
                 self.assertEqual(r_pub_plg.status_code, 200, r_pub_plg.text)
 
-                # 同时推送一个跨二级版本 5.3.0 与不兼容未来插件（客户端应过滤，绝不弹窗）
+                # 同时推送一个跨大版本 6.0.0 与不兼容未来插件（客户端应过滤，绝不弹窗）
                 self.assertEqual(
                     api_admin.post(
                         "/api/platform/vcs/distribution/publish",
-                        files={"file": ("DataOG-Update-v5.3.0.zip", self.upd_530, "application/zip")},
+                        files={"file": ("DataOG-Update-v6.0.0.zip", self.upd_600, "application/zip")},
                         data={"replace_existing": "true"},
                     ).status_code,
                     200,
@@ -482,14 +484,15 @@ class TestVcsTeamDistribution(unittest.TestCase):
                 self.assertEqual(r_pref2.json()["distribution"]["summary"]["pending_count"], 0)
                 self.assertEqual(len(r_pref2.json()["distribution"]["ignored_items"]), 2)
 
-                # 6. 管理员发布更高版本 5.2.2（替换 5.2.1）与 team_helper v1.2.0（替换 v1.1.0）
-                r_pub_522 = api_admin.post(
+                # 6. 管理员发布同大版本更高特性版 5.3.0（自动替换同 5.x 的 5.2.1，但不误删 6.0.0）与 team_helper v1.2.0
+                r_pub_530 = api_admin.post(
                     "/api/platform/vcs/distribution/publish",
-                    files={"file": ("DataOG-Update-v5.2.2.zip", self.upd_522, "application/zip")},
-                    data={"note": "5.2.2 提速版", "replace_existing": "true"},
+                    files={"file": ("DataOG-Update-v5.3.0.zip", self.upd_530, "application/zip")},
+                    data={"note": "5.3.0 同大版本累计更新", "replace_existing": "true"},
                 )
-                self.assertEqual(r_pub_522.status_code, 200, r_pub_522.text)
-                self.assertIn("_dataog_dist/updates/DataOG-Update-v5.2.1.zip", r_pub_522.json()["replaced_paths"])
+                self.assertEqual(r_pub_530.status_code, 200, r_pub_530.text)
+                self.assertIn("_dataog_dist/updates/DataOG-Update-v5.2.1.zip", r_pub_530.json()["replaced_paths"])
+                self.assertNotIn("_dataog_dist/updates/DataOG-Update-v6.0.0.zip", r_pub_530.json()["replaced_paths"])
 
                 r_pub_120 = api_admin.post(
                     "/api/platform/vcs/distribution/publish",
@@ -499,11 +502,11 @@ class TestVcsTeamDistribution(unittest.TestCase):
                 self.assertEqual(r_pub_120.status_code, 200, r_pub_120.text)
                 self.assertIn("_dataog_dist/plugins/team_helper-v1.1.0.dogapp", r_pub_120.json()["replaced_paths"])
 
-                # 成员刷新：5.2.2 为更新更高版本应重新提醒；team_helper 整插件已静默保持不打扰
+                # 成员刷新：5.3.0 为同大版本更高版本应重新提醒（5.0.0 底座可直接直升）；team_helper 整插件已静默保持不打扰
                 r_ref = api_member.post("/api/platform/vcs/distribution/refresh")
                 self.assertEqual(r_ref.status_code, 200, r_ref.text)
                 ref_dist = r_ref.json()["distribution"]
-                self.assertEqual([x["item_key"] for x in ref_dist["pending_items"]], ["update:5.2.2"])
+                self.assertEqual([x["item_key"] for x in ref_dist["pending_items"]], ["update:5.3.0"])
 
                 # 成员恢复 team_helper 提醒 -> 两项均回到 pending
                 r_res = api_member.post(
@@ -512,9 +515,9 @@ class TestVcsTeamDistribution(unittest.TestCase):
                 )
                 self.assertEqual(r_res.status_code, 200, r_res.text)
                 restored_pending = r_res.json()["distribution"]["pending_items"]
-                self.assertEqual([x["item_key"] for x in restored_pending], ["update:5.2.2", "plugin:team_helper:1.2.0"])
+                self.assertEqual([x["item_key"] for x in restored_pending], ["update:5.3.0", "plugin:team_helper:1.2.0"])
 
-                # 7. 成员一键批量安装 5.2.2 更新与 team_helper v1.2.0 插件
+                # 7. 成员一键批量安装 5.3.0 更新与 team_helper v1.2.0 插件
                 r_inst = api_member.post(
                     "/api/platform/vcs/distribution/install",
                     json={
@@ -533,7 +536,7 @@ class TestVcsTeamDistribution(unittest.TestCase):
                 self.assertEqual(inst_body["distribution"]["summary"]["pending_count"], 0)
 
                 upd_st = ctx_member.update_hub.get_status()
-                self.assertEqual(upd_st["active_patch_version"], "5.2.2")
+                self.assertEqual(upd_st["active_patch_version"], "5.3.0")
                 self.assertTrue(upd_st["restart_required"])
 
                 plg_st = ctx_member.plugin_hub.get_status()
