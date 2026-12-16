@@ -54,12 +54,14 @@ export class PluginView {
     this.databaseTree = new DatabaseTree(this.treeHost, {
       selectionMode: "multi",
       onActiveConnectionChange: (connId) => {
+        if (this._syncingTreeFromWizard) return;
         if (connId) {
           const focus = this.databaseTree.getFocusTables(connId) || [];
           this.wizardView.setSourceConnection(connId, focus);
         }
       },
       onFocusSelectionChange: ({ connectionId, focusTables }) => {
+        if (this._syncingTreeFromWizard) return;
         this.wizardView.setSourceConnection(connectionId, focusTables || []);
         this.refreshHeader?.();
       },
@@ -84,8 +86,16 @@ export class PluginView {
         this._applySidebarVisibility();
         this.refreshHeader?.();
       },
-      onSyncTreeSelection: (connId, tables) => {
-        if (connId) this.databaseTree.setFocusTables(connId, tables || []);
+      onSyncTreeSelection: (connId, tables, opts = {}) => {
+        if (connId) {
+          this._syncingTreeFromWizard = true;
+          try {
+            if (opts.switchConn) this.databaseTree.setActiveConnection(connId);
+            this.databaseTree.setFocusTables(connId, tables || []);
+          } finally {
+            this._syncingTreeFromWizard = false;
+          }
+        }
       },
       onOpenGuardSheet: (focusConnId) => this._openGuards(focusConnId),
       onRefreshOverview: () => this.loadOverview(),
@@ -103,8 +113,17 @@ export class PluginView {
       getConnections: () => this.connections,
       onGoNewWizard: () => {
         this.activeTab = "wizard";
+        this.wizardView.editingPlanId = "";
+        this.wizardView.editingPlanName = "";
+        this.wizardView.editingPlanDesc = "";
         this.wizardView.goStep(1);
         this._mountActiveTab();
+      },
+      onEditPlan: (plan) => {
+        this.activeTab = "wizard";
+        this._mountActiveTab();
+        this.wizardView.loadPlanForEdit(plan);
+        this.refreshHeader?.();
       },
       onAttachJob: (jobId, snap) => {
         this.activeTab = "wizard";
@@ -312,6 +331,7 @@ export class PluginView {
         lastSrcConnId: res.last_src_conn_id,
         lastTgtConnId: res.last_tgt_conn_id,
         sidecar: this.sidecar,
+        comparePairCount: Number(res.compare_pair_count || 0),
       });
 
       const activeSrc = this.wizardView.srcConnId || this.connections[0]?.connection_id || "";

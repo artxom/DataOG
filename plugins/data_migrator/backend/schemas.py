@@ -34,6 +34,11 @@ class ColumnMappingItem(BaseModel):
     is_primary_key: bool = False
     keep: bool = True
     mask_rule: str = "none"
+    source_expr: str = ""
+    transform_hint: str = ""
+    compare_ignored: bool = False
+    match_reason: str = ""
+    coercion: str = ""
 
 
 class DerivedColumnItem(BaseModel):
@@ -51,6 +56,7 @@ class TableSpecPayload(BaseModel):
     write_mode: str = ""
     where_sql: str = ""
     delete_where_sql: str = ""
+    tgt_where_sql: str = ""
     shard_strategy: str = "auto"
     shard_column: str = ""
     shard_count: int = Field(default=0, ge=0, le=64)
@@ -59,7 +65,26 @@ class TableSpecPayload(BaseModel):
     column_mappings: List[ColumnMappingItem] = Field(default_factory=list)
     derived_columns: List[DerivedColumnItem] = Field(default_factory=list)
     reconcile_columns: List[str] = Field(default_factory=list)
-    auto_create_target: bool = True
+    auto_create_target: Optional[bool] = None
+    mapping_source: str = ""  # "" | compare | compare_reverse | target_smart | manual
+    compare_table_key: str = ""
+    compare_link_id: str = ""
+    compare_reversed: bool = False
+
+
+class CompareImportPayload(BaseModel):
+    link_id: str = ""
+    table_keys: List[str] = Field(default_factory=list)
+    reversed: bool = False
+
+
+class SmartMatchPayload(BaseModel):
+    src_conn_id: str = Field(..., min_length=1)
+    src_schema: str = ""
+    src_table: str = Field(..., min_length=1)
+    tgt_conn_id: str = Field(..., min_length=1)
+    tgt_schema: str = ""
+    tgt_table: str = Field(..., min_length=1)
 
 
 class PreflightPayload(BaseModel):

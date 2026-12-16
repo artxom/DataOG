@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -111,22 +112,109 @@ def has_active_masking(column_mappings: Sequence[Dict[str, Any]]) -> bool:
     return False
 
 
+def _coerce_to_bool(val: Any) -> Any:
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "t", "y", "yes"):
+        return True
+    if s in ("0", "false", "f", "n", "no"):
+        return False
+    return val
+
+
+def _coerce_bool_to_int(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return 1 if val else 0
+    s = str(val).strip().lower()
+    if s in ("true", "t"):
+        return 1
+    if s in ("false", "f"):
+        return 0
+    return val
+
+
+def _coerce_date_iso(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, datetime.datetime):
+        return val.date().isoformat()
+    if isinstance(val, datetime.date):
+        return val.isoformat()
+    return val
+
+
+def _coerce_timestamp_iso(val: Any) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, datetime.datetime):
+        return val.isoformat(sep=" ")
+    if isinstance(val, datetime.date):
+        return f"{val.isoformat()} 00:00:00"
+    return val
+
+
+def get_coercion_fn(mode: str) -> Optional[Callable[[Any], Any]]:
+    m = str(mode or "").strip().lower()
+    if m == "to_bool":
+        return _coerce_to_bool
+    if m == "bool_to_int":
+        return _coerce_bool_to_int
+    if m == "date_iso":
+        return _coerce_date_iso
+    if m == "timestamp_iso":
+        return _coerce_timestamp_iso
+    return None
+
+
+def has_active_coercion(column_mappings: Sequence[Dict[str, Any]]) -> bool:
+    for col in column_mappings:
+        if not col.get("keep", True):
+            continue
+        if str(col.get("source_expr") or "").strip():
+            continue
+        if get_coercion_fn(str(col.get("coercion") or "")) is not None:
+            return True
+    return False
+
+
 def compile_row_transformer(
     column_mappings: Sequence[Dict[str, Any]],
     *,
     salt: str = "dataog-migrator",
     always_clean_nul: bool = True,
 ) -> Optional[Callable[[Sequence[Any]], List[Any]]]:
-    """为一批选中列编译高速流式行转换器；若无需转换且不清洗返回 None 以启用零解析快车道."""
-    kept = [c for c in column_mappings if c.get("keep", True)]
-    fns: List[Optional[Callable[[Any], Any]]] = [
-        get_mask_fn(str(c.get("mask_rule") or "none"), salt=salt) for c in kept
+    """为一批选中列编译高速流式行转换器（合规脱敏 + 无损协议值兼容）；无需转换时返回 None 走零解析快车道."""
+    kept = [
+        c
+        for c in column_mappings
+        if c.get("keep", True)
+        and str(c.get("source_column") or c.get("column_name") or "").strip()
+        and str(c.get("target_column") or c.get("source_column") or c.get("column_name") or "").strip()
     ]
-    any_fn = any(fn is not None for fn in fns)
-    if not any_fn and not always_clean_nul:
-        return None
+    active_ops: List[tuple[int, List[Callable[[Any], Any]]]] = []
+    for idx, c in enumerate(kept):
+        chain: List[Callable[[Any], Any]] = []
+        if not str(c.get("source_expr") or "").strip():
+            cfn = get_coercion_fn(str(c.get("coercion") or ""))
+            if cfn is not None:
+                chain.append(cfn)
+        mfn = get_mask_fn(str(c.get("mask_rule") or "none"), salt=salt)
+        if mfn is not None:
+            chain.append(mfn)
+        if chain:
+            active_ops.append((idx, chain))
 
-    active_pairs = [(idx, fn) for idx, fn in enumerate(fns) if fn is not None]
+    if not active_ops and not always_clean_nul:
+        return None
 
     def _transform(row: Sequence[Any]) -> List[Any]:
         out = list(row)
@@ -134,9 +222,12 @@ def compile_row_transformer(
             for idx, v in enumerate(out):
                 if isinstance(v, str) and "\x00" in v:
                     out[idx] = v.replace("\x00", "")
-        for idx, fn in active_pairs:
+        for idx, chain in active_ops:
             if idx < len(out):
-                out[idx] = fn(out[idx])
+                v = out[idx]
+                for fn in chain:
+                    v = fn(v)
+                out[idx] = v
         return out
 
     return _transform

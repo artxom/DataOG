@@ -429,29 +429,45 @@ class InceptorThriftClient:
                 )
         return cols
 
-    def execute_query(self, sql: str, max_rows: int = 5000) -> List[List[Any]]:
+    def execute_query(self, sql: str, max_rows: Optional[int] = 5000) -> List[List[Any]]:
+        """执行 SQL 并通过真分页 FetchResults 循环读取结果行；max_rows <= 0 或 None 表示不截断全量拉取."""
         op_handle_bytes, has_result_set = self._execute_statement_raw(sql)
         if not has_result_set:
             self._close_operation(op_handle_bytes)
             return []
 
+        cap = int(max_rows) if (max_rows is not None and int(max_rows) > 0) else 0
+        rows_out: List[List[Any]] = []
         try:
-            fetch_req = (
-                struct.pack(">Bh", self.T_STRUCT, 1)
-                + struct.pack(">Bh", self.T_STRUCT, 1)
-                + op_handle_bytes
-                + struct.pack(">Bh", self.T_I32, 2)
-                + struct.pack(">i", 0)
-                + struct.pack(">Bh", self.T_I64, 3)
-                + struct.pack(">q", max(1, int(max_rows)))
-                + b"\x00"
-            )
-            fetch_resp = self._send_framed_rpc("FetchResults", fetch_req)
-            fetch_parsed = self._parse_thrift_message(fetch_resp)
-            fetch_res = fetch_parsed.get(0, {})
-            self._check_status(fetch_res.get(1, {}))
-            rowset = fetch_res.get(3, {})
-            return self._extract_rows_from_rowset(rowset)
+            while True:
+                batch_limit = 5000
+                if cap > 0:
+                    remaining = cap - len(rows_out)
+                    if remaining <= 0:
+                        break
+                    batch_limit = min(batch_limit, remaining)
+                fetch_req = (
+                    struct.pack(">Bh", self.T_STRUCT, 1)
+                    + struct.pack(">Bh", self.T_STRUCT, 1)
+                    + op_handle_bytes
+                    + struct.pack(">Bh", self.T_I32, 2)
+                    + struct.pack(">i", 0)
+                    + struct.pack(">Bh", self.T_I64, 3)
+                    + struct.pack(">q", max(1, batch_limit))
+                    + b"\x00"
+                )
+                fetch_resp = self._send_framed_rpc("FetchResults", fetch_req)
+                fetch_parsed = self._parse_thrift_message(fetch_resp)
+                fetch_res = fetch_parsed.get(0, {})
+                self._check_status(fetch_res.get(1, {}))
+                rowset = fetch_res.get(3, {})
+                batch = self._extract_rows_from_rowset(rowset)
+                if not batch:
+                    break
+                rows_out.extend(batch)
+                if cap > 0 and len(rows_out) >= cap:
+                    return rows_out[:cap]
+            return rows_out
         finally:
             self._close_operation(op_handle_bytes)
 

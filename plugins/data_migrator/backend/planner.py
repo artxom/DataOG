@@ -16,7 +16,7 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .db_session import get_endpoint_fingerprint, open_readonly_conn
-from .masking import has_active_masking, render_sql_variables
+from .masking import has_active_coercion, has_active_masking, render_sql_variables
 from .type_mapper import normalize_dialect, qualify_table, quote_ident
 
 RUST_NATIVE_DIALECTS = frozenset({"DWS", "PGSQL", "KINGBASE", "INCEPTOR", "MYSQL", "OCEANBASE", "TIDB", "GBASE", "DORIS", "STARROCKS", "SQLITE"})
@@ -168,6 +168,8 @@ def select_adaptive_highway(
     src_rust_ok = _is_rust_capable_profile(src_profile)
     tgt_rust_ok = _is_rust_capable_profile(tgt_profile)
     masking_on = has_active_masking(column_mappings)
+    coercion_on = has_active_coercion(column_mappings)
+    row_transform_on = masking_on or coercion_on
 
     if mode == "export":
         if rust_sidecar_ready and src_rust_ok:
@@ -202,7 +204,7 @@ def select_adaptive_highway(
     # db2db
     src_fp = get_endpoint_fingerprint(src_profile)
     tgt_fp = get_endpoint_fingerprint(tgt_profile)
-    if src_fp and src_fp == tgt_fp and not masking_on:
+    if src_fp and src_fp == tgt_fp and not row_transform_on:
         return {
             "tier": 0,
             "engine": "in_db_pushdown",
@@ -210,7 +212,7 @@ def select_adaptive_highway(
             "zero_parse": True,
         }
 
-    if rust_sidecar_ready and src_rust_ok and tgt_rust_ok:
+    if rust_sidecar_ready and src_rust_ok and tgt_rust_ok and not coercion_on:
         if tgt_dt in ("DORIS", "STARROCKS"):
             return {
                 "tier": 2,
@@ -218,7 +220,7 @@ def select_adaptive_highway(
                 "highway": "Tier 2 · Rust HTTP Stream Load 并发管道",
                 "zero_parse": False,
             }
-        if src_dt in ("DWS", "PGSQL", "KINGBASE") and tgt_dt in ("DWS", "PGSQL", "KINGBASE") and not masking_on:
+        if src_dt in ("DWS", "PGSQL", "KINGBASE") and tgt_dt in ("DWS", "PGSQL", "KINGBASE") and not row_transform_on:
             return {
                 "tier": 1,
                 "engine": "rust_sidecar",
@@ -248,8 +250,8 @@ def select_adaptive_highway(
         return {
             "tier": 3,
             "engine": "builtin",
-            "highway": "Tier 3 · 内置 psycopg2 COPY 流直通" if not masking_on else "Tier 3 · 内置 COPY + 脱敏管道",
-            "zero_parse": not masking_on,
+            "highway": "Tier 3 · 内置 psycopg2 COPY 流直通" if not row_transform_on else "Tier 3 · 内置 COPY + 脱敏/值兼容管道",
+            "zero_parse": not row_transform_on,
         }
     if tgt_dt in ("DORIS", "STARROCKS"):
         return {
@@ -1562,6 +1564,11 @@ def compute_job_fingerprint(
                 "src": f"{t.get('src_schema', '')}.{t.get('src_table', '')}",
                 "tgt": f"{t.get('tgt_schema', '')}.{t.get('tgt_table', '')}",
                 "shards": [_shard_sig(s) for s in (t.get("shards") or [])],
+                **(
+                    {"delete_where": str(t.get("delete_where_sql") or "")}
+                    if str(t.get("delete_where_sql") or "").strip()
+                    else {}
+                ),
             }
             for t in table_plans
         ],

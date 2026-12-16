@@ -1443,6 +1443,33 @@ body.is-col-resizing,
   white-space: nowrap;
 }
 
+.tree-load-more-row {
+  margin: 4px 6px 6px 4px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--os-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tree-load-more-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-load-more-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
 .tree-children {
   padding-left: 12px;
 }

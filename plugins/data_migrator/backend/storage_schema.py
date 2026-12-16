@@ -156,7 +156,12 @@ def _register_all_migrator_schemas(store: Any) -> None:
             column_mappings_json TEXT NOT NULL DEFAULT '[]',
             derived_columns_json TEXT NOT NULL DEFAULT '[]',
             reconcile_columns_json TEXT NOT NULL DEFAULT '[]',
-            auto_create_target INTEGER NOT NULL DEFAULT 1
+            auto_create_target INTEGER NOT NULL DEFAULT 1,
+            tgt_where_sql TEXT NOT NULL DEFAULT '',
+            mapping_source TEXT NOT NULL DEFAULT '',
+            compare_table_key TEXT NOT NULL DEFAULT '',
+            compare_link_id TEXT NOT NULL DEFAULT '',
+            compare_reversed INTEGER NOT NULL DEFAULT 0
         );
         """,
         [
@@ -175,6 +180,11 @@ def _register_all_migrator_schemas(store: Any) -> None:
             ("derived_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("reconcile_columns_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("auto_create_target", "INTEGER NOT NULL DEFAULT 1"),
+            ("tgt_where_sql", "TEXT NOT NULL DEFAULT ''"),
+            ("mapping_source", "TEXT NOT NULL DEFAULT ''"),
+            ("compare_table_key", "TEXT NOT NULL DEFAULT ''"),
+            ("compare_link_id", "TEXT NOT NULL DEFAULT ''"),
+            ("compare_reversed", "INTEGER NOT NULL DEFAULT 0"),
         ],
         scope="workspace",
     )

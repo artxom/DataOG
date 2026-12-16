@@ -31,7 +31,25 @@ from .archive import (
     write_csv_shard_atomic,
 )
 from .audit import attach_reconcile_to_receipt, get_receipt, list_receipts, record_receipt
+from .compare_bridge import (
+    build_import_specs_from_compare,
+    build_table_spec_from_compare_pair,
+    find_matching_compare_pairs,
+    list_compare_catalog,
+    list_target_catalog,
+    smart_match_columns,
+    translate_filter_columns,
+    try_get_table_metadata,
+)
 from .db_session import get_endpoint_fingerprint, get_profile_summary, open_readonly_conn, open_writable_conn
+from .diagnostics import (
+    build_error_detail_from_text,
+    collect_unified_error_details,
+    extract_exception_diagnostics,
+    now_ts_str,
+    sanitize_diagnostic_text,
+    stage_label,
+)
 from .engines import CancelToken, build_select_expressions, get_protocol_adapter, run_decoupled_db2db_table
 from .guard import assert_write_allowed, get_connection_guard, list_connection_guards
 from .index_guard import backup_and_drop_secondary_indexes, list_index_backups, restore_index_backup
@@ -57,9 +75,11 @@ from .sidecar_bridge import (
 from .storage_schema import ensure_migrator_schema
 from .type_mapper import (
     build_create_table_ddl,
+    diagnose_existing_target_column,
     map_column_type,
     normalize_dialect,
     qualify_table,
+    to_canonical_type,
     validate_no_financial_downgrade,
 )
 
@@ -227,6 +247,10 @@ class _LiveJobState:
         self.table_states: List[Dict[str, Any]] = []
         self.shards: List[Dict[str, Any]] = []
         self.error_msg = ""
+        self.logs: List[Dict[str, Any]] = []
+        self.error_details: List[Dict[str, Any]] = []
+        self.sidecar_stderr: List[str] = []
+        self._secrets: tuple[str, ...] = ()
         self._window: collections.deque = collections.deque([(self.started_ts, 0, 0)], maxlen=32)
         self._read_window: collections.deque = collections.deque([(self.started_ts, 0, 0)], maxlen=32)
         self._last_spark_ts = self.started_ts
@@ -364,6 +388,84 @@ class _LiveJobState:
                 self.phase = str(phase)
             if detail:
                 self.phase_detail = str(detail)
+
+    def set_secrets(self, secrets: Sequence[str]) -> None:
+        cleaned = tuple(str(s) for s in (secrets or ()) if len(str(s or "")) >= 3)
+        with self.lock:
+            self._secrets = cleaned
+
+    def add_log(
+        self,
+        level: str,
+        stage: str,
+        message: str,
+        *,
+        table_key: str = "",
+        shard_label: str = "",
+        sql: str = "",
+        detail: str = "",
+        sqlstate: str = "",
+        hint: str = "",
+    ) -> None:
+        lv = str(level or "INFO").strip().upper()
+        stg = str(stage or "unknown").strip().lower()
+        with self.lock:
+            sec = self._secrets
+            entry = {
+                "ts": now_ts_str(),
+                "level": lv,
+                "stage": stg,
+                "stage_label": stage_label(stg),
+                "table_key": str(table_key or ""),
+                "shard_label": str(shard_label or ""),
+                "message": sanitize_diagnostic_text(message, secrets=sec)[:1500],
+                "sql": sanitize_diagnostic_text(sql, secrets=sec)[:3000] if sql else "",
+                "detail": sanitize_diagnostic_text(detail, secrets=sec)[:1500] if detail else "",
+                "sqlstate": str(sqlstate or ""),
+                "hint": str(hint or ""),
+            }
+            if len(self.logs) >= 400:
+                # 优先裁剪早期普通 INFO，确保所有 WARN / ERROR 日志尽量完整保留
+                drop_idx = next((i for i, item in enumerate(self.logs) if item.get("level") == "INFO"), None)
+                if drop_idx is not None:
+                    self.logs.pop(drop_idx)
+                elif lv in ("ERROR", "WARN"):
+                    self.logs.pop(0)
+                else:
+                    return
+            self.logs.append(entry)
+
+    def add_error_detail(self, ed: Dict[str, Any]) -> None:
+        if not isinstance(ed, dict) or not str(ed.get("message") or "").strip():
+            return
+        sig = (
+            str(ed.get("table_key") or "").lower(),
+            str(ed.get("shard_label") or "").lower(),
+            str(ed.get("stage") or "").lower(),
+            str(ed.get("message") or "").strip(),
+        )
+        with self.lock:
+            if len(self.error_details) >= 100:
+                return
+            for old in self.error_details:
+                old_sig = (
+                    str(old.get("table_key") or "").lower(),
+                    str(old.get("shard_label") or "").lower(),
+                    str(old.get("stage") or "").lower(),
+                    str(old.get("message") or "").strip(),
+                )
+                if old_sig == sig:
+                    return
+            self.error_details.append(dict(ed))
+
+    def add_sidecar_stderr(self, text: str) -> None:
+        raw = str(text or "").strip()
+        if not raw:
+            return
+        with self.lock:
+            clean = sanitize_diagnostic_text(raw, secrets=self._secrets)[-3000:]
+            if clean and clean not in self.sidecar_stderr and len(self.sidecar_stderr) < 20:
+                self.sidecar_stderr.append(clean)
 
     @staticmethod
     def _sample_window(win: collections.deque, now: float, total_bytes: int, total_rows: int) -> tuple[float, int]:
@@ -541,6 +643,9 @@ class _LiveJobState:
                 "table_states": [dict(t) for t in self.table_states],
                 "shards": [dict(s) for s in self.shards],
                 "error_msg": self.error_msg,
+                "error_details": [dict(e) for e in self.error_details],
+                "logs": [dict(x) for x in self.logs],
+                "sidecar_stderr": list(self.sidecar_stderr),
             }
 
 
@@ -584,6 +689,12 @@ class DataMigratorService:
                 if j.status == "running":
                     active_jobs.append(j.snapshot())
 
+        compare_pair_count = 0
+        try:
+            compare_pair_count = int(list_compare_catalog(self.ctx).get("total_pairs") or 0)
+        except Exception:
+            compare_pair_count = 0
+
         return {
             "ok": True,
             "plugin_id": "data_migrator",
@@ -605,6 +716,121 @@ class DataMigratorService:
             "pending_index_count": len(pending_indexes),
             "pending_indexes": pending_indexes,
             "active_jobs": active_jobs,
+            "compare_pair_count": compare_pair_count,
+        }
+
+    # =========================================================================
+    # 1.5 数据对比共享映射桥接、目标表元数据探测与本地智能配对
+    # =========================================================================
+
+    def get_compare_catalog(self) -> Dict[str, Any]:
+        return {"ok": True, **list_compare_catalog(self.ctx)}
+
+    def import_compare_specs(
+        self,
+        *,
+        link_id: str = "",
+        table_keys: Optional[Sequence[str]] = None,
+        reversed_direction: bool = False,
+    ) -> Dict[str, Any]:
+        return build_import_specs_from_compare(
+            self.ctx,
+            link_id=link_id,
+            table_keys=table_keys,
+            reversed_direction=reversed_direction,
+        )
+
+    def get_target_catalog(
+        self,
+        connection_id: str,
+        *,
+        schema_name: str = "",
+        query: str = "",
+        limit: int = 200,
+    ) -> Dict[str, Any]:
+        return list_target_catalog(
+            self.ctx,
+            connection_id,
+            schema_name=schema_name,
+            query=query,
+            limit=limit,
+        )
+
+    def get_target_table_meta(
+        self,
+        connection_id: str,
+        schema_name: str,
+        table_name: str,
+    ) -> Dict[str, Any]:
+        meta = try_get_table_metadata(self.ctx, connection_id, schema_name, table_name)
+        return {"ok": True, **meta}
+
+    def smart_match_table_columns(
+        self,
+        *,
+        src_conn_id: str,
+        src_schema: str,
+        src_table: str,
+        tgt_conn_id: str,
+        tgt_schema: str,
+        tgt_table: str,
+    ) -> Dict[str, Any]:
+        src_prof = self.ctx.connection_hub.require_profile(src_conn_id)
+        tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id)
+        src_dt = normalize_dialect(getattr(src_prof, "db_type", "SQLITE"))
+        tgt_dt = normalize_dialect(getattr(tgt_prof, "db_type", "SQLITE"))
+        eff_src_sch = src_schema or getattr(src_prof, "default_schema", "") or "main"
+        eff_tgt_sch = tgt_schema or getattr(tgt_prof, "default_schema", "") or "main"
+
+        src_meta = self._get_source_columns(
+            job_mode="db2db",
+            src_conn_id=src_conn_id,
+            archive_manifest=None,
+            src_schema=eff_src_sch,
+            src_table=src_table,
+        )
+        tgt_meta = try_get_table_metadata(self.ctx, tgt_conn_id, eff_tgt_sch, tgt_table)
+        if not tgt_meta.get("exists"):
+            raise ValueError(f"目标库中未找到已存在表 `{eff_tgt_sch}.{tgt_table}`")
+
+        matched = smart_match_columns(
+            self.ctx,
+            src_conn_id=src_conn_id,
+            src_schema=eff_src_sch,
+            src_table=src_table,
+            src_columns=src_meta["columns"],
+            tgt_conn_id=tgt_conn_id,
+            tgt_schema=eff_tgt_sch,
+            tgt_table=tgt_table,
+            tgt_columns=tgt_meta["columns"],
+        )
+        for m in matched:
+            if m.get("keep") and m.get("target_column"):
+                diag = diagnose_existing_target_column(
+                    m.get("source_type", ""),
+                    m.get("target_type", ""),
+                    src_dt,
+                    tgt_dt,
+                    src_col=m.get("source_column", ""),
+                )
+                m.update(
+                    {
+                        "diag_level": diag["diag_level"],
+                        "diag_note": diag["diag_note"],
+                        "is_financial_decimal": diag["is_financial_decimal"],
+                        "suggested_expr": diag.get("suggested_expr", ""),
+                        "coercion": diag.get("coercion", ""),
+                    }
+                )
+        matched_cnt = sum(1 for m in matched if m.get("keep") and m.get("target_column"))
+        return {
+            "ok": True,
+            "target_exists": True,
+            "target_columns": tgt_meta["columns"],
+            "target_primary_keys": tgt_meta["primary_keys"],
+            "matched_count": matched_cnt,
+            "total_source_columns": len(matched),
+            "column_mappings": matched,
         }
 
     # =========================================================================
@@ -696,15 +922,121 @@ class DataMigratorService:
         perf_cfg = resolve_perf_config(perf_preset, advanced)
         tgt_guard = get_connection_guard(self.ctx.store, tgt_conn_id) if tgt_conn_id and job_mode != "export" else None
 
+        def _suggest_required_default_expr(col_name: str, col_type: str) -> str:
+            low = str(col_name or "").lower()
+            if any(tok in low for tok in ("dt", "date", "batch", "biz_date", "etl_dt")):
+                return "'${biz_date}'"
+            canon = to_canonical_type(col_type)
+            if canon["kind"] in ("int8", "int16", "int32", "int64", "decimal", "float64"):
+                return "0"
+            if canon["kind"] == "bool":
+                return "FALSE"
+            return "''"
+
         def _plan_one_table(spec: Dict[str, Any]) -> Dict[str, Any]:
             src_schema = str(spec.get("src_schema") or (getattr(src_prof, "default_schema", "") if src_prof else "") or "main").strip()
             src_table = str(spec.get("src_table") or "").strip()
-            tgt_schema = str(spec.get("tgt_schema") or (getattr(tgt_prof, "default_schema", "") if tgt_prof else src_schema) or "main").strip()
-            tgt_table = str(spec.get("tgt_table") or src_table).strip()
+            raw_tgt_schema = str(spec.get("tgt_schema") or "").strip()
+            raw_tgt_table = str(spec.get("tgt_table") or "").strip()
             eff_write_mode = str(spec.get("write_mode") or write_mode).strip().lower()
-            where_sql = str(spec.get("where_sql") or "").strip()
-            delete_where_sql = str(spec.get("delete_where_sql") or where_sql).strip()
+            raw_mapping_source = str(spec.get("mapping_source") or "").strip().lower()
+            compare_table_key = str(spec.get("compare_table_key") or "").strip()
+            compare_link_id = str(spec.get("compare_link_id") or "").strip()
+            compare_reversed = bool(spec.get("compare_reversed", False))
+            user_col_maps = list(spec.get("column_mappings") or [])
 
+            # 1) 静默检索「数据对比」映射候选，并在未手工锁定映射时自动套用
+            compare_candidates: List[Dict[str, Any]] = []
+            compare_loaded: Optional[Dict[str, Any]] = None
+            skipped_multi_source: List[Dict[str, str]] = []
+            if job_mode == "db2db":
+                try:
+                    compare_candidates = find_matching_compare_pairs(
+                        self.ctx,
+                        src_conn_id=src_conn_id,
+                        tgt_conn_id=tgt_conn_id,
+                        src_schema=src_schema,
+                        src_table=src_table,
+                    )
+                except Exception:
+                    compare_candidates = []
+
+                if compare_table_key and not user_col_maps and raw_mapping_source != "manual":
+                    compare_loaded = build_table_spec_from_compare_pair(
+                        self.ctx,
+                        compare_table_key,
+                        reversed_direction=compare_reversed,
+                        src_conn_id=src_conn_id,
+                        tgt_conn_id=tgt_conn_id,
+                    )
+                elif (
+                    not compare_table_key
+                    and not user_col_maps
+                    and raw_mapping_source not in ("manual", "target_smart")
+                    and compare_candidates
+                ):
+                    top_cand = compare_candidates[0]
+                    cand_tgt = str(
+                        top_cand.get("source_table") if top_cand.get("reversed") else top_cand.get("target_table")
+                    ).strip()
+                    same_as_default_tgt = (
+                        not raw_tgt_table
+                        or (raw_tgt_table.lower() == src_table.lower() and src_conn_id != tgt_conn_id)
+                        or (cand_tgt and raw_tgt_table.lower() == cand_tgt.lower())
+                    )
+                    if same_as_default_tgt:
+                        compare_loaded = build_table_spec_from_compare_pair(
+                            self.ctx,
+                            str(top_cand.get("std_table_key") or ""),
+                            reversed_direction=bool(top_cand.get("reversed")),
+                            src_conn_id=src_conn_id,
+                            tgt_conn_id=tgt_conn_id,
+                        )
+
+            compare_spec = compare_loaded["table_spec"] if compare_loaded else None
+            if compare_spec:
+                compare_table_key = str(compare_spec.get("compare_table_key") or compare_table_key)
+                compare_link_id = str(compare_spec.get("compare_link_id") or compare_link_id)
+                compare_reversed = bool(compare_spec.get("compare_reversed", compare_reversed))
+                skipped_multi_source = list(compare_spec.get("skipped_multi_source_columns") or [])
+                if not raw_mapping_source:
+                    raw_mapping_source = str(compare_spec.get("mapping_source") or "compare")
+            elif compare_table_key and job_mode == "db2db":
+                # 即使请求已自带列映射（如从数据对比导入或编辑方案），仍轻量补齐多源副表跳过提示
+                try:
+                    aux_loaded = build_table_spec_from_compare_pair(
+                        self.ctx,
+                        compare_table_key,
+                        reversed_direction=compare_reversed,
+                        src_conn_id=src_conn_id,
+                        tgt_conn_id=tgt_conn_id,
+                    )
+                    if aux_loaded:
+                        skipped_multi_source = list(aux_loaded["table_spec"].get("skipped_multi_source_columns") or [])
+                except Exception:
+                    pass
+
+            tgt_schema = (
+                raw_tgt_schema
+                or (str(compare_spec.get("tgt_schema") or "").strip() if compare_spec else "")
+                or (getattr(tgt_prof, "default_schema", "") if tgt_prof else src_schema)
+                or "main"
+            ).strip()
+            tgt_table = (
+                (str(compare_spec.get("tgt_table") or "").strip() if (compare_spec and (not raw_tgt_table or raw_tgt_table.lower() == src_table.lower())) else raw_tgt_table)
+                or (str(compare_spec.get("tgt_table") or "").strip() if compare_spec else "")
+                or src_table
+            ).strip()
+
+            where_sql = str(spec.get("where_sql") or (compare_spec.get("where_sql") if compare_spec else "") or "").strip()
+            raw_tgt_where = str(
+                spec.get("tgt_where_sql")
+                or spec.get("delete_where_sql")
+                or (compare_spec.get("tgt_where_sql") if compare_spec else "")
+                or ""
+            ).strip()
+
+            # 2) 探测源表与目标表真实元数据
             meta_info = self._get_source_columns(
                 job_mode=job_mode,
                 src_conn_id=src_conn_id,
@@ -713,75 +1045,302 @@ class DataMigratorService:
                 src_table=src_table,
             )
             src_cols = meta_info["columns"]
-            pks = list(spec.get("key_columns") or meta_info["primary_keys"])
+
+            tgt_meta: Dict[str, Any] = {
+                "exists": False,
+                "columns": [],
+                "primary_keys": [],
+                "unique_keys": [],
+                "distribute_keys": [],
+            }
+            if job_mode != "export" and tgt_conn_id and tgt_table:
+                tgt_meta = try_get_table_metadata(self.ctx, tgt_conn_id, tgt_schema, tgt_table)
+
+            target_exists = bool(tgt_meta.get("exists"))
+            use_existing_target_schema = target_exists and eff_write_mode != "recreate"
+            tgt_cols_meta = list(tgt_meta.get("columns") or [])
+            tgt_col_by_lower = {
+                str(tc.get("column_name") or "").strip().lower(): tc
+                for tc in tgt_cols_meta
+                if str(tc.get("column_name") or "").strip()
+            }
+
+            raw_auto_create = spec.get("auto_create_target")
+            eff_auto_create = (not target_exists) if raw_auto_create is None else bool(raw_auto_create)
+            if eff_write_mode == "recreate":
+                eff_auto_create = True
+
+            # 3) 确定列映射来源（用户显式 > 数据对比 > 已存在目标表本地智能配对 > 同名建表推导）
+            eff_mapping_source = raw_mapping_source
+            seed_col_maps = user_col_maps
+            if not seed_col_maps and compare_spec and compare_spec.get("column_mappings"):
+                seed_col_maps = list(compare_spec["column_mappings"])
+                if not eff_mapping_source:
+                    eff_mapping_source = "compare_reverse" if compare_reversed else "compare"
+            elif not seed_col_maps and use_existing_target_schema and src_conn_id and tgt_conn_id:
+                seed_col_maps = smart_match_columns(
+                    self.ctx,
+                    src_conn_id=src_conn_id,
+                    src_schema=src_schema,
+                    src_table=src_table,
+                    src_columns=src_cols,
+                    tgt_conn_id=tgt_conn_id,
+                    tgt_schema=tgt_schema,
+                    tgt_table=tgt_table,
+                    tgt_columns=tgt_cols_meta,
+                )
+                if not eff_mapping_source:
+                    eff_mapping_source = "target_smart"
+            elif not eff_mapping_source:
+                eff_mapping_source = "auto_same_name"
 
             existing_map = {
                 str(c.get("source_column") or "").lower(): c
-                for c in (spec.get("column_mappings") or [])
+                for c in seed_col_maps
                 if c.get("source_column")
             }
+            strict_subset = bool(existing_map) and (
+                use_existing_target_schema or eff_mapping_source in ("compare", "compare_reverse", "target_smart")
+            )
+
             mappings: List[Dict[str, Any]] = []
             warn_cnt = 0
             confirm_cnt = 0
             mask_cnt = 0
+            expr_cnt = 0
             auto_reconcile_cols: List[str] = []
 
             for c in src_cols:
                 cname = str(c.get("column_name") or "")
                 ctype = str(c.get("data_type") or "TEXT")
-                mapped = map_column_type(ctype, src_db_type, tgt_db_type)
                 user_c = existing_map.get(cname.lower())
 
-                tgt_col_name = str(user_c.get("target_column") or cname) if user_c else cname
-                tgt_col_type = str(user_c.get("target_type") or mapped["target_type"]) if user_c else mapped["target_type"]
-                keep = bool(user_c.get("keep", True)) if user_c else True
-                mask_rule = str(user_c.get("mask_rule") or "none") if user_c else "none"
+                if user_c is not None:
+                    keep = bool(user_c.get("keep", True))
+                    tgt_col_name = str(user_c.get("target_column") or ("" if not keep else cname)).strip()
+                    mask_rule = str(user_c.get("mask_rule") or "none").strip()
+                    source_expr = str(user_c.get("source_expr") or "").strip()
+                    transform_hint = str(user_c.get("transform_hint") or "").strip()
+                    compare_ignored = bool(user_c.get("compare_ignored", False))
+                    match_reason = str(user_c.get("match_reason") or "").strip()
+                elif strict_subset:
+                    keep = False
+                    tgt_col_name = ""
+                    mask_rule = "none"
+                    source_expr = ""
+                    transform_hint = ""
+                    compare_ignored = False
+                    match_reason = "未配对"
+                else:
+                    keep = True
+                    tgt_col_name = cname
+                    mask_rule = "none"
+                    source_expr = ""
+                    transform_hint = ""
+                    compare_ignored = False
+                    match_reason = "同名推导"
+
+                target_col_missing = False
+                suggested_expr = ""
+                coercion = ""
+
+                if use_existing_target_schema:
+                    t_meta = tgt_col_by_lower.get(tgt_col_name.lower()) if tgt_col_name else None
+                    if t_meta is not None:
+                        tgt_col_name = str(t_meta.get("column_name") or tgt_col_name)
+                        tgt_col_type = str(t_meta.get("data_type") or "TEXT")
+                        diag = diagnose_existing_target_column(
+                            ctype,
+                            tgt_col_type,
+                            src_db_type,
+                            tgt_db_type,
+                            src_col=cname,
+                        )
+                        diag_level = diag["diag_level"]
+                        diag_note = diag["diag_note"]
+                        is_fin_dec = bool(diag["is_financial_decimal"])
+                        suggested_expr = str(diag.get("suggested_expr") or "")
+                        coercion = "" if source_expr else str(diag.get("coercion") or "")
+                    elif keep and tgt_col_name:
+                        target_col_missing = True
+                        mapped_fb = map_column_type(ctype, src_db_type, tgt_db_type)
+                        tgt_col_type = str(user_c.get("target_type") or mapped_fb["target_type"]) if user_c else mapped_fb["target_type"]
+                        diag_level = "manual_confirm"
+                        diag_note = f"已存在目标表缺少列 [{tgt_col_name}]，请重新绑定目标列或取消勾选"
+                        is_fin_dec = bool(mapped_fb["is_financial_decimal"])
+                    else:
+                        tgt_col_type = ""
+                        diag_level = "lossless"
+                        diag_note = "未参与同步"
+                        is_fin_dec = False
+                else:
+                    mapped = map_column_type(ctype, src_db_type, tgt_db_type)
+                    tgt_col_type = (
+                        str(user_c.get("target_type") or mapped["target_type"])
+                        if user_c
+                        else mapped["target_type"]
+                    )
+                    diag_level = mapped["diag_level"]
+                    diag_note = mapped["diag_note"]
+                    is_fin_dec = bool(mapped["is_financial_decimal"])
+                    if keep:
+                        validate_no_financial_downgrade(ctype, tgt_col_type)
+
                 if keep:
-                    validate_no_financial_downgrade(ctype, tgt_col_type)
                     if mask_rule != "none":
                         mask_cnt += 1
-                    if mapped["diag_level"] == "semantic_warn":
+                    if source_expr:
+                        expr_cnt += 1
+                    if diag_level == "semantic_warn":
                         warn_cnt += 1
-                    elif mapped["diag_level"] == "manual_confirm":
+                    elif diag_level == "manual_confirm":
                         confirm_cnt += 1
-                    if mapped["is_financial_decimal"] or any(
-                        tok in ctype.lower() for tok in ("amt", "decimal", "numeric", "real", "double", "float")
-                    ) or any(tok in cname.lower() for tok in ("amt", "amount", "bal", "balance", "limit")):
+                    if (
+                        not target_col_missing
+                        and not source_expr
+                        and (
+                            is_fin_dec
+                            or any(tok in ctype.lower() for tok in ("amt", "decimal", "numeric", "real", "double", "float"))
+                            or any(tok in cname.lower() for tok in ("amt", "amount", "bal", "balance", "limit"))
+                        )
+                    ):
                         auto_reconcile_cols.append(cname)
 
                 mappings.append(
                     {
                         "source_column": cname,
                         "source_type": ctype,
+                        "source_comment": str(c.get("column_comment") or ""),
                         "target_column": tgt_col_name,
                         "target_type": tgt_col_type,
                         "is_not_null": bool(c.get("is_not_null")),
-                        "is_primary_key": bool(c.get("is_primary_key")) or (cname in pks),
+                        "is_primary_key": bool(c.get("is_primary_key")),
                         "keep": keep,
                         "mask_rule": mask_rule,
-                        "diag_level": mapped["diag_level"],
-                        "diag_note": mapped["diag_note"],
-                        "is_financial_decimal": mapped["is_financial_decimal"],
+                        "source_expr": source_expr,
+                        "transform_hint": transform_hint,
+                        "suggested_expr": suggested_expr,
+                        "coercion": coercion,
+                        "compare_ignored": compare_ignored,
+                        "match_reason": match_reason,
+                        "target_col_missing": target_col_missing,
+                        "diag_level": diag_level,
+                        "diag_note": diag_note,
+                        "is_financial_decimal": is_fin_dec,
                     }
                 )
 
             derived_cols = list(spec.get("derived_columns") or [])
-            ddl_cols = list(mappings) + [
+            src_to_tgt_kept = {
+                m["source_column"].lower(): m["target_column"]
+                for m in mappings
+                if m.get("keep") and m.get("target_column")
+            }
+            kept_tgt_lookup = {
+                m["target_column"].lower(): m["target_column"]
+                for m in mappings
+                if m.get("keep") and m.get("target_column")
+            }
+            for d in derived_cols:
+                if d.get("keep", True) and str(d.get("target_column") or "").strip():
+                    dtc = str(d["target_column"]).strip()
+                    kept_tgt_lookup[dtc.lower()] = dtc
+
+            # 4) 识别已存在目标表中未映射的 NOT NULL 无默认值列（强护栏）
+            missing_required_target_cols: List[Dict[str, Any]] = []
+            if use_existing_target_schema:
+                for tc in tgt_cols_meta:
+                    tcn = str(tc.get("column_name") or "").strip()
+                    if not tcn or tcn.lower() in kept_tgt_lookup:
+                        continue
+                    dflt = tc.get("column_default")
+                    has_default = dflt is not None and str(dflt).strip() != ""
+                    if bool(tc.get("is_not_null")) and not has_default:
+                        tct = str(tc.get("data_type") or "TEXT")
+                        missing_required_target_cols.append(
+                            {
+                                "column_name": tcn,
+                                "data_type": tct,
+                                "is_primary_key": bool(tc.get("is_primary_key")),
+                                "column_comment": str(tc.get("column_comment") or ""),
+                                "suggested_expr": _suggest_required_default_expr(tcn, tct),
+                            }
+                        )
+                if missing_required_target_cols:
+                    confirm_cnt += len(missing_required_target_cols)
+
+            # 5) 统一翻译合并主键 (key_columns) 至目标列名（修复异名列 STAGE_UPSERT）
+            raw_key_candidates: List[str] = []
+            if spec.get("key_columns"):
+                raw_key_candidates = [str(k).strip() for k in spec["key_columns"] if str(k).strip()]
+            elif compare_spec and compare_spec.get("key_columns"):
+                raw_key_candidates = [str(k).strip() for k in compare_spec["key_columns"] if str(k).strip()]
+            elif target_exists and tgt_meta.get("primary_keys"):
+                raw_key_candidates = [str(k).strip() for k in tgt_meta["primary_keys"] if str(k).strip()]
+            elif target_exists and tgt_meta.get("unique_keys"):
+                first_uk = tgt_meta["unique_keys"][0]
+                if isinstance(first_uk, (list, tuple)):
+                    raw_key_candidates = [str(k).strip() for k in first_uk if str(k).strip()]
+            else:
+                raw_key_candidates = [str(k).strip() for k in meta_info["primary_keys"] if str(k).strip()]
+
+            pks: List[str] = []
+            seen_pk_lowers: set[str] = set()
+            for rk in raw_key_candidates:
+                rkl = rk.lower()
+                resolved_k = kept_tgt_lookup.get(rkl) or src_to_tgt_kept.get(rkl) or ""
+                if resolved_k and resolved_k.lower() not in seen_pk_lowers:
+                    seen_pk_lowers.add(resolved_k.lower())
+                    pks.append(resolved_k)
+
+            # 同步标记目标主键状态便于前端展示
+            for m in mappings:
+                if m.get("keep") and m.get("target_column") and m["target_column"].lower() in seen_pk_lowers:
+                    m["is_primary_key"] = True
+
+            # 6) 双端过滤条件（源端抽取 where_sql / 目标端先删后写与轧差 delete_where_sql & tgt_where_sql）
+            if raw_tgt_where:
+                tgt_where_sql = raw_tgt_where
+            elif where_sql:
+                tgt_where_sql = translate_filter_columns(where_sql, src_to_tgt_kept)
+            else:
+                tgt_where_sql = ""
+            delete_where_sql = str(spec.get("delete_where_sql") or tgt_where_sql or "").strip()
+
+            # 7) 生成建表 / 临时表 DDL（已存在目标表使用真实目标列类型，保障 STAGE_UPSERT 临时表完全匹配）
+            ddl_cols = [
+                {
+                    **m,
+                    "is_not_null": False if use_existing_target_schema else bool(m.get("is_not_null")),
+                }
+                for m in mappings
+                if m.get("keep") and m.get("target_column") and not m.get("target_col_missing")
+            ] + [
                 {
                     "target_column": d.get("target_column"),
                     "target_type": d.get("target_type") or "VARCHAR(64)",
                     "keep": bool(d.get("keep", True)),
+                    "is_not_null": False,
                 }
                 for d in derived_cols
+                if d.get("keep", True) and d.get("target_column")
             ]
-            create_ddl = build_create_table_ddl(
-                tgt_schema,
-                tgt_table,
-                ddl_cols,
-                tgt_db_type,
-                primary_keys=pks,
-                distribute_keys=meta_info["distribute_keys"],
-            )
+            translated_dist_keys = [
+                src_to_tgt_kept.get(str(dk).lower(), kept_tgt_lookup.get(str(dk).lower(), ""))
+                for dk in (tgt_meta.get("distribute_keys") if target_exists else meta_info["distribute_keys"])
+            ]
+            translated_dist_keys = [dk for dk in translated_dist_keys if dk]
+            create_ddl = ""
+            if ddl_cols:
+                create_ddl = build_create_table_ddl(
+                    tgt_schema,
+                    tgt_table,
+                    ddl_cols,
+                    tgt_db_type,
+                    primary_keys=([] if use_existing_target_schema else pks),
+                    distribute_keys=translated_dist_keys,
+                    enforce_financial_guard=(not use_existing_target_schema),
+                )
 
             highway = select_adaptive_highway(
                 job_mode=job_mode,
@@ -827,17 +1386,43 @@ class DataMigratorService:
 
             reconcile_cols = list(spec.get("reconcile_columns") or auto_reconcile_cols[:4])
             est_rows = int(shard_plan.get("estimated_rows") or 0)
+            kept_col_count = sum(1 for m in mappings if m.get("keep") and m.get("target_column"))
 
             return {
                 "table_key": f"{src_schema}.{src_table}",
                 "src_db_type": src_db_type,
+                "tgt_db_type": tgt_db_type,
                 "src_schema": src_schema,
                 "src_table": src_table,
                 "tgt_schema": tgt_schema,
                 "tgt_table": tgt_table,
+                "target_exists": target_exists,
+                "target_columns": tgt_cols_meta,
+                "target_primary_keys": list(tgt_meta.get("primary_keys") or []),
+                "missing_required_target_cols": missing_required_target_cols,
+                "missing_required_count": len(missing_required_target_cols),
+                "skipped_multi_source_columns": skipped_multi_source,
+                "mapping_source": eff_mapping_source,
+                "compare_table_key": compare_table_key,
+                "compare_link_id": compare_link_id,
+                "compare_reversed": compare_reversed,
+                "compare_candidates": [
+                    {
+                        "std_table_key": c.get("std_table_key", ""),
+                        "link_name": c.get("link_name", ""),
+                        "source_schema": c.get("source_schema", ""),
+                        "source_table": c.get("source_table", ""),
+                        "target_schema": c.get("target_schema", ""),
+                        "target_table": c.get("target_table", ""),
+                        "paired_count": int(c.get("paired_count") or 0),
+                        "reversed": bool(c.get("reversed", False)),
+                    }
+                    for c in compare_candidates[:8]
+                ],
                 "write_mode": eff_write_mode,
                 "where_sql": where_sql,
                 "delete_where_sql": delete_where_sql,
+                "tgt_where_sql": tgt_where_sql,
                 "shard_strategy": str(spec.get("shard_strategy") or "auto"),
                 "shard_column": str(spec.get("shard_column") or ""),
                 "shard_count": int(spec.get("shard_count") or 0),
@@ -846,16 +1431,18 @@ class DataMigratorService:
                 "column_mappings": mappings,
                 "derived_columns": derived_cols,
                 "reconcile_columns": reconcile_cols,
-                "auto_create_target": bool(spec.get("auto_create_target", True)),
+                "auto_create_target": eff_auto_create,
                 "create_ddl": create_ddl,
                 "highway": highway,
                 "shard_strategy_used": shard_plan["strategy_used"],
                 "shard_strategy_label": shard_plan["strategy_label"],
                 "shards": shard_plan["shards"],
                 "estimated_rows": est_rows,
+                "kept_col_count": kept_col_count,
                 "warn_count": warn_cnt,
                 "confirm_count": confirm_cnt,
                 "mask_count": mask_cnt,
+                "expr_count": expr_cnt,
             }
 
         if len(raw_tables) > 1:
@@ -1037,6 +1624,7 @@ class DataMigratorService:
                     "index_backup_id": "",
                     "sql_proofs": [],
                     "errors": [],
+                    "error_details": [],
                 }
                 for t in tables
             ]
@@ -1056,6 +1644,18 @@ class DataMigratorService:
                 for sh in t["shards"]
             ]
         live.init_table_slots(live.table_states, resume_rows_sum, resume_bytes_sum)
+        perf_c = plan.get("perf_config") or {}
+        live.add_log(
+            "INFO",
+            "preflight",
+            (
+                f"体检与分片规划完成：{len(tables)} 张表，共 {total_shards} 个分片"
+                f"（{plan.get('src_db_type') or '-'} → {plan.get('tgt_db_type') or '-'}，"
+                f"模式 {plan.get('job_mode') or 'db2db'}，写入策略 {req.get('write_mode') or 'append'}，"
+                f"并发 读{perf_c.get('reader_concurrency', '-')}/写{perf_c.get('writer_concurrency', '-')}/表{perf_c.get('table_concurrency', '-')}，"
+                f"引擎 {engine_used}）"
+            ),
+        )
 
     def start_job(
         self,
@@ -1161,6 +1761,12 @@ class DataMigratorService:
             phase="preparing",
             phase_detail="正在分析表结构、规划分片并唤醒高速引擎...",
         )
+        secret_vals = tuple(
+            str(getattr(p, "password", "") or "")
+            for p in (src_prof, tgt_prof)
+            if p is not None and len(str(getattr(p, "password", "") or "")) >= 3
+        )
+        live.set_secrets(secret_vals)
         live.table_states = [
             {
                 "table_key": f"{t.get('src_schema') or 'main'}.{t.get('src_table') or ''}",
@@ -1172,6 +1778,7 @@ class DataMigratorService:
                 "index_backup_id": "",
                 "sql_proofs": [],
                 "errors": [],
+                "error_details": [],
             }
             for t in raw_tables
         ]
@@ -1222,12 +1829,54 @@ class DataMigratorService:
                 plan_id = str(req.get("plan_id") or "")
                 if plan_id:
                     LOCAL_SCHEDULER.release_plan_run(plan_id)
+                ed = extract_exception_diagnostics(
+                    exc,
+                    stage="preflight",
+                    secrets=secret_vals,
+                )
+                live.add_error_detail(ed)
+                live.add_log(
+                    "ERROR",
+                    "preflight",
+                    f"前置体检与分片规划失败: {ed['message']}",
+                    detail=ed["db_detail"] or ed["cause"],
+                    sqlstate=ed["sqlstate"],
+                    hint=ed["hint"],
+                )
                 snap = live.snapshot()
+                finished_at = _now_str()
+                preflight_summary = {
+                    "job_meta": {
+                        "job_mode": job_mode,
+                        "write_mode": write_mode,
+                        "perf_preset": perf_preset,
+                        "src_db_type": normalize_dialect(getattr(src_prof, "db_type", "")) if src_prof else "",
+                        "tgt_db_type": normalize_dialect(getattr(tgt_prof, "db_type", "")) if tgt_prof else "",
+                        "started_at": now_s,
+                        "finished_at": finished_at,
+                    },
+                    "total_tables": snap["total_tables"],
+                    "done_tables": 0,
+                    "total_shards": snap["total_shards"],
+                    "done_shards": 0,
+                    "failed_shards": 0,
+                    "total_rows": 0,
+                    "total_bytes": 0,
+                    "avg_mb_per_sec": 0.0,
+                    "is_resume": bool(is_resume),
+                    "tables": snap["table_states"],
+                    "errors": [ed["message"]],
+                    "error_details": snap["error_details"],
+                    "failed_shards_detail": [],
+                    "fallback_reasons": [],
+                    "logs": snap["logs"],
+                    "sidecar_stderr": [],
+                }
                 # 先落盘 SQLite 终态与审计回执，再切换 live.status 防止 SSE 读到未提交的旧态或空回执！
                 with self.ctx.store.module_db(scope="private") as conn:
                     conn.execute(
-                        "UPDATE plg_data_migrator_jobs SET status = 'failed', error_msg = ?, elapsed_ms = ?, finished_at = ? WHERE job_id = ?",
-                        (str(exc), snap["elapsed_ms"], _now_str(), job_id),
+                        "UPDATE plg_data_migrator_jobs SET status = 'failed', summary_json = ?, error_msg = ?, elapsed_ms = ?, finished_at = ? WHERE job_id = ?",
+                        (json.dumps(preflight_summary, ensure_ascii=False), ed["message"], snap["elapsed_ms"], finished_at, job_id),
                     )
                 record_receipt(
                     self.ctx.store,
@@ -1239,12 +1888,12 @@ class DataMigratorService:
                     source_label=src_label,
                     target_label=tgt_label,
                     elapsed_ms=snap["elapsed_ms"],
-                    summary={"errors": [str(exc)], "total_rows": 0},
+                    summary=preflight_summary,
                 )
                 with live.lock:
                     live.status = "failed"
                     live.phase = "failed"
-                    live.error_msg = str(exc)
+                    live.error_msg = ed["message"]
                 return
 
             self._execute_job_worker(
@@ -1309,6 +1958,22 @@ class DataMigratorService:
         fallback_reasons: List[str] = []
         shard_db_lock = threading.Lock()
         job_meta_lock = threading.Lock()
+        worker_started_at = _now_str()
+        worker_secrets = live._secrets
+        if not worker_secrets:
+            sec_list: List[str] = []
+            for cid in (src_conn_id, tgt_conn_id):
+                if cid:
+                    try:
+                        p = self.ctx.connection_hub.get_profile(cid)
+                        pw = str(getattr(p, "password", "") or "") if p else ""
+                        if len(pw) >= 3:
+                            sec_list.append(pw)
+                    except Exception:
+                        pass
+            if sec_list:
+                worker_secrets = tuple(sec_list)
+                live.set_secrets(worker_secrets)
 
         # 计算安全有效的多表并行度：单表、目标为 SQLite 或存在多张源表汇入同一目标表冲突时收敛为 1
         raw_table_conc = max(1, min(8, int(perf_cfg.get("table_concurrency") or 1)))
@@ -1386,7 +2051,13 @@ class DataMigratorService:
                 "tgt_table": tplan["tgt_table"],
                 "select_exprs": select_exprs,
                 "target_cols": target_cols,
-                "column_mappings": tplan["column_mappings"],
+                "column_mappings": [
+                    c
+                    for c in (tplan["column_mappings"] or [])
+                    if c.get("keep", True)
+                    and str(c.get("source_column") or "").strip()
+                    and str(c.get("target_column") or "").strip()
+                ],
                 "mask_salt": mask_salt,
                 "write_mode": tplan["write_mode"],
                 "create_ddl": tplan["create_ddl"],
@@ -1409,6 +2080,10 @@ class DataMigratorService:
                 "archive_compression": archive_comp,
             }
 
+            tgt_key = f"{tplan['tgt_schema']}.{tplan['tgt_table']}" if tplan.get("tgt_schema") else tplan["tgt_table"]
+            sc_error_details: List[Dict[str, Any]] = []
+            shard_by_id = {str(s.get("shard_id") or ""): s for s in (tplan.get("shards") or [])}
+
             def _handle_evt(evt: Dict[str, Any]) -> None:
                 kind = str(evt.get("event") or "")
                 if kind == "phase":
@@ -1417,6 +2092,31 @@ class DataMigratorService:
                     live.apply_sidecar_progress(evt, t_idx=t_idx)
                 elif kind == "shard_update":
                     _on_shard_update(evt)
+                    if str(evt.get("status") or "") == "failed" and str(evt.get("error_msg") or "").strip():
+                        sh_ref = shard_by_id.get(str(evt.get("shard_id") or "")) or {}
+                        ed = build_error_detail_from_text(
+                            str(evt.get("error_msg") or ""),
+                            stage="sidecar",
+                            table_key=tplan["table_key"],
+                            tgt_key=tgt_key,
+                            shard_idx=sh_ref.get("shard_idx", evt.get("shard_idx")),
+                            shard_label=str(sh_ref.get("label") or evt.get("label") or ""),
+                            partition_name=str(sh_ref.get("partition_name") or ""),
+                            predicate_sql=str(sh_ref.get("predicate_sql") or ""),
+                            rows_done=int(evt.get("rows_done") or 0),
+                            elapsed_ms=int(evt.get("elapsed_ms") or 0),
+                            secrets=worker_secrets,
+                        )
+                        sc_error_details.append(ed)
+                        live.add_log(
+                            "ERROR",
+                            ed["stage"],
+                            f"Rust 引擎分片执行失败: {ed['message']}",
+                            table_key=tplan["table_key"],
+                            shard_label=ed["shard_label"],
+                            sqlstate=ed["sqlstate"],
+                            hint=ed["hint"],
+                        )
 
             def _cancel_poll() -> str:
                 if live.cancel_token.abort_requested:
@@ -1433,6 +2133,13 @@ class DataMigratorService:
                     cancel_check=_cancel_poll,
                 )
             except Exception as sc_exc:
+                ed = extract_exception_diagnostics(
+                    sc_exc,
+                    stage="sidecar",
+                    table_key=tplan["table_key"],
+                    tgt_key=tgt_key,
+                    secrets=worker_secrets,
+                )
                 with live.lock:
                     slot = live._ensure_slot_locked(t_idx)
                     cur_rows = int(slot.get("rows_done") or 0)
@@ -1447,10 +2154,19 @@ class DataMigratorService:
                         "done_shards": 0,
                         "failed_shards": 1,
                         "sql_proofs": [],
-                        "errors": [str(sc_exc)],
+                        "errors": [ed["message"]],
+                        "error_details": [ed],
                         "archive_shards": [],
                     }
                 raise
+            if done.get("stderr_tail"):
+                live.add_sidecar_stderr(str(done["stderr_tail"]))
+                live.add_log(
+                    "WARN",
+                    "sidecar",
+                    f"Rust Sidecar 标准错误输出: {str(done['stderr_tail'])[:500]}",
+                    table_key=tplan["table_key"],
+                )
             final_rows = int(done.get("rows_done") or 0)
             final_bytes = int(done.get("bytes_done") or 0)
             with live.lock:
@@ -1459,6 +2175,22 @@ class DataMigratorService:
                 slot_read_bytes = int(slot.get("bytes_read") or 0)
             final_read_rows = max(int(done.get("rows_read") or 0), final_rows, slot_read_rows)
             final_read_bytes = max(int(done.get("bytes_read") or 0), final_bytes, slot_read_bytes)
+            done_sql_proofs = list(done.get("sql_proofs") or [])
+            done_errors = [sanitize_diagnostic_text(e, secrets=worker_secrets) for e in (done.get("errors") or []) if str(e or "").strip()]
+            seen_ed_msgs = {str(d.get("message") or "").strip() for d in sc_error_details}
+            for raw_err in done_errors:
+                if raw_err not in seen_ed_msgs:
+                    ed = build_error_detail_from_text(
+                        raw_err,
+                        stage="sidecar",
+                        table_key=tplan["table_key"],
+                        tgt_key=tgt_key,
+                        sql=done_sql_proofs[-1] if done_sql_proofs else "",
+                        rows_read=final_read_rows,
+                        rows_done=final_rows,
+                        secrets=worker_secrets,
+                    )
+                    sc_error_details.append(ed)
             live.finalize_table_slot(t_idx, final_rows, final_bytes)
             return {
                 "rows_done": final_rows,
@@ -1467,8 +2199,9 @@ class DataMigratorService:
                 "bytes_read": final_read_bytes,
                 "done_shards": int(done.get("done_shards") or 0),
                 "failed_shards": int(done.get("failed_shards") or 0),
-                "sql_proofs": list(done.get("sql_proofs") or []),
-                "errors": list(done.get("errors") or []),
+                "sql_proofs": done_sql_proofs,
+                "errors": done_errors,
+                "error_details": sc_error_details,
                 "archive_shards": list(done.get("archive_shards") or []),
             }
 
@@ -1487,8 +2220,8 @@ class DataMigratorService:
 
         def _sanitize_fallback_reason(errs: Optional[Sequence[Any]]) -> str:
             raw = " ; ".join(str(e or "").strip() for e in (errs or []) if str(e or "").strip())
-            clean = re.sub(r"\s+", " ", raw).strip()
-            return clean[:220]
+            clean = re.sub(r"\s+", " ", sanitize_diagnostic_text(raw, secrets=worker_secrets)).strip()
+            return clean[:1000]
 
         def _reset_table_for_builtin_fallback(
             t_idx: int,
@@ -1500,6 +2233,13 @@ class DataMigratorService:
             if reason_txt:
                 with job_meta_lock:
                     fallback_reasons.append(f"{tplan['table_key']}: {reason_txt}")
+                live.add_log(
+                    "WARN",
+                    "fallback",
+                    f"Rust 引擎握手降级至 {fallback_highway}",
+                    table_key=tplan["table_key"],
+                    detail=reason_txt,
+                )
                 try:
                     self.ctx.store.add_log(
                         "WARN",
@@ -1531,6 +2271,7 @@ class DataMigratorService:
                 if 0 <= t_idx < len(live.table_states):
                     live.table_states[t_idx]["highway"] = fallback_highway
                     live.table_states[t_idx]["errors"] = []
+                    live.table_states[t_idx]["error_details"] = []
                     if reason_txt:
                         live.table_states[t_idx]["fallback_reason"] = reason_txt
                 if eff_table_conc <= 1:
@@ -1550,11 +2291,48 @@ class DataMigratorService:
         def _run_one_table(t_idx: int, tplan: Dict[str, Any]) -> None:
             if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
                 return
+            t_tgt_key = f"{tplan['tgt_schema']}.{tplan['tgt_table']}" if tplan.get("tgt_schema") else tplan["tgt_table"]
+            try:
+                _run_one_table_impl(t_idx, tplan, t_tgt_key)
+            except Exception as unexpected_exc:
+                ed = extract_exception_diagnostics(
+                    unexpected_exc,
+                    stage=str(getattr(unexpected_exc, "_dm_stage", "") or "unknown"),
+                    table_key=tplan["table_key"],
+                    tgt_key=t_tgt_key,
+                    sql=str(getattr(unexpected_exc, "_dm_failed_sql", "") or ""),
+                    secrets=worker_secrets,
+                )
+                live.add_error_detail(ed)
+                live.add_log(
+                    "ERROR",
+                    ed["stage"],
+                    f"表迁移发生未捕获异常: {ed['message']}",
+                    table_key=tplan["table_key"],
+                    sql=ed["sql"],
+                    detail=ed["db_detail"] or ed["cause"],
+                    sqlstate=ed["sqlstate"],
+                    hint=ed["hint"],
+                )
+                with job_meta_lock:
+                    overall_errors.append(f"{tplan['table_key']}: {ed['message']}")
+                with live.lock:
+                    live.table_states[t_idx]["status"] = "failed"
+                    live.table_states[t_idx]["errors"] = list(live.table_states[t_idx].get("errors") or []) + [ed["message"]]
+                    live.table_states[t_idx]["error_details"] = list(live.table_states[t_idx].get("error_details") or []) + [ed]
+                live.refresh_current_table_label()
 
+        def _run_one_table_impl(t_idx: int, tplan: Dict[str, Any], t_tgt_key: str) -> None:
             with live.lock:
                 live.active_highway = tplan["highway"]["highway"]
                 live.table_states[t_idx]["status"] = "running"
             live.refresh_current_table_label()
+            live.add_log(
+                "INFO",
+                "prepare",
+                f"开始处理 {tplan['table_key']} → {t_tgt_key}（通道 {tplan['highway']['highway']} · 切片 {tplan['shard_strategy_label']} · 共 {len(tplan['shards'])} 片 · 策略 {tplan['write_mode']}）",
+                table_key=tplan["table_key"],
+            )
 
             select_exprs, target_cols = build_select_expressions(
                 tplan["column_mappings"],
@@ -1579,6 +2357,7 @@ class DataMigratorService:
                 t_rows = 0
                 t_bytes = 0
                 t_errors: List[str] = []
+                t_error_details: List[Dict[str, Any]] = []
                 t_sql_proofs: List[str] = []
                 slug = _safe_slug(tplan["table_key"])
                 eff_comp_used = resolve_builtin_compression(archive_comp)
@@ -1606,12 +2385,15 @@ class DataMigratorService:
                         t_rows = rres["rows_done"]
                         t_bytes = rres["bytes_done"]
                         t_errors = rres["errors"]
+                        t_error_details = list(rres.get("error_details") or [])
                         t_sql_proofs = rres["sql_proofs"]
                         if exported_shards and exported_shards[0].get("compression"):
                             eff_comp_used = str(exported_shards[0]["compression"])
                         if t_errors:
                             with job_meta_lock:
                                 overall_errors.extend(t_errors)
+                            for ed in t_error_details:
+                                live.add_error_detail(ed)
                 if not use_rust:
                     if not did_fallback:
                         live.set_phase("streaming", f"内置流式归档 {tplan['table_key']}...")
@@ -1683,14 +2465,42 @@ class DataMigratorService:
                                 }
                             )
                         except Exception as exc:
-                            t_errors.append(str(exc))
+                            sh_ms = int((time.perf_counter() - t0) * 1000)
+                            ed = extract_exception_diagnostics(
+                                exc,
+                                stage="archive_write",
+                                table_key=tplan["table_key"],
+                                tgt_key=archive_path,
+                                shard_idx=sh.get("shard_idx"),
+                                shard_label=str(sh.get("label") or ""),
+                                partition_name=str(sh.get("partition_name") or ""),
+                                predicate_sql=str(sh.get("predicate_sql") or ""),
+                                sql=sel_sqls[0] if sel_sqls else "",
+                                elapsed_ms=sh_ms,
+                                secrets=worker_secrets,
+                            )
+                            t_errors.append(ed["message"])
+                            t_error_details.append(ed)
+                            live.add_error_detail(ed)
+                            live.add_log(
+                                "ERROR",
+                                ed["stage"],
+                                f"归档分片导出失败: {ed['message']}",
+                                table_key=tplan["table_key"],
+                                shard_label=ed["shard_label"],
+                                sql=ed["sql"],
+                                detail=ed["db_detail"] or ed["cause"],
+                                sqlstate=ed["sqlstate"],
+                                hint=ed["hint"],
+                            )
                             with job_meta_lock:
-                                overall_errors.append(f"{tplan['table_key']}: {exc}")
+                                overall_errors.append(f"{tplan['table_key']}: {ed['message']}")
                             _on_shard_update(
                                 {
                                     **sh,
                                     "status": "pending" if live.cancel_token.abort_requested else "failed",
-                                    "error_msg": "" if live.cancel_token.abort_requested else str(exc),
+                                    "elapsed_ms": sh_ms,
+                                    "error_msg": "" if live.cancel_token.abort_requested else ed["message"],
                                 }
                             )
 
@@ -1720,8 +2530,16 @@ class DataMigratorService:
                     live.table_states[t_idx]["sql_proofs"] = t_sql_proofs
                     live.table_states[t_idx]["status"] = "failed" if t_errors else "done"
                     live.table_states[t_idx]["errors"] = t_errors
+                    live.table_states[t_idx]["error_details"] = t_error_details
                     if not t_errors:
                         live.done_tables += 1
+                live.add_log(
+                    "ERROR" if t_errors else "INFO",
+                    "archive_write",
+                    f"归档表 {tplan['table_key']} {'失败' if t_errors else '完成'}（写入 {t_rows:,} 行"
+                    + (f"，异常 {len(t_errors)} 项）" if t_errors else "）"),
+                    table_key=tplan["table_key"],
+                )
                 live.refresh_current_table_label()
                 return
 
@@ -1740,14 +2558,27 @@ class DataMigratorService:
                     idx_backup_id = str(bk.get("backup_id") or "")
                     with live.lock:
                         live.table_states[t_idx]["index_backup_id"] = idx_backup_id
-                except Exception:
-                    pass
+                    if idx_backup_id:
+                        live.add_log(
+                            "INFO",
+                            "index_drop",
+                            f"已备份并临时卸载目标表二级索引 (backup_id={idx_backup_id})",
+                            table_key=tplan["table_key"],
+                        )
+                except Exception as idx_exc:
+                    live.add_log(
+                        "WARN",
+                        "index_drop",
+                        f"临时卸载二级索引跳过: {sanitize_diagnostic_text(idx_exc, secrets=worker_secrets)}",
+                        table_key=tplan["table_key"],
+                    )
 
             # --- 模式 B：.dogarc 本地归档还原至目标库 ---
             if job_mode == "restore":
                 t_rows = 0
                 t_bytes = 0
                 t_errors = []
+                t_error_details: List[Dict[str, Any]] = []
                 sql_proofs: List[str] = []
 
                 if use_rust:
@@ -1772,28 +2603,61 @@ class DataMigratorService:
                         t_rows = rres["rows_done"]
                         t_bytes = rres["bytes_done"]
                         t_errors = rres["errors"]
+                        t_error_details = list(rres.get("error_details") or [])
                         sql_proofs = rres["sql_proofs"]
                         if t_errors:
                             with job_meta_lock:
                                 overall_errors.extend(t_errors)
+                            for ed in t_error_details:
+                                live.add_error_detail(ed)
                 if not use_rust:
                     if not did_fallback:
                         live.set_phase("streaming", f"内置归档批量还原 {tplan['tgt_table']}...")
                     tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id)
-                    with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=120) as tconn:
-                        sql_proofs.extend(
-                            tgt_adapter.prepare_target_table(
-                                tconn,
-                                schema_name=tplan["tgt_schema"],
-                                table_name=tplan["tgt_table"],
-                                create_ddl=tplan["create_ddl"],
-                                write_mode=tplan["write_mode"],
-                                delete_where_sql=rendered_del_where,
-                                auto_create=bool(tplan.get("auto_create_target", True)),
-                                is_resume=is_resume,
+                    prep_ok = True
+                    try:
+                        with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=120) as tconn:
+                            sql_proofs.extend(
+                                tgt_adapter.prepare_target_table(
+                                    tconn,
+                                    schema_name=tplan["tgt_schema"],
+                                    table_name=tplan["tgt_table"],
+                                    create_ddl=tplan["create_ddl"],
+                                    write_mode=tplan["write_mode"],
+                                    delete_where_sql=rendered_del_where,
+                                    auto_create=bool(tplan.get("auto_create_target", True)),
+                                    is_resume=is_resume,
+                                )
                             )
+                    except Exception as prep_exc:
+                        prep_ok = False
+                        ed = extract_exception_diagnostics(
+                            prep_exc,
+                            stage="prepare",
+                            table_key=tplan["table_key"],
+                            tgt_key=t_tgt_key,
+                            sql=str(getattr(prep_exc, "_dm_failed_sql", "") or tplan.get("create_ddl") or ""),
+                            secrets=worker_secrets,
                         )
-                    for sh in tplan["shards"]:
+                        t_errors.append(f"[目标建表/清理] {ed['message']}")
+                        t_error_details.append(ed)
+                        live.add_error_detail(ed)
+                        live.add_log(
+                            "ERROR",
+                            "prepare",
+                            f"归档还原准备目标表失败: {ed['message']}",
+                            table_key=tplan["table_key"],
+                            sql=ed["sql"],
+                            detail=ed["db_detail"] or ed["cause"],
+                            sqlstate=ed["sqlstate"],
+                            hint=ed["hint"],
+                        )
+                        with job_meta_lock:
+                            overall_errors.append(f"{tplan['table_key']}: {ed['message']}")
+                        if tplan["shards"]:
+                            _on_shard_update({**tplan["shards"][0], "status": "failed", "error_msg": ed["message"]})
+
+                    for sh in (tplan["shards"] if prep_ok else []):
                         if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
                             break
                         if sh.get("status") == "done":
@@ -1855,26 +2719,65 @@ class DataMigratorService:
                                 }
                             )
                         except Exception as exc:
-                            t_errors.append(str(exc))
+                            sh_ms = int((time.perf_counter() - t0) * 1000)
+                            ed = extract_exception_diagnostics(
+                                exc,
+                                stage=str(getattr(exc, "_dm_stage", "") or "archive_read"),
+                                table_key=tplan["table_key"],
+                                tgt_key=t_tgt_key,
+                                shard_idx=sh.get("shard_idx"),
+                                shard_label=str(sh.get("label") or ""),
+                                sql=str(getattr(exc, "_dm_failed_sql", "") or ""),
+                                rows_done=sh_rows,
+                                elapsed_ms=sh_ms,
+                                secrets=worker_secrets,
+                            )
+                            t_errors.append(ed["message"])
+                            t_error_details.append(ed)
+                            live.add_error_detail(ed)
+                            live.add_log(
+                                "ERROR",
+                                ed["stage"],
+                                f"归档分片还原失败: {ed['message']}",
+                                table_key=tplan["table_key"],
+                                shard_label=ed["shard_label"],
+                                sql=ed["sql"],
+                                detail=ed["db_detail"] or ed["cause"],
+                                sqlstate=ed["sqlstate"],
+                                hint=ed["hint"],
+                            )
                             with job_meta_lock:
-                                overall_errors.append(f"{tplan['table_key']}: {exc}")
+                                overall_errors.append(f"{tplan['table_key']}: {ed['message']}")
                             _on_shard_update(
                                 {
                                     **sh,
                                     "status": "pending" if live.cancel_token.abort_requested else "failed",
-                                    "error_msg": "" if live.cancel_token.abort_requested else str(exc),
+                                    "elapsed_ms": sh_ms,
+                                    "error_msg": "" if live.cancel_token.abort_requested else ed["message"],
                                 }
                             )
                 if idx_backup_id and not t_errors and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
                     live.set_phase("indexing", f"正在恢复 {tplan['tgt_table']} 二级索引...")
-                    restore_index_backup(self.ctx, idx_backup_id)
+                    try:
+                        restore_index_backup(self.ctx, idx_backup_id)
+                        live.add_log("INFO", "index_restore", f"已恢复目标表二级索引 (backup_id={idx_backup_id})", table_key=tplan["table_key"])
+                    except Exception as r_exc:
+                        live.add_log("WARN", "index_restore", f"恢复二级索引异常: {sanitize_diagnostic_text(r_exc, secrets=worker_secrets)}", table_key=tplan["table_key"])
                 live.finalize_table_slot(t_idx, t_rows, t_bytes)
                 with live.lock:
                     live.table_states[t_idx]["sql_proofs"] = sql_proofs
                     live.table_states[t_idx]["errors"] = t_errors
+                    live.table_states[t_idx]["error_details"] = t_error_details
                     live.table_states[t_idx]["status"] = "failed" if t_errors else "done"
                     if not t_errors:
                         live.done_tables += 1
+                live.add_log(
+                    "ERROR" if t_errors else "INFO",
+                    "archive_read",
+                    f"归档还原 {tplan['table_key']} → {t_tgt_key} {'失败' if t_errors else '完成'}（写入 {t_rows:,} 行"
+                    + (f"，异常 {len(t_errors)} 项）" if t_errors else "）"),
+                    table_key=tplan["table_key"],
+                )
                 live.refresh_current_table_label()
                 return
 
@@ -1928,32 +2831,60 @@ class DataMigratorService:
                     on_shard_update=_on_shard_update,
                     on_progress=lambda r, b, m, _ti=t_idx: live.add_progress(r, b, m, t_idx=_ti),
                     on_read_progress=lambda r, b, m, _ti=t_idx: live.add_read_progress(r, b, m, t_idx=_ti),
+                    on_log_event=lambda ev: live.add_log(
+                        str(ev.get("level") or "INFO"),
+                        str(ev.get("stage") or "unknown"),
+                        str(ev.get("message") or ""),
+                        table_key=str(ev.get("table_key") or tplan["table_key"]),
+                        shard_label=str(ev.get("shard_label") or ""),
+                        sql=str(ev.get("sql") or ""),
+                        detail=str(ev.get("detail") or ""),
+                        sqlstate=str(ev.get("sqlstate") or ""),
+                        hint=str(ev.get("hint") or ""),
+                    ),
+                    secrets=worker_secrets,
                 )
 
-            if idx_backup_id and not res["errors"] and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
+            if idx_backup_id and not res.get("errors") and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
                 live.set_phase("indexing", f"正在恢复 {tplan['tgt_table']} 二级索引...")
-                restore_index_backup(self.ctx, idx_backup_id)
+                try:
+                    restore_index_backup(self.ctx, idx_backup_id)
+                    live.add_log("INFO", "index_restore", f"已恢复目标表二级索引 (backup_id={idx_backup_id})", table_key=tplan["table_key"])
+                except Exception as r_exc:
+                    live.add_log("WARN", "index_restore", f"恢复二级索引异常: {sanitize_diagnostic_text(r_exc, secrets=worker_secrets)}", table_key=tplan["table_key"])
 
-            if res["errors"]:
+            res_errors = list(res.get("errors") or [])
+            res_err_details = list(res.get("error_details") or [])
+            if res_errors:
                 with job_meta_lock:
-                    overall_errors.extend(res["errors"])
+                    overall_errors.extend(f"{tplan['table_key']} · {e}" if tplan["table_key"] not in str(e) else str(e) for e in res_errors)
+                for ed in res_err_details:
+                    live.add_error_detail(ed)
 
             committed_rows = int(res.get("rows_done") or 0)
             committed_bytes = int(res.get("bytes_done") or 0)
             # 按真实已提交行数/字节数校正单表槽位与任务总账，杜绝流式回滚后虚报写入行数写入 SQLite 与审计回执
             live.finalize_table_slot(t_idx, committed_rows, committed_bytes)
             with live.lock:
-                live.table_states[t_idx]["sql_proofs"] = res["sql_proofs"]
-                live.table_states[t_idx]["errors"] = res["errors"]
+                live.table_states[t_idx]["sql_proofs"] = list(res.get("sql_proofs") or [])
+                live.table_states[t_idx]["errors"] = res_errors
+                live.table_states[t_idx]["error_details"] = res_err_details
                 if live.cancel_token.abort_requested:
                     live.table_states[t_idx]["status"] = "aborted"
                 elif live.cancel_token.pause_requested:
                     live.table_states[t_idx]["status"] = "paused"
-                elif res["errors"]:
+                elif res_errors:
                     live.table_states[t_idx]["status"] = "failed"
                 else:
                     live.table_states[t_idx]["status"] = "done"
                     live.done_tables += 1
+            live.add_log(
+                "ERROR" if res_errors else "INFO",
+                "finish",
+                f"表 {tplan['table_key']} → {t_tgt_key} {'执行失败' if res_errors else '同步完成'}（写入 {committed_rows:,} 行"
+                + (f"，异常 {len(res_errors)} 项）" if res_errors else "）"),
+                table_key=tplan["table_key"],
+            )
             live.refresh_current_table_label()
 
         final_status = "done"
@@ -1999,21 +2930,79 @@ class DataMigratorService:
                 with live.lock:
                     has_done = live.done_shards > 0
                 final_status = "partial" if has_done else "failed"
-                final_err_msg = "; ".join(overall_errors[:3])
+                clean_first = sanitize_diagnostic_text(overall_errors[0], secrets=worker_secrets)
+                if len(overall_errors) == 1:
+                    final_err_msg = clean_first[:500]
+                else:
+                    final_err_msg = f"{clean_first[:360]}（共 {len(overall_errors)} 项异常，请查看详细日志）"
             else:
                 final_status = "done"
 
         except Exception as exc:
-            overall_errors.append(str(exc))
+            ed = extract_exception_diagnostics(exc, stage="unknown", secrets=worker_secrets)
+            live.add_error_detail(ed)
+            live.add_log(
+                "ERROR",
+                ed["stage"],
+                f"迁移主调度器发生异常: {ed['message']}",
+                detail=ed["db_detail"] or ed["cause"],
+                sqlstate=ed["sqlstate"],
+                hint=ed["hint"],
+            )
+            overall_errors.append(ed["message"])
             final_status = "aborted" if live.cancel_token.abort_requested else "failed"
-            final_err_msg = str(exc)
+            final_err_msg = ed["message"][:500]
         finally:
             if plan_id:
                 LOCAL_SCHEDULER.release_plan_run(plan_id)
 
-            snap = live.snapshot()
             finished_at = _now_str()
+            live.add_log(
+                "ERROR" if final_status in ("failed", "partial") else ("WARN" if final_status in ("aborted", "paused") else "INFO"),
+                "finish",
+                f"作业结束，最终状态={final_status}（表 {live.done_tables}/{live.total_tables} · 分片 {live.done_shards}/{live.total_shards} · 失败分片 {live.failed_shards} · 写入 {live.rows_done:,} 行）",
+            )
+            snap = live.snapshot()
+            failed_shards_detail: List[Dict[str, Any]] = []
+            try:
+                with self.ctx.store.module_db(scope="private") as sconn:
+                    frows = sconn.execute(
+                        """
+                        SELECT shard_id, table_key, shard_idx, shard_label, predicate_sql,
+                               partition_name, status, rows_done, bytes_done, elapsed_ms, error_msg, updated_at
+                        FROM plg_data_migrator_shards
+                        WHERE job_id = ? AND status = 'failed'
+                        ORDER BY table_key, shard_idx
+                        """,
+                        (job_id,),
+                    ).fetchall()
+                    for fr in frows:
+                        fd = dict(fr)
+                        fd["error_msg"] = sanitize_diagnostic_text(fd.get("error_msg") or "", secrets=worker_secrets)
+                        failed_shards_detail.append(fd)
+            except Exception:
+                pass
+
+            sanitized_overall = [
+                sanitize_diagnostic_text(e, secrets=worker_secrets)[:1500]
+                for e in overall_errors[:50]
+                if str(e or "").strip()
+            ]
+            job_meta_obj = {
+                "job_mode": job_mode,
+                "write_mode": str(req.get("write_mode") or "append"),
+                "perf_preset": str(req.get("perf_preset") or "balanced"),
+                "src_db_type": str(plan.get("src_db_type") or ""),
+                "tgt_db_type": str(plan.get("tgt_db_type") or ""),
+                "reader_concurrency": int(perf_cfg.get("reader_concurrency") or 1),
+                "writer_concurrency": int(perf_cfg.get("writer_concurrency") or 1),
+                "table_concurrency": int(eff_table_conc),
+                "batch_size": int(perf_cfg.get("batch_size") or 5000),
+                "started_at": worker_started_at,
+                "finished_at": finished_at,
+            }
             summary_payload = {
+                "job_meta": job_meta_obj,
                 "total_tables": snap["total_tables"],
                 "done_tables": snap["done_tables"],
                 "total_shards": snap["total_shards"],
@@ -2025,8 +3014,12 @@ class DataMigratorService:
                 "is_resume": is_resume,
                 "archive_path": archive_path if job_mode in ("export", "restore") else "",
                 "tables": snap["table_states"],
-                "errors": overall_errors[:10],
-                "fallback_reasons": fallback_reasons[:10],
+                "errors": sanitized_overall,
+                "error_details": snap["error_details"],
+                "failed_shards_detail": failed_shards_detail,
+                "fallback_reasons": fallback_reasons[:50],
+                "logs": snap["logs"],
+                "sidecar_stderr": snap["sidecar_stderr"],
             }
             # 原子化落盘顺序：必须先完成 SQLite 任务终态更新与 SHA-256 审计回执落盘，再切换 live.status，
             # 彻底杜绝 SSE 消费者在竞态窗口读到 status=running 或 receipt=None 的问题！
@@ -2127,6 +3120,13 @@ class DataMigratorService:
         receipt = get_receipt(self.ctx.store, job_id)
         total_shards = max(1, int(d.get("total_shards") or 1))
         done_shards = int(d.get("done_shards") or 0)
+        failed_shards_detail = summary.get("failed_shards_detail") or [
+            s for s in shards if s.get("status") == "failed"
+        ]
+        unified_errors = collect_unified_error_details(
+            {**summary, "failed_shards_detail": failed_shards_detail},
+            fallback_error_msg=str(d.get("error_msg") or ""),
+        )
         return {
             "job_id": d["job_id"],
             "fingerprint": d.get("fingerprint", ""),
@@ -2152,13 +3152,103 @@ class DataMigratorService:
             "bytes_done": int(d.get("total_bytes") or 0),
             "avg_mb_per_sec": float(d.get("avg_mb_per_sec") or 0.0),
             "elapsed_ms": int(d.get("elapsed_ms") or 0),
+            "job_meta": summary.get("job_meta") or {},
             "table_states": summary.get("tables") or [],
             "shards": shards,
+            "failed_shards_detail": failed_shards_detail,
+            "error_details": unified_errors,
+            "fallback_reasons": summary.get("fallback_reasons") or [],
+            "logs": summary.get("logs") or [],
+            "sidecar_stderr": summary.get("sidecar_stderr") or [],
             "reconcile": reconcile,
             "receipt": receipt,
             "error_msg": d.get("error_msg", ""),
             "started_at": d.get("started_at", ""),
             "finished_at": d.get("finished_at", ""),
+        }
+
+    def enrich_receipt_diagnostics(self, rcp: Dict[str, Any]) -> Dict[str, Any]:
+        """在不改动原始防篡改记录的前提下，为历史或新回执补齐关联分片错误与统一结构化诊断字段."""
+        out = dict(rcp)
+        summary = dict(rcp.get("summary") or {})
+        jid = str(rcp.get("job_id") or "").strip()
+        if jid and not summary.get("failed_shards_detail"):
+            try:
+                with self.ctx.store.module_db(scope="private") as conn:
+                    frows = conn.execute(
+                        """
+                        SELECT shard_id, table_key, shard_idx, shard_label, predicate_sql,
+                               partition_name, status, rows_done, bytes_done, elapsed_ms, error_msg, updated_at
+                        FROM plg_data_migrator_shards
+                        WHERE job_id = ? AND status = 'failed'
+                        ORDER BY table_key, shard_idx
+                        """,
+                        (jid,),
+                    ).fetchall()
+                    if frows:
+                        summary["failed_shards_detail"] = [dict(r) for r in frows]
+            except Exception:
+                pass
+        if not summary.get("error_details"):
+            summary["error_details"] = collect_unified_error_details(summary)
+        out["summary"] = summary
+        return out
+
+    def get_diagnostic_report(self, job_or_receipt_id: str) -> Dict[str, Any]:
+        """按 job_id 或 receipt_id 返回完整归一化诊断报告对象（供前端详细日志弹窗与导出共用）."""
+        key = str(job_or_receipt_id or "").strip()
+        if not key:
+            raise ValueError("缺少 job_id 或 receipt_id")
+        rcp = get_receipt(self.ctx.store, key)
+        if rcp is not None:
+            return self.enrich_receipt_diagnostics(rcp)
+        detail = self.get_job_detail(key)
+        if isinstance(detail.get("receipt"), dict) and detail["receipt"].get("receipt_id"):
+            return self.enrich_receipt_diagnostics(detail["receipt"])
+        summary_obj = {
+            "job_meta": detail.get("job_meta") or {
+                "job_mode": detail.get("job_mode", "db2db"),
+                "write_mode": detail.get("write_mode", "append"),
+                "perf_preset": detail.get("perf_preset", "balanced"),
+                "started_at": detail.get("started_at", ""),
+                "finished_at": detail.get("finished_at", ""),
+            },
+            "total_tables": detail.get("total_tables", 0),
+            "done_tables": detail.get("done_tables", 0),
+            "total_shards": detail.get("total_shards", 0),
+            "done_shards": detail.get("done_shards", 0),
+            "failed_shards": detail.get("failed_shards", 0),
+            "total_rows": detail.get("rows_done", 0),
+            "total_bytes": detail.get("bytes_done", 0),
+            "avg_mb_per_sec": detail.get("avg_mb_per_sec", 0.0),
+            "tables": detail.get("table_states") or [],
+            "errors": [detail["error_msg"]] if detail.get("error_msg") else [],
+            "error_details": detail.get("error_details") or [],
+            "failed_shards_detail": detail.get("failed_shards_detail") or [
+                s for s in (detail.get("shards") or []) if s.get("status") == "failed"
+            ],
+            "fallback_reasons": detail.get("fallback_reasons") or [],
+            "logs": detail.get("logs") or [],
+            "sidecar_stderr": detail.get("sidecar_stderr") or [],
+        }
+        if not summary_obj["error_details"]:
+            summary_obj["error_details"] = collect_unified_error_details(
+                summary_obj, fallback_error_msg=str(detail.get("error_msg") or "")
+            )
+        return {
+            "receipt_id": "",
+            "job_id": detail.get("job_id") or key,
+            "action_type": "migration" if detail.get("job_mode") == "db2db" else f"archive_{detail.get('job_mode', 'export')}",
+            "engine_used": detail.get("engine_used", ""),
+            "source_label": detail.get("src_label", ""),
+            "target_label": detail.get("tgt_label", ""),
+            "status": detail.get("status", ""),
+            "elapsed_ms": detail.get("elapsed_ms", 0),
+            "summary": summary_obj,
+            "reconcile": detail.get("reconcile") or {},
+            "sha256_digest": "",
+            "digest_valid": False,
+            "created_at": detail.get("finished_at") or detail.get("started_at") or "",
         }
 
     # =========================================================================
@@ -2183,12 +3273,17 @@ class DataMigratorService:
             tgt_conn_id = str(cfg.get("tgt_conn_id") or "")
             variables = dict(cfg.get("variables") or {})
             for t in plan["tables"]:
-                col_map = {c["source_column"]: c["target_column"] for c in t["column_mappings"] if c.get("keep", True)}
-                sum_pairs = [
-                    {"source_column": sc, "target_column": col_map.get(sc, sc)}
-                    for sc in t.get("reconcile_columns") or []
-                    if sc in col_map
-                ]
+                col_map = {
+                    c["source_column"]: c["target_column"]
+                    for c in t["column_mappings"]
+                    if c.get("keep", True) and c.get("target_column") and not c.get("target_col_missing")
+                }
+                col_map_ci = {k.lower(): (k, v) for k, v in col_map.items()}
+                sum_pairs = []
+                for sc in t.get("reconcile_columns") or []:
+                    hit = col_map_ci.get(str(sc).lower())
+                    if hit:
+                        sum_pairs.append({"source_column": hit[0], "target_column": hit[1]})
                 tables.append(
                     {
                         "src_schema": t["src_schema"],
@@ -2196,6 +3291,7 @@ class DataMigratorService:
                         "tgt_schema": t["tgt_schema"],
                         "tgt_table": t["tgt_table"],
                         "where_sql": t.get("where_sql") or "",
+                        "tgt_where_sql": t.get("tgt_where_sql") or t.get("delete_where_sql") or t.get("where_sql") or "",
                         "sum_columns": sum_pairs,
                     }
                 )
@@ -2292,6 +3388,7 @@ class DataMigratorService:
                     "write_mode": tr["write_mode"],
                     "where_sql": tr["where_sql"],
                     "delete_where_sql": tr["delete_where_sql"],
+                    "tgt_where_sql": str(tr.get("tgt_where_sql") or ""),
                     "shard_strategy": tr["shard_strategy"],
                     "shard_column": tr["shard_column"],
                     "shard_count": int(tr.get("shard_count") or 0),
@@ -2301,6 +3398,10 @@ class DataMigratorService:
                     "derived_columns": json.loads(tr.get("derived_columns_json") or "[]"),
                     "reconcile_columns": json.loads(tr.get("reconcile_columns_json") or "[]"),
                     "auto_create_target": bool(tr.get("auto_create_target", 1)),
+                    "mapping_source": str(tr.get("mapping_source") or ""),
+                    "compare_table_key": str(tr.get("compare_table_key") or ""),
+                    "compare_link_id": str(tr.get("compare_link_id") or ""),
+                    "compare_reversed": bool(tr.get("compare_reversed", 0)),
                 }
             )
 
@@ -2398,14 +3499,17 @@ class DataMigratorService:
             conn.execute("DELETE FROM plg_data_migrator_plan_tables WHERE plan_id = ?", (plan_id,))
             for seq, t in enumerate(tables):
                 item_id = f"{plan_id}_T{seq:03d}"
+                raw_ac = t.get("auto_create_target")
+                ac_int = 1 if (True if raw_ac is None else bool(raw_ac)) else 0
                 conn.execute(
                     """
                     INSERT INTO plg_data_migrator_plan_tables (
                         item_id, plan_id, seq_no, src_schema, src_table, tgt_schema, tgt_table,
-                        write_mode, where_sql, delete_where_sql, shard_strategy, shard_column,
+                        write_mode, where_sql, delete_where_sql, tgt_where_sql, shard_strategy, shard_column,
                         shard_count, custom_predicates_json, key_columns_json,
-                        column_mappings_json, derived_columns_json, reconcile_columns_json, auto_create_target
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        column_mappings_json, derived_columns_json, reconcile_columns_json, auto_create_target,
+                        mapping_source, compare_table_key, compare_link_id, compare_reversed
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item_id,
@@ -2418,6 +3522,7 @@ class DataMigratorService:
                         str(t.get("write_mode") or ""),
                         str(t.get("where_sql") or ""),
                         str(t.get("delete_where_sql") or ""),
+                        str(t.get("tgt_where_sql") or t.get("delete_where_sql") or ""),
                         str(t.get("shard_strategy") or "auto"),
                         str(t.get("shard_column") or ""),
                         int(t.get("shard_count") or 0),
@@ -2426,11 +3531,103 @@ class DataMigratorService:
                         json.dumps(t.get("column_mappings") or [], ensure_ascii=False),
                         json.dumps(t.get("derived_columns") or [], ensure_ascii=False),
                         json.dumps(t.get("reconcile_columns") or [], ensure_ascii=False),
-                        1 if t.get("auto_create_target", True) else 0,
+                        ac_int,
+                        str(t.get("mapping_source") or ""),
+                        str(t.get("compare_table_key") or ""),
+                        str(t.get("compare_link_id") or ""),
+                        1 if t.get("compare_reversed") else 0,
                     ),
                 )
         self.ctx.store.save_meta("data_migrator_last_plan_id", plan_id)
         return self.get_plan(plan_id)
+
+    def refresh_plan_from_compare(self, plan_id: str) -> Dict[str, Any]:
+        """按需从「数据对比」最新映射刷新方案集快照（保留原脱敏规则、显式源端表达式与分片/写入配置）."""
+        plan = self.get_plan(plan_id)
+        if str(plan.get("job_mode") or "db2db") != "db2db":
+            raise ValueError("仅「库到库同步」方案支持从数据对比刷新映射")
+
+        updated_tables: List[Dict[str, Any]] = []
+        refreshed_count = 0
+        missing_keys: List[str] = []
+
+        for t in plan.get("tables") or []:
+            ck = str(t.get("compare_table_key") or "").strip()
+            rev = bool(t.get("compare_reversed", False))
+            if not ck:
+                # 若方案未显式记录 compare_table_key，尝试静默按库对+源表匹配一次
+                cands = find_matching_compare_pairs(
+                    self.ctx,
+                    src_conn_id=str(plan.get("src_conn_id") or ""),
+                    tgt_conn_id=str(plan.get("tgt_conn_id") or ""),
+                    src_schema=str(t.get("src_schema") or ""),
+                    src_table=str(t.get("src_table") or ""),
+                )
+                if cands:
+                    ck = str(cands[0].get("std_table_key") or "")
+                    rev = bool(cands[0].get("reversed", False))
+            if not ck:
+                updated_tables.append(t)
+                continue
+
+            built = build_table_spec_from_compare_pair(
+                self.ctx,
+                ck,
+                reversed_direction=rev,
+                src_conn_id=str(plan.get("src_conn_id") or ""),
+                tgt_conn_id=str(plan.get("tgt_conn_id") or ""),
+            )
+            if not built:
+                missing_keys.append(ck)
+                updated_tables.append(t)
+                continue
+
+            fresh = built["table_spec"]
+            # 保留用户在原方案中手工配置的脱敏规则与源端显式转换表达式
+            old_col_by_src = {
+                str(c.get("source_column") or "").lower(): c
+                for c in (t.get("column_mappings") or [])
+                if c.get("source_column")
+            }
+            merged_cols = []
+            for fc in fresh.get("column_mappings") or []:
+                old_c = old_col_by_src.get(str(fc.get("source_column") or "").lower())
+                if old_c:
+                    fc = {
+                        **fc,
+                        "mask_rule": old_c.get("mask_rule") or fc.get("mask_rule", "none"),
+                        "source_expr": old_c.get("source_expr") or fc.get("source_expr", ""),
+                    }
+                merged_cols.append(fc)
+
+            updated_tables.append(
+                {
+                    **t,
+                    "src_schema": fresh["src_schema"],
+                    "src_table": fresh["src_table"],
+                    "tgt_schema": fresh["tgt_schema"],
+                    "tgt_table": fresh["tgt_table"],
+                    "where_sql": fresh["where_sql"] or t.get("where_sql", ""),
+                    "delete_where_sql": fresh["delete_where_sql"] or t.get("delete_where_sql", ""),
+                    "tgt_where_sql": fresh["tgt_where_sql"] or t.get("tgt_where_sql", ""),
+                    "key_columns": fresh["key_columns"] or t.get("key_columns", []),
+                    "column_mappings": merged_cols,
+                    "mapping_source": fresh["mapping_source"],
+                    "compare_table_key": fresh["compare_table_key"],
+                    "compare_link_id": fresh["compare_link_id"],
+                    "compare_reversed": fresh["compare_reversed"],
+                }
+            )
+            refreshed_count += 1
+
+        saved = self.save_plan({**plan, "plan_id": plan_id, "tables": updated_tables})
+        return {
+            "ok": True,
+            "plan": saved,
+            "refreshed_count": refreshed_count,
+            "total_tables": len(updated_tables),
+            "missing_compare_keys": missing_keys,
+        }
 
     def delete_plan(self, plan_id: str) -> bool:
         with self.ctx.store.module_db(scope="workspace") as conn:

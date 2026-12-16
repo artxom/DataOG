@@ -8,6 +8,28 @@
 
 ---
 
+## [5.3.1] - 2026-12-16
+
+> **全面解除数据源目录 3000 张表采集上限、超大 Schema 目录树渐进渲染与单 Schema 按需刷新**：根除 `MetadataHub` 在 PostgreSQL / 华为 DWS / openGauss / 金仓、MySQL / OceanBase / Doris / StarRocks / TiDB、星环 Inceptor 及自定义 JDBC 通道中硬编码的 `3000` 表截断上限，升级 `InceptorThriftClient` 支持真分页循环拉取，优化 `DatabaseTree` 万级库表的分批渐进渲染、防抖全量搜索与单 Schema 刷新，同步随单仓一并发布官方插件 `data_migrator v1.4.0`（数据对比映射复用、自由异构目标表智能配对、全阶段结构化失败诊断日志弹窗与 `.log`/`.md`/`.html`/`.json` 多格式导出）。
+
+### Fixed
+- **解除四大数据库家族元数据目录 `3000` 表截断上限 (`core/platform/metadata_hub.py`, `core/platform/inceptor_client.py`, `core/platform/storage/platform_repos.py`)**：
+  - 移除 `_probe_pg_dws_catalog`（PG / DWS / openGauss / 金仓）、`_probe_mysql_catalog`（全库与单 Schema）、`_probe_inceptor_catalog`（`SHOW DATABASES` / `SHOW TABLES` / `SHOW VIEWS`）与 `_probe_jdbc_catalog`（达梦 DM8 / Oracle / DB2 等自定义 JDBC）中的 `LIMIT 3000` / `max_rows=3000` / `fetched < 3000` 截断上限，彻底解决大库靠后 Schema 或超 3000 表场景在左侧目录树漏表问题；
+  - 为 JDBC `ResultSet` 设置 `setFetchSize(1000)` 加速万级表读取；升级 `InceptorThriftClient.execute_query()` 支持真分页多轮 `FetchResults` 拉取（`max_rows=0`/`None` 不截断）；优化 `save_catalog_snapshot` 过期表/列清理为批量 `executemany`。
+
+### Changed
+- **超大目录树流畅渐进渲染与单 Schema 刷新 (`static/js/ui/database_tree.js`, `static/css/workbench.css`)**：
+  - Schema 节点计数与全选复选框始终覆盖 100% 实有表，搜索框全量内存秒搜并在库表总数 > 1000 时自动 120ms 防抖；展开超 300 张表的 Schema 时渐进渲染前 300 张并提供 `+500` / `全部` 轻量展开条；
+  - Schema 节点悬停操作区新增单 Schema `↻` 刷新按钮，支持仅刷新指定 Schema 目录。
+- **官方外置插件 `data_migrator v1.4.0` 单仓同步发版 (`plugins/data_migrator/`)**：
+  - 新增「数据对比」映射正/反向导入与手动选表静默自动命中、目标表无截断实时检索（支持 > 500 表）、本地零延迟智能列配对与已有目标表非空/截断护栏；
+  - 新增全阶段结构化失败诊断引擎 (`backend/diagnostics.py`)，捕获 SQLSTATE、底层 `pg_diag`、失败阶段、失败 SQL、分片明细、Rust Sidecar `stderr` 与完整执行时间线（严格脱敏密码与私有路径），并在第 4 步回执与历史回执页提供三标签 Apple Sheet 详细日志弹窗与 `.log`/`.md`/`.html`/`.json` 一键导出。
+- **全仓版本声明与回归测试同步 (`tests/test_platform.py`, `plugins/data_migrator/tests/test_plugin.py`)**：
+  - 同步升级 `5.3.0 -> 5.3.1` 至全仓版本声明与文档（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 主仓全量 220 项单元测试与 `--smoke-test`、插件 `data_migrator` 32 项单元测试与 `ci_plugin_runner.py verify` 100% 通过。
+
+---
+
 ## [5.3.0] - 2026-12-16
 
 > **同大版本起点累计增量更新体系（`X.0.0 → X.Y.Z`）与 GitHub Actions 累计更新包自动化构建校验**：将增量更新兼容性由「同二级版本 (`X.Y.0+`)」正式升级为「**同大版本累计 (`X.0.0+`)**」，例如 `5.3.0` 起发出的增量更新包默认以 `5.0.0` 为起点覆盖整个 `5.x` 大版本，支持跨二级特性版本零重装平滑直升（并保留 `--min-base-version` / `DATAOG_UPDATE_MIN_BASE_VERSION` / `workflow_dispatch` 安全底线覆盖阀以应对底层二进制依赖演进）；同时全面升级团队分发（SVN / Git `_dataog_dist/`）的跨小版本匹配、新旧系列号去重与旧包自动替换逻辑，并 100% 向下兼容历史 `X.Y` 系列号签名包验签。

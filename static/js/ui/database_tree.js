@@ -124,6 +124,9 @@ function makeAbortError() {
   return err;
 }
 
+const TREE_SCHEMA_INITIAL_LIMIT = 300;
+const TREE_SCHEMA_LOAD_MORE_STEP = 500;
+
 export class DatabaseTree {
   constructor(
     mountEl,
@@ -159,6 +162,8 @@ export class DatabaseTree {
     this.expandedSchemas = new Set();
     this.collapsedSchemas = new Set();
     this.expandedTables = new Set();
+    this.schemaRenderLimits = new Map(); // skey -> visible limit (default 300)
+    this._filterDebounceTimer = null;
     this.tableColumnsCache = new Map();
     this.selectedTableKey = "";
     this.selectedSchemaKey = "";
@@ -177,7 +182,23 @@ export class DatabaseTree {
       style: { width: "100%" },
       onInput: () => {
         this.filterText = this.filterInput.value.trim().toLowerCase();
-        this.renderTreeBody();
+        if (this._filterDebounceTimer) {
+          clearTimeout(this._filterDebounceTimer);
+          this._filterDebounceTimer = null;
+        }
+        let totalCachedTables = 0;
+        const trees = store.state.catalogTrees || {};
+        for (const k of Object.keys(trees)) {
+          totalCachedTables += (trees[k]?.tables || []).length;
+        }
+        if (totalCachedTables > 1000) {
+          this._filterDebounceTimer = setTimeout(() => {
+            this._filterDebounceTimer = null;
+            if (!this._destroyed) this.renderTreeBody();
+          }, 120);
+        } else {
+          this.renderTreeBody();
+        }
       },
     });
 
@@ -223,6 +244,10 @@ export class DatabaseTree {
 
   destroy() {
     this._destroyed = true;
+    if (this._filterDebounceTimer) {
+      clearTimeout(this._filterDebounceTimer);
+      this._filterDebounceTimer = null;
+    }
     this._unsub?.();
     this.activityBar?.destroy();
   }
@@ -435,6 +460,47 @@ export class DatabaseTree {
       }
       if (this._destroyed) return;
       Toast.success(res.message || "元数据已刷新");
+    } catch (err) {
+      if (isAbortError(err)) return;
+      Toast.error(err.message);
+    }
+  }
+
+  async _refreshSchema(conn, schemaName, ev) {
+    ev.stopPropagation();
+    const cid = conn.connection_id;
+    const skey = `${cid}::${schemaName}`;
+    try {
+      const res = await this.activityBar.track(
+        `刷新 ${schemaName} 目录`,
+        async ({ taskId, signal }) => {
+          const data = await platformApi.refreshMetadataTree(cid, schemaName, {
+            taskId,
+            signal,
+          });
+          if (signal?.aborted) throw makeAbortError();
+          return data;
+        },
+        { prefix: "tree_sch_ref", cancellable: true, exclusive: false }
+      );
+      if (this._destroyed) return;
+      this.expandedConns.add(cid);
+      this.collapsedSchemas.delete(skey);
+      this.expandedSchemas.add(skey);
+      this._invalidateConnectionColumnsCache(cid);
+      await this._refreshExpandedTablesForConnection(conn, res);
+      if (this._destroyed) return;
+      store.updateCatalogTree(cid, res);
+      if (typeof this.onRefreshConnection === "function") {
+        await this.onRefreshConnection({
+          connectionId: cid,
+          connection: conn,
+          schemaName,
+          catalog: res,
+        });
+      }
+      if (this._destroyed) return;
+      Toast.success(res.message || `已刷新 Schema「${schemaName}」目录`);
     } catch (err) {
       if (isAbortError(err)) return;
       Toast.error(err.message);
@@ -752,63 +818,76 @@ export class DatabaseTree {
               : null,
             svgIcon("folder", 13),
             el("span", { className: "tree-node-title", text: schemaName }),
-            hasIgnoreAction
-              ? el(
-                  "span",
-                  { className: "tree-schema-actions" },
-                  typeof this.onIgnoreSchema === "function"
-                    ? el("button", {
-                        type: "button",
-                        className: "tree-schema-ignore-btn btn btn-xs btn-ghost",
-                        dataset: { ignoreSchema: schemaName, connectionId: cid },
-                        title: `忽略 Schema「${schemaName}」（从目录树与落标范围中隐藏，随工作区保存导出）`,
-                        "aria-label": `忽略 Schema ${schemaName}`,
-                        text: "忽略",
-                        onClick: (e) => {
-                          e.stopPropagation();
-                          this.onIgnoreSchema({ connectionId: cid, schemaName });
-                        },
-                      })
-                    : null,
-                  otherSchemas.length > 0
-                    ? el("button", {
-                        type: "button",
-                        className:
-                          "tree-schema-ignore-btn tree-schema-ignore-other-btn btn btn-xs btn-ghost",
-                        dataset: { ignoreOtherSchema: schemaName, connectionId: cid },
-                        title: `仅保留 Schema「${schemaName}」，忽略其余 ${otherSchemas.length} 个 Schema（随工作区保存导出）`,
-                        "aria-label": `仅保留 Schema ${schemaName}，忽略其他 Schema`,
-                        text: "忽略其他",
-                        onClick: (e) => {
-                          e.stopPropagation();
-                          if (typeof this.onIgnoreOtherSchemas === "function") {
-                            this.onIgnoreOtherSchemas({
-                              connectionId: cid,
-                              keepSchemaName: schemaName,
-                              otherSchemas,
-                            });
-                          } else if (typeof this.onIgnoreSchema === "function") {
-                            this.onIgnoreSchema({
-                              connectionId: cid,
-                              schemaName: otherSchemas,
-                              keepSchemaName: schemaName,
-                              mode: "others",
-                            });
-                          }
-                        },
-                      })
-                    : null
-                )
-              : null,
+            el(
+              "span",
+              { className: "tree-schema-actions" },
+              el("button", {
+                type: "button",
+                className: "tree-schema-ignore-btn btn btn-xs btn-ghost",
+                dataset: { refreshSchema: schemaName, connectionId: cid },
+                title: `仅刷新 Schema「${schemaName}」的库表清单`,
+                "aria-label": `刷新 Schema ${schemaName}`,
+                text: "↻",
+                onClick: (e) => this._refreshSchema(conn, schemaName, e),
+              }),
+              hasIgnoreAction && typeof this.onIgnoreSchema === "function"
+                ? el("button", {
+                    type: "button",
+                    className: "tree-schema-ignore-btn btn btn-xs btn-ghost",
+                    dataset: { ignoreSchema: schemaName, connectionId: cid },
+                    title: `忽略 Schema「${schemaName}」（从目录树与落标范围中隐藏，随工作区保存导出）`,
+                    "aria-label": `忽略 Schema ${schemaName}`,
+                    text: "忽略",
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      this.onIgnoreSchema({ connectionId: cid, schemaName });
+                    },
+                  })
+                : null,
+              hasIgnoreAction && otherSchemas.length > 0
+                ? el("button", {
+                    type: "button",
+                    className:
+                      "tree-schema-ignore-btn tree-schema-ignore-other-btn btn btn-xs btn-ghost",
+                    dataset: { ignoreOtherSchema: schemaName, connectionId: cid },
+                    title: `仅保留 Schema「${schemaName}」，忽略其余 ${otherSchemas.length} 个 Schema（随工作区保存导出）`,
+                    "aria-label": `仅保留 Schema ${schemaName}，忽略其他 Schema`,
+                    text: "忽略其他",
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      if (typeof this.onIgnoreOtherSchemas === "function") {
+                        this.onIgnoreOtherSchemas({
+                          connectionId: cid,
+                          keepSchemaName: schemaName,
+                          otherSchemas,
+                        });
+                      } else if (typeof this.onIgnoreSchema === "function") {
+                        this.onIgnoreSchema({
+                          connectionId: cid,
+                          schemaName: otherSchemas,
+                          keepSchemaName: schemaName,
+                          mode: "others",
+                        });
+                      }
+                    },
+                  })
+                : null
+            ),
             el("span", {
-              style: { fontSize: "10.5px", color: "var(--os-muted)" },
+              style: { fontSize: "10.5px", color: "var(--os-muted)", fontVariantNumeric: "tabular-nums" },
               text: String(schemaTables.length),
             })
           );
 
           const tableListNodes = [];
           if (schemaExpanded) {
-            for (const tbl of schemaTables) {
+            const visibleLimit = this.schemaRenderLimits.get(skey) || TREE_SCHEMA_INITIAL_LIMIT;
+            const visibleTables =
+              Number.isFinite(visibleLimit) && schemaTables.length > visibleLimit
+                ? schemaTables.slice(0, visibleLimit)
+                : schemaTables;
+
+            for (const tbl of visibleTables) {
               const tKey = `${cid}::${schemaName}::${tbl.table_name}`;
               const fqName = schemaName ? `${schemaName}.${tbl.table_name}` : tbl.table_name;
               const colsExpanded = this.expandedTables.has(tKey);
@@ -899,6 +978,53 @@ export class DatabaseTree {
                 );
                 tableListNodes.push(el("div", { className: "tree-children" }, colChildren));
               }
+            }
+
+            if (schemaTables.length > visibleTables.length) {
+              const remain = schemaTables.length - visibleTables.length;
+              const nextStep = Math.min(TREE_SCHEMA_LOAD_MORE_STEP, remain);
+              tableListNodes.push(
+                el(
+                  "div",
+                  {
+                    className: "tree-load-more-row",
+                    dataset: { loadMoreSchema: skey },
+                    title: "上方搜索框支持秒搜该 Schema 内全部对象",
+                  },
+                  el("span", {
+                    className: "tree-load-more-text",
+                    text: `已显示 ${visibleTables.length} / ${schemaTables.length}`,
+                  }),
+                  el(
+                    "span",
+                    { className: "tree-load-more-actions" },
+                    el("button", {
+                      type: "button",
+                      className: "btn btn-xs btn-ghost",
+                      dataset: { action: "load_more_tables", schemaKey: skey },
+                      text: `+${nextStep}`,
+                      title: `再展开 ${nextStep} 张表`,
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        this.schemaRenderLimits.set(skey, visibleTables.length + TREE_SCHEMA_LOAD_MORE_STEP);
+                        this.renderTreeBody();
+                      },
+                    }),
+                    el("button", {
+                      type: "button",
+                      className: "btn btn-xs btn-ghost",
+                      dataset: { action: "show_all_tables", schemaKey: skey },
+                      text: "全部",
+                      title: `展开该 Schema 全部 ${schemaTables.length} 张表`,
+                      onClick: (e) => {
+                        e.stopPropagation();
+                        this.schemaRenderLimits.set(skey, Infinity);
+                        this.renderTreeBody();
+                      },
+                    })
+                  )
+                )
+              );
             }
           }
 

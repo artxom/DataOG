@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Iterator, List, Sequence
 
 from ..type_mapper import qualify_table, quote_ident
-from .base import BaseProtocolAdapter, CancelToken, JobAbortedError
+from .base import BaseProtocolAdapter, CancelToken, JobAbortedError, _tag_exc, resolve_target_key_cols
 
 
 class MysqlFamilyAdapter(BaseProtocolAdapter):
@@ -91,8 +91,9 @@ class MysqlFamilyAdapter(BaseProtocolAdapter):
     ) -> str:
         fq_stg = qualify_table(schema_name, staging_table, self.dialect_name)
         fq_tgt = qualify_table(schema_name, target_table, self.dialect_name)
-        keys = [k for k in key_cols if k in target_cols]
-        non_keys = [c for c in target_cols if c not in keys]
+        keys = resolve_target_key_cols(key_cols, target_cols)
+        key_lowers = {k.lower() for k in keys}
+        non_keys = [c for c in target_cols if c.lower() not in key_lowers]
         cols_csv = ", ".join(quote_ident(c, self.dialect_name) for c in target_cols)
         if non_keys:
             updates = ", ".join(
@@ -105,6 +106,13 @@ class MysqlFamilyAdapter(BaseProtocolAdapter):
         try:
             cur.execute(sql)
             raw_conn.commit()
+        except BaseException as exc:
+            _tag_exc(exc, stage="merge", sql=sql)
+            try:
+                raw_conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             cur.close()
         return sql

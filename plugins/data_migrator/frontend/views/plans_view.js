@@ -189,6 +189,130 @@ export class PlansView {
         plan.job_mode === "export" ? `.dogarc (${plan.archive_compression})` : this._connName(plan.tgt_conn_id)
       } · ${plan.write_mode} · ${sched?.enabled ? `下次 ${sched.next_run_at || sched.cron_expr}` : "手动触发"}`;
 
+      const hasCompareTables = (plan.tables || []).some((t) => Boolean(t.compare_table_key));
+      const actionBtns = [
+        sw,
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          style: { padding: "4px 10px", fontSize: "12px" },
+          text: "编辑",
+          onClick: () => this.hooks.onEditPlan?.(plan),
+        }),
+      ];
+      if (plan.job_mode === "db2db") {
+        actionBtns.push(
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            style: { padding: "4px 10px", fontSize: "12px" },
+            title: "从工作区「数据对比」拉取最新表/列映射快照（保留已配脱敏与源端表达式）",
+            text: "刷新映射",
+            onClick: async (e) => {
+              const btn = e.currentTarget;
+              if (btn.disabled) return;
+              btn.disabled = true;
+              btn.textContent = "刷新中...";
+              try {
+                const res = await migratorApi.refreshPlanCompare(plan.plan_id);
+                if (res.refreshed_count > 0) {
+                  Toast.success(`已从数据对比刷新 ${res.refreshed_count}/${res.total_tables} 张表映射`);
+                } else {
+                  Toast.info("当前方案中未命中可刷新的数据对比表对");
+                }
+                await this.load();
+              } catch (err) {
+                Toast.error(err.message || "刷新对比映射失败");
+              } finally {
+                btn.disabled = false;
+                btn.textContent = "刷新映射";
+              }
+            },
+          })
+        );
+      }
+      actionBtns.push(
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          style: { padding: "4px 10px", fontSize: "12px" },
+          text: "定时",
+          onClick: () => this._openScheduleModal(plan),
+        }),
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          style: { padding: "4px 10px", fontSize: "12px" },
+          text: "导出 CLI",
+          onClick: async (e) => {
+            const btn = e.currentTarget;
+            if (btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = "导出中...";
+            try {
+              const res = await migratorApi.exportPlanCli(plan.plan_id);
+              openCliExportSheet({ bundle: res.bundle });
+            } catch (err) {
+              Toast.error(err.message || "导出 CLI 失败");
+            } finally {
+              btn.disabled = false;
+              btn.textContent = "导出 CLI";
+            }
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          style: { padding: "4px 12px", fontSize: "12px" },
+          text: "一键运行",
+          onClick: async (e) => {
+            const btn = e.currentTarget;
+            if (btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = "启动中...";
+            try {
+              const res = await migratorApi.runPlan(plan.plan_id, plan.variables || {});
+              this.hooks.onAttachJob?.(res.job_id || res.job?.job_id, res.job);
+            } catch (err) {
+              Toast.error(err.message || "运行方案失败");
+            } finally {
+              btn.disabled = false;
+              btn.textContent = "一键运行";
+            }
+          },
+        }),
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          style: { padding: "4px 8px", fontSize: "12px" },
+          title: "删除方案",
+          text: "删除",
+          onClick: async (e) => {
+            const btn = e.currentTarget;
+            if (btn.disabled) return;
+            const ok = await Modal.confirm({
+              title: "删除方案",
+              message: `确定删除迁移方案「${plan.name}」吗？`,
+              confirmText: "删除",
+              danger: true,
+            });
+            if (!ok) return;
+            btn.disabled = true;
+            btn.textContent = "删除中...";
+            try {
+              await migratorApi.deletePlan(plan.plan_id);
+              Toast.success("方案已删除");
+              await this.load();
+            } catch (err) {
+              Toast.error(err.message || "删除方案失败");
+            } finally {
+              btn.disabled = false;
+              btn.textContent = "删除";
+            }
+          },
+        })
+      );
+
       listCard.appendChild(
         el(
           "div",
@@ -200,94 +324,12 @@ export class PlansView {
               "div",
               { className: "dm-flex-row" },
               el("span", { className: "dm-title-sm", text: plan.name }),
-              el("span", { className: "dm-tag dm-tag-muted tnum", text: `${plan.tables?.length || 0} 表` })
+              el("span", { className: "dm-tag dm-tag-muted tnum", text: `${plan.tables?.length || 0} 表` }),
+              hasCompareTables ? el("span", { className: "dm-tag dm-tag-ok", text: "对比映射" }) : null
             ),
             el("div", { className: "dm-muted", style: { marginTop: "4px" }, text: subText })
           ),
-          el(
-            "div",
-            { className: "dm-flex-row" },
-            sw,
-            el("button", {
-              type: "button",
-              className: "mac-btn",
-              style: { padding: "4px 10px", fontSize: "12px" },
-              text: "定时",
-              onClick: () => this._openScheduleModal(plan),
-            }),
-            el("button", {
-              type: "button",
-              className: "mac-btn",
-              style: { padding: "4px 10px", fontSize: "12px" },
-              text: "导出 CLI",
-              onClick: async (e) => {
-                const btn = e.currentTarget;
-                if (btn.disabled) return;
-                btn.disabled = true;
-                btn.textContent = "导出中...";
-                try {
-                  const res = await migratorApi.exportPlanCli(plan.plan_id);
-                  openCliExportSheet({ bundle: res.bundle });
-                } catch (err) {
-                  Toast.error(err.message || "导出 CLI 失败");
-                } finally {
-                  btn.disabled = false;
-                  btn.textContent = "导出 CLI";
-                }
-              },
-            }),
-            el("button", {
-              type: "button",
-              className: "mac-btn mac-btn-primary",
-              style: { padding: "4px 12px", fontSize: "12px" },
-              text: "一键运行",
-              onClick: async (e) => {
-                const btn = e.currentTarget;
-                if (btn.disabled) return;
-                btn.disabled = true;
-                btn.textContent = "启动中...";
-                try {
-                  const res = await migratorApi.runPlan(plan.plan_id, plan.variables || {});
-                  this.hooks.onAttachJob?.(res.job_id || res.job?.job_id, res.job);
-                } catch (err) {
-                  Toast.error(err.message || "运行方案失败");
-                } finally {
-                  btn.disabled = false;
-                  btn.textContent = "一键运行";
-                }
-              },
-            }),
-            el("button", {
-              type: "button",
-              className: "mac-btn",
-              style: { padding: "4px 8px", fontSize: "12px" },
-              title: "删除方案",
-              text: "删除",
-              onClick: async (e) => {
-                const btn = e.currentTarget;
-                if (btn.disabled) return;
-                const ok = await Modal.confirm({
-                  title: "删除方案",
-                  message: `确定删除迁移方案「${plan.name}」吗？`,
-                  confirmText: "删除",
-                  danger: true,
-                });
-                if (!ok) return;
-                btn.disabled = true;
-                btn.textContent = "删除中...";
-                try {
-                  await migratorApi.deletePlan(plan.plan_id);
-                  Toast.success("方案已删除");
-                  await this.load();
-                } catch (err) {
-                  Toast.error(err.message || "删除方案失败");
-                } finally {
-                  btn.disabled = false;
-                  btn.textContent = "删除";
-                }
-              },
-            })
-          )
+          el("div", { className: "dm-flex-row" }, ...actionBtns)
         )
       );
     }

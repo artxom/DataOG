@@ -5,6 +5,7 @@
 import { clearEl, el } from "/js/core/dom.js";
 import { Toast } from "/js/ui/toast.js";
 import { migratorApi } from "../api.js";
+import { openDiagnosticLogSheet, openSqlProofSheet } from "./sheets.js";
 
 function shortEngineLabel(raw) {
   const txt = String(raw || "");
@@ -199,22 +200,144 @@ export class HistoryView {
       )
     );
 
-    if (summary.reason) {
-      detail.appendChild(el("div", { className: "dm-lock-banner", text: summary.reason }));
+    const errDetails = Array.isArray(summary.error_details) ? summary.error_details : [];
+    const rawErrors = Array.isArray(summary.errors) ? summary.errors : [];
+    const hasFailure =
+      Boolean(summary.reason) ||
+      errDetails.length > 0 ||
+      rawErrors.length > 0 ||
+      ["failed", "partial", "aborted", "blocked"].includes(cur.status);
+
+    const openCurDiag = (focusTable = "") =>
+      openDiagnosticLogSheet({
+        jobId: cur.job_id || "",
+        receiptId: cur.receipt_id,
+        initialReport: cur,
+        focusTable,
+      });
+
+    if (hasFailure) {
+      const firstEd = errDetails[0] || null;
+      const errCnt = Math.max(errDetails.length, rawErrors.length, Number(summary.failed_shards || 0), summary.reason ? 1 : 0);
+      const previewTxt = firstEd?.message || rawErrors[0] || summary.reason || "作业执行失败，请查看详细日志";
+      detail.appendChild(
+        el(
+          "div",
+          { className: "dm-error-summary-card" },
+          el(
+            "div",
+            { className: "dm-flex-between" },
+            el(
+              "div",
+              { className: "dm-flex-row" },
+              el("span", { className: "dm-tag dm-tag-prod", text: firstEd?.category || (cur.status === "blocked" ? "写锁拦截" : "执行异常") }),
+              firstEd?.stage_label ? el("span", { className: "dm-tag dm-tag-muted", text: firstEd.stage_label }) : null,
+              firstEd?.sqlstate ? el("span", { className: "dm-tag dm-tag-uat mono", text: firstEd.sqlstate }) : null,
+              el("span", { className: "dm-muted tnum", style: { fontSize: "11.5px" }, text: `共 ${errCnt} 项异常` })
+            ),
+            el(
+              "div",
+              { className: "dm-flex-row" },
+              el("button", {
+                type: "button",
+                className: "mac-btn",
+                style: { padding: "3px 10px", fontSize: "12px" },
+                text: "查看详细日志",
+                onClick: () => openCurDiag(""),
+              }),
+              el("button", {
+                type: "button",
+                className: "mac-btn",
+                style: { padding: "3px 10px", fontSize: "12px" },
+                text: "导出 .log",
+                onClick: async (e) => {
+                  const btn = e.currentTarget;
+                  if (btn.disabled) return;
+                  btn.disabled = true;
+                  btn.textContent = "导出中...";
+                  try {
+                    await migratorApi.downloadReceipt(cur.receipt_id, "log");
+                  } catch (err) {
+                    Toast.error(err.message || "导出详细日志失败");
+                  } finally {
+                    btn.disabled = false;
+                    btn.textContent = "导出 .log";
+                  }
+                },
+              })
+            )
+          ),
+          el("div", { className: "dm-error-preview mono", text: previewTxt }),
+          firstEd?.hint ? el("div", { className: "dm-muted", style: { fontSize: "12px" }, text: `建议：${firstEd.hint}` }) : null
+        )
+      );
     }
 
     if (Array.isArray(summary.tables) && summary.tables.length) {
       const tCard = el("div", { className: "dm-card dm-list" });
       for (const t of summary.tables) {
+        const tErrs = Array.isArray(t.errors) ? t.errors : [];
+        const tErrDetails = Array.isArray(t.error_details) ? t.error_details : [];
+        const tFailed = t.status === "failed" || tErrs.length > 0 || tErrDetails.length > 0;
+        const leftNodes = [
+          el(
+            "div",
+            { className: "dm-flex-row" },
+            el("span", { className: "mono dm-title-sm", text: `${t.table_key} → ${t.tgt_key || ""}` }),
+            el("span", {
+              className: tFailed ? "dm-tag dm-tag-prod" : "dm-muted tnum",
+              text: `${Number(t.rows_done || 0).toLocaleString()} 行 · ${t.status || ""}`,
+            })
+          ),
+        ];
+        if (tFailed) {
+          const msg = tErrDetails[0]?.message || tErrs[0] || "执行失败";
+          leftNodes.push(
+            el("div", {
+              className: "dm-table-err-line mono",
+              title: msg,
+              text: `${tErrDetails[0]?.stage_label ? `[${tErrDetails[0].stage_label}] ` : ""}${msg}`,
+            })
+          );
+        }
+        if (t.fallback_reason) {
+          leftNodes.push(
+            el("div", {
+              className: "dm-muted mono",
+              style: { fontSize: "11px", marginTop: "3px", color: "var(--status-warn, #b45309)" },
+              text: `Rust 握手降级：${t.fallback_reason}`,
+            })
+          );
+        }
+        const rBtns = [];
+        if (tFailed) {
+          rBtns.push(
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "2px 9px", fontSize: "11.5px" },
+              text: "失败详情",
+              onClick: () => openCurDiag(t.table_key),
+            })
+          );
+        }
+        if (Array.isArray(t.sql_proofs) && t.sql_proofs.length) {
+          rBtns.push(
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "2px 9px", fontSize: "11.5px" },
+              text: "SQL 存证",
+              onClick: () => openSqlProofSheet({ title: t.table_key, sqls: t.sql_proofs }),
+            })
+          );
+        }
         tCard.appendChild(
           el(
             "div",
             { className: "dm-row", style: { padding: "9px 12px" } },
-            el("span", { className: "mono dm-title-sm", text: `${t.table_key} → ${t.tgt_key || ""}` }),
-            el("span", {
-              className: "dm-muted tnum",
-              text: `${Number(t.rows_done || 0).toLocaleString()} 行 · ${t.status || ""}`,
-            })
+            el("div", { style: { minWidth: "0", flex: "1" } }, ...leftNodes),
+            rBtns.length ? el("div", { className: "dm-flex-row" }, ...rBtns) : null
           )
         );
       }
@@ -269,6 +392,31 @@ export class HistoryView {
       );
     }
     footActs.appendChild(
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        text: "详细日志",
+        onClick: () => openCurDiag(""),
+      }),
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        text: "导出 .log",
+        onClick: async (e) => {
+          const btn = e.currentTarget;
+          if (btn.disabled) return;
+          btn.disabled = true;
+          btn.textContent = "导出中...";
+          try {
+            await migratorApi.downloadReceipt(cur.receipt_id, "log");
+          } catch (err) {
+            Toast.error(err.message || "导出详细日志失败");
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "导出 .log";
+          }
+        },
+      }),
       el("button", {
         type: "button",
         className: "mac-btn",
