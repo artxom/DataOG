@@ -252,6 +252,118 @@ fn make_staging_ddl(
     format!("CREATE TABLE {} ({})", fq_stg, cols_ddl)
 }
 
+#[derive(Debug, Clone)]
+struct StageError {
+    stage: String,
+    sql: String,
+    message: String,
+}
+
+impl StageError {
+    fn new(stage: &str, sql: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            stage: stage.to_string(),
+            sql: sql.into(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ShardFailure {
+    stage: String,
+    sql: String,
+    message: String,
+    committed_rows: u64,
+}
+
+fn format_target_write_sql(
+    family: &DialectFamily,
+    schema_name: &str,
+    table_name: &str,
+    target_cols: &[String],
+) -> String {
+    match family {
+        DialectFamily::PgDws(_) => {
+            let fq = qualify_pg_table(schema_name, table_name);
+            let cols = target_cols
+                .iter()
+                .map(|c| quote_pg_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("COPY {} ({}) FROM STDIN WITH (FORMAT csv, NULL '\\N')", fq, cols)
+        }
+        DialectFamily::Inceptor => {
+            let fq = qualify_inceptor_table(schema_name, table_name);
+            let cols = target_cols
+                .iter()
+                .map(|c| quote_inceptor_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {} ({}) VALUES (...)", fq, cols)
+        }
+        DialectFamily::Mysql => {
+            let fq = qualify_mysql_table(schema_name, table_name);
+            let cols = target_cols
+                .iter()
+                .map(|c| format!("`{}`", c.trim().replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {} ({}) VALUES (...)", fq, cols)
+        }
+        DialectFamily::Doris => {
+            let fq = qualify_mysql_table(schema_name, table_name);
+            let cols = target_cols
+                .iter()
+                .map(|c| format!("`{}`", c.trim().replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("STREAM LOAD {} ({})", fq, cols)
+        }
+        DialectFamily::Sqlite => {
+            let fq = qualify_sqlite_table(schema_name, table_name);
+            let cols = target_cols
+                .iter()
+                .map(|c| quote_sqlite_ident(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {} ({}) VALUES (...)", fq, cols)
+        }
+    }
+}
+
+fn infer_prepare_sql_hint(
+    family: &DialectFamily,
+    schema_name: &str,
+    table_name: &str,
+    create_ddl: &str,
+    write_mode: &str,
+    delete_where_sql: &str,
+    is_resume: bool,
+) -> String {
+    let fq = match family {
+        DialectFamily::PgDws(_) => qualify_pg_table(schema_name, table_name),
+        DialectFamily::Mysql | DialectFamily::Doris => qualify_mysql_table(schema_name, table_name),
+        DialectFamily::Inceptor => qualify_inceptor_table(schema_name, table_name),
+        DialectFamily::Sqlite => qualify_sqlite_table(schema_name, table_name),
+    };
+    let mode = write_mode.trim().to_lowercase();
+    if !is_resume && mode == "truncate" {
+        return format!("TRUNCATE TABLE {}", fq);
+    }
+    if !is_resume && mode == "delete_insert" {
+        return if delete_where_sql.trim().is_empty() {
+            format!("DELETE FROM {}", fq)
+        } else {
+            format!("DELETE FROM {} WHERE {}", fq, delete_where_sql.trim())
+        };
+    }
+    if !create_ddl.trim().is_empty() {
+        return create_ddl.trim().to_string();
+    }
+    String::new()
+}
+
 pub fn execute_job_envelope(
     env: &JobEnvelope,
     emitter: &Emitter,
@@ -280,8 +392,17 @@ pub fn execute_job_envelope(
             "bytes_read": telemetry.bytes_read(),
             "done_shards": 0,
             "failed_shards": 1,
-            "sql_proofs": [],
-            "errors": [err],
+            "sql_proofs": if err.sql.is_empty() { Vec::<String>::new() } else { vec![err.sql.clone()] },
+            "errors": [err.message.clone()],
+            "failed_stage": err.stage.clone(),
+            "failed_sql": err.sql.clone(),
+            "error_details": [{
+                "stage": err.stage,
+                "sql": err.sql,
+                "message": err.message,
+                "rows_done": 0,
+                "elapsed_ms": telemetry.elapsed_ms(),
+            }],
             "archive_shards": [],
             "elapsed_ms": telemetry.elapsed_ms(),
         }),
@@ -295,31 +416,44 @@ fn prepare_target_and_staging(
     use_staging: bool,
     write_table: &str,
     cancel: &CancelCoordinator,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, StageError> {
     if cancel.is_aborted() {
-        return Err("任务已强行中止".to_string());
+        return Err(StageError::new("prepare", "", "任务已强行中止"));
     }
     let eff_mode = if use_staging {
         "append"
     } else {
         env.write_mode.as_str()
     };
+    let prep_hint_sql = infer_prepare_sql_hint(
+        tgt_fam,
+        &env.tgt_schema,
+        &env.tgt_table,
+        &env.create_ddl,
+        eff_mode,
+        &env.delete_where_sql,
+        env.is_resume,
+    );
     let mut proofs = Vec::new();
     match tgt_fam {
         DialectFamily::PgDws(_) => {
-            let mut conn = PgConn::connect(tgt_ep, 30, false)?;
+            let mut conn = PgConn::connect(tgt_ep, 30, false)
+                .map_err(|e| StageError::new("prepare", "", e))?;
             let hook_id = conn.register_cancel(cancel);
-            let prep_res = (|| -> Result<(), String> {
-                proofs.extend(prepare_pg_target_table(
-                    &mut conn,
-                    &env.tgt_schema,
-                    &env.tgt_table,
-                    &env.create_ddl,
-                    eff_mode,
-                    &env.delete_where_sql,
-                    env.auto_create_target,
-                    env.is_resume,
-                )?);
+            let prep_res = (|| -> Result<(), StageError> {
+                proofs.extend(
+                    prepare_pg_target_table(
+                        &mut conn,
+                        &env.tgt_schema,
+                        &env.tgt_table,
+                        &env.create_ddl,
+                        eff_mode,
+                        &env.delete_where_sql,
+                        env.auto_create_target,
+                        env.is_resume,
+                    )
+                    .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
+                );
                 if use_staging {
                     let stg_ddl = make_staging_ddl(
                         tgt_fam,
@@ -331,7 +465,8 @@ fn prepare_target_and_staging(
                     );
                     let fq_stg = qualify_pg_table(&env.tgt_schema, write_table);
                     let _ = conn.exec_simple(&format!("DROP TABLE IF EXISTS {}", fq_stg));
-                    conn.exec_simple(&stg_ddl)?;
+                    conn.exec_simple(&stg_ddl)
+                        .map_err(|e| StageError::new("prepare", stg_ddl.clone(), e))?;
                     proofs.push(format!("-- Rust 创建高速临时表 {}", write_table));
                 }
                 Ok(())
@@ -340,19 +475,23 @@ fn prepare_target_and_staging(
             prep_res?;
         }
         DialectFamily::Mysql | DialectFamily::Doris => {
-            let mut conn = open_mysql_conn(tgt_ep, false)?;
+            let mut conn = open_mysql_conn(tgt_ep, false)
+                .map_err(|e| StageError::new("prepare", "", e))?;
             let hook_id = register_mysql_cancel(&conn, tgt_ep, cancel);
-            let prep_res = (|| -> Result<(), String> {
-                proofs.extend(prepare_mysql_target_table(
-                    &mut conn,
-                    &env.tgt_schema,
-                    &env.tgt_table,
-                    &env.create_ddl,
-                    eff_mode,
-                    &env.delete_where_sql,
-                    env.auto_create_target,
-                    env.is_resume,
-                )?);
+            let prep_res = (|| -> Result<(), StageError> {
+                proofs.extend(
+                    prepare_mysql_target_table(
+                        &mut conn,
+                        &env.tgt_schema,
+                        &env.tgt_table,
+                        &env.create_ddl,
+                        eff_mode,
+                        &env.delete_where_sql,
+                        env.auto_create_target,
+                        env.is_resume,
+                    )
+                    .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
+                );
                 if use_staging {
                     let stg_ddl = make_staging_ddl(
                         tgt_fam,
@@ -364,7 +503,7 @@ fn prepare_target_and_staging(
                     );
                     drop_mysql_table_if_exists(&mut conn, &env.tgt_schema, write_table);
                     mysql::prelude::Queryable::query_drop(&mut conn, &stg_ddl)
-                        .map_err(|e| format!("创建临时表失败: {}", e))?;
+                        .map_err(|e| StageError::new("prepare", stg_ddl.clone(), format!("创建临时表失败: {}", e)))?;
                     proofs.push(format!("-- Rust 创建高速临时表 {}", write_table));
                 }
                 Ok(())
@@ -373,19 +512,23 @@ fn prepare_target_and_staging(
             prep_res?;
         }
         DialectFamily::Inceptor => {
-            let mut conn = InceptorConn::connect(tgt_ep, 30)?;
+            let mut conn = InceptorConn::connect(tgt_ep, 30)
+                .map_err(|e| StageError::new("prepare", "", e))?;
             let hook_id = conn.register_cancel(cancel);
-            let prep_res = (|| -> Result<(), String> {
-                proofs.extend(prepare_inceptor_target_table(
-                    &mut conn,
-                    &env.tgt_schema,
-                    &env.tgt_table,
-                    &env.create_ddl,
-                    eff_mode,
-                    &env.delete_where_sql,
-                    env.auto_create_target,
-                    env.is_resume,
-                )?);
+            let prep_res = (|| -> Result<(), StageError> {
+                proofs.extend(
+                    prepare_inceptor_target_table(
+                        &mut conn,
+                        &env.tgt_schema,
+                        &env.tgt_table,
+                        &env.create_ddl,
+                        eff_mode,
+                        &env.delete_where_sql,
+                        env.auto_create_target,
+                        env.is_resume,
+                    )
+                    .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
+                );
                 if use_staging {
                     let stg_ddl = make_staging_ddl(
                         tgt_fam,
@@ -396,7 +539,8 @@ fn prepare_target_and_staging(
                         &env.target_cols,
                     );
                     drop_inceptor_table_if_exists(&mut conn, &env.tgt_schema, write_table);
-                    conn.execute_statement_no_result(&stg_ddl)?;
+                    conn.execute_statement_no_result(&stg_ddl)
+                        .map_err(|e| StageError::new("prepare", stg_ddl.clone(), e))?;
                     proofs.push(format!("-- Rust 创建高速临时表 {}", write_table));
                 }
                 Ok(())
@@ -405,19 +549,23 @@ fn prepare_target_and_staging(
             prep_res?;
         }
         DialectFamily::Sqlite => {
-            let conn = open_sqlite_writable(tgt_ep)?;
+            let conn = open_sqlite_writable(tgt_ep)
+                .map_err(|e| StageError::new("prepare", "", e))?;
             let hook_id = register_sqlite_cancel(&conn, cancel);
-            let prep_res = (|| -> Result<(), String> {
-                proofs.extend(prepare_sqlite_target_table(
-                    &conn,
-                    &env.tgt_schema,
-                    &env.tgt_table,
-                    &env.create_ddl,
-                    eff_mode,
-                    &env.delete_where_sql,
-                    env.auto_create_target,
-                    env.is_resume,
-                )?);
+            let prep_res = (|| -> Result<(), StageError> {
+                proofs.extend(
+                    prepare_sqlite_target_table(
+                        &conn,
+                        &env.tgt_schema,
+                        &env.tgt_table,
+                        &env.create_ddl,
+                        eff_mode,
+                        &env.delete_where_sql,
+                        env.auto_create_target,
+                        env.is_resume,
+                    )
+                    .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
+                );
                 if use_staging {
                     let stg_ddl = make_staging_ddl(
                         tgt_fam,
@@ -429,7 +577,7 @@ fn prepare_target_and_staging(
                     );
                     drop_sqlite_table_if_exists(&conn, &env.tgt_schema, write_table);
                     conn.execute_batch(&stg_ddl)
-                        .map_err(|e| format!("创建 SQLite 临时表失败: {}", e))?;
+                        .map_err(|e| StageError::new("prepare", stg_ddl.clone(), format!("创建 SQLite 临时表失败: {}", e)))?;
                     proofs.push(format!("-- Rust 创建高速临时表 {}", write_table));
                 }
                 Ok(())
@@ -567,16 +715,17 @@ fn run_chunk_fanout_to_target<R>(
     commit_bytes: usize,
     mem_budget_bytes: usize,
     lag_limit_ms: u64,
+    read_stage: &str,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
     produce_chunks: R,
-) -> Result<(u64, u64), (String, u64)>
+) -> Result<(u64, u64), ShardFailure>
 where
     R: FnOnce(
         &Sender<RawChunk>,
         &CancelCoordinator,
         &dyn Fn() -> Result<(), String>,
-    ) -> Result<(), String>,
+    ) -> Result<(), (String, String)>,
 {
     let effective_writers = match tgt_fam {
         DialectFamily::Sqlite => 1,
@@ -745,7 +894,7 @@ where
     }
     drop(q1_tx);
 
-    let read_err: Option<String> = read_res.err();
+    let read_err: Option<(String, String)> = read_res.err();
     let mut mask_err: Option<String> = None;
     let mut writer_err: Option<String> = None;
 
@@ -787,14 +936,58 @@ where
         .ok()
         .and_then(|g| g.clone())
         .or(writer_err);
-    let final_err = if writer_failed.load(Ordering::Relaxed) {
-        root_writer_err.or(mask_err).or(read_err)
-    } else {
-        read_err.or(mask_err).or(root_writer_err)
-    };
     let committed_rows = shard_rows.load(Ordering::Relaxed);
-    if let Some(err) = final_err {
-        return Err((err, committed_rows));
+    let write_sql = format_target_write_sql(tgt_fam, tgt_schema, write_table, target_cols);
+    if writer_failed.load(Ordering::Relaxed) {
+        if let Some(msg) = root_writer_err {
+            return Err(ShardFailure {
+                stage: "write".to_string(),
+                sql: write_sql,
+                message: msg,
+                committed_rows,
+            });
+        }
+        if let Some(msg) = mask_err {
+            return Err(ShardFailure {
+                stage: "transform".to_string(),
+                sql: String::new(),
+                message: msg,
+                committed_rows,
+            });
+        }
+        if let Some((rsql, msg)) = read_err {
+            return Err(ShardFailure {
+                stage: read_stage.to_string(),
+                sql: rsql,
+                message: msg,
+                committed_rows,
+            });
+        }
+    } else {
+        if let Some((rsql, msg)) = read_err {
+            return Err(ShardFailure {
+                stage: read_stage.to_string(),
+                sql: rsql,
+                message: msg,
+                committed_rows,
+            });
+        }
+        if let Some(msg) = mask_err {
+            return Err(ShardFailure {
+                stage: "transform".to_string(),
+                sql: String::new(),
+                message: msg,
+                committed_rows,
+            });
+        }
+        if let Some(msg) = root_writer_err {
+            return Err(ShardFailure {
+                stage: "write".to_string(),
+                sql: write_sql,
+                message: msg,
+                committed_rows,
+            });
+        }
     }
     Ok((committed_rows, shard_bytes.load(Ordering::Relaxed)))
 }
@@ -1169,10 +1362,12 @@ fn stream_source_shard(
     telemetry: &Telemetry,
     tx: &Sender<RawChunk>,
     backpressure_wait: &dyn Fn() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(), (String, String)> {
+    let first_sql = select_sqls.first().cloned().unwrap_or_default();
     match src_fam {
         DialectFamily::PgDws(_) => {
-            let mut conn = PgConn::connect_with_slot(src_ep, 60, true, slot_idx)?;
+            let mut conn = PgConn::connect_with_slot(src_ep, 60, true, slot_idx)
+                .map_err(|e| (first_sql.clone(), e))?;
             let hook_id = conn.register_cancel(cancel);
             let shard_hook_id = conn.register_cancel(shard_cancel);
             // Warmup with smaller chunks (256KB..1MB) so all parallel writers ignite within <200ms even on 80k-row tables,
@@ -1184,10 +1379,12 @@ fn stream_source_shard(
                 2
             };
             let mut splitter = CsvChunkSplitter::new_with_warmup(chunk_bytes, warmup_bytes, warmup_chunks);
-            let mut stream_res: Result<(), String> = Ok(());
+            let mut stream_res: Result<(), (String, String)> = Ok(());
+            let mut last_sql = first_sql;
             for sel_sql in select_sqls {
+                last_sql = sel_sql.clone();
                 if cancel.is_aborted() || shard_cancel.is_aborted() {
-                    stream_res = Err("任务已强行中止".to_string());
+                    stream_res = Err((sel_sql.clone(), "任务已强行中止".to_string()));
                     break;
                 }
                 match conn.stream_copy_out_csv(sel_sql, cancel, |raw| {
@@ -1201,18 +1398,20 @@ fn stream_source_shard(
                 }) {
                     Ok(_) => {}
                     Err(e) => {
-                        stream_res = Err(e);
+                        stream_res = Err((sel_sql.clone(), e));
                         break;
                     }
                 }
             }
             let finish_res = if stream_res.is_ok() {
-                splitter.finish(|bytes, rows| {
-                    telemetry.add_read_rows(rows);
-                    backpressure_wait()?;
-                    let chunk = RawChunk::new(bytes, rows, telemetry);
-                    tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
-                })
+                splitter
+                    .finish(|bytes, rows| {
+                        telemetry.add_read_rows(rows);
+                        backpressure_wait()?;
+                        let chunk = RawChunk::new(bytes, rows, telemetry);
+                        tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                    })
+                    .map_err(|e| (last_sql, e))
             } else {
                 Ok(())
             };
@@ -1222,17 +1421,18 @@ fn stream_source_shard(
             finish_res
         }
         DialectFamily::Mysql | DialectFamily::Doris => {
-            let mut conn = open_mysql_conn(src_ep, true)?;
+            let mut conn = open_mysql_conn(src_ep, true).map_err(|e| (first_sql.clone(), e))?;
             let hook_id = register_mysql_cancel(&conn, src_ep, cancel);
             let shard_hook_id = register_mysql_cancel(&conn, src_ep, shard_cancel);
-            let mut res: Result<(), String> = Ok(());
+            let mut res: Result<(), (String, String)> = Ok(());
             for sel_sql in select_sqls {
                 res = stream_mysql_to_csv(&mut conn, sel_sql, chunk_bytes, cancel, |bytes, rows| {
                     telemetry.add_read(rows, bytes.len() as u64);
                     backpressure_wait()?;
                     let chunk = RawChunk::new(bytes, rows, telemetry);
                     tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
-                });
+                })
+                .map_err(|e| (sel_sql.clone(), e));
                 if res.is_err() {
                     break;
                 }
@@ -1242,24 +1442,27 @@ fn stream_source_shard(
             res
         }
         DialectFamily::Inceptor => {
-            let mut conn = InceptorConn::connect_with_slot(src_ep, 60, slot_idx)?;
+            let mut conn = InceptorConn::connect_with_slot(src_ep, 60, slot_idx)
+                .map_err(|e| (first_sql.clone(), e))?;
             let hook_id = conn.register_cancel(cancel);
             let shard_hook_id = conn.register_cancel(shard_cancel);
-            let mut res: Result<(), String> = Ok(());
+            let mut res: Result<(), (String, String)> = Ok(());
             for sel_sql in select_sqls {
-                res = conn.stream_query_to_csv(
-                    sel_sql,
-                    batch_size,
-                    chunk_bytes,
-                    fanout_writers,
-                    cancel,
-                    |bytes, rows| {
-                        telemetry.add_read(rows, bytes.len() as u64);
-                        backpressure_wait()?;
-                        let chunk = RawChunk::new(bytes, rows, telemetry);
-                        tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
-                    },
-                );
+                res = conn
+                    .stream_query_to_csv(
+                        sel_sql,
+                        batch_size,
+                        chunk_bytes,
+                        fanout_writers,
+                        cancel,
+                        |bytes, rows| {
+                            telemetry.add_read(rows, bytes.len() as u64);
+                            backpressure_wait()?;
+                            let chunk = RawChunk::new(bytes, rows, telemetry);
+                            tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+                        },
+                    )
+                    .map_err(|e| (sel_sql.clone(), e));
                 if res.is_err() {
                     break;
                 }
@@ -1269,17 +1472,18 @@ fn stream_source_shard(
             res
         }
         DialectFamily::Sqlite => {
-            let conn = open_sqlite_readonly(src_ep)?;
+            let conn = open_sqlite_readonly(src_ep).map_err(|e| (first_sql.clone(), e))?;
             let hook_id = register_sqlite_cancel(&conn, cancel);
             let shard_hook_id = register_sqlite_cancel(&conn, shard_cancel);
-            let mut res: Result<(), String> = Ok(());
+            let mut res: Result<(), (String, String)> = Ok(());
             for sel_sql in select_sqls {
                 res = stream_sqlite_to_csv(&conn, sel_sql, chunk_bytes, cancel, |bytes, rows| {
                     telemetry.add_read(rows, bytes.len() as u64);
                     backpressure_wait()?;
                     let chunk = RawChunk::new(bytes, rows, telemetry);
                     tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
-                });
+                })
+                .map_err(|e| (sel_sql.clone(), e));
                 if res.is_err() {
                     break;
                 }
@@ -1296,18 +1500,19 @@ fn run_db2db_job(
     emitter: &Emitter,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
-) -> Result<Value, String> {
+) -> Result<Value, StageError> {
     let src_ep = env
         .source
         .as_ref()
-        .ok_or_else(|| "db2db 任务缺少源端配置".to_string())?;
+        .ok_or_else(|| StageError::new("prepare", "", "db2db 任务缺少源端配置"))?;
     let tgt_ep = env
         .target
         .as_ref()
-        .ok_or_else(|| "db2db 任务缺少目标端配置".to_string())?;
-    let src_fam = classify_dialect(&src_ep.db_type)?;
-    let tgt_fam = classify_dialect(&tgt_ep.db_type)?;
-    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)?;
+        .ok_or_else(|| StageError::new("prepare", "", "db2db 任务缺少目标端配置"))?;
+    let src_fam = classify_dialect(&src_ep.db_type).map_err(|e| StageError::new("prepare", "", e))?;
+    let tgt_fam = classify_dialect(&tgt_ep.db_type).map_err(|e| StageError::new("prepare", "", e))?;
+    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)
+        .map_err(|e| StageError::new("transform", "", e))?;
 
     let mode = env.write_mode.trim().to_lowercase();
     let use_staging = mode == "upsert";
@@ -1377,6 +1582,7 @@ fn run_db2db_job(
     let done_shards = Arc::new(AtomicU64::new(0));
     let failed_shards = Arc::new(AtomicU64::new(0));
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let error_details: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
 
     // SQLite target must serialize shard writes (1 writer at a time)
     let shard_parallel = if matches!(tgt_fam, DialectFamily::Sqlite) {
@@ -1414,6 +1620,7 @@ fn run_db2db_job(
         let d_shards = done_shards.clone();
         let f_shards = failed_shards.clone();
         let errs_c = errors.clone();
+        let err_det_c = error_details.clone();
         let lag_limit = env.perf.lag_limit_ms;
         let sleep_ms = env.perf.shard_sleep_ms;
         let batch_size = env.perf.batch_size;
@@ -1458,6 +1665,7 @@ fn run_db2db_job(
                         commit_bytes,
                         per_shard_mem,
                         lag_limit,
+                        "extract",
                         &cancel_c,
                         &tele_c,
                         |tx, shard_cancel, bp| {
@@ -1479,13 +1687,13 @@ fn run_db2db_job(
                     );
                     match run_once {
                         Ok(ok_v) => break Ok(ok_v),
-                        Err((err_msg, committed_rows)) => {
+                        Err(sf) => {
                             // Zero-duplicate automatic retry ONLY when 0 rows were committed to target DB!
                             if attempt == 0
-                                && committed_rows == 0
+                                && sf.committed_rows == 0
                                 && !cancel_c.is_aborted()
                                 && !cancel_c.is_paused()
-                                && is_transient_stream_error(&err_msg)
+                                && is_transient_stream_error(&sf.message)
                             {
                                 attempt += 1;
                                 for _ in 0..15 {
@@ -1498,7 +1706,7 @@ fn run_db2db_job(
                                     continue;
                                 }
                             }
-                            break Err(err_msg);
+                            break Err(sf);
                         }
                     }
                 };
@@ -1511,16 +1719,41 @@ fn run_db2db_job(
                         d_shards.fetch_add(1, Ordering::Relaxed);
                         emit_c.emit_shard_update(&sh, "done", r, b, elapsed, "");
                     }
-                    Err(e) => {
+                    Err(sf) => {
                         if cancel_c.is_aborted() {
                             emit_c.emit_shard_update(&sh, "pending", 0, 0, elapsed, "");
                             break;
                         }
                         f_shards.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut es) = errs_c.lock() {
-                            es.push(format!("{}: {}", sh.label, e));
+                            es.push(format!("{}: {}", sh.label, sf.message));
                         }
-                        emit_c.emit_shard_update(&sh, "failed", 0, 0, elapsed, &e);
+                        if let Ok(mut dets) = err_det_c.lock() {
+                            if dets.len() < 100 {
+                                dets.push(json!({
+                                    "shard_id": sh.shard_id,
+                                    "shard_idx": sh.shard_idx,
+                                    "label": sh.label,
+                                    "partition_name": sh.partition_name,
+                                    "predicate_sql": sh.predicate_sql,
+                                    "stage": sf.stage,
+                                    "sql": sf.sql,
+                                    "message": sf.message,
+                                    "rows_done": sf.committed_rows,
+                                    "elapsed_ms": elapsed,
+                                }));
+                            }
+                        }
+                        emit_c.emit_shard_update_with_diag(
+                            &sh,
+                            "failed",
+                            sf.committed_rows,
+                            0,
+                            elapsed,
+                            &sf.message,
+                            &sf.stage,
+                            &sf.sql,
+                        );
                     }
                 }
                 if sleep_ms > 0 && !cancel_c.is_aborted() {
@@ -1552,7 +1785,16 @@ fn run_db2db_job(
             Err(e) => {
                 failed_shards.fetch_add(1, Ordering::Relaxed);
                 if let Ok(mut es) = errors.lock() {
-                    es.push(e);
+                    es.push(e.clone());
+                }
+                if let Ok(mut dets) = error_details.lock() {
+                    dets.push(json!({
+                        "stage": "merge",
+                        "sql": format!("MERGE INTO {}.{} USING {}", env.tgt_schema, env.tgt_table, write_table),
+                        "message": e,
+                        "rows_done": total_rows.load(Ordering::Relaxed),
+                        "elapsed_ms": telemetry.elapsed_ms(),
+                    }));
                 }
             }
         }
@@ -1560,6 +1802,7 @@ fn run_db2db_job(
 
     let final_proofs = sql_proofs.lock().map(|g| g.clone()).unwrap_or_default();
     let final_errors = errors.lock().map(|g| g.clone()).unwrap_or_default();
+    let final_err_details = error_details.lock().map(|g| g.clone()).unwrap_or_default();
     Ok(json!({
         "event": "done",
         "ok": final_errors.is_empty(),
@@ -1571,6 +1814,7 @@ fn run_db2db_job(
         "failed_shards": failed_shards.load(Ordering::Relaxed),
         "sql_proofs": final_proofs,
         "errors": final_errors,
+        "error_details": final_err_details,
         "archive_shards": [],
         "elapsed_ms": telemetry.elapsed_ms(),
     }))
@@ -1581,13 +1825,14 @@ fn run_export_job(
     emitter: &Emitter,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
-) -> Result<Value, String> {
+) -> Result<Value, StageError> {
     let src_ep = env
         .source
         .as_ref()
-        .ok_or_else(|| "export 任务缺少源端配置".to_string())?;
-    let src_fam = classify_dialect(&src_ep.db_type)?;
-    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)?;
+        .ok_or_else(|| StageError::new("prepare", "", "export 任务缺少源端配置"))?;
+    let src_fam = classify_dialect(&src_ep.db_type).map_err(|e| StageError::new("prepare", "", e))?;
+    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)
+        .map_err(|e| StageError::new("transform", "", e))?;
     let chunk_bytes = env.perf.chunk_bytes_mb.clamp(1, 32) * 1024 * 1024;
     let pending: Vec<ShardSpec> = env
         .shards
@@ -1615,6 +1860,7 @@ fn run_export_job(
     let exported_shards: Arc<Mutex<Vec<ArchiveShardSpec>>> = Arc::new(Mutex::new(Vec::new()));
     let sql_proofs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let error_details: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let total_rows = Arc::new(AtomicU64::new(0));
     let total_bytes = Arc::new(AtomicU64::new(0));
     let done_shards = Arc::new(AtomicU64::new(0));
@@ -1643,6 +1889,7 @@ fn run_export_job(
         let exp_c = exported_shards.clone();
         let proofs_c = sql_proofs.clone();
         let errs_c = errors.clone();
+        let err_det_c = error_details.clone();
         let t_rows = total_rows.clone();
         let t_bytes = total_bytes.clone();
         let d_shards = done_shards.clone();
@@ -1672,14 +1919,15 @@ fn run_export_job(
                 }
                 emit_c.emit_shard_update(&sh, "running", 0, 0, 0, "");
 
-                let res = (|| -> Result<ArchiveShardSpec, String> {
+                let res = (|| -> Result<ArchiveShardSpec, StageError> {
                     let mut writer = AtomicArchiveShardWriter::create(
                         &arc_path,
                         &slug,
                         sh.shard_idx,
                         &target_cols,
                         &arc_comp,
-                    )?;
+                    )
+                    .map_err(|e| StageError::new("archive_write", "", e))?;
                     let (q_tx, q_rx) = bounded::<RawChunk>(8);
                     let src_ep_r = src_ep_c.clone();
                     let src_fam_r = src_fam_c.clone();
@@ -1715,17 +1963,17 @@ fn run_export_job(
                     });
 
                     tele_c.inc_writers();
-                    let mut write_err: Option<String> = None;
+                    let mut write_err: Option<StageError> = None;
                     while let Ok(mut chunk) = q_rx.recv() {
                         if cancel_c.is_aborted() {
-                            write_err = Some("任务已强行中止".to_string());
+                            write_err = Some(StageError::new("archive_write", "", "任务已强行中止"));
                             break;
                         }
                         let (eff_bytes, eff_rows) = if let Some(ref m) = masker_c {
                             match m.transform_pg_csv_chunk(&chunk.bytes) {
                                 Ok(v) => v,
                                 Err(e) => {
-                                    write_err = Some(e);
+                                    write_err = Some(StageError::new("transform", "", e));
                                     shard_cancel_w.request_abort();
                                     break;
                                 }
@@ -1739,7 +1987,7 @@ fn run_export_job(
                                 tele_c.add_written(n, eff_bytes.len() as u64);
                             }
                             Err(e) => {
-                                write_err = Some(e);
+                                write_err = Some(StageError::new("archive_write", "", e));
                                 shard_cancel_w.request_abort();
                                 break;
                             }
@@ -1747,14 +1995,19 @@ fn run_export_job(
                     }
                     tele_c.dec_writers();
                     drop(q_rx);
-                    let read_res = reader_th
-                        .join()
-                        .unwrap_or_else(|_| Err("读取线程崩溃".to_string()));
+                    let read_res = reader_th.join().unwrap_or_else(|_| {
+                        Err((
+                            sel_sqls.first().cloned().unwrap_or_default(),
+                            "读取线程崩溃".to_string(),
+                        ))
+                    });
                     if let Some(e) = write_err {
                         return Err(e);
                     }
-                    read_res?;
-                    writer.commit()
+                    read_res.map_err(|(rsql, msg)| StageError::new("extract", rsql, msg))?;
+                    writer
+                        .commit()
+                        .map_err(|e| StageError::new("archive_write", "", e))
                 })();
 
                 let elapsed = t0.elapsed().as_millis() as u64;
@@ -1768,16 +2021,41 @@ fn run_export_job(
                             list.push(meta);
                         }
                     }
-                    Err(e) => {
+                    Err(se) => {
                         if cancel_c.is_aborted() {
                             emit_c.emit_shard_update(&sh, "pending", 0, 0, elapsed, "");
                             break;
                         }
                         f_shards.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut es) = errs_c.lock() {
-                            es.push(format!("{}: {}", sh.label, e));
+                            es.push(format!("{}: {}", sh.label, se.message));
                         }
-                        emit_c.emit_shard_update(&sh, "failed", 0, 0, elapsed, &e);
+                        if let Ok(mut dets) = err_det_c.lock() {
+                            if dets.len() < 100 {
+                                dets.push(json!({
+                                    "shard_id": sh.shard_id,
+                                    "shard_idx": sh.shard_idx,
+                                    "label": sh.label,
+                                    "partition_name": sh.partition_name,
+                                    "predicate_sql": sh.predicate_sql,
+                                    "stage": se.stage,
+                                    "sql": se.sql,
+                                    "message": se.message,
+                                    "rows_done": 0,
+                                    "elapsed_ms": elapsed,
+                                }));
+                            }
+                        }
+                        emit_c.emit_shard_update_with_diag(
+                            &sh,
+                            "failed",
+                            0,
+                            0,
+                            elapsed,
+                            &se.message,
+                            &se.stage,
+                            &se.sql,
+                        );
                     }
                 }
             }
@@ -1792,6 +2070,7 @@ fn run_export_job(
     arc_list.sort_by_key(|a| a.shard_idx);
     let final_proofs = sql_proofs.lock().map(|g| g.clone()).unwrap_or_default();
     let final_errors = errors.lock().map(|g| g.clone()).unwrap_or_default();
+    let final_err_details = error_details.lock().map(|g| g.clone()).unwrap_or_default();
 
     Ok(json!({
         "event": "done",
@@ -1804,6 +2083,7 @@ fn run_export_job(
         "failed_shards": failed_shards.load(Ordering::Relaxed),
         "sql_proofs": final_proofs,
         "errors": final_errors,
+        "error_details": final_err_details,
         "archive_shards": arc_list,
         "elapsed_ms": telemetry.elapsed_ms(),
     }))
@@ -1814,13 +2094,14 @@ fn run_restore_job(
     emitter: &Emitter,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
-) -> Result<Value, String> {
+) -> Result<Value, StageError> {
     let tgt_ep = env
         .target
         .as_ref()
-        .ok_or_else(|| "restore 任务缺少目标端配置".to_string())?;
-    let tgt_fam = classify_dialect(&tgt_ep.db_type)?;
-    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)?;
+        .ok_or_else(|| StageError::new("prepare", "", "restore 任务缺少目标端配置"))?;
+    let tgt_fam = classify_dialect(&tgt_ep.db_type).map_err(|e| StageError::new("prepare", "", e))?;
+    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)
+        .map_err(|e| StageError::new("transform", "", e))?;
 
     let mode = env.write_mode.trim().to_lowercase();
     let use_staging = mode == "upsert";
@@ -1861,6 +2142,7 @@ fn run_restore_job(
     let mut done_shards = 0u64;
     let mut failed_shards = 0u64;
     let mut errors: Vec<String> = Vec::new();
+    let mut error_details: Vec<Value> = Vec::new();
 
     let restore_source_cols: Vec<String> = env
         .column_mappings
@@ -1878,6 +2160,16 @@ fn run_restore_job(
             None => {
                 failed_shards += 1;
                 errors.push(format!("{}: 缺少归档分片元数据", sh.label));
+                error_details.push(json!({
+                    "shard_id": sh.shard_id,
+                    "shard_idx": sh.shard_idx,
+                    "label": sh.label,
+                    "stage": "archive_read",
+                    "sql": "",
+                    "message": "缺少归档分片元数据",
+                    "rows_done": 0,
+                    "elapsed_ms": 0,
+                }));
                 continue;
             }
         };
@@ -1897,6 +2189,7 @@ fn run_restore_job(
             commit_bytes,
             mem_budget_bytes,
             env.perf.lag_limit_ms,
+            "archive_read",
             cancel,
             telemetry,
             |tx, _shard_cancel, bp| {
@@ -1914,6 +2207,7 @@ fn run_restore_job(
                     },
                 )
                 .map(|_| ())
+                .map_err(|e| (String::new(), e))
             },
         );
 
@@ -1925,14 +2219,33 @@ fn run_restore_job(
                 done_shards += 1;
                 emitter.emit_shard_update(&sh, "done", r, b, elapsed, "");
             }
-            Err((e, _committed)) => {
+            Err(sf) => {
                 if cancel.is_aborted() {
                     emitter.emit_shard_update(&sh, "pending", 0, 0, elapsed, "");
                     break;
                 }
                 failed_shards += 1;
-                errors.push(format!("{}: {}", sh.label, e));
-                emitter.emit_shard_update(&sh, "failed", 0, 0, elapsed, &e);
+                errors.push(format!("{}: {}", sh.label, sf.message));
+                error_details.push(json!({
+                    "shard_id": sh.shard_id,
+                    "shard_idx": sh.shard_idx,
+                    "label": sh.label,
+                    "stage": sf.stage,
+                    "sql": sf.sql,
+                    "message": sf.message,
+                    "rows_done": sf.committed_rows,
+                    "elapsed_ms": elapsed,
+                }));
+                emitter.emit_shard_update_with_diag(
+                    &sh,
+                    "failed",
+                    sf.committed_rows,
+                    0,
+                    elapsed,
+                    &sf.message,
+                    &sf.stage,
+                    &sf.sql,
+                );
             }
         }
     }
@@ -1948,7 +2261,14 @@ fn run_restore_job(
             Ok(None) => {}
             Err(e) => {
                 failed_shards += 1;
-                errors.push(e);
+                errors.push(e.clone());
+                error_details.push(json!({
+                    "stage": "merge",
+                    "sql": format!("MERGE INTO {}.{} USING {}", env.tgt_schema, env.tgt_table, write_table),
+                    "message": e,
+                    "rows_done": total_rows,
+                    "elapsed_ms": telemetry.elapsed_ms(),
+                }));
             }
         }
     }
@@ -1965,6 +2285,7 @@ fn run_restore_job(
         "failed_shards": failed_shards,
         "sql_proofs": final_proofs,
         "errors": errors,
+        "error_details": error_details,
         "archive_shards": [],
         "elapsed_ms": telemetry.elapsed_ms(),
     }))
@@ -2069,5 +2390,26 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(fired.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_format_target_write_sql_and_prepare_hint_per_dialect() {
+        let cols = vec!["id".to_string(), "dw_snsh_dt".to_string()];
+        let inc_sql = format_target_write_sql(&DialectFamily::Inceptor, "dw_bank", "t_out", &cols);
+        assert_eq!(inc_sql, "INSERT INTO `dw_bank`.`t_out` (`id`, `dw_snsh_dt`) VALUES (...)");
+
+        let pg_sql = format_target_write_sql(&DialectFamily::PgDws("DWS".to_string()), "dw", "t_out", &cols);
+        assert!(pg_sql.starts_with("COPY \"dw\".\"t_out\" (\"id\", \"dw_snsh_dt\") FROM STDIN"));
+
+        let del_hint = infer_prepare_sql_hint(
+            &DialectFamily::Inceptor,
+            "dw_bank",
+            "t_out",
+            "",
+            "delete_insert",
+            "dw_snsh_dt = '2026-07-31'",
+            false,
+        );
+        assert_eq!(del_hint, "DELETE FROM `dw_bank`.`t_out` WHERE dw_snsh_dt = '2026-07-31'");
     }
 }

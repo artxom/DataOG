@@ -290,15 +290,83 @@ class InceptorThriftClient:
         self._session_handle = (guid, secret)
 
     @staticmethod
-    def _check_status(status_struct: Dict[int, Any]) -> None:
+    def _decode_thrift_text(val: Any) -> str:
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="replace").strip()
+        if isinstance(val, str):
+            return val.strip()
+        return ""
+
+    @classmethod
+    def _extract_info_causes(cls, raw_infos: Any, primary_msg: str = "") -> str:
+        """从 HiveServer2 TStatus.infoMessages (field 2) 提取精简根因，过滤冗长 Java 栈帧."""
+        if not isinstance(raw_infos, list) or not raw_infos:
+            return ""
+        primary_low = primary_msg.lower()
+        causes: List[str] = []
+        fallback_first = ""
+        for item in raw_infos:
+            txt = cls._decode_thrift_text(item)
+            if not txt:
+                continue
+            if txt.startswith("*"):
+                cleaned = txt.lstrip("*").strip()
+                # Hive infoMessages 异常头格式常见为: *org.apache.hive...Exception:真实报错:28:27
+                parts = cleaned.rsplit(":", 2)
+                if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                    cleaned = parts[0].strip()
+                if cleaned and cleaned.lower() not in primary_low:
+                    if cleaned not in causes:
+                        causes.append(cleaned)
+                        if len(causes) >= 2:
+                            break
+            elif not fallback_first:
+                # 忽略纯 Java 栈帧行 (pkg.Class:method:File.java:123)
+                if ".java:" not in txt and txt.lower() not in primary_low:
+                    fallback_first = txt
+        if not causes and fallback_first:
+            causes.append(fallback_first)
+        joined = " ; ".join(causes)
+        return joined[:450]
+
+    @classmethod
+    def _check_status(cls, status_struct: Dict[int, Any]) -> None:
         if not isinstance(status_struct, dict):
             return
         code = status_struct.get(1, 0)
         if code in (3, 4):
-            err_msg = status_struct.get(3, b"Inceptor Thrift RPC Error")
-            if isinstance(err_msg, bytes):
-                err_msg = err_msg.decode("utf-8", errors="replace")
-            raise RuntimeError(f"星环 Inceptor 执行异常: {err_msg}")
+            # TCLIService.thrift TStatus:
+            # 1: statusCode, 2: infoMessages, 3: sqlState, 4: errorCode, 5: errorMessage
+            sql_state = cls._decode_thrift_text(status_struct.get(3))
+            err_code = status_struct.get(4)
+            err_msg = cls._decode_thrift_text(status_struct.get(5))
+            info_summary = cls._extract_info_causes(status_struct.get(2), primary_msg=err_msg)
+
+            is_sqlstate_code = (
+                len(sql_state) == 5
+                and sql_state.isascii()
+                and sql_state.isalnum()
+            )
+            tags: List[str] = []
+            if is_sqlstate_code:
+                tags.append(f"SQLSTATE={sql_state}")
+            if isinstance(err_code, int) and not isinstance(err_code, bool) and err_code != 0:
+                tags.append(f"Code={err_code}")
+
+            detail = err_msg
+            if not detail and info_summary:
+                detail = info_summary
+            elif not detail and sql_state and not is_sqlstate_code:
+                detail = sql_state
+            elif detail and info_summary and info_summary.lower() not in detail.lower():
+                detail = f"{detail} | 根因: {info_summary}"
+
+            tag_str = f" [{', '.join(tags)}]" if tags else ""
+            if detail:
+                raise RuntimeError(f"星环 Inceptor 执行异常{tag_str}: {detail[:1500]}")
+            if tag_str:
+                raise RuntimeError(f"星环 Inceptor 执行异常{tag_str}")
+            raise RuntimeError(f"星环 Inceptor 执行异常 (statusCode={code})")
 
     def _encode_op_handle(
         self, op_guid: bytes, op_secret: bytes, op_type: int, has_result_set: bool

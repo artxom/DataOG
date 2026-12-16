@@ -1,4 +1,4 @@
-# Data.O.G v5.3.2 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.3.3 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -68,9 +68,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.3.2，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.3.3，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.3.2 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.3.3 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -210,7 +210,8 @@ DataOG/
 | **`v5.2.0`** | `feat/svn-distribution-and-winlock-fix` → `main` | **SVN / Git 团队更新与插件双轨分发中枢、三态静默提醒闭环及 Windows `[WinError 5]` 文件锁根治**：新增 `core/platform/vcs_sync/distribution.py` 与 `/api/platform/vcs/distribution/*` 7 项接口，依托仓库 `_dataog_dist/` 同时支持「应用内验签推送/替换/下架」与「TortoiseSVN / Git 手工放包提交」，按同二级版本 (`X.Y.x`) 与插件 ABI/版本范围精准筛选并通过 Ed25519 + SHA-256 零信任验签；成员端同步自动弹出 Apple HIG 三态确认窗（**立即更新/安装 · 现在不安装 · 不再提示此版本/此插件**），配套顶栏静默胶囊、「版本同步 → 团队分发」管理页与一键重启生效；彻底修复 Windows 下 SVN 同步替换工作区偶发 `[WinError 5] 拒绝访问`（路径归一化、`TRUNCATE` 检查点、消除诊断探针未加锁直连、原子工作区文件名轮换 + 只读复制兜底、SVN `E720005` 自动清理重试、只读分片覆写与双层脱敏消除）（218 项测试全绿） |
 | **`v5.3.0`** | `feat/major-cumulative-updates` → `main` | **同大版本起点累计增量更新体系 (`X.0.0 → X.Y.Z`) 与 GitHub Actions 自动契约校验**：将 `update_bootstrap.py`、`build_update_pack.py`、`UpdateHub` 与 `.github/workflows/ci.yml` 由「同二级版本 (`X.Y.0+`)」升级为「**同大版本累计 (`X.0.0+`)**」（例如 `5.3.0` 起默认以 `5.0.0` 为起点覆盖整个 `5.x` 跨小版本平滑直升，同时支持 `--min-base-version` / `DATAOG_UPDATE_MIN_BASE_VERSION` / `workflow_dispatch` 自定义安全底线与 CI 契约强校验）；同步升级团队分发 (`_dataog_dist/`) 大版本去重、旧版 `X.Y` 系列号兼容验签与旧包替换，以及前端版本/分发视图文案（219 项测试全绿） |
 | **`v5.3.1`** | `fix/catalog-limit-and-migrator-diagnostics` → `main` | **全面解除数据源目录 `3000` 表采集上限、超大 Schema 目录树渐进渲染与 `data_migrator v1.4.0` 失败详细诊断日志**：移除 PG/DWS/openGauss/金仓、MySQL 家族、Inceptor（升级真分页 `FetchResults`）及自定义 JDBC 目录探查的 `3000` 表截断限制并优化 JDBC `setFetchSize(1000)` 与批量快照清理；前端 `DatabaseTree` 支持超 300 表渐进展开 (`+500`/`全部`)、大库搜索防抖与单 Schema 按需 `↻` 刷新；单仓同步发版官方插件 `data_migrator v1.4.0`（数据对比映射复用、自由异构智能配对与全阶段结构化失败诊断日志弹窗及 `.log`/`.md`/`.html`/`.json` 导出）（220 项测试全绿） |
-| **`v5.3.2`**（当前正式版） | `fix/multi-schema-catalog-discovery` → `main` | **修复指定默认 Schema 后其余 Schema 表数为 0 的多模式采集缺陷**：放开星环 Inceptor 全库刷新仅扫描单个默认模式的限制（默认模式置顶并全量扫描其余所有非忽略模式，容错跳过无权限库，单模式刷新不再清零其他模式计数）；增强自定义 JDBC 目录探查在 `nullCatalogMeansCurrent=true` 或连接串绑定当前 schema 场景下的两阶段多模式自动补采与跨 Catalog 单表探查；统一跨方言与前端目录树的大小写不敏感归并，并优化新建连接默认值与空 Schema 展开一键刷新（222 项测试全绿） |
+| **`v5.3.2`** | `fix/multi-schema-catalog-discovery` → `main` | **修复指定默认 Schema 后其余 Schema 表数为 0 的多模式采集缺陷**：放开星环 Inceptor 全库刷新仅扫描单个默认模式的限制（默认模式置顶并全量扫描其余所有非忽略模式，容错跳过无权限库，单模式刷新不再清零其他模式计数）；增强自定义 JDBC 目录探查在 `nullCatalogMeansCurrent=true` 或连接串绑定当前 schema 场景下的两阶段多模式自动补采与跨 Catalog 单表探查；统一跨方言与前端目录树的大小写不敏感归并，并优化新建连接默认值与空 Schema 展开一键刷新（222 项测试全绿） |
+| **`v5.3.3`**（当前正式版） | `fix/inceptor-tstatus-and-diagnostics` → `main` | **修复星环 Inceptor `TStatus` 吞掉真实报错仅显 `42000` 及同步发布 `data_migrator v1.4.2`（Rust Sidecar `v1.3.1`）精准失败 SQL 归因与分区剪枝**：修正底座 `InceptorThriftClient` 与 Rust Sidecar 按 `TCLIService.thrift` 完整提取 `errorMessage (field 5)`、`errorCode (field 4)`、`sqlState (field 3)` 与 `infoMessages (field 2)` 根因；Rust Sidecar 分片与准备/合并失败精确回传真实 `stage` 与失败 `sql`，彻底消除 `sql_proofs[-1]` 错挂与重复错误卡；加固 Inceptor 分区 `WHERE` 精准剪枝、范围分区误判防御、引号/URL 解码及无 `.cursor()` 轧差兼容（223 项测试全绿） |
 
 ---
 
@@ -221,7 +222,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（222 项，发布前本地执行）
+# 运行全量自动化单元测试（223 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

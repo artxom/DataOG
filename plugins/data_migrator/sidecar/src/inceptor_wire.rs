@@ -227,11 +227,14 @@ impl InceptorConn {
             "anonymous".to_string()
         };
         let dbname = {
+            let ds = ep.default_schema.trim();
             let db = ep.dbname.trim();
-            if !db.is_empty() {
+            if !ds.is_empty() && !ds.eq_ignore_ascii_case("default") && !ds.eq_ignore_ascii_case("public") {
+                ds.to_string()
+            } else if !db.is_empty() {
                 db.to_string()
             } else {
-                ep.default_schema.trim().to_string()
+                ds.to_string()
             }
         };
 
@@ -909,6 +912,57 @@ fn write_handle_struct(dst: &mut Vec<u8>, guid: &[u8], secret: &[u8]) {
     dst.push(T_STOP);
 }
 
+fn extract_tstatus_info_causes(info_opt: Option<&ThriftVal>, primary_msg: &str) -> String {
+    let items = match info_opt.and_then(|v| v.as_list()) {
+        Some(list) if !list.is_empty() => list,
+        _ => return String::new(),
+    };
+    let primary_low = primary_msg.to_lowercase();
+    let mut causes: Vec<String> = Vec::new();
+    let mut fallback_first = String::new();
+    for item in items {
+        let raw = match item.as_bytes() {
+            Some(b) => String::from_utf8_lossy(b).trim().to_string(),
+            None => continue,
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix('*') {
+            let mut cleaned = rest.trim().to_string();
+            // Strip HiveServer2 trailing frame count suffix `:<top>:<bottom>` if present
+            let parts: Vec<&str> = cleaned.rsplitn(3, ':').collect();
+            if parts.len() == 3
+                && !parts[0].is_empty()
+                && !parts[1].is_empty()
+                && parts[0].chars().all(|c| c.is_ascii_digit())
+                && parts[1].chars().all(|c| c.is_ascii_digit())
+            {
+                cleaned = parts[2].trim().to_string();
+            }
+            if !cleaned.is_empty()
+                && !primary_low.contains(&cleaned.to_lowercase())
+                && !causes.contains(&cleaned)
+            {
+                causes.push(cleaned);
+                if causes.len() >= 2 {
+                    break;
+                }
+            }
+        } else if fallback_first.is_empty()
+            && !raw.contains(".java:")
+            && !primary_low.contains(&raw.to_lowercase())
+        {
+            fallback_first = raw;
+        }
+    }
+    if causes.is_empty() && !fallback_first.is_empty() {
+        causes.push(fallback_first);
+    }
+    let joined = causes.join(" ; ");
+    joined.chars().take(450).collect()
+}
+
 fn check_tstatus(status_opt: Option<&ThriftVal>) -> Result<(), String> {
     let st = match status_opt.and_then(|v| v.as_struct()) {
         Some(m) => m,
@@ -916,12 +970,57 @@ fn check_tstatus(status_opt: Option<&ThriftVal>) -> Result<(), String> {
     };
     let code = st.get(&1).and_then(|v| v.as_i32()).unwrap_or(0);
     if code == 3 || code == 4 {
-        let msg = st
+        // TCLIService.thrift TStatus:
+        // 1: statusCode, 2: infoMessages, 3: sqlState, 4: errorCode, 5: errorMessage
+        let sql_state = st
             .get(&3)
             .and_then(|v| v.as_bytes())
-            .map(|b| String::from_utf8_lossy(b).to_string())
-            .unwrap_or_else(|| "Inceptor Thrift RPC Error".to_string());
-        return Err(format!("星环 Inceptor 执行异常: {}", msg));
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .unwrap_or_default();
+        let err_code = st.get(&4).and_then(|v| v.as_i32()).unwrap_or(0);
+        let err_msg = st
+            .get(&5)
+            .and_then(|v| v.as_bytes())
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .unwrap_or_default();
+        let info_summary = extract_tstatus_info_causes(st.get(&2), &err_msg);
+
+        let is_sqlstate_code = sql_state.len() == 5
+            && sql_state.is_ascii()
+            && sql_state.chars().all(|c| c.is_ascii_alphanumeric());
+        let mut tags: Vec<String> = Vec::new();
+        if is_sqlstate_code {
+            tags.push(format!("SQLSTATE={}", sql_state));
+        }
+        if err_code != 0 {
+            tags.push(format!("Code={}", err_code));
+        }
+
+        let mut detail = err_msg;
+        if detail.is_empty() && !info_summary.is_empty() {
+            detail = info_summary;
+        } else if detail.is_empty() && !sql_state.is_empty() && !is_sqlstate_code {
+            detail = sql_state;
+        } else if !detail.is_empty()
+            && !info_summary.is_empty()
+            && !detail.to_lowercase().contains(&info_summary.to_lowercase())
+        {
+            detail = format!("{} | 根因: {}", detail, info_summary);
+        }
+
+        let tag_str = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join(", "))
+        };
+        if !detail.is_empty() {
+            let trimmed: String = detail.chars().take(1500).collect();
+            return Err(format!("星环 Inceptor 执行异常{}: {}", tag_str, trimmed));
+        }
+        if !tag_str.is_empty() {
+            return Err(format!("星环 Inceptor 执行异常{}", tag_str));
+        }
+        return Err(format!("星环 Inceptor 执行异常 (statusCode={})", code));
     }
     Ok(())
 }
@@ -1422,5 +1521,62 @@ mod tests {
         assert!(inserts[0].contains("INSERT INTO `dw_bank`.`t2` (`id`, `name`) VALUES"));
         assert!(inserts[0].contains("(NULL, 'beta')"));
         assert!(inserts[0].contains("('30', NULL)"));
+    }
+
+    #[test]
+    fn test_check_tstatus_extracts_error_message_sqlstate_code_and_info_causes() {
+        // 1) Standard HiveServer2/Inceptor ERROR_STATUS:
+        //    field 3 = sqlState ("42000"), field 4 = errorCode (10004), field 5 = errorMessage, field 2 = infoMessages
+        let mut st = HashMap::new();
+        st.insert(1, ThriftVal::I32(3));
+        st.insert(
+            2,
+            ThriftVal::List(vec![
+                ThriftVal::Bytes(
+                    b"*org.apache.hive.service.cli.HiveSQLException:Error while compiling statement:28:27".to_vec(),
+                ),
+                ThriftVal::Bytes(
+                    b"org.apache.hive.service.cli.operation.Operation:toSQLException:Operation.java:329".to_vec(),
+                ),
+                ThriftVal::Bytes(
+                    b"*org.apache.hadoop.hive.ql.parse.SemanticException:Line 1:25 Invalid column 'dw_snsh_dt':14:2"
+                        .to_vec(),
+                ),
+            ]),
+        );
+        st.insert(3, ThriftVal::Bytes(b"42000".to_vec()));
+        st.insert(4, ThriftVal::I32(10004));
+        st.insert(
+            5,
+            ThriftVal::Bytes(b"Error while compiling statement: FAILED: SemanticException [Error 10004]".to_vec()),
+        );
+
+        let err = check_tstatus(Some(&ThriftVal::Struct(st))).unwrap_err();
+        assert!(err.contains("SQLSTATE=42000"), "got: {}", err);
+        assert!(err.contains("Code=10004"), "got: {}", err);
+        assert!(err.contains("SemanticException [Error 10004]"), "got: {}", err);
+        assert!(err.contains("Invalid column 'dw_snsh_dt'"), "got: {}", err);
+        assert!(!err.contains("Operation.java:329"), "got: {}", err);
+
+        // 2) When errorMessage (field 5) is empty, fall back to infoMessages (field 2) instead of bare "42000"
+        let mut st2 = HashMap::new();
+        st2.insert(1, ThriftVal::I32(3));
+        st2.insert(
+            2,
+            ThriftVal::List(vec![ThriftVal::Bytes(
+                b"*org.apache.hadoop.hive.ql.security.authorization.plugin.HiveAccessControlException:Permission denied: user [etl] does not have [SELECT] privilege:12:10".to_vec(),
+            )]),
+        );
+        st2.insert(3, ThriftVal::Bytes(b"42000".to_vec()));
+        let err2 = check_tstatus(Some(&ThriftVal::Struct(st2))).unwrap_err();
+        assert!(err2.contains("SQLSTATE=42000"), "got: {}", err2);
+        assert!(err2.contains("Permission denied: user [etl]"), "got: {}", err2);
+
+        // 3) Bare SQLSTATE without field 5 or field 2 still formats cleanly
+        let mut st3 = HashMap::new();
+        st3.insert(1, ThriftVal::I32(3));
+        st3.insert(3, ThriftVal::Bytes(b"42000".to_vec()));
+        let err3 = check_tstatus(Some(&ThriftVal::Struct(st3))).unwrap_err();
+        assert!(err3.contains("SQLSTATE=42000"), "got: {}", err3);
     }
 }

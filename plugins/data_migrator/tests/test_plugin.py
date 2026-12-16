@@ -5272,6 +5272,283 @@ class TestDataMigratorPlugin(unittest.TestCase):
 
         self.assertEqual(violations, [], "发现不兼容 Python 3.11 的语法：\n" + "\n".join(violations))
 
+    def test_34_inceptor_diagnostics_partition_pruning_and_reconcile(self) -> None:
+        """验证星环 Inceptor 分区 WHERE 精确剪枝、范围分区误判拦截、Sidecar 失败 SQL/阶段精确归因与无 cursor 轧差兼容."""
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmpdir)
+            ctx = app.state.platform_ctx
+
+            from dataog_plugins.data_migrator.diagnostics import build_error_detail_from_text, classify_error_hint
+            from dataog_plugins.data_migrator.planner import plan_table_shards
+            from dataog_plugins.data_migrator.reconciler import reconcile_table_pair
+            from dataog_plugins.data_migrator.service import DataMigratorService, _is_sidecar_prestream_fallback_error
+
+            ctx.connection_hub._profiles["inc_p34"] = types.SimpleNamespace(
+                connection_id="inc_p34",
+                name="Inceptor-Prod",
+                db_type="INCEPTOR",
+                driver_track="NATIVE",
+                host="10.0.0.31",
+                port=10000,
+                dbname="dw_inc",
+                default_schema="dw_inc",
+                user="etl",
+                password="secret",
+            )
+            mode_ref = ["single_value"]
+
+            class _FakeInceptorConn:
+                def execute_query(self, sql: str, max_rows: int = 5000):
+                    _ = max_rows
+                    u = sql.upper()
+                    if "SHOW PARTITIONS" in u:
+                        if mode_ref[0] == "single_value":
+                            return [
+                                ["dw_snsh_dt='2026-05-31'"],
+                                ["dw_snsh_dt=2026-06-30"],
+                                ["dw_snsh_dt=2026-07-31"],
+                                ["dw_snsh_dt=2026-08-31"],
+                                ["dw_snsh_dt=__HIVE_DEFAULT_PARTITION__"],
+                            ]
+                        if mode_ref[0] == "range_part":
+                            return [
+                                ["p_202606 = 2026-07-01"],
+                                ["p_202607 = 2026-08-01"],
+                                ["p_202608 = 2026-09-01"],
+                            ]
+                        if mode_ref[0] == "url_encoded":
+                            return [
+                                ["ts=2026-07-30%2000%3A00%3A00"],
+                                ["ts=2026-07-31%2000%3A00%3A00"],
+                            ]
+                        return []
+                    if "DESCRIBE FORMATTED" in u:
+                        return [["", "numRows", "300000"]]
+                    if "COUNT(*)" in u:
+                        return [[120, "8800.50", 0]]
+                    return []
+
+            @contextlib.contextmanager
+            def _fake_ro(cid: str, timeout_sec: int = 12):
+                _ = (cid, timeout_sec)
+                yield _FakeInceptorConn()
+
+            orig_ro = ctx.connection_hub.readonly_session
+            ctx.connection_hub.readonly_session = _fake_ro  # type: ignore[method-assign]
+            hw = {"engine": "rust_sidecar", "tier": 2, "highway": "Tier 2 · Rust Inceptor 流式直通"}
+            try:
+                # 1) 用户带 WHERE dw_snsh_dt = '2026-07-31' 时精确剪枝为 1 片，不再把全表无关分区与 __HIVE_DEFAULT_PARTITION__ 拉进来！
+                p_eq = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_p34",
+                    schema_name="dw_inc",
+                    table_name="t_snsh",
+                    columns=[{"column_name": "acct_id", "data_type": "STRING"}, {"column_name": "dw_snsh_dt", "data_type": "STRING"}],
+                    highway=hw,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                    base_where="dw_snsh_dt = '2026-07-31'",
+                )
+                self.assertEqual(p_eq["strategy_used"], "partition")
+                self.assertEqual(len(p_eq["shards"]), 1)
+                self.assertEqual(p_eq["shards"][0]["predicate_sql"], "dw_snsh_dt = '2026-07-31'")
+
+                # 2) BETWEEN ... AND ... AND 其它条件 正确只剪出范围内 2 个分区（不误吞第二个 AND，并自动排除默认分区）
+                p_bt = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_p34",
+                    schema_name="dw_inc",
+                    table_name="t_snsh",
+                    columns=[{"column_name": "acct_id", "data_type": "STRING"}, {"column_name": "dw_snsh_dt", "data_type": "STRING"}],
+                    highway=hw,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                    base_where="dw_snsh_dt BETWEEN '2026-06-01' AND '2026-07-31' AND status = '1'",
+                )
+                self.assertEqual(p_bt["strategy_used"], "partition")
+                self.assertEqual(len(p_bt["shards"]), 2)
+                joined_bt = " | ".join(s["predicate_sql"] for s in p_bt["shards"])
+                self.assertIn("2026-06-30", joined_bt)
+                self.assertIn("2026-07-31", joined_bt)
+                self.assertNotIn("2026-05-31", joined_bt)
+                self.assertNotIn("__HIVE_DEFAULT_PARTITION__", joined_bt)
+
+                # 3) 剥离外层单引号（dw_snsh_dt='2026-05-31' 不应生成 '\''2026-05-31'\''）
+                p_all = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_p34",
+                    schema_name="dw_inc",
+                    table_name="t_snsh",
+                    columns=[{"column_name": "acct_id", "data_type": "STRING"}],
+                    highway=hw,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertIn("`dw_snsh_dt` = '2026-05-31'", p_all["shards"][0]["predicate_sql"])
+                self.assertNotIn("\\'", p_all["shards"][0]["predicate_sql"])
+
+                # 4) Inceptor 范围分区名 `p_202606 = 2026-07-01`（每行键名不同）必须拒绝，严禁生成 WHERE `p_202606` = ...
+                mode_ref[0] = "range_part"
+                p_rng = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_p34",
+                    schema_name="dw_inc",
+                    table_name="t_range",
+                    columns=[{"column_name": "acct_id", "data_type": "STRING"}],
+                    highway=hw,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertEqual(p_rng["strategy_used"], "single_stream_fanout")
+                self.assertNotIn("p_202606", p_rng["shards"][0]["predicate_sql"])
+
+                # 5) URL 编码分区值解码
+                mode_ref[0] = "url_encoded"
+                p_url = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_p34",
+                    schema_name="dw_inc",
+                    table_name="t_ts",
+                    columns=[{"column_name": "acct_id", "data_type": "STRING"}],
+                    highway=hw,
+                    perf_cfg={"reader_concurrency": 4, "writer_concurrency": 8},
+                )
+                self.assertIn("2026-07-31 00:00:00", p_url["shards"][1]["predicate_sql"])
+
+                # 6) 轧差核对 reconciler 兼容无 .cursor() 的 InceptorThriftClient
+                rec = reconcile_table_pair(
+                    ctx,
+                    src_conn_id="inc_p34",
+                    src_schema="dw_inc",
+                    src_table="t_snsh",
+                    tgt_conn_id="inc_p34",
+                    tgt_schema="dw_inc",
+                    tgt_table="t_snsh",
+                    sum_columns=[{"source_column": "amt", "target_column": "amt"}],
+                    src_where="dw_snsh_dt = '2026-07-31'",
+                )
+                self.assertTrue(rec["matched"])
+                self.assertEqual(rec["source_rows"], 120)
+                self.assertEqual(rec["target_rows"], 120)
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro  # type: ignore[method-assign]
+
+            # 7) 诊断分类与非降级守卫：Inceptor 42000 / Permission denied / SemanticException 绝不误判为握手不兼容
+            self.assertFalse(
+                _is_sidecar_prestream_fallback_error(
+                    "星环 Inceptor 执行异常 [SQLSTATE=42000, Code=40000]: FAILED: HiveAccessControlException Permission denied: user [etl] does not have [SELECT] privilege"
+                )
+            )
+            self.assertFalse(
+                _is_sidecar_prestream_fallback_error(
+                    "星环 Inceptor 执行异常 [SQLSTATE=42000, Code=10004]: FAILED: SemanticException Invalid column"
+                )
+            )
+            ed_perm = build_error_detail_from_text(
+                "星环 Inceptor 执行异常 [SQLSTATE=42000, Code=40000]: FAILED: HiveAccessControlException Permission denied: user [etl] does not have [SELECT] privilege",
+                stage="extract",
+                sql="SELECT `id` FROM `dw_inc`.`t_snsh` WHERE `dw_snsh_dt` = '2026-07-31'",
+            )
+            self.assertEqual(ed_perm["sqlstate"], "42000")
+            self.assertEqual(ed_perm["category"], "数据库权限不足")
+            self.assertEqual(ed_perm["stage"], "extract")
+            self.assertIn("2026-07-31", ed_perm["sql"])
+
+            cat42, hint42 = classify_error_hint("星环 Inceptor 执行异常 [SQLSTATE=42000]", sqlstate="42000")
+            self.assertIn("42000", cat42)
+            self.assertIn("并发", hint42)
+
+            # 8) 验证 Sidecar 失败分片精确回传真实失败 SQL（不再误挂 done_sql_proofs[-1] 也不产生重复错误卡）
+            from dataog_plugins.data_migrator.guard import update_connection_guard
+
+            svc = DataMigratorService(ctx)
+            update_connection_guard(ctx, "conn_demo_sqlite", env_tier="DEV", write_locked=False)
+            fake_sidecar_status = {
+                "available": True,
+                "binary_found": True,
+                "enabled": True,
+                "version": "data-migrator-worker 1.3.1",
+            }
+
+            def _fake_ipc_job(_bin, envelope, *, on_event=None, cancel_check=None):
+                _ = cancel_check
+                sh0 = envelope["shards"][0]
+                if on_event:
+                    on_event(
+                        {
+                            "event": "shard_update",
+                            "shard_id": sh0["shard_id"],
+                            "shard_idx": sh0["shard_idx"],
+                            "label": sh0["label"],
+                            "status": "failed",
+                            "rows_done": 0,
+                            "bytes_done": 0,
+                            "elapsed_ms": 42,
+                            "stage": "write",
+                            "sql": "INSERT INTO `dw_tgt`.`t_out` (`cust_id`) VALUES (...)",
+                            "error_msg": "星环 Inceptor 执行异常 [SQLSTATE=42000, Code=10294]: Only transactional table supports INSERT VALUES",
+                        }
+                    )
+                return {
+                    "event": "done",
+                    "ok": False,
+                    "rows_done": 0,
+                    "bytes_done": 0,
+                    "rows_read": 10,
+                    "bytes_read": 256,
+                    "done_shards": 0,
+                    "failed_shards": 1,
+                    "sql_proofs": ["SELECT `cust_id` FROM `dw_src`.`t_in` WHERE `dw_snsh_dt` = '2026-07-31'"],
+                    "errors": [
+                        f"{sh0['label']}: 星环 Inceptor 执行异常 [SQLSTATE=42000, Code=10294]: Only transactional table supports INSERT VALUES"
+                    ],
+                    "error_details": [
+                        {
+                            "shard_id": sh0["shard_id"],
+                            "shard_idx": sh0["shard_idx"],
+                            "label": sh0["label"],
+                            "stage": "write",
+                            "sql": "INSERT INTO `dw_tgt`.`t_out` (`cust_id`) VALUES (...)",
+                            "message": "星环 Inceptor 执行异常 [SQLSTATE=42000, Code=10294]: Only transactional table supports INSERT VALUES",
+                            "rows_done": 0,
+                            "elapsed_ms": 42,
+                        }
+                    ],
+                    "archive_shards": [],
+                    "elapsed_ms": 42,
+                }
+
+            with mock.patch("dataog_plugins.data_migrator.service.probe_sidecar_status", return_value=fake_sidecar_status), \
+                 mock.patch("dataog_plugins.data_migrator.service.resolve_active_sidecar_binary", return_value="/fake/worker"), \
+                 mock.patch("dataog_plugins.data_migrator.service.run_sidecar_ipc_job", side_effect=_fake_ipc_job):
+                res_j = svc.start_job(
+                    {
+                        "job_mode": "db2db",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "tgt_conn_id": "conn_demo_sqlite",
+                        "write_mode": "append",
+                        "perf_preset": "balanced",
+                        "run_sync": True,
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "dim_customer",
+                                "tgt_schema": "main",
+                                "tgt_table": "dim_customer_inceptor_err_check",
+                                "column_mappings": [
+                                    {"source_column": "cust_id", "target_column": "cust_id", "keep": True, "mask_rule": "hash_salt"}
+                                ],
+                            }
+                        ],
+                    }
+                )
+            job_detail = res_j["job"]
+            err_list = job_detail.get("error_details") or []
+            self.assertEqual(len(err_list), 1, f"不应因 done_errors 产生重复错误卡: {err_list}")
+            self.assertEqual(err_list[0]["stage"], "write")
+            self.assertIn("INSERT INTO `dw_tgt`.`t_out`", err_list[0]["sql"])
+            self.assertNotIn("2026-07-31", err_list[0]["sql"])
+            self.assertIn("Only transactional table supports INSERT VALUES", err_list[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,7 @@ import json
 import os
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import unquote as _url_unquote
 
 from .db_session import get_endpoint_fingerprint, open_readonly_conn
 from .masking import has_active_coercion, has_active_masking, render_sql_variables
@@ -485,11 +486,246 @@ def _pack_dws_partition_groups(
     return [grp for _, grp in bins if grp]
 
 
+def _has_top_level_or(sql: str) -> bool:
+    """判断 WHERE 条件中是否存在顶层 OR（括号深度 0 且不在单引号字符串内）."""
+    depth = 0
+    in_quote = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and sql[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = False
+            i += 1
+            continue
+        if ch == "'":
+            in_quote = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and (ch == "o" or ch == "O") and i + 1 < n and sql[i + 1] in ("r", "R"):
+            prev_ok = i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")
+            next_ok = i + 2 >= n or not (sql[i + 2].isalnum() or sql[i + 2] == "_")
+            if prev_ok and next_ok:
+                return True
+        i += 1
+    return False
+
+
+def _split_top_level_and(sql: str) -> List[str]:
+    """按顶层 AND 拆分 WHERE 谓词，自动剥离整句外层冗余括号."""
+    s = str(sql or "").strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        in_q = False
+        wraps_all = True
+        for idx, ch in enumerate(s):
+            if in_q:
+                if ch == "'" and (idx == 0 or s[idx - 1] != "\\"):
+                    in_q = False
+                continue
+            if ch == "'":
+                in_q = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+    parts: List[str] = []
+    depth = 0
+    in_q = False
+    start = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if in_q:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_q = False
+            i += 1
+            continue
+        if ch == "'":
+            in_q = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and s[i : i + 3].upper() == "AND":
+            prev_ok = i == 0 or not (s[i - 1].isalnum() or s[i - 1] == "_")
+            next_ok = i + 3 >= n or not (s[i + 3].isalnum() or s[i + 3] == "_")
+            # 跳过 BETWEEN ... AND ... 中的 AND（先屏蔽单引号字面量再计数，避免误吞后续顶层 AND）
+            clean_prefix = re.sub(r"'(?:''|[^'])*'", "''", s[start:i]).upper()
+            pending_between = len(re.findall(r"\bBETWEEN\b", clean_prefix)) > len(
+                re.findall(r"\bAND\b", clean_prefix)
+            )
+            if prev_ok and next_ok and not pending_between:
+                seg = s[start:i].strip()
+                if seg:
+                    parts.append(seg)
+                start = i + 3
+                i += 3
+                continue
+        i += 1
+    tail = s[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _same_comparable_format(a: str, b: str) -> bool:
+    """确认两个分区字符串属于相同可字典序比较的日期/定长编码格式（防止 '9' > '10' 误剪枝）."""
+    if len(a) != len(b):
+        return False
+    return bool(
+        (re.fullmatch(r"\d{4}-\d{2}-\d{2}", a) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", b))
+        or (re.fullmatch(r"\d{8}", a) and re.fullmatch(r"\d{8}", b))
+        or (re.fullmatch(r"\d{6}", a) and re.fullmatch(r"\d{6}", b))
+        or (re.fullmatch(r"\d{4}-\d{2}", a) and re.fullmatch(r"\d{4}-\d{2}", b))
+    )
+
+
+def _prune_inceptor_partitions_by_where(
+    inc_parts: Sequence[Dict[str, Any]],
+    rendered_base: str,
+) -> Optional[List[Dict[str, Any]]]:
+    """当用户 WHERE 已明确限定单分区列（=/IN/BETWEEN/范围）且无顶层 OR 时，精准剪枝无关历史分区."""
+    base = str(rendered_base or "").strip()
+    if not base or not inc_parts or _has_top_level_or(base):
+        return None
+    col_names = {str(p.get("single_col") or "").strip().lower() for p in inc_parts if p.get("single_col")}
+    if len(col_names) != 1 or not all(str(p.get("single_col") or "").strip() for p in inc_parts):
+        return None
+    pcol = next(iter(col_names))
+    col_pat = rf"(?:[`\"]?[a-zA-Z_][a-zA-Z0-9_$]*[`\"]?\.)?[`\"]?{re.escape(pcol)}[`\"]?"
+
+    allowed_eq: Optional[set[str]] = None
+    lower_bounds: List[Tuple[str, bool]] = []  # (val, inclusive)
+    upper_bounds: List[Tuple[str, bool]] = []  # (val, inclusive)
+    matched_any = False
+
+    for clause in _split_top_level_and(base):
+        c = clause.strip()
+        if c.startswith("(") and c.endswith(")"):
+            c = c[1:-1].strip()
+        # 1) col = 'val' 或 col = 20260731
+        m_eq = re.fullmatch(rf"{col_pat}\s*=\s*(?:'([^']*)'|(\d+))", c, flags=re.IGNORECASE)
+        if m_eq:
+            v = m_eq.group(1) if m_eq.group(1) is not None else m_eq.group(2)
+            allowed_eq = {v} if allowed_eq is None else (allowed_eq & {v})
+            matched_any = True
+            continue
+        # 2) col IN ('v1', 'v2', ...)
+        m_in = re.fullmatch(rf"{col_pat}\s+IN\s*\(([^)]+)\)", c, flags=re.IGNORECASE)
+        if m_in:
+            raw_items = [x.strip() for x in m_in.group(1).split(",") if x.strip()]
+            vals: set[str] = set()
+            ok_in = bool(raw_items)
+            for it in raw_items:
+                if len(it) >= 2 and it[0] == "'" and it[-1] == "'":
+                    vals.add(it[1:-1].replace("''", "'").replace("\\'", "'"))
+                elif re.fullmatch(r"\d+", it):
+                    vals.add(it)
+                else:
+                    ok_in = False
+                    break
+            if ok_in:
+                allowed_eq = vals if allowed_eq is None else (allowed_eq & vals)
+                matched_any = True
+                continue
+        # 3) col BETWEEN 'a' AND 'b'
+        m_bt = re.fullmatch(
+            rf"{col_pat}\s+BETWEEN\s+(?:'([^']*)'|(\d+))\s+AND\s+(?:'([^']*)'|(\d+))",
+            c,
+            flags=re.IGNORECASE,
+        )
+        if m_bt:
+            lo = m_bt.group(1) if m_bt.group(1) is not None else m_bt.group(2)
+            hi = m_bt.group(3) if m_bt.group(3) is not None else m_bt.group(4)
+            lower_bounds.append((lo, True))
+            upper_bounds.append((hi, True))
+            matched_any = True
+            continue
+        # 4) col >= / > / <= / < 'val'
+        m_cmp = re.fullmatch(rf"{col_pat}\s*(>=|>|<=|<)\s*(?:'([^']*)'|(\d+))", c, flags=re.IGNORECASE)
+        if m_cmp:
+            op = m_cmp.group(1)
+            val = m_cmp.group(2) if m_cmp.group(2) is not None else m_cmp.group(3)
+            if op in (">=", ">"):
+                lower_bounds.append((val, op == ">="))
+            else:
+                upper_bounds.append((val, op == "<="))
+            matched_any = True
+            continue
+
+    if not matched_any:
+        return None
+
+    kept: List[Dict[str, Any]] = []
+    for p in inc_parts:
+        sv = p.get("single_val")
+        if sv is None:
+            # 明确的 = / IN / BETWEEN / 范围过滤不会命中 __HIVE_DEFAULT_PARTITION__
+            continue
+        sv_s = str(sv)
+        if allowed_eq is not None and sv_s not in allowed_eq:
+            continue
+        ok_rng = True
+        for bval, inc in lower_bounds:
+            if not _same_comparable_format(sv_s, bval):
+                return None
+            if (sv_s < bval) if inc else (sv_s <= bval):
+                ok_rng = False
+                break
+        if not ok_rng:
+            continue
+        for bval, inc in upper_bounds:
+            if not _same_comparable_format(sv_s, bval):
+                return None
+            if (sv_s > bval) if inc else (sv_s >= bval):
+                ok_rng = False
+                break
+        if ok_rng:
+            kept.append(p)
+    return kept
+
+
 def _pack_inceptor_partition_groups(
     part_preds: Sequence[Dict[str, Any]],
     group_count: int,
 ) -> List[Dict[str, str]]:
-    """将大量星环 Inceptor 分区合并为均衡分片组，单分区列自动生成简洁 IN (...) 谓词."""
+    """将大量星环 Inceptor 分区合并为均衡分片组，单分区列自动生成简洁 IN (...) 谓词（含默认分区紧凑合并）."""
     n = len(part_preds)
     g = max(1, min(int(group_count), n))
     buckets: List[List[Dict[str, Any]]] = [[] for _ in range(g)]
@@ -503,16 +739,27 @@ def _pack_inceptor_partition_groups(
         single_cols = {
             str(it.get("single_col") or "")
             for it in items
-            if it.get("single_col") and it.get("single_val") is not None
+            if it.get("single_col")
         }
-        all_simple_same_col = (
-            len(single_cols) == 1
-            and all(it.get("single_col") and it.get("single_val") is not None for it in items)
-        )
-        if all_simple_same_col:
+        all_same_single_col = len(single_cols) == 1 and all(bool(it.get("single_col")) for it in items)
+        if all_same_single_col:
             col_name = next(iter(single_cols))
-            vals_sql = ", ".join(_sql_escape_literal(str(it["single_val"]), "INCEPTOR") for it in items)
-            pred = f"{quote_ident(col_name, 'INCEPTOR')} IN ({vals_sql})"
+            normal_items = [it for it in items if it.get("single_val") is not None]
+            special_items = [it for it in items if it.get("single_val") is None]
+            parts_or: List[str] = []
+            if normal_items:
+                if len(normal_items) == 1:
+                    parts_or.append(
+                        f"{quote_ident(col_name, 'INCEPTOR')} = {_sql_escape_literal(str(normal_items[0]['single_val']), 'INCEPTOR')}"
+                    )
+                else:
+                    vals_sql = ", ".join(
+                        _sql_escape_literal(str(it["single_val"]), "INCEPTOR") for it in normal_items
+                    )
+                    parts_or.append(f"{quote_ident(col_name, 'INCEPTOR')} IN ({vals_sql})")
+            for sp in special_items:
+                parts_or.append(f"({sp['predicate']})")
+            pred = parts_or[0] if len(parts_or) == 1 else " OR ".join(f"({p})" for p in parts_or)
         else:
             pred = " OR ".join(f"({it['predicate']})" for it in items)
         first_lbl = str(items[0].get("label") or "")
@@ -617,6 +864,7 @@ def probe_source_table_stats(
                         prows = conn.execute_query(f"SHOW PARTITIONS {fq}", max_rows=INCEPTOR_MAX_PARTITIONS + 1) or []
                         if 2 <= len(prows) <= INCEPTOR_MAX_PARTITIONS:
                             part_preds: List[Dict[str, Any]] = []
+                            expected_key_sig: Optional[Tuple[str, ...]] = None
                             valid = True
                             for r in prows:
                                 spec = str(r[0] if r else "").strip()
@@ -625,6 +873,7 @@ def probe_source_table_stats(
                                     break
                                 segs = spec.split("/")
                                 clauses: List[str] = []
+                                row_keys: List[str] = []
                                 single_col = ""
                                 single_val: Optional[str] = None
                                 for seg in segs:
@@ -632,21 +881,37 @@ def probe_source_table_stats(
                                         valid = False
                                         break
                                     pk, pv = seg.split("=", 1)
-                                    pk = pk.strip()
+                                    pk = pk.strip().strip("`\"")
                                     pv = pv.strip()
-                                    if not pk:
+                                    if not pk or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_$]*", pk):
                                         valid = False
                                         break
+                                    # 剥离部分 Inceptor 版本 SHOW PARTITIONS 外层单/双引号并解码 Hive URL 转义 (%3A/%20 等)
+                                    if len(pv) >= 2 and ((pv[0] == "'" and pv[-1] == "'") or (pv[0] == '"' and pv[-1] == '"')):
+                                        pv = pv[1:-1]
+                                    if pv != _HIVE_DEFAULT_PARTITION and "%" in pv:
+                                        pv = _url_unquote(pv)
+                                    row_keys.append(pk.lower())
                                     q_pk = quote_ident(pk, "INCEPTOR")
                                     if pv == _HIVE_DEFAULT_PARTITION:
                                         clauses.append(
                                             f"({q_pk} IS NULL OR CAST({q_pk} AS STRING) = '' OR CAST({q_pk} AS STRING) = '{_HIVE_DEFAULT_PARTITION}')"
                                         )
+                                        if len(segs) == 1:
+                                            single_col = pk
+                                            single_val = None
                                     else:
                                         clauses.append(f"{q_pk} = {_sql_escape_literal(pv, 'INCEPTOR')}")
                                         if len(segs) == 1:
                                             single_col = pk
                                             single_val = pv
+                                # 真实 Hive/Inceptor 单值分区每行分区键签名完全一致；范围分区若输出 `p_202601 = 2026-02-01` 则键名各异，自动拒绝！
+                                key_sig = tuple(row_keys)
+                                if expected_key_sig is None:
+                                    expected_key_sig = key_sig
+                                elif key_sig != expected_key_sig:
+                                    valid = False
+                                    break
                                 if not valid or not clauses:
                                     valid = False
                                     break
@@ -1065,9 +1330,30 @@ def plan_table_shards(
             "shards": shards,
         }
 
-    # 1.6 星环 Inceptor 分区表并行切片（支持最多 5000 分区均衡分组与 __HIVE_DEFAULT_PARTITION__ 兜底）
+    # 1.6 星环 Inceptor 分区表并行切片（支持 WHERE 分区精确剪枝、最多 5000 分区均衡分组与默认分区兜底）
     inc_parts = stats.get("inceptor_partitions") or []
     if dt == "INCEPTOR" and len(inc_parts) >= 2 and strategy in ("auto", "partition") and not explicit_col:
+        pruned_parts = _prune_inceptor_partitions_by_where(inc_parts, rendered_base)
+        if pruned_parts is not None:
+            if len(pruned_parts) <= 1:
+                lbl = f"分区 {pruned_parts[0]['label']}" if pruned_parts else "条件匹配分区(0命中)"
+                return {
+                    "strategy_used": "partition",
+                    "strategy_label": (
+                        f"Inceptor 分区精确剪枝 (1/{len(inc_parts)} 分区)"
+                        if pruned_parts
+                        else f"Inceptor 分区精确剪枝 (0/{len(inc_parts)} 命中)"
+                    ),
+                    "estimated_rows": est_rows,
+                    "shards": [
+                        {
+                            "shard_idx": 0,
+                            "label": lbl,
+                            "predicate_sql": rendered_base,
+                        }
+                    ],
+                }
+            inc_parts = pruned_parts
         if len(inc_parts) <= INCEPTOR_DIRECT_PARTITIONS_LIMIT:
             shards = [
                 {

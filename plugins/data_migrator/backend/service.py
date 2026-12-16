@@ -105,11 +105,19 @@ _SIDECAR_NON_FALLBACK_PATTERNS = (
     "42703",
     "42601",
     "42501",
+    "42000",
     "duplicate key",
     "violates",
     "does not exist",
     "syntax error",
+    "parseexception",
+    "semanticexception",
+    "hiveaccesscontrolexception",
+    "compile failed",
+    "execution error",
+    "星环 inceptor 执行异常",
     "permission denied for",
+    "permission denied:",
     "invalid input syntax",
     "value too long",
     "constraint",
@@ -2094,15 +2102,18 @@ class DataMigratorService:
                     _on_shard_update(evt)
                     if str(evt.get("status") or "") == "failed" and str(evt.get("error_msg") or "").strip():
                         sh_ref = shard_by_id.get(str(evt.get("shard_id") or "")) or {}
+                        evt_stage = str(evt.get("stage") or "").strip() or "sidecar"
+                        evt_sql = str(evt.get("sql") or "").strip()
                         ed = build_error_detail_from_text(
                             str(evt.get("error_msg") or ""),
-                            stage="sidecar",
+                            stage=evt_stage,
                             table_key=tplan["table_key"],
                             tgt_key=tgt_key,
                             shard_idx=sh_ref.get("shard_idx", evt.get("shard_idx")),
                             shard_label=str(sh_ref.get("label") or evt.get("label") or ""),
                             partition_name=str(sh_ref.get("partition_name") or ""),
                             predicate_sql=str(sh_ref.get("predicate_sql") or ""),
+                            sql=evt_sql,
                             rows_done=int(evt.get("rows_done") or 0),
                             elapsed_ms=int(evt.get("elapsed_ms") or 0),
                             secrets=worker_secrets,
@@ -2114,6 +2125,7 @@ class DataMigratorService:
                             f"Rust 引擎分片执行失败: {ed['message']}",
                             table_key=tplan["table_key"],
                             shard_label=ed["shard_label"],
+                            sql=ed["sql"],
                             sqlstate=ed["sqlstate"],
                             hint=ed["hint"],
                         )
@@ -2177,15 +2189,61 @@ class DataMigratorService:
             final_read_bytes = max(int(done.get("bytes_read") or 0), final_bytes, slot_read_bytes)
             done_sql_proofs = list(done.get("sql_proofs") or [])
             done_errors = [sanitize_diagnostic_text(e, secrets=worker_secrets) for e in (done.get("errors") or []) if str(e or "").strip()]
-            seen_ed_msgs = {str(d.get("message") or "").strip() for d in sc_error_details}
+
+            def _is_sc_err_covered(msg_txt: str, sh_label: str = "") -> bool:
+                norm_m = re.sub(r"\s+", " ", str(msg_txt or "").strip()).lower()
+                if not norm_m:
+                    return True
+                for existing in sc_error_details:
+                    em = re.sub(r"\s+", " ", str(existing.get("message") or "").strip()).lower()
+                    if not em:
+                        continue
+                    elbl = str(existing.get("shard_label") or "").strip().lower()
+                    if sh_label and elbl and sh_label.strip().lower() != elbl:
+                        continue
+                    if norm_m == em or em in norm_m or norm_m in em:
+                        return True
+                return False
+
+            # 1) 优先采纳 Sidecar 精确回传的结构化 error_details（含 prepare/merge/分片真实 stage 与 sql）
+            for raw_det in done.get("error_details") or []:
+                if not isinstance(raw_det, dict):
+                    continue
+                dmsg = sanitize_diagnostic_text(raw_det.get("message") or "", secrets=worker_secrets).strip()
+                if not dmsg:
+                    continue
+                sh_ref = shard_by_id.get(str(raw_det.get("shard_id") or "")) or {}
+                d_label = str(raw_det.get("label") or sh_ref.get("label") or "")
+                if _is_sc_err_covered(dmsg, sh_label=d_label):
+                    continue
+                ed = build_error_detail_from_text(
+                    dmsg,
+                    stage=str(raw_det.get("stage") or "sidecar"),
+                    table_key=tplan["table_key"],
+                    tgt_key=tgt_key,
+                    shard_idx=raw_det.get("shard_idx", sh_ref.get("shard_idx")),
+                    shard_label=d_label,
+                    partition_name=str(raw_det.get("partition_name") or sh_ref.get("partition_name") or ""),
+                    predicate_sql=str(raw_det.get("predicate_sql") or sh_ref.get("predicate_sql") or ""),
+                    sql=str(raw_det.get("sql") or ""),
+                    rows_read=final_read_rows,
+                    rows_done=int(raw_det.get("rows_done") if raw_det.get("rows_done") is not None else final_rows),
+                    elapsed_ms=int(raw_det.get("elapsed_ms") or 0),
+                    secrets=worker_secrets,
+                )
+                sc_error_details.append(ed)
+
+            # 2) 兼容旧版 Sidecar 未返回 error_details 的兜底（严禁把无关分片的 done_sql_proofs[-1] 错挂给其他错误！）
+            explicit_failed_sql = str(done.get("failed_sql") or "").strip()
+            explicit_failed_stage = str(done.get("failed_stage") or "").strip() or "sidecar"
             for raw_err in done_errors:
-                if raw_err not in seen_ed_msgs:
+                if not _is_sc_err_covered(raw_err):
                     ed = build_error_detail_from_text(
                         raw_err,
-                        stage="sidecar",
+                        stage=explicit_failed_stage,
                         table_key=tplan["table_key"],
                         tgt_key=tgt_key,
-                        sql=done_sql_proofs[-1] if done_sql_proofs else "",
+                        sql=explicit_failed_sql,
                         rows_read=final_read_rows,
                         rows_done=final_rows,
                         secrets=worker_secrets,

@@ -286,6 +286,21 @@ impl Emitter {
         elapsed_ms: u64,
         error_msg: &str,
     ) {
+        self.emit_shard_update_with_diag(shard, status, rows_done, bytes_done, elapsed_ms, error_msg, "", "");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_shard_update_with_diag(
+        &self,
+        shard: &ShardSpec,
+        status: &str,
+        rows_done: u64,
+        bytes_done: u64,
+        elapsed_ms: u64,
+        error_msg: &str,
+        stage: &str,
+        sql: &str,
+    ) {
         self.emit(&json!({
             "event": "shard_update",
             "shard_id": shard.shard_id,
@@ -296,6 +311,8 @@ impl Emitter {
             "bytes_done": bytes_done,
             "elapsed_ms": elapsed_ms,
             "error_msg": error_msg,
+            "stage": stage,
+            "sql": sql,
         }));
     }
 }

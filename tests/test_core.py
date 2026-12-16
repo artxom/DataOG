@@ -1583,6 +1583,51 @@ ENABLE ROW MOVEMENT;"""
         finally:
             wb_tab.close()
 
+    def test_inceptor_tstatus_extracts_error_message_code_and_info_causes(self) -> None:
+        """验证 InceptorThriftClient._check_status 正确读取 TStatus field 5 (errorMessage)、field 4 (errorCode)、field 3 (sqlState) 与 field 2 (infoMessages)，绝不再吞掉真实报错仅剩 42000."""
+        from core.platform.inceptor_client import InceptorThriftClient
+
+        # 1) 完整 TStatus: sqlState=42000 + errorCode=10004 + errorMessage + infoMessages
+        with self.assertRaises(RuntimeError) as ctx1:
+            InceptorThriftClient._check_status(
+                {
+                    1: 3,
+                    2: [
+                        b"*org.apache.hive.service.cli.HiveSQLException:Error while compiling statement:28:27",
+                        b"org.apache.hive.service.cli.operation.Operation:toSQLException:Operation.java:329",
+                        b"*org.apache.hadoop.hive.ql.parse.SemanticException:Line 1:30 Invalid table alias or column reference 'dw_snsh_dt':14:2",
+                    ],
+                    3: b"42000",
+                    4: 10004,
+                    5: b"Error while compiling statement: FAILED: SemanticException [Error 10004]",
+                }
+            )
+        msg1 = str(ctx1.exception)
+        self.assertIn("SQLSTATE=42000", msg1)
+        self.assertIn("Code=10004", msg1)
+        self.assertIn("SemanticException [Error 10004]", msg1)
+        self.assertIn("Invalid table alias or column reference 'dw_snsh_dt'", msg1)
+        self.assertNotIn("Operation.java:329", msg1)
+
+        # 2) field 5 为空时，自动从 field 2 (infoMessages) 提炼根因，不退化为光秃秃的 42000
+        with self.assertRaises(RuntimeError) as ctx2:
+            InceptorThriftClient._check_status(
+                {
+                    1: 3,
+                    2: [
+                        b"*org.apache.hadoop.hive.ql.security.authorization.plugin.HiveAccessControlException:Permission denied: user [etl] does not have [SELECT] privilege:12:10"
+                    ],
+                    3: b"42000",
+                }
+            )
+        msg2 = str(ctx2.exception)
+        self.assertIn("SQLSTATE=42000", msg2)
+        self.assertIn("Permission denied: user [etl]", msg2)
+
+        # 3) 成功状态码 (0 / 1) 不抛异常
+        InceptorThriftClient._check_status({1: 0})
+        InceptorThriftClient._check_status({1: 1, 2: [b"warn"]})
+
 
 if __name__ == "__main__":
     unittest.main()
