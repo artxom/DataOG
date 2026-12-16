@@ -16,7 +16,20 @@ from ..db_session import (
     probe_replication_lag_ms,
     snapshot_pg_cancel_handle,
 )
+from ..diagnostics import extract_exception_diagnostics
 from ..type_mapper import build_create_table_ddl, normalize_dialect, qualify_table, quote_ident
+
+
+def _tag_exc(exc: BaseException, *, stage: str = "", sql: str = "") -> BaseException:
+    """无侵入在异常实例上附加失败阶段与触发 SQL，便于外层构建精确诊断明细."""
+    try:
+        if stage and not getattr(exc, "_dm_stage", ""):
+            setattr(exc, "_dm_stage", stage)
+        if sql and not getattr(exc, "_dm_failed_sql", ""):
+            setattr(exc, "_dm_failed_sql", sql)
+    except Exception:
+        pass
+    return exc
 
 
 class JobAbortedError(RuntimeError):
@@ -96,13 +109,26 @@ def estimate_batch_bytes(rows: Sequence[Sequence[Any]]) -> int:
     return max(64, total)
 
 
+def resolve_target_key_cols(key_cols: Sequence[str], target_cols: Sequence[str]) -> List[str]:
+    """按忽略大小写匹配合并主键至目标列精确大小写，兼容异构大小写差异（Oracle/PG/DWS/MySQL）."""
+    tgt_lookup = {str(c).strip().lower(): str(c) for c in target_cols if str(c).strip()}
+    resolved: List[str] = []
+    seen = set()
+    for k in key_cols or []:
+        kl = str(k or "").strip().lower()
+        if kl and kl in tgt_lookup and kl not in seen:
+            seen.add(kl)
+            resolved.append(tgt_lookup[kl])
+    return resolved
+
+
 def build_select_expressions(
     column_mappings: Sequence[Dict[str, Any]],
     derived_columns: Sequence[Dict[str, Any]],
     src_db_type: str,
     render_var_fn: Callable[[str], str],
 ) -> Tuple[List[str], List[str]]:
-    """构造源端 SELECT 表达式（派生列直接下推源库）与目标列名清单."""
+    """构造源端 SELECT 表达式（支持单列显式 SQL 转换表达式与派生列下推源库）与目标列名清单."""
     dt = normalize_dialect(src_db_type)
     select_exprs: List[str] = []
     target_cols: List[str] = []
@@ -114,15 +140,25 @@ def build_select_expressions(
         tc = str(col.get("target_column") or sc).strip()
         if not sc or not tc:
             continue
-        select_exprs.append(quote_ident(sc, dt))
+        raw_expr = str(col.get("source_expr") or "").strip()
+        if raw_expr:
+            if any(tok in raw_expr for tok in (";", "--", "/*", "*/", "\x00")):
+                raise ValueError(f"字段 [{sc}] 的源端转换表达式含非法 SQL 注释或语句分隔符，已拦截")
+            rendered = render_var_fn(raw_expr)
+            select_exprs.append(f"({rendered}) AS {quote_ident(tc, dt)}")
+        else:
+            select_exprs.append(quote_ident(sc, dt))
         target_cols.append(tc)
 
     for dcol in derived_columns or []:
         if not dcol.get("keep", True):
             continue
-        expr = render_var_fn(str(dcol.get("expr") or "").strip())
+        raw_dexpr = str(dcol.get("expr") or "").strip()
         tc = str(dcol.get("target_column") or "").strip()
-        if expr and tc:
+        if raw_dexpr and tc:
+            if any(tok in raw_dexpr for tok in (";", "--", "/*", "*/", "\x00")):
+                raise ValueError(f"派生列 [{tc}] 表达式含非法 SQL 注释或语句分隔符，已拦截")
+            expr = render_var_fn(raw_dexpr)
             select_exprs.append(f"({expr}) AS {quote_ident(tc, dt)}")
             target_cols.append(tc)
 
@@ -190,24 +226,30 @@ class BaseProtocolAdapter:
         fq = qualify_table(schema_name, table_name, self.dialect_name)
         mode = str(write_mode or "append").lower()
         cur = raw_conn.cursor()
+        current_sql = ""
         try:
             if not is_resume and mode == "recreate":
                 drop_sql = f"DROP TABLE IF EXISTS {fq}"
+                current_sql = drop_sql
                 cur.execute(drop_sql)
                 executed_sqls.append(drop_sql)
+                current_sql = create_ddl
                 cur.execute(create_ddl)
                 executed_sqls.append(create_ddl)
             elif auto_create:
                 try:
+                    current_sql = create_ddl
                     cur.execute(create_ddl)
                     executed_sqls.append(create_ddl)
                 except Exception as exc:
                     if "already exists" not in str(exc).lower() and "ora-00955" not in str(exc).lower():
+                        _tag_exc(exc, stage="prepare", sql=current_sql)
                         raise
 
             if not is_resume:
                 if mode == "truncate":
                     trunc_sql = self._truncate_sql(fq)
+                    current_sql = trunc_sql
                     cur.execute(trunc_sql)
                     executed_sqls.append(trunc_sql)
                 elif mode == "delete_insert":
@@ -215,11 +257,20 @@ class BaseProtocolAdapter:
                         del_sql = f"DELETE FROM {fq} WHERE {delete_where_sql}"
                     else:
                         del_sql = f"DELETE FROM {fq}"
+                    current_sql = del_sql
                     cur.execute(del_sql)
                     executed_sqls.append(del_sql)
 
             if hasattr(raw_conn, "commit"):
                 raw_conn.commit()
+        except BaseException as exc:
+            _tag_exc(exc, stage="prepare", sql=current_sql)
+            if hasattr(raw_conn, "rollback"):
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
+            raise
         finally:
             cur.close()
         return executed_sqls
@@ -249,7 +300,8 @@ class BaseProtocolAdapter:
             if hasattr(raw_conn, "commit"):
                 raw_conn.commit()
             return len(rows)
-        except BaseException:
+        except BaseException as exc:
+            _tag_exc(exc, stage="write", sql=sql)
             if hasattr(raw_conn, "rollback"):
                 try:
                     raw_conn.rollback()
@@ -273,10 +325,11 @@ class BaseProtocolAdapter:
         dt = self.dialect_name
         fq_stg = qualify_table(schema_name, staging_table, dt)
         fq_tgt = qualify_table(schema_name, target_table, dt)
-        keys = [k for k in key_cols if k in target_cols]
+        keys = resolve_target_key_cols(key_cols, target_cols)
         if not keys:
             raise ValueError("主键合并模式 (STAGE_UPSERT) 必须至少指定 1 个主键列")
-        non_keys = [c for c in target_cols if c not in keys]
+        key_lowers = {k.lower() for k in keys}
+        non_keys = [c for c in target_cols if c.lower() not in key_lowers]
         on_clause = " AND ".join(f"t.{quote_ident(k, dt)} = s.{quote_ident(k, dt)}" for k in keys)
         cols_csv = ", ".join(quote_ident(c, dt) for c in target_cols)
         src_vals = ", ".join(f"s.{quote_ident(c, dt)}" for c in target_cols)
@@ -297,6 +350,14 @@ class BaseProtocolAdapter:
             cur.execute(sql)
             if hasattr(raw_conn, "commit"):
                 raw_conn.commit()
+        except BaseException as exc:
+            _tag_exc(exc, stage="merge", sql=sql)
+            if hasattr(raw_conn, "rollback"):
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
+            raise
         finally:
             cur.close()
         return sql
@@ -344,6 +405,14 @@ class BaseProtocolAdapter:
                 r = cur.fetchone()
                 rc = int(r[0] or 0) if r else 0
             return rc, sql
+        except BaseException as exc:
+            _tag_exc(exc, stage="write", sql=sql)
+            if hasattr(raw_conn, "rollback"):
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
+            raise
         finally:
             cur.close()
 
@@ -374,6 +443,8 @@ def run_decoupled_db2db_table(
     on_shard_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_progress: Optional[Callable[[int, int, int], None]] = None,
     on_read_progress: Optional[Callable[[int, int, int], None]] = None,
+    on_log_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    secrets: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """读写解耦有界背压管道：支持 R 路并发读 + 单流扇出 W 路并发写 + 临时表高速 STAGE_UPSERT."""
     tgt_prof = ctx.connection_hub.require_profile(tgt_conn_id)
@@ -384,53 +455,128 @@ def run_decoupled_db2db_table(
     lag_limit_ms = int(perf_cfg.get("lag_limit_ms") or 0)
     shard_sleep_ms = int(perf_cfg.get("shard_sleep_ms") or 0)
 
+    table_key = f"{src_schema}.{src_table}" if src_schema else src_table
+    tgt_key = f"{tgt_schema}.{tgt_table}" if tgt_schema else tgt_table
     sql_proofs: List[str] = []
+    error_details: List[Dict[str, Any]] = []
     mode = str(write_mode or "append").lower()
     use_staging = mode == "upsert"
     write_table = f"_dog_stg_{uuid.uuid4().hex[:8]}" if use_staging else tgt_table
+    pending_shards = [s for s in shards if s.get("status") != "done"]
+
+    def _emit_log(level: str, stage: str, message: str, *, shard_label: str = "", sql: str = "", detail: str = "", sqlstate: str = "", hint: str = "") -> None:
+        if on_log_event is None:
+            return
+        try:
+            on_log_event(
+                {
+                    "level": level,
+                    "stage": stage,
+                    "table_key": table_key,
+                    "shard_label": shard_label,
+                    "message": message,
+                    "sql": sql,
+                    "detail": detail,
+                    "sqlstate": sqlstate,
+                    "hint": hint,
+                }
+            )
+        except Exception:
+            pass
 
     # 1. 目标表准备（断点续跑严格禁清表/禁重建）
-    with open_writable_conn(ctx, tgt_conn_id, timeout_sec=120) as tconn:
-        prep_sqls = tgt_adapter.prepare_target_table(
-            tconn,
-            schema_name=tgt_schema,
-            table_name=tgt_table,
-            create_ddl=create_ddl,
-            write_mode=("append" if use_staging else mode),
-            delete_where_sql=delete_where_sql,
-            auto_create=auto_create,
-            is_resume=is_resume,
+    prep_t0 = time.perf_counter()
+    prep_sql_cur = ""
+    try:
+        with open_writable_conn(ctx, tgt_conn_id, timeout_sec=120) as tconn:
+            prep_sqls = tgt_adapter.prepare_target_table(
+                tconn,
+                schema_name=tgt_schema,
+                table_name=tgt_table,
+                create_ddl=create_ddl,
+                write_mode=("append" if use_staging else mode),
+                delete_where_sql=delete_where_sql,
+                auto_create=auto_create,
+                is_resume=is_resume,
+            )
+            sql_proofs.extend(prep_sqls)
+            if prep_sqls:
+                _emit_log("INFO", "prepare", f"目标表准备完成（已执行 {len(prep_sqls)} 条准备语句）", sql=prep_sqls[-1])
+            if use_staging:
+                stg_ddl = build_create_table_ddl(
+                    tgt_schema,
+                    write_table,
+                    [{"target_column": c, "target_type": "TEXT"} for c in target_cols],
+                    tgt_adapter.dialect_name,
+                )
+                # 复用正式表 DDL 替换表名以精确保留列类型（去掉目标表可能冲突的约束名）
+                stg_ddl_exact = create_ddl.replace(
+                    qualify_table(tgt_schema, tgt_table, tgt_adapter.dialect_name),
+                    qualify_table(tgt_schema, write_table, tgt_adapter.dialect_name),
+                    1,
+                )
+                tgt_adapter.drop_table_if_exists(tconn, tgt_schema, write_table)
+                prep_sql_cur = stg_ddl_exact if stg_ddl_exact != create_ddl else stg_ddl
+                cur = tconn.cursor()
+                try:
+                    cur.execute(prep_sql_cur)
+                    if hasattr(tconn, "commit"):
+                        tconn.commit()
+                    sql_proofs.append(f"-- 创建高速临时表 {write_table}\n{prep_sql_cur}")
+                    _emit_log("INFO", "prepare", f"已创建主键合并临时表 {write_table}", sql=prep_sql_cur)
+                finally:
+                    cur.close()
+    except Exception as prep_exc:
+        prep_ms = int((time.perf_counter() - prep_t0) * 1000)
+        failed_sql = str(getattr(prep_exc, "_dm_failed_sql", "") or prep_sql_cur or create_ddl or "").strip()
+        if failed_sql and failed_sql not in sql_proofs:
+            sql_proofs.append(f"-- [执行失败 SQL]\n{failed_sql}")
+        ed = extract_exception_diagnostics(
+            prep_exc,
+            stage="prepare",
+            table_key=table_key,
+            tgt_key=tgt_key,
+            sql=failed_sql,
+            elapsed_ms=prep_ms,
+            secrets=secrets,
         )
-        sql_proofs.extend(prep_sqls)
-        if use_staging:
-            stg_ddl = build_create_table_ddl(
-                tgt_schema,
-                write_table,
-                [{"target_column": c, "target_type": "TEXT"} for c in target_cols],
-                tgt_adapter.dialect_name,
+        error_details.append(ed)
+        _emit_log(
+            "ERROR",
+            "prepare",
+            f"目标表准备阶段失败: {ed['message']}",
+            sql=ed["sql"],
+            detail=ed["db_detail"] or ed["cause"],
+            sqlstate=ed["sqlstate"],
+            hint=ed["hint"],
+        )
+        if on_shard_update and pending_shards:
+            first_sh = pending_shards[0]
+            on_shard_update(
+                {
+                    **first_sh,
+                    "status": "failed",
+                    "rows_done": 0,
+                    "bytes_done": 0,
+                    "elapsed_ms": prep_ms,
+                    "error_msg": f"[目标建表/清理] {ed['message']}",
+                }
             )
-            # 复用正式表 DDL 替换表名以精确保留列类型（去掉目标表可能冲突的约束名）
-            stg_ddl_exact = create_ddl.replace(
-                qualify_table(tgt_schema, tgt_table, tgt_adapter.dialect_name),
-                qualify_table(tgt_schema, write_table, tgt_adapter.dialect_name),
-                1,
-            )
-            tgt_adapter.drop_table_if_exists(tconn, tgt_schema, write_table)
-            cur = tconn.cursor()
-            try:
-                cur.execute(stg_ddl_exact if stg_ddl_exact != create_ddl else stg_ddl)
-                if hasattr(tconn, "commit"):
-                    tconn.commit()
-                sql_proofs.append(f"-- 创建高速临时表 {write_table}")
-            finally:
-                cur.close()
+        return {
+            "rows_done": 0,
+            "bytes_done": 0,
+            "done_shards": 0,
+            "failed_shards": max(1, len(pending_shards)),
+            "sql_proofs": sql_proofs,
+            "errors": [f"[目标建表/清理] {ed['message']}"],
+            "error_details": error_details,
+        }
 
     total_rows = 0
     total_bytes = 0
     done_shards = 0
     failed_shards = 0
     errors: List[str] = []
-    pending_shards = [s for s in shards if s.get("status") != "done"]
 
     # 2. Tier 0 同实例服务端内推快速路径
     if (
@@ -475,10 +621,35 @@ def run_decoupled_db2db_table(
                     }
                 )
         except Exception as exc:
+            elapsed_ms = int((time.perf_counter() - t0) * 1000)
             failed_shards += 1
-            errors.append(str(exc))
+            ed = extract_exception_diagnostics(
+                exc,
+                stage="write",
+                table_key=table_key,
+                tgt_key=tgt_key,
+                shard_idx=sh.get("shard_idx"),
+                shard_label=str(sh.get("label") or ""),
+                partition_name=str(sh.get("partition_name") or ""),
+                predicate_sql=str(sh.get("predicate_sql") or ""),
+                sql=str(getattr(exc, "_dm_failed_sql", "") or ""),
+                elapsed_ms=elapsed_ms,
+                secrets=secrets,
+            )
+            error_details.append(ed)
+            errors.append(f"{sh.get('label') or '库内直传'}: {ed['message']}")
+            _emit_log(
+                "ERROR",
+                ed["stage"],
+                f"同实例库内直传失败: {ed['message']}",
+                shard_label=str(sh.get("label") or ""),
+                sql=ed["sql"],
+                detail=ed["db_detail"] or ed["cause"],
+                sqlstate=ed["sqlstate"],
+                hint=ed["hint"],
+            )
             if on_shard_update:
-                on_shard_update({**sh, "status": "failed", "error_msg": str(exc)})
+                on_shard_update({**sh, "status": "failed", "elapsed_ms": elapsed_ms, "error_msg": ed["message"]})
             if use_staging:
                 with open_writable_conn(ctx, tgt_conn_id) as tc:
                     tgt_adapter.drop_table_if_exists(tc, tgt_schema, write_table)
@@ -489,6 +660,7 @@ def run_decoupled_db2db_table(
                 "failed_shards": failed_shards,
                 "sql_proofs": sql_proofs,
                 "errors": errors,
+                "error_details": error_details,
             }
     else:
         # 3. 读写解耦有界背压管道（支持 PG/DWS 真 COPY 流直通 + 多片并行或单流扇出多写）
@@ -602,12 +774,42 @@ def run_decoupled_db2db_table(
                 except Exception as pipe_exc:
                     if getattr(pipe_exc, "_fallback_to_cursor", False):
                         # 仅在尚未写出任何行且源端 COPY TO STDOUT 不支持时安全降级至游标读取
-                        pass
+                        _emit_log(
+                            "WARN",
+                            "copy_pipe",
+                            f"源端 COPY TO STDOUT 不可用，自动降级为流式游标读取: {pipe_exc}",
+                            shard_label=str(sh.get("label") or ""),
+                            sql=sel_sql,
+                        )
                     else:
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                        ed = extract_exception_diagnostics(
+                            pipe_exc,
+                            stage="copy_pipe",
+                            table_key=table_key,
+                            tgt_key=tgt_key,
+                            shard_idx=sh.get("shard_idx"),
+                            shard_label=str(sh.get("label") or ""),
+                            partition_name=part_name or (",".join(part_names[:3]) if part_names else ""),
+                            predicate_sql=pred,
+                            sql=str(getattr(pipe_exc, "_dm_failed_sql", "") or sel_sql),
+                            elapsed_ms=elapsed_ms,
+                            secrets=secrets,
+                        )
                         with stats_lock:
                             failed_shards += 1
-                            errors.append(f"{sh.get('label')}: {pipe_exc}")
+                            errors.append(f"{sh.get('label')}: {ed['message']}")
+                            error_details.append(ed)
+                        _emit_log(
+                            "ERROR",
+                            ed["stage"],
+                            f"分片 COPY 直通失败: {ed['message']}",
+                            shard_label=str(sh.get("label") or ""),
+                            sql=ed["sql"],
+                            detail=ed["db_detail"] or ed["cause"],
+                            sqlstate=ed["sqlstate"],
+                            hint=ed["hint"],
+                        )
                         if on_shard_update:
                             on_shard_update(
                                 {
@@ -616,7 +818,7 @@ def run_decoupled_db2db_table(
                                     "rows_done": 0,
                                     "bytes_done": 0,
                                     "elapsed_ms": elapsed_ms,
-                                    "error_msg": str(pipe_exc),
+                                    "error_msg": ed["message"],
                                 }
                             )
                         return
@@ -628,6 +830,8 @@ def run_decoupled_db2db_table(
             src_conn_ref: List[Optional[Tuple[Any, Any]]] = [None]
             shard_rows = [0]
             shard_bytes = [0]
+            shard_read_rows = [0]
+            active_read_sql = [sel_sql]
 
             def _cancel_shard_source() -> None:
                 with src_conn_lock:
@@ -697,6 +901,11 @@ def run_decoupled_db2db_table(
                         finally:
                             cancel_token.unregister_handle(whkey)
                 except BaseException as exc:
+                    _tag_exc(
+                        exc,
+                        stage="write",
+                        sql=f"INSERT INTO {qualify_table(tgt_schema, write_table, tgt_adapter.dialect_name)} ({', '.join(target_cols)})",
+                    )
                     writer_err.append(exc)
                     _cancel_shard_source()
 
@@ -713,13 +922,18 @@ def run_decoupled_db2db_table(
                         src_conn_ref[0] = (rconn, src_pg_cancel)
                     try:
                         for cur_sel_sql in sel_sqls:
+                            active_read_sql[0] = cur_sel_sql
                             for raw_batch in src_adapter.iter_read_batches(rconn, cur_sel_sql, batch_size, cancel_token):
                                 if writer_err:
                                     raise writer_err[0]
                                 if cancel_token.abort_requested:
                                     raise JobAbortedError("任务已强行中止")
                                 if row_transformer is not None:
-                                    out_batch = [row_transformer(r) for r in raw_batch]
+                                    try:
+                                        out_batch = [row_transformer(r) for r in raw_batch]
+                                    except Exception as tf_exc:
+                                        _tag_exc(tf_exc, stage="transform", sql=cur_sel_sql)
+                                        raise
                                 else:
                                     out_batch = raw_batch
                                 b_size = estimate_batch_bytes(out_batch)
@@ -732,6 +946,7 @@ def run_decoupled_db2db_table(
                                     raise JobAbortedError("任务已强行中止")
                                 with stats_lock:
                                     in_flight_bytes[0] += b_size
+                                    shard_read_rows[0] += len(out_batch)
                                     cur_mem = in_flight_bytes[0]
                                 if on_read_progress:
                                     on_read_progress(len(out_batch), b_size, cur_mem)
@@ -757,6 +972,7 @@ def run_decoupled_db2db_table(
                             leftover[1].release()
                         cancel_token.unregister_handle(rhkey)
             except BaseException as exc:
+                _tag_exc(exc, stage="extract", sql=active_read_sql[0])
                 read_exc = exc
                 read_failed_evt.set()
             finally:
@@ -830,10 +1046,38 @@ def run_decoupled_db2db_table(
             elapsed_ms = int((time.perf_counter() - t0) * 1000)
             if final_err is not None:
                 is_abort = isinstance(final_err, JobAbortedError) or cancel_token.abort_requested
-                with stats_lock:
-                    if not is_abort:
+                ed_err: Optional[Dict[str, Any]] = None
+                if not is_abort:
+                    default_stg = "write" if writer_err else "extract"
+                    ed_err = extract_exception_diagnostics(
+                        final_err,
+                        stage=default_stg,
+                        table_key=table_key,
+                        tgt_key=tgt_key,
+                        shard_idx=sh.get("shard_idx"),
+                        shard_label=str(sh.get("label") or ""),
+                        partition_name=part_name or (",".join(part_names[:3]) if part_names else ""),
+                        predicate_sql=pred,
+                        sql=str(getattr(final_err, "_dm_failed_sql", "") or active_read_sql[0]),
+                        rows_read=shard_read_rows[0],
+                        rows_done=shard_rows[0],
+                        elapsed_ms=elapsed_ms,
+                        secrets=secrets,
+                    )
+                    with stats_lock:
                         failed_shards += 1
-                        errors.append(f"{sh.get('label')}: {final_err}")
+                        errors.append(f"{sh.get('label')}: {ed_err['message']}")
+                        error_details.append(ed_err)
+                    _emit_log(
+                        "ERROR",
+                        ed_err["stage"],
+                        f"分片执行失败 ({ed_err['stage_label']}): {ed_err['message']}",
+                        shard_label=str(sh.get("label") or ""),
+                        sql=ed_err["sql"],
+                        detail=ed_err["db_detail"] or ed_err["cause"],
+                        sqlstate=ed_err["sqlstate"],
+                        hint=ed_err["hint"],
+                    )
                 if on_shard_update:
                     on_shard_update(
                         {
@@ -842,7 +1086,7 @@ def run_decoupled_db2db_table(
                             "rows_done": 0 if is_abort else shard_rows[0],
                             "bytes_done": 0 if is_abort else shard_bytes[0],
                             "elapsed_ms": elapsed_ms,
-                            "error_msg": "" if is_abort else str(final_err),
+                            "error_msg": "" if is_abort else (ed_err["message"] if ed_err else str(final_err)),
                         }
                     )
                 return
@@ -872,6 +1116,7 @@ def run_decoupled_db2db_table(
 
     # 4. 若为 STAGE_UPSERT，全部切片落齐后执行服务端单句 MERGE 并清理临时表
     if use_staging:
+        merge_t0 = time.perf_counter()
         try:
             if failed_shards == 0 and not cancel_token.abort_requested and not cancel_token.pause_requested:
                 with open_writable_conn(ctx, tgt_conn_id, timeout_sec=300) as mconn:
@@ -886,8 +1131,36 @@ def run_decoupled_db2db_table(
                             key_cols=key_cols,
                         )
                         sql_proofs.append(merge_sql)
+                        _emit_log("INFO", "merge", f"临时表 {write_table} 主键合并至 {tgt_key} 完成", sql=merge_sql)
                     finally:
                         cancel_token.unregister_handle(mhkey)
+        except Exception as merge_exc:
+            merge_ms = int((time.perf_counter() - merge_t0) * 1000)
+            failed_sql = str(getattr(merge_exc, "_dm_failed_sql", "") or "")
+            if failed_sql:
+                sql_proofs.append(f"-- [合并失败 SQL]\n{failed_sql}")
+            ed = extract_exception_diagnostics(
+                merge_exc,
+                stage="merge",
+                table_key=table_key,
+                tgt_key=tgt_key,
+                sql=failed_sql,
+                rows_done=total_rows,
+                elapsed_ms=merge_ms,
+                secrets=secrets,
+            )
+            failed_shards += 1
+            errors.append(f"[临时表合并] {ed['message']}")
+            error_details.append(ed)
+            _emit_log(
+                "ERROR",
+                "merge",
+                f"临时表主键合并失败: {ed['message']}",
+                sql=ed["sql"],
+                detail=ed["db_detail"] or ed["cause"],
+                sqlstate=ed["sqlstate"],
+                hint=ed["hint"],
+            )
         finally:
             try:
                 with open_writable_conn(ctx, tgt_conn_id, timeout_sec=60) as dconn:
@@ -902,4 +1175,5 @@ def run_decoupled_db2db_table(
         "failed_shards": failed_shards,
         "sql_proofs": sql_proofs,
         "errors": errors,
+        "error_details": error_details,
     }

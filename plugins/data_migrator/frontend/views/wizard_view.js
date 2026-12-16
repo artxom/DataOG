@@ -15,6 +15,8 @@ import { Toast } from "/js/ui/toast.js";
 import { isAbortError, migratorApi } from "../api.js";
 import {
   openAdvancedSheet,
+  openCompareImportSheet,
+  openDiagnosticLogSheet,
   openMappingSheet,
   openSqlProofSheet,
   tierTagClass,
@@ -101,7 +103,12 @@ export class WizardView {
     this.writeMode = "append";
     this.perfPreset = "balanced";
     this.bizDate = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    this.extraVariables = {};
     this.advanced = {};
+    this.comparePairCount = 0;
+    this.editingPlanId = "";
+    this.editingPlanName = "";
+    this.editingPlanDesc = "";
 
     this.preflightData = null;
     this.tableOverrides = new Map(); // table_key -> override object
@@ -169,8 +176,11 @@ export class WizardView {
     }
   }
 
-  syncOverview({ connections, lastSrcConnId, lastTgtConnId, sidecar }) {
+  syncOverview({ connections, lastSrcConnId, lastTgtConnId, sidecar, comparePairCount }) {
     const list = connections || [];
+    if (typeof comparePairCount === "number") {
+      this.comparePairCount = comparePairCount;
+    }
     if (!this.srcConnId || !list.some((c) => c.connection_id === this.srcConnId)) {
       this.srcConnId =
         (lastSrcConnId && list.some((c) => c.connection_id === lastSrcConnId) ? lastSrcConnId : list[0]?.connection_id) ||
@@ -262,32 +272,171 @@ export class WizardView {
     return (this.hooks.getConnections() || []).find((c) => c.connection_id === id) || null;
   }
 
-  _buildRequestPayload() {
+  applyCompareImport(res) {
+    if (!res || !Array.isArray(res.tables) || !res.tables.length) return;
+    this.jobMode = "db2db";
+    this.editingPlanId = "";
+    this.editingPlanName = "";
+    this.editingPlanDesc = "";
+    if (res.src_conn_id) this.srcConnId = res.src_conn_id;
+    if (res.tgt_conn_id) this.tgtConnId = res.tgt_conn_id;
+    this.extraVariables = { ...(res.variables || {}) };
+    if (res.variables?.biz_date) this.bizDate = String(res.variables.biz_date);
+
+    this.tableOverrides.clear();
+    const nextTables = [];
+    for (const t of res.tables) {
+      const sch = t.src_schema || "main";
+      const tbl = t.src_table;
+      if (!tbl) continue;
+      nextTables.push({ schema_name: sch, table_name: tbl });
+      this.tableOverrides.set(`${sch}.${tbl}`, {
+        tgt_schema: t.tgt_schema || "",
+        tgt_table: t.tgt_table || tbl,
+        where_sql: t.where_sql || "",
+        delete_where_sql: t.delete_where_sql || t.tgt_where_sql || "",
+        tgt_where_sql: t.tgt_where_sql || t.delete_where_sql || "",
+        key_columns: Array.isArray(t.key_columns) ? t.key_columns : [],
+        column_mappings: Array.isArray(t.column_mappings) ? t.column_mappings : [],
+        derived_columns: Array.isArray(t.derived_columns) ? t.derived_columns : [],
+        mapping_source: t.mapping_source || (res.reversed ? "compare_reverse" : "compare"),
+        compare_table_key: t.compare_table_key || "",
+        compare_link_id: t.compare_link_id || "",
+        compare_reversed: Boolean(t.compare_reversed || res.reversed),
+      });
+    }
+    this.selectedTables = nextTables;
+    this.preflightData = null;
+    if (this.srcConnId) {
+      this.hooks.onSyncTreeSelection?.(this.srcConnId, this.selectedTables, { switchConn: true });
+    }
+    Toast.success(
+      `已从数据对比${res.reversed ? "反向" : ""}导入 ${nextTables.length} 对表${res.link_name ? ` (${res.link_name})` : ""}`
+    );
+    const tgtConn = this._getConn(this.tgtConnId);
+    if (tgtConn && !tgtConn.write_locked && this.srcConnId && this.tgtConnId) {
+      this.runPreflightAndProceed();
+    } else {
+      this.step = 1;
+      this.hooks.onStepChanged?.(1);
+      this.render();
+    }
+  }
+
+  loadPlanForEdit(plan) {
+    if (!plan) return;
+    this.editingPlanId = String(plan.plan_id || "");
+    this.editingPlanName = String(plan.name || "");
+    this.editingPlanDesc = String(plan.description || "");
+    this.jobMode = String(plan.job_mode || "db2db");
+    this.srcConnId = String(plan.src_conn_id || this.srcConnId || "");
+    this.tgtConnId = String(plan.tgt_conn_id || this.tgtConnId || "");
+    this.archivePath = String(plan.archive_path || "");
+    this.archiveCompression = String(plan.archive_compression || "gzip");
+    this.writeMode = String(plan.write_mode || "append");
+    this.perfPreset = String(plan.perf_preset || "balanced");
+    this.advanced = { ...(plan.advanced || {}) };
+    const vars = { ...(plan.variables || {}) };
+    if (vars.biz_date) this.bizDate = String(vars.biz_date);
+    this.extraVariables = vars;
+
+    this.tableOverrides.clear();
+    const nextTables = [];
+    for (const t of plan.tables || []) {
+      const sch = t.src_schema || "main";
+      const tbl = t.src_table;
+      if (!tbl) continue;
+      nextTables.push({ schema_name: sch, table_name: tbl });
+      this.tableOverrides.set(`${sch}.${tbl}`, {
+        tgt_schema: t.tgt_schema || "",
+        tgt_table: t.tgt_table || "",
+        write_mode: t.write_mode && t.write_mode !== this.writeMode ? t.write_mode : "",
+        where_sql: t.where_sql || "",
+        delete_where_sql: t.delete_where_sql || t.tgt_where_sql || "",
+        tgt_where_sql: t.tgt_where_sql || t.delete_where_sql || "",
+        shard_strategy: t.shard_strategy || "auto",
+        shard_column: t.shard_column || "",
+        shard_count: Number(t.shard_count || 0),
+        custom_predicates: Array.isArray(t.custom_predicates) ? t.custom_predicates : [],
+        key_columns: Array.isArray(t.key_columns) ? t.key_columns : [],
+        column_mappings: Array.isArray(t.column_mappings) ? t.column_mappings : [],
+        derived_columns: Array.isArray(t.derived_columns) ? t.derived_columns : [],
+        reconcile_columns: Array.isArray(t.reconcile_columns) ? t.reconcile_columns : [],
+        auto_create_target: t.auto_create_target,
+        mapping_source: t.mapping_source || "",
+        compare_table_key: t.compare_table_key || "",
+        compare_link_id: t.compare_link_id || "",
+        compare_reversed: Boolean(t.compare_reversed),
+      });
+    }
+    this.selectedTables = nextTables;
+    this.preflightData = null;
+    if (this.srcConnId) {
+      this.hooks.onSyncTreeSelection?.(this.srcConnId, this.selectedTables, { switchConn: true });
+    }
+    this.runPreflightAndProceed();
+  }
+
+  _buildRequestPayload({ enrichFromPreflight = false } = {}) {
     const sameConn = this.jobMode === "db2db" && this.srcConnId && this.srcConnId === this.tgtConnId;
     const srcTables =
       this.jobMode === "restore" && this.archiveInfo?.tables?.length
         ? this.archiveInfo.tables.map((t) => ({ schema_name: t.schema_name || "main", table_name: t.table_name }))
         : this.selectedTables;
+    const pfByKey = enrichFromPreflight
+      ? new Map((this.preflightData?.tables || []).map((pt) => [pt.table_key, pt]))
+      : new Map();
 
     const tables = srcTables.map((t) => {
       const key = `${t.schema_name || "main"}.${t.table_name}`;
       const ov = this.tableOverrides.get(key) || {};
-      const defaultTgt = sameConn ? `${t.table_name}_mig` : t.table_name;
+      const pfT = pfByKey.get(key) || null;
+      // 跨库模式下若用户尚未指定目标表名，留空交由后端静默检索数据对比映射
+      const defaultTgt = sameConn ? `${t.table_name}_mig` : "";
+      const effTgtSchema = ov.tgt_schema || pfT?.tgt_schema || "";
+      const effTgtTable = ov.tgt_table || pfT?.tgt_table || defaultTgt;
+      const effTgtWhere = ov.tgt_where_sql || ov.delete_where_sql || pfT?.tgt_where_sql || pfT?.delete_where_sql || "";
       return {
         src_schema: t.schema_name || "main",
         src_table: t.table_name,
-        tgt_schema: ov.tgt_schema || "",
-        tgt_table: ov.tgt_table || defaultTgt,
+        tgt_schema: effTgtSchema,
+        tgt_table: effTgtTable,
         write_mode: ov.write_mode || this.writeMode,
-        where_sql: ov.where_sql || "",
-        delete_where_sql: ov.delete_where_sql || ov.where_sql || "",
-        shard_strategy: ov.shard_strategy || "auto",
-        shard_column: ov.shard_column || "",
-        shard_count: Number(ov.shard_count || 0),
-        custom_predicates: Array.isArray(ov.custom_predicates) ? ov.custom_predicates : [],
-        column_mappings: ov.column_mappings || [],
-        derived_columns: ov.derived_columns || [],
-        auto_create_target: true,
+        where_sql: ov.where_sql || pfT?.where_sql || "",
+        delete_where_sql: ov.delete_where_sql || effTgtWhere,
+        tgt_where_sql: effTgtWhere,
+        shard_strategy: ov.shard_strategy || pfT?.shard_strategy || "auto",
+        shard_column: ov.shard_column || pfT?.shard_column || "",
+        shard_count: Number(ov.shard_count || pfT?.shard_count || 0),
+        custom_predicates:
+          Array.isArray(ov.custom_predicates) && ov.custom_predicates.length
+            ? ov.custom_predicates
+            : pfT?.custom_predicates || [],
+        key_columns:
+          Array.isArray(ov.key_columns) && ov.key_columns.length ? ov.key_columns : pfT?.key_columns || [],
+        column_mappings:
+          Array.isArray(ov.column_mappings) && ov.column_mappings.length
+            ? ov.column_mappings
+            : pfT?.column_mappings || [],
+        derived_columns:
+          Array.isArray(ov.derived_columns) && ov.derived_columns.length
+            ? ov.derived_columns
+            : pfT?.derived_columns || [],
+        reconcile_columns:
+          Array.isArray(ov.reconcile_columns) && ov.reconcile_columns.length
+            ? ov.reconcile_columns
+            : pfT?.reconcile_columns || [],
+        auto_create_target:
+          ov.auto_create_target !== undefined
+            ? ov.auto_create_target
+            : pfT
+            ? Boolean(pfT.auto_create_target)
+            : null,
+        mapping_source: ov.mapping_source || pfT?.mapping_source || "",
+        compare_table_key: ov.compare_table_key || pfT?.compare_table_key || "",
+        compare_link_id: ov.compare_link_id || pfT?.compare_link_id || "",
+        compare_reversed:
+          ov.compare_reversed !== undefined ? Boolean(ov.compare_reversed) : Boolean(pfT?.compare_reversed),
       };
     });
 
@@ -299,7 +448,7 @@ export class WizardView {
       archive_compression: this.archiveCompression,
       write_mode: this.writeMode,
       perf_preset: this.perfPreset,
-      variables: { biz_date: this.bizDate },
+      variables: { ...this.extraVariables, biz_date: this.bizDate },
       advanced: this.advanced,
       tables,
     };
@@ -388,7 +537,7 @@ export class WizardView {
     this.startingJob = true;
     this.render();
     try {
-      const payload = this._buildRequestPayload();
+      const payload = this._buildRequestPayload({ enrichFromPreflight: true });
       const res = await migratorApi.startJob(payload);
       const jobId = res.job_id || res.job?.job_id;
       this.startingJob = false;
@@ -611,14 +760,27 @@ export class WizardView {
         ? `已选 ${this.selectedTables.length} 张来源表`
         : "在左侧目录树勾选来源表";
 
-    this.stage.appendChild(
-      el(
-        "div",
-        { className: "dm-flex-between" },
-        modeSeg,
-        el("span", { className: "dm-tag dm-tag-info tnum", text: countText })
-      )
-    );
+    const topRightBar = el("div", { className: "dm-flex-row" });
+    if (this.jobMode === "db2db") {
+      topRightBar.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          style: { padding: "5px 12px", fontSize: "12px" },
+          text:
+            this.comparePairCount > 0
+              ? `从数据对比导入 (${this.comparePairCount})`
+              : "从数据对比导入",
+          onClick: () =>
+            openCompareImportSheet({
+              onImport: (res) => this.applyCompareImport(res),
+            }),
+        })
+      );
+    }
+    topRightBar.appendChild(el("span", { className: "dm-tag dm-tag-info tnum", text: countText }));
+
+    this.stage.appendChild(el("div", { className: "dm-flex-between" }, modeSeg, topRightBar));
 
     const cardA = el("div", { className: "dm-card dm-end-card" });
     if (this.jobMode === "restore") {
@@ -682,16 +844,26 @@ export class WizardView {
         chips.appendChild(el("span", { className: "dm-muted", text: "点击左侧树中表前的复选框快速添加" }));
       } else {
         for (const t of this.selectedTables) {
+          const ov = this.tableOverrides.get(`${t.schema_name || "main"}.${t.table_name}`);
+          const hasDiffTgt = ov?.tgt_table && ov.tgt_table.toLowerCase() !== t.table_name.toLowerCase();
+          const chipLabel = hasDiffTgt ? `${t.table_name} → ${ov.tgt_table}` : t.table_name;
           chips.appendChild(
             el(
               "span",
               { className: "dm-chip mono" },
-              el("span", { text: t.table_name }),
+              ov?.compare_table_key
+                ? el("span", {
+                    className: `dm-dot ${ov.compare_reversed ? "dm-dot-info" : "dm-dot-ok"}`,
+                    title: ov.compare_reversed ? "来自数据对比反向映射" : "来自数据对比映射",
+                  })
+                : null,
+              el("span", { text: chipLabel }),
               el("button", {
                 type: "button",
                 className: "dm-chip-x",
                 text: "×",
                 onClick: () => {
+                  this.tableOverrides.delete(`${t.schema_name || "main"}.${t.table_name}`);
                   this.selectedTables = this.selectedTables.filter(
                     (x) => !(x.schema_name === t.schema_name && x.table_name === t.table_name)
                   );
@@ -890,13 +1062,20 @@ export class WizardView {
       el(
         "div",
         { className: "dm-flex-between" },
-        el("button", {
-          type: "button",
-          className: "mac-btn",
-          disabled: this.startingJob,
-          text: "← 修改对象",
-          onClick: () => this.goStep(1),
-        }),
+        el(
+          "div",
+          { className: "dm-flex-row" },
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            disabled: this.startingJob,
+            text: "← 修改对象",
+            onClick: () => this.goStep(1),
+          }),
+          this.editingPlanId
+            ? el("span", { className: "dm-tag dm-tag-info", text: `编辑方案：${this.editingPlanName || this.editingPlanId}` })
+            : null
+        ),
         el(
           "div",
           { className: "dm-flex-row" },
@@ -923,7 +1102,7 @@ export class WizardView {
             type: "button",
             className: "mac-btn",
             disabled: this.startingJob || this.loadingPreflightVisible,
-            text: "保存为方案",
+            text: this.editingPlanId ? "更新方案" : "保存为方案",
             onClick: () => this._openSavePlanModal(),
           })
         )
@@ -992,13 +1171,18 @@ export class WizardView {
     const listCard = el("div", { className: "dm-card dm-list" });
     for (const t of tables) {
       const diagTag =
-        t.confirm_count > 0
+        t.missing_required_count > 0
+          ? el("span", { className: "dm-tag dm-tag-prod", text: `缺 ${t.missing_required_count} 必填列` })
+          : t.confirm_count > 0
           ? el("span", { className: "dm-tag dm-tag-prod", text: `需确认 ${t.confirm_count} 列` })
           : t.warn_count > 0
           ? el("span", { className: "dm-tag dm-tag-uat", text: `提醒 ${t.warn_count} 列` })
           : el("span", { className: "dm-tag dm-tag-ok", text: "✓ 无损" });
 
       const rightParts = [];
+      if (t.expr_count > 0) {
+        rightParts.push(el("span", { className: "dm-tag dm-tag-info tnum", text: `表达式 ${t.expr_count}` }));
+      }
       if (t.mask_count > 0) {
         rightParts.push(el("span", { className: "dm-tag dm-tag-info tnum", text: `脱敏 ${t.mask_count} 列` }));
       }
@@ -1012,6 +1196,9 @@ export class WizardView {
           onClick: () =>
             openMappingSheet({
               tablePlan: t,
+              srcConnId: this.srcConnId,
+              tgtConnId: this.tgtConnId,
+              jobMode: this.jobMode,
               maskRules: this.hooks.getMaskRules(),
               onSave: (ov) => {
                 this.tableOverrides.set(t.table_key, { ...(this.tableOverrides.get(t.table_key) || {}), ...ov });
@@ -1020,6 +1207,29 @@ export class WizardView {
             }),
         })
       );
+
+      const showSchema =
+        t.src_schema && t.tgt_schema && t.src_schema.toLowerCase() !== t.tgt_schema.toLowerCase();
+      const pairTitle = showSchema
+        ? `${t.src_schema}.${t.src_table} → ${t.tgt_schema}.${t.tgt_table}`
+        : `${t.src_table} → ${t.tgt_table}`;
+
+      const sourceBadge =
+        t.mapping_source === "compare"
+          ? el("span", { className: "dm-tag dm-tag-ok", text: "复用对比映射" })
+          : t.mapping_source === "compare_reverse"
+          ? el("span", { className: "dm-tag dm-tag-info", text: "对比反向映射" })
+          : t.mapping_source === "target_smart"
+          ? el("span", { className: "dm-tag dm-tag-info", text: "智能配对" })
+          : null;
+
+      const targetBadge =
+        this.jobMode !== "export"
+          ? el("span", {
+              className: t.target_exists ? "dm-tag dm-tag-ok" : "dm-tag dm-tag-muted",
+              text: t.target_exists ? "已有目标表" : "自动建表",
+            })
+          : null;
 
       listCard.appendChild(
         el(
@@ -1031,12 +1241,17 @@ export class WizardView {
             el(
               "div",
               { className: "dm-flex-row" },
-              el("span", { className: "mono dm-title-sm", text: `${t.src_table} → ${t.tgt_table}` }),
-              el("span", { className: "dm-muted tnum", text: `${fmtRows(t.estimated_rows)} 行` })
+              el("span", { className: "mono dm-title-sm", text: pairTitle }),
+              el("span", {
+                className: "dm-muted tnum",
+                text: `${fmtRows(t.estimated_rows)} 行 · ${t.kept_col_count ?? (t.column_mappings || []).length}/${(t.column_mappings || []).length} 列`,
+              })
             ),
             el(
               "div",
               { className: "dm-flex-row", style: { marginTop: "6px" } },
+              sourceBadge,
+              targetBadge,
               el("span", {
                 className: t.highway?.engine === "rust_sidecar" ? "dm-tag dm-tag-ok" : "dm-tag dm-tag-info",
                 text: t.highway?.highway || "内置通道",
@@ -1064,8 +1279,11 @@ export class WizardView {
             className: `dm-seg-btn ${this.writeMode === m.id ? "is-active" : ""}`.trim(),
             text: m.label,
             onClick: () => {
-              // 0ms 即时切换，绝不阻塞重查远端数据库！
+              // 0ms 即时切换，同步刷新表级策略覆盖（防止编辑方案时旧表级 write_mode 锁死全局策略！）
               this.writeMode = m.id;
+              for (const ov of this.tableOverrides.values()) {
+                if (ov && ov.write_mode) ov.write_mode = "";
+              }
               this.render();
             },
           })
@@ -1172,9 +1390,10 @@ export class WizardView {
     const firstTbl = this.selectedTables[0]?.table_name || this.archiveInfo?.tables?.[0]?.table_name || "任务";
     const totalT = this.selectedTables.length || this.archiveInfo?.tables?.length || 1;
     const defaultPlanName =
-      this.jobMode === "export"
+      this.editingPlanName ||
+      (this.jobMode === "export"
         ? `归档导出 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 表` : ""}`
-        : `数据迁移 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 表` : ""}`;
+        : `异构同步 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 表` : ""}`);
     const nameInp = el("input", {
       type: "text",
       className: "mac-input",
@@ -1185,11 +1404,12 @@ export class WizardView {
       type: "text",
       className: "mac-input",
       style: { width: "100%" },
+      value: this.editingPlanDesc || "",
       placeholder: "可选备注（如：每日 T-1 账务采集交换）",
     });
 
     Modal.open({
-      title: "保存为可复用迁移方案",
+      title: this.editingPlanId ? "更新可复用同步方案" : "保存为可复用同步方案",
       width: "min(460px, 90vw)",
       body: el(
         "div",
@@ -1204,7 +1424,7 @@ export class WizardView {
         el("button", {
           type: "button",
           className: "mac-btn mac-btn-primary",
-          text: "保存方案",
+          text: this.editingPlanId ? "保存修改" : "保存方案",
           onClick: async (e) => {
             const btn = e.currentTarget;
             if (btn.disabled) return;
@@ -1213,36 +1433,19 @@ export class WizardView {
             btn.disabled = true;
             btn.textContent = "保存中...";
             try {
-              const basePayload = this._buildRequestPayload();
-              const pfByKey = new Map((this.preflightData?.tables || []).map((pt) => [pt.table_key, pt]));
-              const enrichedTables = (basePayload.tables || []).map((t) => {
-                const tk = `${t.src_schema || "main"}.${t.src_table}`;
-                const pfT = pfByKey.get(tk);
-                if (!pfT) return t;
-                return {
-                  ...t,
-                  tgt_schema: t.tgt_schema || pfT.tgt_schema || "",
-                  tgt_table: t.tgt_table || pfT.tgt_table || t.src_table,
-                  shard_strategy: t.shard_strategy || pfT.shard_strategy || "auto",
-                  shard_column: t.shard_column || pfT.shard_column || "",
-                  shard_count: Number(t.shard_count || pfT.shard_count || 0),
-                  custom_predicates:
-                    (t.custom_predicates && t.custom_predicates.length)
-                      ? t.custom_predicates
-                      : (pfT.custom_predicates || []),
-                  key_columns: (t.key_columns && t.key_columns.length) ? t.key_columns : (pfT.key_columns || []),
-                  reconcile_columns:
-                    (t.reconcile_columns && t.reconcile_columns.length)
-                      ? t.reconcile_columns
-                      : (pfT.reconcile_columns || []),
-                  column_mappings:
-                    (t.column_mappings && t.column_mappings.length)
-                      ? t.column_mappings
-                      : (pfT.column_mappings || []),
-                };
-              });
-              const payload = { ...basePayload, tables: enrichedTables, name: nm, description: descInp.value.trim() };
-              await migratorApi.savePlan(payload);
+              const basePayload = this._buildRequestPayload({ enrichFromPreflight: true });
+              const payload = {
+                ...basePayload,
+                plan_id: this.editingPlanId || "",
+                name: nm,
+                description: descInp.value.trim(),
+              };
+              const saved = await migratorApi.savePlan(payload);
+              if (saved?.item?.plan_id) {
+                this.editingPlanId = saved.item.plan_id;
+                this.editingPlanName = saved.item.name || nm;
+                this.editingPlanDesc = saved.item.description || "";
+              }
               Toast.success("已保存至「方案集」");
               this.hooks.onPlansChanged?.();
               Modal.close("saved");
@@ -1654,12 +1857,76 @@ export class WizardView {
       )
     );
 
-    if (snap.error_msg) {
+    const errDetails = Array.isArray(snap.error_details) ? snap.error_details : [];
+    const hasFailure = Boolean(snap.error_msg) || errDetails.length > 0 || Number(snap.failed_shards || 0) > 0;
+    const openLogViewer = (focusTable = "") =>
+      openDiagnosticLogSheet({
+        jobId: snap.job_id,
+        receiptId: snap.receipt?.receipt_id || "",
+        initialReport: snap,
+        focusTable,
+      });
+
+    if (hasFailure) {
+      const firstEd = errDetails[0] || null;
+      const errCount = Math.max(errDetails.length, Number(snap.failed_shards || 0), snap.error_msg ? 1 : 0);
+      const previewText = firstEd?.message || snap.error_msg || "部分分片或对象执行失败";
       card.appendChild(
-        el("div", {
-          className: "dm-lock-banner",
-          text: `异常摘要：${snap.error_msg}`,
-        })
+        el(
+          "div",
+          { className: "dm-error-summary-card" },
+          el(
+            "div",
+            { className: "dm-flex-between" },
+            el(
+              "div",
+              { className: "dm-flex-row" },
+              el("span", { className: "dm-tag dm-tag-prod", text: firstEd?.category || "执行异常" }),
+              firstEd?.stage_label ? el("span", { className: "dm-tag dm-tag-muted", text: firstEd.stage_label }) : null,
+              firstEd?.sqlstate ? el("span", { className: "dm-tag dm-tag-uat mono", text: firstEd.sqlstate }) : null,
+              el("span", { className: "dm-muted tnum", style: { fontSize: "11.5px" }, text: `共 ${errCount} 项异常` })
+            ),
+            el(
+              "div",
+              { className: "dm-flex-row" },
+              el("button", {
+                type: "button",
+                className: "mac-btn",
+                style: { padding: "3px 10px", fontSize: "12px" },
+                text: "查看详细日志",
+                onClick: () => openLogViewer(""),
+              }),
+              el("button", {
+                type: "button",
+                className: "mac-btn",
+                style: { padding: "3px 10px", fontSize: "12px" },
+                text: "导出 .log",
+                onClick: async (e) => {
+                  const btn = e.currentTarget;
+                  if (btn.disabled) return;
+                  btn.disabled = true;
+                  btn.textContent = "导出中...";
+                  try {
+                    if (snap.receipt?.receipt_id) {
+                      await migratorApi.downloadReceipt(snap.receipt.receipt_id, "log");
+                    } else {
+                      await migratorApi.downloadJobDiagnosticLog(snap.job_id, "log");
+                    }
+                  } catch (err) {
+                    Toast.error(err.message || "导出详细日志失败");
+                  } finally {
+                    btn.disabled = false;
+                    btn.textContent = "导出 .log";
+                  }
+                },
+              })
+            )
+          ),
+          el("div", { className: "dm-error-preview mono", text: previewText }),
+          firstEd?.hint
+            ? el("div", { className: "dm-muted", style: { fontSize: "12px" }, text: `建议：${firstEd.hint}` })
+            : null
+        )
       );
     }
 
@@ -1756,18 +2023,30 @@ export class WizardView {
 
     const tblList = el("div", { className: "dm-card dm-list" });
     for (const ts of snap.table_states || []) {
+      const tErrs = Array.isArray(ts.errors) ? ts.errors : [];
+      const tErrDetails = Array.isArray(ts.error_details) ? ts.error_details : [];
+      const tFailed = ts.status === "failed" || tErrs.length > 0 || tErrDetails.length > 0;
       const metaNodes = [
         el(
           "div",
-          {},
+          { className: "dm-flex-row" },
           el("span", { className: "mono dm-title-sm", text: `${ts.table_key} → ${ts.tgt_key || ""}` }),
           el("span", {
-            className: "dm-muted tnum",
-            style: { marginLeft: "10px" },
+            className: tFailed ? "dm-tag dm-tag-prod" : "dm-muted tnum",
             text: `${fmtRows(ts.rows_done)} 行 · ${ts.status}`,
           })
         ),
       ];
+      if (tFailed) {
+        const firstMsg = tErrDetails[0]?.message || tErrs[0] || "执行失败，请查看详细日志";
+        metaNodes.push(
+          el("div", {
+            className: "dm-table-err-line mono",
+            title: firstMsg,
+            text: `${tErrDetails[0]?.stage_label ? `[${tErrDetails[0].stage_label}] ` : ""}${firstMsg}`,
+          })
+        );
+      }
       if (ts.fallback_reason) {
         metaNodes.push(
           el("div", {
@@ -1777,18 +2056,33 @@ export class WizardView {
           })
         );
       }
+      const rowBtns = [];
+      if (tFailed) {
+        rowBtns.push(
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            style: { padding: "3px 10px", fontSize: "12px" },
+            text: "失败详情",
+            onClick: () => openLogViewer(ts.table_key),
+          })
+        );
+      }
+      rowBtns.push(
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          style: { padding: "3px 10px", fontSize: "12px" },
+          text: "SQL 存证",
+          onClick: () => openSqlProofSheet({ title: ts.table_key, sqls: ts.sql_proofs || [] }),
+        })
+      );
       tblList.appendChild(
         el(
           "div",
           { className: "dm-row", style: { padding: "10px 14px" } },
           el("div", { style: { minWidth: "0", flex: "1" } }, ...metaNodes),
-          el("button", {
-            type: "button",
-            className: "mac-btn",
-            style: { padding: "3px 10px", fontSize: "12px" },
-            text: "SQL 存证",
-            onClick: () => openSqlProofSheet({ title: ts.table_key, sqls: ts.sql_proofs || [] }),
-          })
+          el("div", { className: "dm-flex-row" }, ...rowBtns)
         )
       );
     }
@@ -1820,12 +2114,47 @@ export class WizardView {
         })
       );
     }
+    actions.appendChild(
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        text: "详细日志",
+        onClick: () => openLogViewer(""),
+      })
+    );
+    if (snap.receipt?.receipt_id || snap.job_id) {
+      actions.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          text: "导出详细日志",
+          onClick: async (e) => {
+            const btn = e.currentTarget;
+            if (btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = "导出中...";
+            try {
+              if (snap.receipt?.receipt_id) {
+                await migratorApi.downloadReceipt(snap.receipt.receipt_id, "log");
+              } else {
+                await migratorApi.downloadJobDiagnosticLog(snap.job_id, "log");
+              }
+            } catch (err) {
+              Toast.error(err.message || "导出详细日志失败");
+            } finally {
+              btn.disabled = false;
+              btn.textContent = "导出详细日志";
+            }
+          },
+        })
+      );
+    }
     if (snap.receipt?.receipt_id) {
       actions.appendChild(
         el("button", {
           type: "button",
           className: "mac-btn",
-          text: "导出验收凭证",
+          text: "导出 HTML 凭证",
           onClick: async (e) => {
             const btn = e.currentTarget;
             if (btn.disabled) return;
@@ -1837,7 +2166,7 @@ export class WizardView {
               Toast.error(err.message || "导出验收凭证失败");
             } finally {
               btn.disabled = false;
-              btn.textContent = "导出验收凭证";
+              btn.textContent = "导出 HTML 凭证";
             }
           },
         })

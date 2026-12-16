@@ -18,6 +18,34 @@ export { isAbortError };
 
 export const migratorApi = {
   overview: (opts = {}) => requestJson(`${BASE}/overview`, withRequestOpts({}, opts)),
+  getCompareCatalog: (opts = {}) => requestJson(`${BASE}/compare/catalog`, withRequestOpts({}, opts)),
+  importCompareSpecs: (payload) =>
+    requestJson(`${BASE}/compare/import-specs`, {
+      method: "POST",
+      body: payload,
+    }),
+  getTargetCatalog: (connectionId, { schemaName = "", query = "", limit = 200 } = {}, opts = {}) => {
+    const qs = new URLSearchParams({
+      connection_id: String(connectionId || ""),
+      schema_name: String(schemaName || ""),
+      query: String(query || ""),
+      limit: String(limit || 200),
+    });
+    return requestJson(`${BASE}/target/catalog?${qs.toString()}`, withRequestOpts({ trackInRing: false }, opts));
+  },
+  getTargetTableMeta: (connectionId, schemaName, tableName, opts = {}) => {
+    const qs = new URLSearchParams({
+      connection_id: String(connectionId || ""),
+      schema_name: String(schemaName || ""),
+      table_name: String(tableName || ""),
+    });
+    return requestJson(`${BASE}/target/table-meta?${qs.toString()}`, withRequestOpts({ trackInRing: false }, opts));
+  },
+  smartMatchColumns: (payload) =>
+    requestJson(`${BASE}/mapping/smart-match`, {
+      method: "POST",
+      body: payload,
+    }),
   listGuards: () => requestJson(`${BASE}/guards`),
   updateGuard: (connectionId, payload) =>
     requestJson(`${BASE}/guards/${encodeURIComponent(connectionId)}`, {
@@ -94,6 +122,18 @@ export const migratorApi = {
       withRequestOpts({ trackInRing: false, cache: "no-store" }, opts)
     ),
 
+  getJobDiagnosticLog: (jobId, opts = {}) =>
+    requestJson(
+      `${BASE}/jobs/${encodeURIComponent(jobId)}/diagnostic-log`,
+      withRequestOpts({ trackInRing: false, cache: "no-store" }, opts)
+    ),
+
+  downloadJobDiagnosticLog: (jobId, fmt = "log") =>
+    downloadApiFile(
+      `${BASE}/jobs/${encodeURIComponent(jobId)}/diagnostic-log/download?fmt=${encodeURIComponent(fmt)}`,
+      { fallbackName: `${jobId}_diagnostic.${fmt}` }
+    ),
+
   streamJobEvents: (jobId, { signal = undefined, onEvent = null } = {}) =>
     streamSseGet(`${BASE}/jobs/${encodeURIComponent(jobId)}/events`, {
       signal,
@@ -133,6 +173,10 @@ export const migratorApi = {
     requestJson(`${BASE}/plans/${encodeURIComponent(planId)}/run`, {
       method: "POST",
       body: { variables },
+    }),
+  refreshPlanCompare: (planId) =>
+    requestJson(`${BASE}/plans/${encodeURIComponent(planId)}/refresh-compare`, {
+      method: "POST",
     }),
   exportPlanCli: (planId) =>
     requestJson(`${BASE}/plans/${encodeURIComponent(planId)}/cli-export`),

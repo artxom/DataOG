@@ -4494,6 +4494,723 @@ class TestDataMigratorPlugin(unittest.TestCase):
                 inc_srv.close()
                 ith.join(timeout=2)
 
+    def test_30_compare_bridge_import_reverse_silent_match_and_plan_refresh(self) -> None:
+        """端到端验证 v1.4.0 异构同步：数据对比正/反向导入、静默自动匹配、已有目标表非空护栏、
+        transform_expr 显式下推、异名主键 STAGE_UPSERT、双端过滤轧差与方案集按需刷新."""
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+
+            # 1) 创建独立的异构目标 SQLite 库（已有异名表、异名列、额外必填列 etl_src_sys）
+            tgt_db = os.path.join(tmp, "het_target.sqlite3")
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE dwd_customer_info (
+                        customer_code TEXT PRIMARY KEY,
+                        full_name TEXT NOT NULL,
+                        cert_no TEXT,
+                        risk_lvl TEXT,
+                        biz_dt TEXT,
+                        etl_src_sys TEXT NOT NULL
+                    );
+                    INSERT INTO dwd_customer_info VALUES ('C001', '旧姓名', 'OLD_ID', 'C', '2024-01-15', 'LEGACY');
+                    """
+                )
+                conn.commit()
+
+            ctx.connection_hub._profiles["conn_het_tgt"] = types.SimpleNamespace(
+                connection_id="conn_het_tgt",
+                name="异构目标数仓",
+                db_type="SQLITE",
+                host="",
+                port=0,
+                sqlite_path=tgt_db,
+                dbname=tgt_db,
+                default_schema="main",
+                standard_format="AUTO",
+            )
+
+            @contextlib.contextmanager
+            def _multi_readonly(connection_id: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                prof = ctx.connection_hub.require_profile(connection_id)
+                conn = sqlite3.connect(f"file:{prof.sqlite_path}?mode=ro", uri=True, timeout=10.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON;")
+                try:
+                    yield conn
+                finally:
+                    conn.close()
+
+            ctx.connection_hub.readonly_session = _multi_readonly
+            client.put(
+                "/api/modules/data_migrator/guards/conn_het_tgt",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+            client.put(
+                "/api/modules/data_migrator/guards/conn_demo_sqlite",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+
+            # 2) 在工作区库中种入平台「数据对比」共享表 (cmp_links / cross_table_bindings / cross_column_bindings)
+            with ctx.store.module_db(scope="workspace") as wconn:
+                wconn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS cmp_links (
+                        link_id TEXT PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        link_mode TEXT NOT NULL DEFAULT 'cross_db',
+                        source_connection_id TEXT NOT NULL DEFAULT '',
+                        target_connection_id TEXT NOT NULL DEFAULT '',
+                        default_source_schema TEXT NOT NULL DEFAULT '',
+                        default_target_schema TEXT NOT NULL DEFAULT '',
+                        whitelist_json TEXT NOT NULL DEFAULT '{}',
+                        default_filter_sql TEXT NOT NULL DEFAULT '',
+                        default_params_json TEXT NOT NULL DEFAULT '{}',
+                        notes TEXT NOT NULL DEFAULT '',
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS cross_table_bindings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        std_table_key TEXT NOT NULL UNIQUE,
+                        std_schema_name TEXT NOT NULL DEFAULT 'main',
+                        std_table_name TEXT NOT NULL,
+                        std_table_comment TEXT NOT NULL DEFAULT '',
+                        source_schema TEXT NOT NULL DEFAULT '',
+                        source_table TEXT NOT NULL DEFAULT '',
+                        target_schema TEXT NOT NULL DEFAULT '',
+                        target_table TEXT NOT NULL DEFAULT '',
+                        link_id TEXT NOT NULL DEFAULT '',
+                        source_connection_id TEXT NOT NULL DEFAULT '',
+                        target_connection_id TEXT NOT NULL DEFAULT '',
+                        key_columns_json TEXT NOT NULL DEFAULT '[]',
+                        filter_sql TEXT NOT NULL DEFAULT '',
+                        source_filter_sql TEXT NOT NULL DEFAULT '',
+                        target_filter_sql TEXT NOT NULL DEFAULT '',
+                        whitelist_override_json TEXT NOT NULL DEFAULT '',
+                        lineage_mode TEXT NOT NULL DEFAULT 'manual',
+                        notes TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS cross_column_bindings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        std_table_key TEXT NOT NULL,
+                        row_index INTEGER NOT NULL,
+                        orig_col_name TEXT NOT NULL DEFAULT '',
+                        orig_col_type TEXT NOT NULL DEFAULT '',
+                        orig_col_comment TEXT NOT NULL DEFAULT '',
+                        std_col_name TEXT NOT NULL,
+                        std_col_type TEXT NOT NULL DEFAULT '',
+                        std_col_comment TEXT NOT NULL DEFAULT '',
+                        bound_source_col TEXT NOT NULL DEFAULT '',
+                        bound_target_col TEXT NOT NULL DEFAULT '',
+                        source_std_code TEXT NOT NULL DEFAULT '',
+                        target_std_code TEXT NOT NULL DEFAULT '',
+                        source_schema_override TEXT NOT NULL DEFAULT '',
+                        source_table_override TEXT NOT NULL DEFAULT '',
+                        transform_expr TEXT NOT NULL DEFAULT '',
+                        lineage_source TEXT NOT NULL DEFAULT 'manual',
+                        is_key INTEGER NOT NULL DEFAULT 0,
+                        ignore_in_data_diff INTEGER NOT NULL DEFAULT 0,
+                        col_whitelist_json TEXT NOT NULL DEFAULT '',
+                        confidence REAL NOT NULL DEFAULT 1.0,
+                        evidence_ref TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL
+                    );
+                    INSERT INTO cmp_links (
+                        link_id, name, link_mode, source_connection_id, target_connection_id,
+                        default_source_schema, default_target_schema, default_filter_sql, default_params_json,
+                        created_at, updated_at
+                    ) VALUES (
+                        'lk_core_to_dwd', '核心库 → 异构目标数仓', 'cross_db',
+                        'conn_demo_sqlite', 'conn_het_tgt', 'main', 'main',
+                        '', '{"min_dt": "2024-01-01"}', '2026-12-15 10:00:00', '2026-12-15 10:00:00'
+                    );
+                    INSERT INTO cross_table_bindings (
+                        std_table_key, std_schema_name, std_table_name,
+                        source_schema, source_table, target_schema, target_table,
+                        link_id, source_connection_id, target_connection_id,
+                        key_columns_json, filter_sql, updated_at
+                    ) VALUES (
+                        'dwd_customer_info', 'main', 'dwd_customer_info',
+                        'main', 'dim_customer', 'main', 'dwd_customer_info',
+                        'lk_core_to_dwd', 'conn_demo_sqlite', 'conn_het_tgt',
+                        '["cust_id"]', 'open_date >= ''${min_dt}''', '2026-12-15 10:00:00'
+                    );
+                    INSERT INTO cross_column_bindings (
+                        std_table_key, row_index, std_col_name, bound_source_col, bound_target_col,
+                        source_table_override, transform_expr, is_key, ignore_in_data_diff, updated_at
+                    ) VALUES
+                        ('dwd_customer_info', 1, 'customer_code', 'cust_id', 'customer_code', '', '', 1, 0, '2026-12-15 10:00:00'),
+                        ('dwd_customer_info', 2, 'full_name', 'cust_name', 'full_name', '', '客户姓名去空白处理说明', 0, 0, '2026-12-15 10:00:00'),
+                        ('dwd_customer_info', 3, 'cert_no', 'id_no', 'cert_no', '', '', 0, 1, '2026-12-15 10:00:00'),
+                        ('dwd_customer_info', 4, 'biz_dt', 'open_date', 'biz_dt', '', '', 0, 0, '2026-12-15 10:00:00'),
+                        ('dwd_customer_info', 5, 'aux_score', 'score_val', 'aux_score', 'aux_risk_tbl', '', 0, 0, '2026-12-15 10:00:00');
+                    """
+                )
+
+            # 3) 验证概览计数与数据对比目录读取
+            ov = client.get("/api/modules/data_migrator/overview").json()
+            self.assertEqual(ov["compare_pair_count"], 1)
+
+            cat = client.get("/api/modules/data_migrator/compare/catalog").json()
+            self.assertTrue(cat["ok"])
+            self.assertTrue(cat["available"])
+            self.assertEqual(cat["total_pairs"], 1)
+            pair0 = cat["links"][0]["pairs"][0]
+            self.assertTrue(pair0["is_renamed_table"])
+            self.assertTrue(pair0["has_transform"])
+            self.assertTrue(pair0["is_multi_source"])
+            self.assertEqual(pair0["extra_source_tables"], 1)
+            self.assertEqual(pair0["paired_count"], 5)
+
+            # 4) 正向导入：验证主键翻译、双端过滤自动翻译、多源副表跳过、ignore_in_data_diff 保留、transform_expr 仅作提示不下推
+            imp = client.post(
+                "/api/modules/data_migrator/compare/import-specs",
+                json={"table_keys": ["dwd_customer_info"], "reversed": False},
+            ).json()
+            self.assertTrue(imp["ok"])
+            self.assertEqual(imp["src_conn_id"], "conn_demo_sqlite")
+            self.assertEqual(imp["tgt_conn_id"], "conn_het_tgt")
+            self.assertEqual(imp["variables"].get("min_dt"), "2024-01-01")
+            spec = imp["tables"][0]
+            self.assertEqual(spec["tgt_table"], "dwd_customer_info")
+            self.assertEqual(spec["key_columns"], ["customer_code"])
+            self.assertEqual(spec["where_sql"], "open_date >= '${min_dt}'")
+            self.assertEqual(spec["tgt_where_sql"], "biz_dt >= '${min_dt}'")
+            self.assertEqual(len(spec["skipped_multi_source_columns"]), 1)
+            self.assertEqual(spec["skipped_multi_source_columns"][0]["source_table"], "aux_risk_tbl")
+            by_src = {c["source_column"]: c for c in spec["column_mappings"]}
+            self.assertEqual(by_src["cust_name"]["transform_hint"], "客户姓名去空白处理说明")
+            self.assertEqual(by_src["cust_name"]["source_expr"], "")
+            self.assertTrue(by_src["id_no"]["keep"])
+            self.assertTrue(by_src["id_no"]["compare_ignored"])
+
+            # 5) 体检护栏：已有目标表自动探测 target_exists=True、auto_create_target=False，且检出未映射 NOT NULL 列 etl_src_sys
+            pf1 = client.post(
+                "/api/modules/data_migrator/preflight",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": imp["src_conn_id"],
+                    "tgt_conn_id": imp["tgt_conn_id"],
+                    "write_mode": "upsert",
+                    "variables": imp["variables"],
+                    "tables": [spec],
+                },
+            ).json()
+            self.assertTrue(pf1["ok"])
+            t1 = pf1["tables"][0]
+            self.assertTrue(t1["target_exists"])
+            self.assertFalse(t1["auto_create_target"])
+            self.assertEqual(t1["missing_required_count"], 1)
+            self.assertEqual(t1["missing_required_target_cols"][0]["column_name"], "etl_src_sys")
+            self.assertEqual(len(t1["skipped_multi_source_columns"]), 1)
+            self.assertEqual(t1["skipped_multi_source_columns"][0]["source_table"], "aux_risk_tbl")
+
+            # 6) 补齐 etl_src_sys 派生常量列 + 显式开启单列 source_expr 下推，执行异名主键 STAGE_UPSERT 与双端过滤轧差
+            spec_ready = {
+                **spec,
+                "column_mappings": [
+                    (
+                        {**c, "source_expr": "TRIM(cust_name) || '_VIP'"}
+                        if c["source_column"] == "cust_name"
+                        else c
+                    )
+                    for c in spec["column_mappings"]
+                ],
+                "derived_columns": [
+                    {"expr": "'CORE_MIG'", "target_column": "etl_src_sys", "target_type": "TEXT", "keep": True}
+                ],
+            }
+            pf2 = client.post(
+                "/api/modules/data_migrator/preflight",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": imp["src_conn_id"],
+                    "tgt_conn_id": imp["tgt_conn_id"],
+                    "write_mode": "upsert",
+                    "variables": imp["variables"],
+                    "tables": [spec_ready],
+                },
+            ).json()
+            self.assertEqual(pf2["tables"][0]["missing_required_count"], 0)
+            self.assertEqual(pf2["tables"][0]["expr_count"], 1)
+
+            job_res = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": imp["src_conn_id"],
+                    "tgt_conn_id": imp["tgt_conn_id"],
+                    "write_mode": "upsert",
+                    "variables": imp["variables"],
+                    "run_sync": True,
+                    "tables": [spec_ready],
+                },
+            )
+            self.assertEqual(job_res.status_code, 200, job_res.text)
+            job = job_res.json()["job"]
+            self.assertEqual(job["status"], "done", job)
+            self.assertEqual(job["rows_done"], 3)
+
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                rows = conn.execute(
+                    "SELECT customer_code, full_name, cert_no, biz_dt, etl_src_sys FROM dwd_customer_info ORDER BY customer_code"
+                ).fetchall()
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[0], ("C001", "张明_VIP", "110101199001011234", "2024-03-15", "CORE_MIG"))
+
+            # 双端异名过滤条件 (open_date vs biz_dt) 下轧差核对必须通过
+            rec = client.post(
+                "/api/modules/data_migrator/reconcile",
+                json={"job_id": job["job_id"]},
+            ).json()
+            self.assertTrue(rec["ok"])
+            self.assertTrue(rec["matched"], rec)
+            self.assertEqual(rec["tables"][0]["source_rows"], 3)
+            self.assertEqual(rec["tables"][0]["target_rows"], 3)
+
+            # 7) 手动选表（未传 tgt_table 和 column_mappings）时自动静默命中对比映射
+            pf_silent = client.post(
+                "/api/modules/data_migrator/preflight",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_het_tgt",
+                    "variables": {"min_dt": "2024-01-01"},
+                    "tables": [{"src_schema": "main", "src_table": "dim_customer"}],
+                },
+            ).json()
+            ts = pf_silent["tables"][0]
+            self.assertEqual(ts["mapping_source"], "compare")
+            self.assertEqual(ts["tgt_table"], "dwd_customer_info")
+            self.assertEqual(ts["key_columns"], ["customer_code"])
+            self.assertEqual(ts["tgt_where_sql"], "biz_dt >= '${min_dt}'")
+
+            # 8) 反向导入翻转验证 (目标 -> 来源)
+            imp_rev = client.post(
+                "/api/modules/data_migrator/compare/import-specs",
+                json={"table_keys": ["dwd_customer_info"], "reversed": True},
+            ).json()
+            self.assertEqual(imp_rev["src_conn_id"], "conn_het_tgt")
+            self.assertEqual(imp_rev["tgt_conn_id"], "conn_demo_sqlite")
+            rev_spec = imp_rev["tables"][0]
+            self.assertEqual(rev_spec["src_table"], "dwd_customer_info")
+            self.assertEqual(rev_spec["tgt_table"], "dim_customer")
+            self.assertEqual(rev_spec["key_columns"], ["cust_id"])
+            self.assertEqual(rev_spec["where_sql"], "biz_dt >= '${min_dt}'")
+            self.assertEqual(rev_spec["tgt_where_sql"], "open_date >= '${min_dt}'")
+            rev_by_src = {c["source_column"]: c for c in rev_spec["column_mappings"]}
+            self.assertTrue(rev_by_src["full_name"]["transform_hint"].startswith("[原方向逻辑参考]"))
+
+            # 9) 方案集快照保存 + 数据对比新增列后按需刷新（保留原有脱敏与源端表达式）
+            saved_plan = client.post(
+                "/api/modules/data_migrator/plans",
+                json={
+                    "name": "异构客户同步方案",
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_het_tgt",
+                    "write_mode": "upsert",
+                    "variables": {"min_dt": "2024-01-01"},
+                    "tables": [
+                        {
+                            **spec_ready,
+                            "column_mappings": [
+                                (
+                                    {**c, "mask_rule": "id_card"}
+                                    if c["source_column"] == "id_no"
+                                    else c
+                                )
+                                for c in spec_ready["column_mappings"]
+                            ],
+                        }
+                    ],
+                },
+            ).json()["item"]
+            self.assertEqual(saved_plan["tables"][0]["compare_table_key"], "dwd_customer_info")
+
+            # 在数据对比里新配对第 5 个字段 risk_grade -> risk_lvl
+            with ctx.store.module_db(scope="workspace") as wconn:
+                wconn.execute(
+                    """
+                    INSERT INTO cross_column_bindings (
+                        std_table_key, row_index, std_col_name, bound_source_col, bound_target_col,
+                        source_table_override, transform_expr, is_key, ignore_in_data_diff, updated_at
+                    ) VALUES (
+                        'dwd_customer_info', 6, 'risk_lvl', 'risk_grade', 'risk_lvl', '', '', 0, 0, '2026-12-15 11:00:00'
+                    )
+                    """
+                )
+
+            refreshed = client.post(
+                f"/api/modules/data_migrator/plans/{saved_plan['plan_id']}/refresh-compare"
+            ).json()
+            self.assertTrue(refreshed["ok"])
+            self.assertEqual(refreshed["refreshed_count"], 1)
+            ref_cols = {c["source_column"]: c for c in refreshed["plan"]["tables"][0]["column_mappings"]}
+            self.assertIn("risk_grade", ref_cols)
+            self.assertEqual(ref_cols["risk_grade"]["target_column"], "risk_lvl")
+            # 确认原脱敏与显式表达式未被刷新冲掉
+            self.assertEqual(ref_cols["id_no"]["mask_rule"], "id_card")
+            self.assertEqual(ref_cols["cust_name"]["source_expr"], "TRIM(cust_name) || '_VIP'")
+
+    def test_31_target_catalog_smart_match_std_code_and_existing_type_diagnostics(self) -> None:
+        """验证无对比映射时的自由异构能力：目标目录检索、同 std_code 优先智能配对、已有目标列类型诊断与协议无损值兼容."""
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+
+            # 创建目标库表（含完全异名但同数据标准列 c_partner_key、归一化列 name_str 等）
+            tgt_db = os.path.join(tmp, "smart_target.sqlite3")
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE ads_cust_profile (
+                        c_partner_key TEXT PRIMARY KEY,
+                        f_cust_name TEXT NOT NULL,
+                        open_date TEXT,
+                        extra_note TEXT
+                    );
+                    """
+                )
+                conn.commit()
+            ctx.connection_hub._profiles["conn_smart_tgt"] = types.SimpleNamespace(
+                connection_id="conn_smart_tgt",
+                name="智能配对目标库",
+                db_type="SQLITE",
+                host="",
+                port=0,
+                sqlite_path=tgt_db,
+                dbname=tgt_db,
+                default_schema="main",
+                standard_format="AUTO",
+            )
+
+            @contextlib.contextmanager
+            def _multi_readonly(connection_id: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                prof = ctx.connection_hub.require_profile(connection_id)
+                conn = sqlite3.connect(f"file:{prof.sqlite_path}?mode=ro", uri=True, timeout=10.0)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON;")
+                try:
+                    yield conn
+                finally:
+                    conn.close()
+
+            ctx.connection_hub.readonly_session = _multi_readonly
+
+            # 在工作区种入 field_standard_bindings：将源表 cust_id 与目标表 c_partner_key 绑定至同一标准 STD_CUST_ID
+            with ctx.store.module_db(scope="workspace") as wconn:
+                wconn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS field_standard_bindings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        connection_id TEXT NOT NULL,
+                        schema_name TEXT NOT NULL DEFAULT 'main',
+                        table_name TEXT NOT NULL,
+                        column_name TEXT NOT NULL,
+                        col_key TEXT NOT NULL,
+                        std_code TEXT NOT NULL DEFAULT '',
+                        bind_source TEXT NOT NULL DEFAULT 'MANUAL',
+                        compliance_status TEXT NOT NULL DEFAULT 'UNCHECKED',
+                        compliance_detail TEXT NOT NULL DEFAULT '',
+                        updated_at TEXT NOT NULL DEFAULT ''
+                    );
+                    INSERT INTO field_standard_bindings (connection_id, schema_name, table_name, column_name, col_key, std_code)
+                    VALUES
+                        ('conn_demo_sqlite', 'main', 'dim_customer', 'cust_id', 'main.dim_customer.cust_id', 'STD_CUST_ID'),
+                        ('conn_smart_tgt', 'main', 'ads_cust_profile', 'c_partner_key', 'main.ads_cust_profile.c_partner_key', 'STD_CUST_ID');
+                    """
+                )
+
+            # 1) 目标库目录与表元数据查询
+            tcat = client.get("/api/modules/data_migrator/target/catalog?connection_id=conn_smart_tgt&query=profile").json()
+            self.assertTrue(tcat["ok"])
+            self.assertEqual(len(tcat["tables"]), 1)
+            self.assertEqual(tcat["tables"][0]["table_name"], "ads_cust_profile")
+
+            tmeta = client.get(
+                "/api/modules/data_migrator/target/table-meta?connection_id=conn_smart_tgt&schema_name=main&table_name=ads_cust_profile"
+            ).json()
+            self.assertTrue(tmeta["exists"])
+            self.assertEqual(tmeta["primary_keys"], ["c_partner_key"])
+
+            # 2) 本地零延迟智能配对：std_code 优先 > 精确同名 > 归一化去前缀，未匹配列自动 keep=False
+            sm = client.post(
+                "/api/modules/data_migrator/mapping/smart-match",
+                json={
+                    "src_conn_id": "conn_demo_sqlite",
+                    "src_schema": "main",
+                    "src_table": "dim_customer",
+                    "tgt_conn_id": "conn_smart_tgt",
+                    "tgt_schema": "main",
+                    "tgt_table": "ads_cust_profile",
+                },
+            ).json()
+            self.assertTrue(sm["ok"])
+            self.assertEqual(sm["matched_count"], 3)
+            sm_by_src = {c["source_column"]: c for c in sm["column_mappings"]}
+            self.assertEqual(sm_by_src["cust_id"]["target_column"], "c_partner_key")
+            self.assertIn("STD_CUST_ID", sm_by_src["cust_id"]["match_reason"])
+            self.assertEqual(sm_by_src["cust_name"]["target_column"], "f_cust_name")
+            self.assertEqual(sm_by_src["open_date"]["target_column"], "open_date")
+            self.assertFalse(sm_by_src["id_no"]["keep"])
+            self.assertEqual(sm_by_src["id_no"]["target_column"], "")
+
+            # 3) 已有目标列跨方言诊断、过滤列名安全翻译与协议无损值兼容单元测试
+            from dataog_plugins.data_migrator.compare_bridge import translate_filter_columns
+            from dataog_plugins.data_migrator.masking import compile_row_transformer
+            from dataog_plugins.data_migrator.type_mapper import diagnose_existing_target_column
+
+            # 金融小数 -> 浮点告警（不抛异常而是标 manual_confirm + is_financial_downgrade）
+            d_flt = diagnose_existing_target_column("DECIMAL(18,4)", "DOUBLE PRECISION", "ORACLE", "DWS", src_col="AMT")
+            self.assertEqual(d_flt["diag_level"], "manual_confirm")
+            self.assertTrue(d_flt["is_financial_downgrade"])
+
+            # 长度缩窄严格告警（绝不静默截断）
+            d_narrow = diagnose_existing_target_column("VARCHAR(200)", "VARCHAR(50)", "MYSQL", "DWS", src_col="memo")
+            self.assertEqual(d_narrow["diag_level"], "semantic_warn")
+            self.assertIn("严禁静默截断", d_narrow["diag_note"])
+
+            # CHAR -> VARCHAR 推荐 TRIM
+            d_char = diagnose_existing_target_column("CHAR(20)", "VARCHAR(30)", "ORACLE", "DWS", src_col="CODE")
+            self.assertIn("TRIM", d_char["suggested_expr"])
+
+            # VARCHAR -> DATE 推荐显式 CAST
+            d_date = diagnose_existing_target_column("VARCHAR(20)", "DATE", "MYSQL", "DWS", src_col="biz_dt")
+            self.assertEqual(d_date["diag_level"], "semantic_warn")
+            self.assertIn("AS DATE", d_date["suggested_expr"])
+
+            # 0/1 <-> BOOLEAN 协议级无损值兼容
+            d_b1 = diagnose_existing_target_column("TINYINT", "BOOLEAN", "MYSQL", "PGSQL", src_col="is_vip")
+            self.assertEqual(d_b1["coercion"], "to_bool")
+            d_b2 = diagnose_existing_target_column("BOOLEAN", "INTEGER", "PGSQL", "ORACLE", src_col="is_vip")
+            self.assertEqual(d_b2["coercion"], "bool_to_int")
+
+            tf = compile_row_transformer(
+                [
+                    {"source_column": "a", "target_column": "a", "keep": True, "coercion": "to_bool"},
+                    {"source_column": "b", "target_column": "b", "keep": True, "coercion": "bool_to_int"},
+                ],
+                always_clean_nul=False,
+            )
+            self.assertIsNotNone(tf)
+            self.assertEqual(tf([1, True]), [True, 1])  # type: ignore[misc]
+            self.assertEqual(tf(["0", False]), [False, 0])  # type: ignore[misc]
+
+            # 过滤条件列名翻译：严禁误改字符串字面量与 ${var}
+            tr_sql = translate_filter_columns(
+                "open_date >= '${open_date}' AND cust_id != 'cust_id' AND TRIM(cust_name) != ''",
+                {"open_date": "biz_dt", "cust_id": "customer_code", "cust_name": "full_name"},
+            )
+            self.assertEqual(
+                tr_sql,
+                "biz_dt >= '${open_date}' AND customer_code != 'cust_id' AND TRIM(full_name) != ''",
+            )
+
+    def test_32_detailed_failure_diagnostics_log_export_and_large_target_catalog(self) -> None:
+        """验证执行失败时全阶段结构化诊断日志采集、敏感密码脱敏、详细多格式导出 (.log/.md/.html/.json) 及目标目录 >500 表检索."""
+        import types
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmpdir)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+
+            tgt_db = os.path.join(tmpdir, "diag_target.db")
+            with contextlib.closing(sqlite3.connect(tgt_db)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE tgt_pk_conflict (
+                        cust_id TEXT PRIMARY KEY,
+                        cust_name TEXT NOT NULL
+                    );
+                    INSERT INTO tgt_pk_conflict (cust_id, cust_name) VALUES ('C001', '已存在主键值');
+                    """
+                )
+            ctx.connection_hub._profiles["conn_diag_tgt"] = types.SimpleNamespace(
+                connection_id="conn_diag_tgt",
+                name="诊断目标库",
+                db_type="SQLITE",
+                host="",
+                port=0,
+                sqlite_path=tgt_db,
+                dbname=tgt_db,
+                default_schema="main",
+                password="SuperSecretPassword999!",
+                standard_format="AUTO",
+            )
+
+            @contextlib.contextmanager
+            def _multi_ro(connection_id: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                prof = ctx.connection_hub.require_profile(connection_id)
+                c = sqlite3.connect(f"file:{prof.sqlite_path}?mode=ro", uri=True, timeout=10.0)
+                c.row_factory = sqlite3.Row
+                c.execute("PRAGMA query_only = ON;")
+                try:
+                    yield c
+                finally:
+                    c.close()
+
+            ctx.connection_hub.readonly_session = _multi_ro
+            client.put(
+                "/api/modules/data_migrator/guards/conn_diag_tgt",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+            client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+
+            # 1) 触发目标写入主键冲突失败（append 写入已有主键 C001），验证结构化诊断、排查建议、时间线与多格式导出
+            res_pk = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_diag_tgt",
+                    "write_mode": "append",
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "dim_customer",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_pk_conflict",
+                            "auto_create_target": False,
+                            "column_mappings": [
+                                {"source_column": "cust_id", "target_column": "cust_id", "keep": True},
+                                {"source_column": "cust_name", "target_column": "cust_name", "keep": True},
+                                {"source_column": "id_no", "target_column": "", "keep": False},
+                                {"source_column": "risk_grade", "target_column": "", "keep": False},
+                                {"source_column": "open_date", "target_column": "", "keep": False},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(res_pk.status_code, 200, res_pk.text)
+            job_pk = res_pk.json()["job"]
+            self.assertEqual(job_pk["status"], "failed")
+            self.assertEqual(len(job_pk["error_details"]), 1)
+            ed0 = job_pk["error_details"][0]
+            self.assertEqual(ed0["stage"], "write")
+            self.assertEqual(ed0["category"], "主键或唯一约束冲突")
+            self.assertIn("主键", ed0["hint"])
+            self.assertIn("INSERT INTO", ed0["sql"])
+            self.assertTrue(len(job_pk["logs"]) >= 3)
+            self.assertTrue(any(x["level"] == "ERROR" for x in job_pk["logs"]))
+            self.assertTrue(len(job_pk["failed_shards_detail"]) >= 1)
+            self.assertEqual(job_pk["table_states"][0]["status"], "failed")
+            self.assertTrue(len(job_pk["table_states"][0]["error_details"]) >= 1)
+
+            # 2) 验证 /jobs/{job_id}/diagnostic-log 及 4 种导出格式 (log / md / html / json) 与回执下载端点
+            diag_resp = client.get(f"/api/modules/data_migrator/jobs/{job_pk['job_id']}/diagnostic-log")
+            self.assertEqual(diag_resp.status_code, 200, diag_resp.text)
+            report = diag_resp.json()["report"]
+            self.assertTrue(report["summary"]["error_details"])
+            self.assertTrue(report["summary"]["logs"])
+
+            rcp_id = job_pk["receipt"]["receipt_id"]
+            for fmt, expect_token in (
+                ("log", "异常诊断明细"),
+                ("md", "## 异常诊断明细"),
+                ("html", "异常诊断明细"),
+                ("json", "error_details"),
+            ):
+                dl_j = client.get(f"/api/modules/data_migrator/jobs/{job_pk['job_id']}/diagnostic-log/download?fmt={fmt}")
+                self.assertEqual(dl_j.status_code, 200, dl_j.text)
+                body_j = dl_j.content.decode("utf-8")
+                self.assertIn(expect_token, body_j)
+                self.assertIn("主键或唯一约束冲突", body_j)
+                self.assertNotIn("SuperSecretPassword999!", body_j)
+
+                dl_r = client.get(f"/api/modules/data_migrator/receipts/{rcp_id}/download?fmt={fmt}")
+                self.assertEqual(dl_r.status_code, 200, dl_r.text)
+                body_r = dl_r.content.decode("utf-8")
+                self.assertIn(expect_token, body_r)
+                self.assertIn("执行时间线日志" if fmt != "json" else "logs", body_r)
+                self.assertNotIn("SuperSecretPassword999!", body_r)
+
+            # 3) 触发目标准备阶段失败 (DELETE_INSERT 非法 WHERE 语法)：验证表状态正确标记 failed 且捕获精确失败 SQL
+            res_prep = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_diag_tgt",
+                    "write_mode": "delete_insert",
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "dim_customer",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_pk_conflict",
+                            "auto_create_target": False,
+                            "delete_where_sql": "non_existent_col_xyz = '1'",
+                            "column_mappings": [
+                                {"source_column": "cust_id", "target_column": "cust_id", "keep": True},
+                                {"source_column": "cust_name", "target_column": "cust_name", "keep": True},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(res_prep.status_code, 200, res_prep.text)
+            job_prep = res_prep.json()["job"]
+            self.assertEqual(job_prep["status"], "failed")
+            self.assertEqual(job_prep["table_states"][0]["status"], "failed")
+            prep_ed = job_prep["error_details"][0]
+            self.assertEqual(prep_ed["stage"], "prepare")
+            self.assertIn("DELETE FROM", prep_ed["sql"])
+            self.assertIn("non_existent_col_xyz", prep_ed["sql"])
+
+            # 4) 验证诊断脱敏器严防密码与私有路径泄露
+            from dataog_plugins.data_migrator.diagnostics import sanitize_diagnostic_text
+
+            scrubbed = sanitize_diagnostic_text(
+                "connect failed postgres://admin:TopSecret88@10.0.0.1/db password=MyPwd123 /Users/u/.dataog_vault/x.db",
+                secrets=("TopSecret88", "MyPwd123"),
+            )
+            self.assertNotIn("TopSecret88", scrubbed)
+            self.assertNotIn("MyPwd123", scrubbed)
+            self.assertNotIn(".dataog_vault", scrubbed)
+
+            # 5) 验证目标目录接口 /target/catalog 突破 500 上限并返回 truncated 标记与精确总匹配数
+            fake_big_tree = {
+                "schemas": [{"schema_name": "ods"}],
+                "tables": [{"schema_name": "ods", "table_name": f"tgt_t_{i:04d}", "object_type": "TABLE"} for i in range(1200)],
+            }
+            orig_get_tree = ctx.metadata_hub.get_catalog_tree
+            ctx.metadata_hub.get_catalog_tree = lambda cid, **kw: fake_big_tree if cid == "conn_diag_tgt" else orig_get_tree(cid, **kw)  # type: ignore[method-assign]
+            try:
+                r_500 = client.get("/api/modules/data_migrator/target/catalog?connection_id=conn_diag_tgt&limit=500").json()
+                self.assertTrue(r_500["ok"])
+                self.assertEqual(len(r_500["tables"]), 500)
+                self.assertEqual(r_500["total_matched"], 1200)
+                self.assertTrue(r_500["truncated"])
+
+                r_q = client.get("/api/modules/data_migrator/target/catalog?connection_id=conn_diag_tgt&schema_name=ods&query=tgt_t_1199&limit=500").json()
+                self.assertEqual(r_q["total_matched"], 1)
+                self.assertFalse(r_q["truncated"])
+                self.assertEqual(r_q["tables"][0]["table_name"], "tgt_t_1199")
+
+                r_all = client.get("/api/modules/data_migrator/target/catalog?connection_id=conn_diag_tgt&limit=2000").json()
+                self.assertEqual(len(r_all["tables"]), 1200)
+                self.assertFalse(r_all["truncated"])
+            finally:
+                ctx.metadata_hub.get_catalog_tree = orig_get_tree  # type: ignore[method-assign]
+
 
 if __name__ == "__main__":
     unittest.main()

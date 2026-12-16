@@ -9,6 +9,12 @@ import json
 import uuid
 from typing import Any, Dict, List, Optional
 
+from .diagnostics import (
+    collect_unified_error_details,
+    format_diagnostic_report_text,
+    stage_label,
+)
+
 
 def _now_str() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -187,20 +193,121 @@ def attach_reconcile_to_receipt(store: Any, job_id: str, reconcile_result: Dict[
         )
 
 
+def render_receipt_log(receipt: Dict[str, Any], fmt: str = "log") -> str:
+    """生成可供查看与离线归档的详细 `.log` 文本或 `.md` Markdown 诊断摘要."""
+    return format_diagnostic_report_text(receipt, format_kind=fmt)
+
+
 def render_receipt_html(receipt: Dict[str, Any]) -> str:
-    """生成独立可归档打印的 Apple Pay 风格离线验收 HTML 凭证."""
+    """生成独立可归档打印的 Apple Pay 风格离线验收与失败诊断 HTML 凭证."""
     esc = html.escape
     summary = receipt.get("summary") or {}
     reconcile = receipt.get("reconcile") or {}
-    tables = summary.get("tables") or []
-    rows_html = []
+    job_meta = summary.get("job_meta") if isinstance(summary.get("job_meta"), dict) else {}
+    tables = summary.get("tables") or receipt.get("table_states") or []
+    failed_shards = summary.get("failed_shards_detail") or []
+    fallback_reasons = summary.get("fallback_reasons") or []
+    sidecar_stderr = summary.get("sidecar_stderr") or []
+    logs = summary.get("logs") or []
+    err_details = collect_unified_error_details(summary, fallback_error_msg=str(receipt.get("error_msg") or ""))
+
+    rows_html: List[str] = []
     for t in tables:
+        st_str = str(t.get("status") or "")
+        st_cls = "st-ok" if st_str == "done" else ("st-err" if st_str == "failed" else "st-warn")
+        extra_bits: List[str] = []
+        if t.get("fallback_reason"):
+            extra_bits.append(f"<div class='sub warn'>Rust 降级：{esc(str(t['fallback_reason']))}</div>")
+        t_errs = t.get("errors") or []
+        if t_errs:
+            extra_bits.append(f"<div class='sub err'>异常：{esc(str(t_errs[0]))}" + (f"（共 {len(t_errs)} 项）" if len(t_errs) > 1 else "") + "</div>")
+        proofs = t.get("sql_proofs") or []
+        if proofs:
+            proof_txt = "\n\n".join(str(p) for p in proofs[:20])
+            extra_bits.append(
+                f"<details class='sql-det'><summary>SQL 存证 ({len(proofs)} 条)</summary><pre>{esc(proof_txt)}</pre></details>"
+            )
+        tgt_suffix = f" → {t.get('tgt_key')}" if t.get("tgt_key") else ""
         rows_html.append(
-            f"<tr><td><code>{esc(str(t.get('table_key') or ''))}</code></td>"
-            f"<td>{int(t.get('rows_done') or 0):,}</td>"
-            f"<td>{esc(str(t.get('status') or ''))}</td>"
+            f"<tr><td><code>{esc(str(t.get('table_key') or '') + tgt_suffix)}</code>{''.join(extra_bits)}</td>"
+            f"<td class='num'>{int(t.get('rows_done') or 0):,}</td>"
+            f"<td><span class='pill {st_cls}'>{esc(st_str)}</span></td>"
             f"<td>{esc(str(t.get('highway') or ''))}</td></tr>"
         )
+
+    err_cards_html: List[str] = []
+    for idx, ed in enumerate(err_details, start=1):
+        badges = [f"<span class='pill st-err'>{esc(str(ed.get('category') or '执行异常'))}</span>"]
+        badges.append(f"<span class='pill st-muted'>{esc(str(ed.get('stage_label') or stage_label(ed.get('stage') or '')))}</span>")
+        if ed.get("sqlstate"):
+            badges.append(f"<span class='pill st-warn'><code>{esc(str(ed['sqlstate']))}</code></span>")
+        if ed.get("error_type"):
+            badges.append(f"<span class='pill st-muted'><code>{esc(str(ed['error_type']))}</code></span>")
+        scope_parts = []
+        if ed.get("table_key"):
+            scope_parts.append(str(ed["table_key"]) + (f" → {ed['tgt_key']}" if ed.get("tgt_key") else ""))
+        if ed.get("shard_label"):
+            scope_parts.append(f"分片 {ed['shard_label']}")
+        if ed.get("partition_name"):
+            scope_parts.append(f"分区 {ed['partition_name']}")
+        if ed.get("ts"):
+            scope_parts.append(str(ed["ts"]))
+        extra_blocks: List[str] = []
+        if ed.get("predicate_sql"):
+            extra_blocks.append(f"<div class='kv'><b>分片条件：</b><code>{esc(str(ed['predicate_sql']))}</code></div>")
+        if ed.get("db_detail"):
+            extra_blocks.append(f"<div class='kv'><b>数据库诊断：</b>{esc(str(ed['db_detail']))}</div>")
+        if ed.get("cause"):
+            extra_blocks.append(f"<div class='kv'><b>底层原因：</b>{esc(str(ed['cause']))}</div>")
+        if ed.get("hint"):
+            extra_blocks.append(f"<div class='hint'><b>排查建议：</b>{esc(str(ed['hint']))}</div>")
+        if ed.get("sql"):
+            extra_blocks.append(f"<details class='sql-det' open><summary>关联失败 SQL</summary><pre>{esc(str(ed['sql']))}</pre></details>")
+        if ed.get("traceback_tail"):
+            extra_blocks.append(f"<details class='sql-det'><summary>调用栈尾部</summary><pre>{esc(str(ed['traceback_tail']))}</pre></details>")
+        err_cards_html.append(
+            f"<div class='err-card'>"
+            f"<div class='err-hd'><b>#{idx}</b> {''.join(badges)}</div>"
+            f"{('<div class=\"err-scope\">' + esc(' · '.join(scope_parts)) + '</div>') if scope_parts else ''}"
+            f"<pre class='err-msg'>{esc(str(ed.get('message') or ''))}</pre>"
+            f"{''.join(extra_blocks)}"
+            f"</div>"
+        )
+
+    shard_rows_html: List[str] = []
+    for sh in failed_shards:
+        s_lbl = sh.get("shard_label") or sh.get("label") or f"#{sh.get('shard_idx', '')}"
+        cond = " · ".join(x for x in (sh.get("partition_name") or "", sh.get("predicate_sql") or "") if x)
+        shard_rows_html.append(
+            f"<tr><td><code>{esc(str(sh.get('table_key') or '-'))}</code></td>"
+            f"<td>{esc(str(s_lbl))}</td>"
+            f"<td><code>{esc(cond or '-')}</code></td>"
+            f"<td class='num'>{int(sh.get('rows_done') or 0):,} / {int(sh.get('elapsed_ms') or 0)} ms</td>"
+            f"<td class='err'>{esc(str(sh.get('error_msg') or ''))}</td></tr>"
+        )
+
+    log_rows_html: List[str] = []
+    for entry in logs:
+        if not isinstance(entry, dict):
+            continue
+        lv = str(entry.get("level") or "INFO").upper()
+        lv_cls = "st-err" if lv == "ERROR" else ("st-warn" if lv == "WARN" else "st-muted")
+        scope = " / ".join(x for x in (str(entry.get("table_key") or ""), str(entry.get("shard_label") or "")) if x)
+        msg_html = esc(str(entry.get("message") or ""))
+        if entry.get("detail"):
+            msg_html += f"<div class='sub'>{esc(str(entry['detail']))}</div>"
+        if entry.get("hint"):
+            msg_html += f"<div class='sub warn'>建议：{esc(str(entry['hint']))}</div>"
+        if entry.get("sql"):
+            msg_html += f"<details class='sql-det'><summary>SQL</summary><pre>{esc(str(entry['sql']))}</pre></details>"
+        log_rows_html.append(
+            f"<tr><td class='num nowrap'>{esc(str(entry.get('ts') or ''))}</td>"
+            f"<td><span class='pill {lv_cls}'>{esc(lv)}</span></td>"
+            f"<td class='nowrap'>{esc(str(entry.get('stage_label') or stage_label(entry.get('stage') or '')))}</td>"
+            f"<td><code>{esc(scope or '-')}</code></td>"
+            f"<td>{msg_html}</td></tr>"
+        )
+
     rec_rows = []
     for rt in reconcile.get("tables") or []:
         rec_rows.append(
@@ -208,31 +315,69 @@ def render_receipt_html(receipt: Dict[str, Any]) -> str:
             f"<td>{rt.get('source_rows', '-')}</td><td>{rt.get('target_rows', '-')}</td>"
             f"<td>{rt.get('row_diff', '-')}</td><td>{'一致' if rt.get('matched') else '存在差异'}</td></tr>"
         )
+
+    meta_strip = ""
+    if job_meta:
+        meta_bits = [
+            f"方言 {job_meta.get('src_db_type') or '-'} → {job_meta.get('tgt_db_type') or '-'}",
+            f"写入策略 {job_meta.get('write_mode') or '-'}",
+            f"并发 读{job_meta.get('reader_concurrency') or '-'} / 写{job_meta.get('writer_concurrency') or '-'} / {job_meta.get('table_concurrency') or '-'}表",
+        ]
+        if job_meta.get("started_at"):
+            meta_bits.append(f"起止 {job_meta.get('started_at')} ~ {job_meta.get('finished_at') or '-'}")
+        meta_strip = f"<div class='meta-strip'>{esc(' · '.join(meta_bits))}</div>"
+
+    fallback_block = ""
+    if fallback_reasons or sidecar_stderr:
+        fb_items = "".join(f"<li><b>[降级]</b> {esc(str(x))}</li>" for x in fallback_reasons)
+        se_items = "".join(f"<li><b>[Sidecar stderr]</b> <code>{esc(str(x))}</code></li>" for x in sidecar_stderr)
+        fallback_block = f"<h3>引擎降级与 Sidecar 诊断</h3><ul class='fb-list'>{fb_items}{se_items}</ul>"
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
-<title>Data.O.G 数据迁移验收凭证 · {esc(str(receipt.get('receipt_id', '')))}</title>
+<title>Data.O.G 数据迁移诊断与验收凭证 · {esc(str(receipt.get('receipt_id') or receipt.get('job_id') or ''))}</title>
 <style>
-body{{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:32px}}
-.card{{max-width:780px;margin:0 auto;background:#fff;border-radius:16px;padding:32px;box-shadow:0 8px 30px rgba(0,0,0,.06)}}
-h1{{margin:0 0 6px;font-size:20px}} .meta{{color:#6e6e73;font-size:13px;margin-bottom:20px}}
-.grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:20px 0}}
+body{{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;background:#f5f5f7;color:#1d1d1f;margin:0;padding:28px}}
+.card{{max-width:940px;margin:0 auto;background:#fff;border-radius:16px;padding:30px;box-shadow:0 8px 30px rgba(0,0,0,.06)}}
+h1{{margin:0 0 6px;font-size:20px}} h3{{margin:22px 0 8px;font-size:15px}}
+.meta{{color:#6e6e73;font-size:13px;margin-bottom:6px}}
+.meta-strip{{color:#48484a;font-size:12px;background:#f5f5f7;padding:8px 12px;border-radius:10px;margin:10px 0 16px}}
+.grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}}
 .kpi{{background:#f5f5f7;border-radius:12px;padding:12px;text-align:center}}
 .kpi b{{display:block;font-size:18px;font-variant-numeric:tabular-nums}} .kpi span{{font-size:12px;color:#6e6e73}}
-table{{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}}
-th,td{{padding:9px 10px;border-bottom:1px solid #e5e5ea;text-align:left}}
-th{{color:#6e6e73;font-weight:600}} code{{font-family:ui-monospace,Menlo,monospace}}
+table{{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px}}
+th,td{{padding:8px 10px;border-bottom:1px solid #e5e5ea;text-align:left;vertical-align:top}}
+th{{color:#6e6e73;font-weight:600;background:#fafafa}} code{{font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all}}
+.num{{font-variant-numeric:tabular-nums}} .nowrap{{white-space:nowrap}}
+.pill{{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;margin-right:4px}}
+.st-ok{{background:#e8f8ee;color:#1b7f3b}} .st-err{{background:#fdecec;color:#c62828}} .st-warn{{background:#fff4e0;color:#9a5b00}} .st-muted{{background:#efeff4;color:#48484a}}
+.err-card{{border:1px solid #f5c2c2;background:#fff9f9;border-radius:12px;padding:12px 14px;margin:10px 0}}
+.err-hd{{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:6px}}
+.err-scope{{font-size:12px;color:#6e6e73;margin-bottom:6px}}
+.err-msg{{margin:6px 0;padding:8px 10px;background:#fff;border:1px solid #f2dede;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,monospace;font-size:12px;color:#9b1c1c}}
+.kv{{font-size:12.5px;margin:4px 0;color:#3a3a3c}}
+.hint{{font-size:12.5px;margin:8px 0 4px;padding:8px 10px;background:#fff8eb;border-left:3px solid #f59e0b;border-radius:6px;color:#78350f}}
+.sub{{font-size:11.5px;margin-top:4px;color:#6e6e73}} .sub.err,.err{{color:#c62828}} .sub.warn{{color:#9a5b00}}
+.sql-det{{margin-top:6px}} .sql-det summary{{cursor:pointer;font-size:12px;color:#0071e3}}
+.sql-det pre{{margin:6px 0 0;padding:8px 10px;background:#f5f5f7;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:11.5px;max-height:260px;overflow:auto}}
+.fb-list{{font-size:12.5px;padding-left:18px;color:#48484a}}
 .sha{{margin-top:24px;padding-top:14px;border-top:1px solid #e5e5ea;font-size:12px;color:#6e6e73;word-break:break-all}}
 </style></head><body><div class="card">
-<h1>Data.O.G 数据迁移验收凭证</h1>
-<div class="meta">{esc(str(receipt.get('receipt_id','')))} · {esc(str(receipt.get('source_label','')))} → {esc(str(receipt.get('target_label','')))} · {esc(str(receipt.get('created_at','')))}</div>
+<h1>Data.O.G 数据迁移诊断与验收凭证</h1>
+<div class="meta">{esc(str(receipt.get('receipt_id') or receipt.get('job_id') or ''))} · {esc(str(receipt.get('source_label') or receipt.get('src_label') or ''))} → {esc(str(receipt.get('target_label') or receipt.get('tgt_label') or ''))} · {esc(str(receipt.get('created_at') or receipt.get('finished_at') or ''))}</div>
+{meta_strip}
 <div class="grid">
 <div class="kpi"><b>{esc(str(receipt.get('status','')))}</b><span>作业状态</span></div>
-<div class="kpi"><b>{int(summary.get('total_rows') or 0):,}</b><span>写入行数</span></div>
+<div class="kpi"><b>{int(summary.get('total_rows') if summary.get('total_rows') is not None else (receipt.get('rows_done') or 0)):,}</b><span>写入行数</span></div>
 <div class="kpi"><b>{esc(str(receipt.get('engine_used') or '-'))}</b><span>执行引擎</span></div>
-<div class="kpi"><b>{int(receipt.get('elapsed_ms') or 0)} ms</b><span>总耗时</span></div>
+<div class="kpi"><b>{int(receipt.get('elapsed_ms') or 0):,} ms</b><span>总耗时</span></div>
 </div>
+{('<h3>异常诊断明细 (' + str(len(err_cards_html)) + ' 项)</h3>' + ''.join(err_cards_html)) if err_cards_html else ''}
+{('<h3>失败分片清单 (' + str(len(shard_rows_html)) + ' 片)</h3><table><thead><tr><th>表对象</th><th>分片</th><th>分区 / 条件</th><th>进度 / 耗时</th><th>错误摘要</th></tr></thead><tbody>' + ''.join(shard_rows_html) + '</tbody></table>') if shard_rows_html else ''}
+{fallback_block}
 <h3>对象迁移明细</h3>
 <table><thead><tr><th>表对象</th><th>写入行数</th><th>状态</th><th>通道</th></tr></thead><tbody>{''.join(rows_html) or '<tr><td colspan="4">无对象明细</td></tr>'}</tbody></table>
 {('<h3>跨库轧差验收</h3><table><thead><tr><th>表对象</th><th>源行数</th><th>目标行数</th><th>差值</th><th>结论</th></tr></thead><tbody>' + ''.join(rec_rows) + '</tbody></table>') if rec_rows else ''}
-<div class="sha">SHA-256 完整性存证：<code>{esc(str(receipt.get('sha256_digest','')))}</code> · 验签状态：{'有效' if receipt.get('digest_valid') else '异常'}</div>
+{('<h3>执行时间线日志 (' + str(len(log_rows_html)) + ' 条)</h3><table><thead><tr><th>时间</th><th>级别</th><th>阶段</th><th>对象</th><th>日志内容</th></tr></thead><tbody>' + ''.join(log_rows_html) + '</tbody></table>') if log_rows_html else ''}
+<div class="sha">SHA-256 完整性存证：<code>{esc(str(receipt.get('sha256_digest') or '-'))}</code> · 验签状态：{'有效' if receipt.get('digest_valid') else ('未生成' if not receipt.get('sha256_digest') else '异常')}</div>
 </div></body></html>"""

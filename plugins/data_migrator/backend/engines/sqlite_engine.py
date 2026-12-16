@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Sequence
 
 from ..type_mapper import qualify_table, quote_ident
-from .base import BaseProtocolAdapter
+from .base import BaseProtocolAdapter, _tag_exc, resolve_target_key_cols
 
 
 class SqliteAdapter(BaseProtocolAdapter):
@@ -57,10 +57,11 @@ class SqliteAdapter(BaseProtocolAdapter):
     ) -> str:
         fq_stg = qualify_table(schema_name, staging_table, "SQLITE")
         fq_tgt = qualify_table(schema_name, target_table, "SQLITE")
-        keys = [k for k in key_cols if k in target_cols]
+        keys = resolve_target_key_cols(key_cols, target_cols)
         if not keys:
             raise ValueError("SQLite 主键合并模式必须至少指定 1 个主键列")
-        non_keys = [c for c in target_cols if c not in keys]
+        key_lowers = {k.lower() for k in keys}
+        non_keys = [c for c in target_cols if c.lower() not in key_lowers]
         cols_csv = ", ".join(quote_ident(c, "SQLITE") for c in target_cols)
         keys_csv = ", ".join(quote_ident(k, "SQLITE") for k in keys)
         if non_keys:
@@ -80,6 +81,13 @@ class SqliteAdapter(BaseProtocolAdapter):
         try:
             cur.execute(sql)
             raw_conn.commit()
+        except BaseException as exc:
+            _tag_exc(exc, stage="merge", sql=sql)
+            try:
+                raw_conn.rollback()
+            except Exception:
+                pass
+            raise
         finally:
             cur.close()
         return sql

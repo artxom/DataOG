@@ -626,7 +626,7 @@ def run_sidecar_ipc_job(
     def _stderr_drainer() -> None:
         try:
             for chunk in proc.stderr:
-                if len(stderr_chunks) < 64:
+                if len(stderr_chunks) < 128:
                     stderr_chunks.append(chunk)
         except Exception:
             pass
@@ -715,7 +715,9 @@ def run_sidecar_ipc_job(
                 pass
         err_txt = "".join(stderr_chunks).strip()
         if active_exc is None and rc != 0 and not final_result:
-            raise RuntimeError(f"Rust Sidecar 异常退出 (code={rc}): {err_txt[:400]}")
+            raise RuntimeError(f"Rust Sidecar 异常退出 (code={rc}): {err_txt[:1200]}")
+        if isinstance(final_result, dict) and err_txt:
+            final_result["stderr_tail"] = err_txt[-4000:]
     return final_result
 
 
@@ -764,6 +766,7 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
                     ddl_cols,
                     tgt_dt,
                     primary_keys=t.get("key_columns") or [],
+                    enforce_financial_guard=bool(t.get("auto_create_target", True)),
                 )
             except Exception:
                 pass

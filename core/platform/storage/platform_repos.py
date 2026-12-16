@@ -574,28 +574,20 @@ class _PlatformReposMixin:
                     )
                 )
 
-            if target_schema:
-                for sch, tbl in list(existing_map.keys()):
-                    if sch == target_schema and (sch, tbl) not in incoming_keys:
-                        conn.execute(
-                            "DELETE FROM meta_tables WHERE connection_id = ? AND schema_name = ? AND table_name = ?",
-                            (connection_id, sch, tbl),
-                        )
-                        conn.execute(
-                            "DELETE FROM meta_columns WHERE connection_id = ? AND schema_name = ? AND table_name = ?",
-                            (connection_id, sch, tbl),
-                        )
-            else:
-                for sch, tbl in list(existing_map.keys()):
-                    if (sch, tbl) not in incoming_keys:
-                        conn.execute(
-                            "DELETE FROM meta_tables WHERE connection_id = ? AND schema_name = ? AND table_name = ?",
-                            (connection_id, sch, tbl),
-                        )
-                        conn.execute(
-                            "DELETE FROM meta_columns WHERE connection_id = ? AND schema_name = ? AND table_name = ?",
-                            (connection_id, sch, tbl),
-                        )
+            stale_keys = [
+                (connection_id, sch, tbl)
+                for sch, tbl in existing_map.keys()
+                if (not target_schema or sch == target_schema) and (sch, tbl) not in incoming_keys
+            ]
+            if stale_keys:
+                conn.executemany(
+                    "DELETE FROM meta_tables WHERE connection_id = ? AND schema_name = ? AND table_name = ?",
+                    stale_keys,
+                )
+                conn.executemany(
+                    "DELETE FROM meta_columns WHERE connection_id = ? AND schema_name = ? AND table_name = ?",
+                    stale_keys,
+                )
 
             if table_rows:
                 conn.executemany(

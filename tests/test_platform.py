@@ -4037,6 +4037,316 @@ class TestDataOGPlatformFoundation(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_metadata_catalog_no_3000_table_cap_and_large_tree_render(self) -> None:
+        """验证 PG/DWS、MySQL、JDBC 与 Inceptor 目录探查全面解除 3000 表截断上限，且 DatabaseTree 流畅承载 >3000 表."""
+        from core.platform.context import PlatformContext
+        from core.platform.driver_manager import JdbcConnectionAdapter
+        from core.platform.inceptor_client import InceptorThriftClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctx = PlatformContext(private_root=tmpdir, legacy_data_dir="")
+            try:
+                # 1. PG / DWS 目录探查：验证无 LIMIT 3000，跨 Schema 共 3500 张表完整入库缓存
+                pg_prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn_pg_big",
+                        "name": "超大DWS数仓",
+                        "db_type": "DWS",
+                        "host": "127.0.0.1",
+                        "port": 8000,
+                        "dbname": "dw_big",
+                        "default_schema": "ods",
+                    }
+                )
+                pg_sqls: List[str] = []
+                pg_rows = [
+                    ("ods" if i < 2000 else "dwd", f"t_big_{i:05d}", f"表{i}", "", "r")
+                    for i in range(3500)
+                ]
+
+                class _BigPgCur:
+                    def __init__(self) -> None:
+                        self._last = ""
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def execute(self, sql: str, params: Any = None) -> None:
+                        self._last = sql
+                        pg_sqls.append(sql)
+
+                    def fetchone(self):
+                        if "current_schema" in self._last:
+                            return ("ods",)
+                        return None
+
+                    def fetchall(self):
+                        if "FROM pg_catalog.pg_namespace" in self._last:
+                            return [("ods",), ("dwd",)]
+                        if "FROM pg_catalog.pg_class" in self._last:
+                            return pg_rows
+                        return []
+
+                class _BigPgConn:
+                    autocommit = True
+
+                    def cursor(self):
+                        return _BigPgCur()
+
+                    def rollback(self) -> None:
+                        pass
+
+                with mock.patch.object(
+                    ctx.connection_hub,
+                    "probe_session",
+                    return_value=contextlib.nullcontext(_BigPgConn()),
+                ):
+                    pg_tree = ctx.metadata_hub.refresh_catalog(pg_prof.connection_id)
+                pg_cat_sql = next(s for s in pg_sqls if "FROM pg_catalog.pg_class" in s)
+                self.assertNotIn("LIMIT 3000", pg_cat_sql.upper())
+                self.assertEqual(len(pg_tree["tables"]), 3500)
+                self.assertTrue(any(t["table_name"] == "t_big_03499" and t["schema_name"] == "dwd" for t in pg_tree["tables"]))
+
+                # 2. MySQL 目录探查：全库与单 Schema 均无 LIMIT 3000，完整返回 3400 张表
+                my_prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn_my_big",
+                        "name": "超大MySQL",
+                        "db_type": "MYSQL",
+                        "host": "127.0.0.1",
+                        "port": 3306,
+                        "dbname": "biz_big",
+                        "default_schema": "biz_big",
+                    }
+                )
+                my_sqls: List[str] = []
+                my_rows = [("biz_big", f"m_tbl_{i:05d}", "BASE TABLE", "", 10) for i in range(3400)]
+
+                class _BigMyCur:
+                    def __init__(self) -> None:
+                        self._last = ""
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *args):
+                        return False
+
+                    def execute(self, sql: str, params: Any = None) -> None:
+                        self._last = sql
+                        my_sqls.append(sql)
+
+                    def fetchall(self):
+                        if "information_schema.SCHEMATA" in self._last:
+                            return [("biz_big",)]
+                        if "information_schema.TABLES" in self._last:
+                            return my_rows
+                        return []
+
+                class _BigMyConn:
+                    def cursor(self):
+                        return _BigMyCur()
+
+                my_schemas, my_tables = ctx.metadata_hub._probe_mysql_catalog(_BigMyConn(), my_prof, None)
+                self.assertEqual(len(my_tables), 3400)
+                self.assertEqual(my_schemas[0].table_count, 3400)
+                self.assertFalse(any("LIMIT 3000" in s.upper() for s in my_sqls))
+                my_sqls.clear()
+                _, my_tables_single = ctx.metadata_hub._probe_mysql_catalog(_BigMyConn(), my_prof, "biz_big")
+                self.assertEqual(len(my_tables_single), 3400)
+                self.assertFalse(any("LIMIT 3000" in s.upper() for s in my_sqls))
+
+                # 3. 通用 JDBC 目录探查：无 3000 截断且调用 setFetchSize(1000)
+                class _BigJdbcRS:
+                    def __init__(self, rows: List[Dict[str, str]]) -> None:
+                        self._rows = rows
+                        self._idx = -1
+                        self.fetch_size = 0
+
+                    def setFetchSize(self, sz: int) -> None:
+                        self.fetch_size = sz
+
+                    def next(self) -> bool:
+                        self._idx += 1
+                        return self._idx < len(self._rows)
+
+                    def getString(self, col: Any) -> str:
+                        row = self._rows[self._idx]
+                        if isinstance(col, int):
+                            return list(row.values())[col - 1]
+                        return row.get(str(col), "")
+
+                    def close(self) -> None:
+                        pass
+
+                jdbc_rs_tbls = _BigJdbcRS(
+                    [
+                        {"TABLE_CAT": "", "TABLE_SCHEM": "DM_BIZ", "TABLE_NAME": f"DM_T_{i:05d}", "TABLE_TYPE": "TABLE", "REMARKS": ""}
+                        for i in range(3300)
+                    ]
+                )
+                raw_jdbc = mock.MagicMock()
+                dbmd = mock.MagicMock()
+                dbmd.getSchemas.return_value = _BigJdbcRS([{"TABLE_SCHEM": "DM_BIZ"}])
+                dbmd.getTables.return_value = jdbc_rs_tbls
+                raw_jdbc.getMetaData.return_value = dbmd
+                jdbc_prof = ctx.connection_hub.save_profile(
+                    {
+                        "connection_id": "conn_dm_big",
+                        "name": "超大达梦库",
+                        "driver_track": "JDBC",
+                        "db_type": "DM8",
+                        "jdbc_url": "jdbc:dm://127.0.0.1:5236/DAMENG",
+                    }
+                )
+                j_schemas, j_tables = ctx.metadata_hub._probe_jdbc_catalog(JdbcConnectionAdapter(raw_jdbc), jdbc_prof, None)
+                self.assertEqual(len(j_tables), 3300)
+                self.assertEqual(j_schemas[0].table_count, 3300)
+                self.assertEqual(jdbc_rs_tbls.fetch_size, 1000)
+
+                # 4. InceptorThriftClient.execute_query(max_rows=0) 真分页多轮 FetchResults 拉取 >3000 行
+                inc_client = InceptorThriftClient("127.0.0.1", 10000, "ods", "hive", "", "NOSASL")
+                inc_client._session_handle = (b"guid", b"sec")
+                pages = [
+                    [[f"inc_t_{i:05d}"] for i in range(0, 1500)],
+                    [[f"inc_t_{i:05d}"] for i in range(1500, 3250)],
+                    [],
+                ]
+                page_idx = {"i": 0}
+                inc_client._execute_statement_raw = lambda sql: (b"OPH", True)  # type: ignore[method-assign]
+                inc_client._close_operation = lambda op: None  # type: ignore[method-assign]
+                inc_client._send_framed_rpc = lambda method, body: b"OK"  # type: ignore[method-assign]
+                inc_client._parse_thrift_message = lambda data: {0: {1: {1: 0}, 3: {"p": page_idx["i"]}}}  # type: ignore[method-assign]
+
+                def _fake_extract(rs: Dict[int, Any]) -> List[List[Any]]:
+                    cur = pages[page_idx["i"]]
+                    page_idx["i"] += 1
+                    return cur
+
+                inc_client._extract_rows_from_rowset = _fake_extract  # type: ignore[method-assign]
+                all_inc_rows = inc_client.execute_query("SHOW TABLES IN ods", max_rows=0)
+                self.assertEqual(len(all_inc_rows), 3250)
+                self.assertEqual(all_inc_rows[-1][0], "inc_t_03249")
+
+                # 5. 前端 DatabaseTree 渐进渲染与全量检索验证（仅当本机存在 node 时执行）
+                import shutil as _shutil
+                import subprocess as _subprocess
+
+                node_bin = _shutil.which("node")
+                if node_bin:
+                    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                    js_script = r"""
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+class FakeNode {
+  constructor(tag) {
+    this.tagName = String(tag || "DIV").toUpperCase();
+    this.children = [];
+    this.className = "";
+    this.style = {};
+    this.dataset = {};
+    this.listeners = {};
+    this.textContent = "";
+    this.value = "";
+    this.attributes = {};
+    this._cls = new Set();
+    this.classList = {
+      add: (...a) => a.forEach((x) => this._cls.add(x)),
+      remove: (...a) => a.forEach((x) => this._cls.delete(x)),
+      toggle: (x, f) => (f === undefined ? (this._cls.has(x) ? this._cls.delete(x) : this._cls.add(x)) : (f ? this._cls.add(x) : this._cls.delete(x))),
+      contains: (x) => this._cls.has(x),
+    };
+  }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  replaceChildren(...nodes) { this.children = []; for (const n of nodes) this.appendChild(n); }
+  appendChild(ch) {
+    if (!ch) return ch;
+    if (ch.tagName === "FRAGMENT") {
+      for (const item of ch.children) this.children.push(item);
+      ch.children = [];
+      return ch;
+    }
+    this.children.push(ch);
+    return ch;
+  }
+  addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+  click() { for (const fn of this.listeners.click || []) fn({ stopPropagation() {}, preventDefault() {}, target: this, currentTarget: this }); }
+  dispatchInput(val) { this.value = val; for (const fn of this.listeners.input || []) fn({ target: this }); }
+  querySelectorAll() { return []; }
+}
+globalThis.Node = FakeNode;
+globalThis.Element = FakeNode;
+globalThis.HTMLElement = FakeNode;
+globalThis.document = {
+  createElement: (t) => new FakeNode(t),
+  createElementNS: (_ns, t) => new FakeNode(t),
+  createTextNode: (txt) => Object.assign(new FakeNode("#TEXT"), { nodeType: 3, textContent: String(txt) }),
+  createDocumentFragment: () => new FakeNode("FRAGMENT"),
+};
+globalThis.window = { localStorage: { getItem: () => null, setItem: () => {} } };
+globalThis.localStorage = globalThis.window.localStorage;
+
+const root = process.argv[1];
+const { store } = await import(pathToFileURL(path.join(root, "static/js/core/state.js")).href);
+const { DatabaseTree } = await import(pathToFileURL(path.join(root, "static/js/ui/database_tree.js")).href);
+
+const bigTables = Array.from({ length: 3500 }, (_, i) => ({
+  schema_name: "ods",
+  table_name: `t_big_${String(i).padStart(5, "0")}`,
+  object_type: "TABLE",
+  table_comment: "",
+}));
+store.state.connections = [{ connection_id: "c_big", name: "BigDWS", db_type: "DWS", default_schema: "ods", ignored_schemas: [] }];
+store.state.catalogTrees = { c_big: { schemas: [{ schema_name: "ods", table_count: 3500, view_count: 0 }], tables: bigTables } };
+
+function findAll(node, pred, acc = []) {
+  if (!node || typeof node !== "object") return acc;
+  if (pred(node)) acc.push(node);
+  for (const ch of node.children || []) findAll(ch, pred, acc);
+  return acc;
+}
+
+const host = new FakeNode("div");
+const tree = new DatabaseTree(host, { selectionMode: "multi" });
+tree.expandedConns.add("c_big");
+tree.expandedSchemas.add("c_big::ods");
+tree.renderTreeBody();
+
+const initialRows = findAll(tree.treeBody, (n) => n.dataset?.tableKey !== undefined);
+if (initialRows.length !== 300) throw new Error(`Expected 300 initial rows, got ${initialRows.length}`);
+const loadMoreBtn = findAll(tree.treeBody, (n) => n.dataset?.action === "load_more_tables")[0];
+if (!loadMoreBtn) throw new Error("Expected load_more_tables button");
+loadMoreBtn.click();
+const afterMoreRows = findAll(tree.treeBody, (n) => n.dataset?.tableKey !== undefined);
+if (afterMoreRows.length !== 800) throw new Error(`Expected 800 rows after +500, got ${afterMoreRows.length}`);
+
+// 搜索第 3500 张表必须在全量内存中秒级命中
+tree.filterInput.dispatchInput("t_big_03499");
+await new Promise((r) => setTimeout(r, 160));
+const searchRows = findAll(tree.treeBody, (n) => n.dataset?.tableKey !== undefined);
+if (searchRows.length !== 1 || !searchRows[0].dataset.tableKey.endsWith("t_big_03499")) {
+  throw new Error(`Expected search to find t_big_03499, got ${searchRows.map((x) => x.dataset.tableKey)}`);
+}
+
+tree.destroy();
+console.log("LARGE_TREE_OK");
+"""
+                    proc = _subprocess.run(
+                        [node_bin, "--input-type=module", "-e", js_script, project_root],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                    self.assertIn("LARGE_TREE_OK", proc.stdout)
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

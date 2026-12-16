@@ -1,4 +1,4 @@
-# Data.O.G v5.3.0 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.3.1 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -68,9 +68,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.3.0，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.3.1，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.3.0 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.3.1 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -208,7 +208,8 @@ DataOG/
 | **`v5.1.1`** | `feat/explorer-paste-rows` → `main` | **「数据探查」在线编辑支持从 Excel / CSV 多行粘贴批量新增**：在可编辑结果网格直接 `⌘V` / `Ctrl+V`（或点 **`粘贴行`**）自动解析 Excel TSV / HTML 表格 / 逗号与分号 CSV 多行数据（含 RFC 4180 引号转义、内嵌换行与 BOM）并按原顺序插入为待提交 `INSERT` 草稿行；智能匹配物理列名与**中文字段注释表头**、自动跳过自增主键列、精确区分 `NULL` / `\N` / `DEFAULT` / 空串、无缝替换 `+ 新增行` 空白行；底部悬浮条新增 **`调整粘贴`** 打开 Apple HIG 列映射预览弹窗（支持实时改绑目标列、切分隔符、前 8 行写效果预览与单批次精准撤销），单次在线编辑批量上限同步提升至 `2000` 条（210 项测试全绿） |
 | **`v5.1.2`** | `feat/wiki-full-refresh-with-plugins` → `main` | **全功能实景 Wiki 手册全面刷新、三款官方扩展插件完整入驻与界面一键指定 Wiki `.zip` 自动解压融合**：全面重录核心应用 `v5.0.1–v5.1.2` 最新实景（含新版「数据比对」库对横幅/收件箱/左对齐 Diff 与「数据探查」Excel·CSV 多行粘贴新增），并新增 **便利工具箱 (`v1.2.0`)**、**数据迁移 (`v1.3.0`, Rust Sidecar 实景迁移与跨库轧差验收)**、**渤海银行行内平台对接 (`v1.0.4`)** 三款官方插件串讲视频与专章，总计 **10 支串讲视频 + 16 章 66 段步骤微视频（152 份媒体资产）**；新增 `WikiHub` 与左上角 `Data.O.G ▾ → 指定 Wiki 压缩包…` 及「系统配置 → 版本与升级」离线手册卡片，支持人工指定本地 `.zip` 路径或浏览上传并智能识别目录结构、安全原子解压至程序目录 `wiki/` 零重启生效；按干练务实同行标准重写全部解说与手册并加固双向红线守卫，修复 macOS `PingFang SC` 简体字幕渲染并完成离线/内嵌双模式 E2E 验收（211 项测试全绿） |
 | **`v5.2.0`** | `feat/svn-distribution-and-winlock-fix` → `main` | **SVN / Git 团队更新与插件双轨分发中枢、三态静默提醒闭环及 Windows `[WinError 5]` 文件锁根治**：新增 `core/platform/vcs_sync/distribution.py` 与 `/api/platform/vcs/distribution/*` 7 项接口，依托仓库 `_dataog_dist/` 同时支持「应用内验签推送/替换/下架」与「TortoiseSVN / Git 手工放包提交」，按同二级版本 (`X.Y.x`) 与插件 ABI/版本范围精准筛选并通过 Ed25519 + SHA-256 零信任验签；成员端同步自动弹出 Apple HIG 三态确认窗（**立即更新/安装 · 现在不安装 · 不再提示此版本/此插件**），配套顶栏静默胶囊、「版本同步 → 团队分发」管理页与一键重启生效；彻底修复 Windows 下 SVN 同步替换工作区偶发 `[WinError 5] 拒绝访问`（路径归一化、`TRUNCATE` 检查点、消除诊断探针未加锁直连、原子工作区文件名轮换 + 只读复制兜底、SVN `E720005` 自动清理重试、只读分片覆写与双层脱敏消除）（218 项测试全绿） |
-| **`v5.3.0`**（当前正式版） | `feat/major-cumulative-updates` → `main` | **同大版本起点累计增量更新体系 (`X.0.0 → X.Y.Z`) 与 GitHub Actions 自动契约校验**：将 `update_bootstrap.py`、`build_update_pack.py`、`UpdateHub` 与 `.github/workflows/ci.yml` 由「同二级版本 (`X.Y.0+`)」升级为「**同大版本累计 (`X.0.0+`)**」（例如 `5.3.0` 起默认以 `5.0.0` 为起点覆盖整个 `5.x` 跨小版本平滑直升，同时支持 `--min-base-version` / `DATAOG_UPDATE_MIN_BASE_VERSION` / `workflow_dispatch` 自定义安全底线与 CI 契约强校验）；同步升级团队分发 (`_dataog_dist/`) 大版本去重、旧版 `X.Y` 系列号兼容验签与旧包替换，以及前端版本/分发视图文案（219 项测试全绿） |
+| **`v5.3.0`** | `feat/major-cumulative-updates` → `main` | **同大版本起点累计增量更新体系 (`X.0.0 → X.Y.Z`) 与 GitHub Actions 自动契约校验**：将 `update_bootstrap.py`、`build_update_pack.py`、`UpdateHub` 与 `.github/workflows/ci.yml` 由「同二级版本 (`X.Y.0+`)」升级为「**同大版本累计 (`X.0.0+`)**」（例如 `5.3.0` 起默认以 `5.0.0` 为起点覆盖整个 `5.x` 跨小版本平滑直升，同时支持 `--min-base-version` / `DATAOG_UPDATE_MIN_BASE_VERSION` / `workflow_dispatch` 自定义安全底线与 CI 契约强校验）；同步升级团队分发 (`_dataog_dist/`) 大版本去重、旧版 `X.Y` 系列号兼容验签与旧包替换，以及前端版本/分发视图文案（219 项测试全绿） |
+| **`v5.3.1`**（当前正式版） | `fix/catalog-limit-and-migrator-diagnostics` → `main` | **全面解除数据源目录 `3000` 表采集上限、超大 Schema 目录树渐进渲染与 `data_migrator v1.4.0` 失败详细诊断日志**：移除 PG/DWS/openGauss/金仓、MySQL 家族、Inceptor（升级真分页 `FetchResults`）及自定义 JDBC 目录探查的 `3000` 表截断限制并优化 JDBC `setFetchSize(1000)` 与批量快照清理；前端 `DatabaseTree` 支持超 300 表渐进展开 (`+500`/`全部`)、大库搜索防抖与单 Schema 按需 `↻` 刷新；单仓同步发版官方插件 `data_migrator v1.4.0`（数据对比映射复用、自由异构智能配对与全阶段结构化失败诊断日志弹窗及 `.log`/`.md`/`.html`/`.json` 导出）（220 项测试全绿） |
 
 ---
 
@@ -219,7 +220,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（219 项，发布前本地执行）
+# 运行全量自动化单元测试（220 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

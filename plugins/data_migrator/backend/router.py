@@ -16,11 +16,12 @@ from core.platform.context import PlatformContext, get_platform_context
 from core.platform.http_utils import MEDIA_TYPE_HTML, MEDIA_TYPE_JSON, file_download_response, json_error
 
 from .archive import inspect_archive
-from .audit import get_receipt, list_receipts, render_receipt_html
+from .audit import get_receipt, list_receipts, render_receipt_html, render_receipt_log
 from .guard import WriteGuardBlockedError, list_connection_guards, update_connection_guard
 from .index_guard import list_index_backups, restore_index_backup
 from .schemas import (
     ArchiveInspectPayload,
+    CompareImportPayload,
     GuardUpdatePayload,
     JobResumePayload,
     JobStartPayload,
@@ -32,6 +33,7 @@ from .schemas import (
     ScheduleUpdatePayload,
     SidecarProbeConnPayload,
     SidecarSettingsPayload,
+    SmartMatchPayload,
 )
 from .service import DataMigratorService, get_live_job_snapshot
 from .sidecar_bridge import (
@@ -51,6 +53,78 @@ router = APIRouter(prefix="/api/modules/data_migrator", tags=["data_migrator"])
 @router.get("/overview")
 def api_overview(ctx: PlatformContext = Depends(get_platform_context)) -> Dict[str, Any]:
     return DataMigratorService(ctx).get_overview()
+
+
+# ---------- 数据对比映射复用、目标表元数据探测与智能列配对 ----------
+
+@router.get("/compare/catalog")
+def api_compare_catalog(ctx: PlatformContext = Depends(get_platform_context)) -> Dict[str, Any]:
+    return DataMigratorService(ctx).get_compare_catalog()
+
+
+@router.post("/compare/import-specs")
+def api_compare_import_specs(
+    payload: CompareImportPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).import_compare_specs(
+            link_id=payload.link_id,
+            table_keys=payload.table_keys,
+            reversed_direction=payload.reversed,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.get("/target/catalog")
+def api_target_catalog(
+    connection_id: str = Query(..., min_length=1),
+    schema_name: str = Query(default=""),
+    query: str = Query(default=""),
+    limit: int = Query(default=500, ge=1, le=5000),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).get_target_catalog(
+            connection_id,
+            schema_name=schema_name,
+            query=query,
+            limit=limit,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.get("/target/table-meta")
+def api_target_table_meta(
+    connection_id: str = Query(..., min_length=1),
+    schema_name: str = Query(default=""),
+    table_name: str = Query(..., min_length=1),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).get_target_table_meta(connection_id, schema_name, table_name)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/mapping/smart-match")
+def api_smart_match_columns(
+    payload: SmartMatchPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).smart_match_table_columns(
+            src_conn_id=payload.src_conn_id,
+            src_schema=payload.src_schema,
+            src_table=payload.src_table,
+            tgt_conn_id=payload.tgt_conn_id,
+            tgt_schema=payload.tgt_schema,
+            tgt_table=payload.tgt_table,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
 
 
 # ---------- 环境分级与默认只读写入保护锁 ----------
@@ -221,6 +295,43 @@ def api_get_job(
         return json_error(str(exc), 404)
 
 
+@router.get("/jobs/{job_id}/diagnostic-log")
+def api_get_job_diagnostic_log(
+    job_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        report = DataMigratorService(ctx).get_diagnostic_report(job_id)
+        return {"ok": True, "report": report}
+    except Exception as exc:
+        return json_error(str(exc), 404)
+
+
+@router.get("/jobs/{job_id}/diagnostic-log/download")
+def api_download_job_diagnostic_log(
+    job_id: str,
+    fmt: str = Query(default="log"),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        report = DataMigratorService(ctx).get_diagnostic_report(job_id)
+    except Exception as exc:
+        return json_error(str(exc), 404)
+    fmt_low = str(fmt or "log").strip().lower()
+    base_name = str(report.get("receipt_id") or report.get("job_id") or job_id)
+    if fmt_low == "json":
+        raw = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+        return file_download_response(raw, f"{base_name}_diagnostic.json", media_type=MEDIA_TYPE_JSON)
+    if fmt_low == "html":
+        html_bytes = render_receipt_html(report).encode("utf-8")
+        return file_download_response(html_bytes, f"{base_name}_diagnostic.html", media_type=MEDIA_TYPE_HTML)
+    if fmt_low in ("md", "markdown"):
+        md_bytes = render_receipt_log(report, fmt="md").encode("utf-8")
+        return file_download_response(md_bytes, f"{base_name}_diagnostic.md", media_type="text/markdown; charset=utf-8")
+    txt_bytes = render_receipt_log(report, fmt="log").encode("utf-8")
+    return file_download_response(txt_bytes, f"{base_name}_diagnostic.log", media_type="text/plain; charset=utf-8")
+
+
 @router.get("/jobs/{job_id}/events")
 async def api_job_events(
     job_id: str,
@@ -345,6 +456,17 @@ def api_run_plan(
         return json_error(str(exc), 400)
 
 
+@router.post("/plans/{plan_id}/refresh-compare")
+def api_refresh_plan_compare(
+    plan_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).refresh_plan_from_compare(plan_id)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
 @router.get("/plans/{plan_id}/cli-export")
 def api_export_plan_cli(
     plan_id: str,
@@ -389,15 +511,24 @@ def api_download_receipt(
     fmt: str = Query(default="html"),
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> Any:
-    DataMigratorService(ctx)
+    svc = DataMigratorService(ctx)
     rcp = get_receipt(ctx.store, receipt_id)
     if not rcp:
         return json_error(f"未找到回执记录: {receipt_id}", 404)
-    if str(fmt or "html").lower() == "json":
-        raw = json.dumps(rcp, ensure_ascii=False, indent=2).encode("utf-8")
-        return file_download_response(raw, f"{rcp['receipt_id']}.json", media_type=MEDIA_TYPE_JSON)
-    html_bytes = render_receipt_html(rcp).encode("utf-8")
-    return file_download_response(html_bytes, f"{rcp['receipt_id']}.html", media_type=MEDIA_TYPE_HTML)
+    enriched = svc.enrich_receipt_diagnostics(rcp)
+    fmt_low = str(fmt or "html").strip().lower()
+    if fmt_low == "json":
+        raw = json.dumps(enriched, ensure_ascii=False, indent=2).encode("utf-8")
+        return file_download_response(raw, f"{enriched['receipt_id']}.json", media_type=MEDIA_TYPE_JSON)
+    if fmt_low in ("log", "txt"):
+        txt_bytes = render_receipt_log(enriched, fmt="log").encode("utf-8")
+        ext = "txt" if fmt_low == "txt" else "log"
+        return file_download_response(txt_bytes, f"{enriched['receipt_id']}.{ext}", media_type="text/plain; charset=utf-8")
+    if fmt_low in ("md", "markdown"):
+        md_bytes = render_receipt_log(enriched, fmt="md").encode("utf-8")
+        return file_download_response(md_bytes, f"{enriched['receipt_id']}.md", media_type="text/markdown; charset=utf-8")
+    html_bytes = render_receipt_html(enriched).encode("utf-8")
+    return file_download_response(html_bytes, f"{enriched['receipt_id']}.html", media_type=MEDIA_TYPE_HTML)
 
 
 @router.get("/index-backups")

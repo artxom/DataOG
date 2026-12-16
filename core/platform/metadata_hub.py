@@ -1011,8 +1011,7 @@ class MetadataHub:
                          ELSE 2
                     END,
                     n.nspname ASC,
-                    c.relname ASC
-                LIMIT 3000;
+                    c.relname ASC;
                 """,
                 tuple(params),
             )
@@ -1803,7 +1802,7 @@ class MetadataHub:
         profile: ConnectionProfile,
         target_schema: Optional[str],
     ) -> Tuple[List[SchemaMeta], List[Dict[str, Any]]]:
-        db_rows = client.execute_query("SHOW DATABASES", max_rows=500)
+        db_rows = client.execute_query("SHOW DATABASES", max_rows=0)
         schema_names = [
             str(r[0]).strip()
             for r in db_rows
@@ -1821,10 +1820,10 @@ class MetadataHub:
             if not sch:
                 continue
             safe_db = validate_identifier(sch, "Inceptor库名")
-            tbl_rows = client.execute_query(f"SHOW TABLES IN {safe_db}", max_rows=3000)
+            tbl_rows = client.execute_query(f"SHOW TABLES IN {safe_db}", max_rows=0)
             view_names_lower: set[str] = set()
             try:
-                v_rows = client.execute_query(f"SHOW VIEWS IN {safe_db}", max_rows=3000)
+                v_rows = client.execute_query(f"SHOW VIEWS IN {safe_db}", max_rows=0)
                 for vr in v_rows:
                     if vr:
                         v_nm = str(vr[1] if len(vr) >= 2 and str(vr[0]).lower() == safe_db.lower() else vr[0]).strip()
@@ -2047,7 +2046,6 @@ class MetadataHub:
                     FROM information_schema.TABLES
                     WHERE LOWER(TABLE_SCHEMA) = LOWER(%s)
                     ORDER BY TABLE_SCHEMA ASC, TABLE_NAME ASC
-                    LIMIT 3000
                     """,
                     (target_schema,),
                 )
@@ -2060,7 +2058,6 @@ class MetadataHub:
                     FROM information_schema.TABLES
                     WHERE LOWER(TABLE_SCHEMA) NOT IN ({excl_ph})
                     ORDER BY TABLE_SCHEMA ASC, TABLE_NAME ASC
-                    LIMIT 3000
                     """,
                     tuple(excl_list),
                 )
@@ -2620,9 +2617,13 @@ class MetadataHub:
         except Exception:
             rs_tbl = dbmd.getTables(None, sch_pattern, "%", ["TABLE", "VIEW", "MATERIALIZED VIEW"])
         try:
-            fetched = 0
+            try:
+                if hasattr(rs_tbl, "setFetchSize"):
+                    rs_tbl.setFetchSize(1000)
+            except Exception:
+                pass
             seen_jdbc_tbls: Set[Tuple[str, str]] = set()
-            while rs_tbl.next() and fetched < 3000:
+            while rs_tbl.next():
                 t_cat = str(rs_tbl.getString("TABLE_CAT") or "").strip()
                 t_sch = str(rs_tbl.getString("TABLE_SCHEM") or t_cat or profile.default_schema or "PUBLIC").strip()
                 if t_sch.lower() in SYSTEM_SCHEMAS or t_sch.lower() in ignored_set:
@@ -2647,7 +2648,6 @@ class MetadataHub:
                         "object_type": obj_type,
                     }
                 )
-                fetched += 1
         finally:
             rs_tbl.close()
 
