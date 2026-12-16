@@ -499,6 +499,32 @@
   line-height: 1;
 }
 
+.tk-swap-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 24px;
+  border-radius: 7px;
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  color: var(--os-accent);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.14s ease;
+}
+
+.tk-swap-btn:hover {
+  background: color-mix(in srgb, var(--os-accent) 10%, var(--os-win-bg));
+  border-color: color-mix(in srgb, var(--os-accent) 34%, transparent);
+}
+
+.tk-swap-btn:active {
+  transform: scale(0.95);
+}
+
 .tk-quick-btn {
   border: 1px solid var(--os-border);
   background: var(--os-win-bg);
@@ -1024,6 +1050,13 @@
 .tk-receipt-empty {
   text-align: center;
   padding: 16px;
+}
+
+.tk-empty-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
 }
 
 .tk-receipt-foot {

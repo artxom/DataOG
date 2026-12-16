@@ -258,6 +258,18 @@ class TestPluginStandalone(unittest.TestCase):
         self.assertIn("openBackupCleanupModal", audit_src)
         self.assertIn("清理备份表", receipt_src)
 
+        # 8. DDL direct-sync source/target decoupling, swap button, restore_snapshot isolation & target tree refresh
+        self.assertIn("sourceConnectionId", ddl_src)
+        self.assertIn("swapSourceAndTarget", ddl_src)
+        self.assertIn("fromSidebarBrowse", ddl_src)
+        self.assertIn("handleTreeFocusChanged", ddl_src)
+        self.assertIn("来源表范围", ddl_src)
+        self.assertNotIn('"目标表范围"', ddl_src)
+        self.assertIn("对调来源与目标并重试", ddl_src)
+        self.assertIn('mode === "restore_snapshot" ? [] : [...this.form.selectedTables]', ddl_src)
+        self.assertIn("_handleDdlSyncCompleted", view_src)
+        self.assertIn("fromSidebarBrowse", view_src)
+
 
 if __name__ == "__main__":
     unittest.main()

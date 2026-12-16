@@ -201,6 +201,144 @@ def _normalize_pattern_for_all(raw_patterns: str, default_schema: str) -> str:
     return ", ".join(out)
 
 
+def _split_raw_rule_tokens(selected_tables: Sequence[str], table_patterns: str) -> List[Tuple[str, bool]]:
+    """展开勾选表 (allow_wild=False) 与手写通配规则 (allow_wild=True) 为有序去重列表."""
+    raw_items: List[Tuple[str, bool]] = []
+    seen: set[Tuple[str, bool]] = set()
+    for s in selected_tables or ():
+        clean = str(s or "").strip()
+        if clean and (clean, False) not in seen:
+            seen.add((clean, False))
+            raw_items.append((clean, False))
+    for tok in re.split(r"[,，;\n]+", str(table_patterns or "")):
+        clean = tok.strip()
+        if clean and (clean, True) not in seen:
+            seen.add((clean, True))
+            raw_items.append((clean, True))
+    return raw_items
+
+
+def _collect_explicit_table_keys(
+    selected_tables: Sequence[str],
+    table_patterns: str,
+    *,
+    escape_underscore: bool,
+) -> set[str]:
+    """收集精确点名的表（含勾选表及 table_patterns 中不含通配符的精确表名），避免被 exclude_backup_tables 误滤."""
+    explicit_low: set[str] = set()
+    for raw_tok, allow_wild in _split_raw_rule_tokens(selected_tables, table_patterns):
+        if allow_wild and raw_tok.lower() == "all":
+            continue
+        s, t, is_wild = compile_table_rule(
+            raw_tok,
+            default_schema="",
+            escape_underscore=(escape_underscore if allow_wild else True),
+        )
+        if not t or (allow_wild and is_wild):
+            continue
+        explicit_low.add(t.lower())
+        if s:
+            explicit_low.add(f"{s}.{t}".lower())
+        explicit_low.add(raw_tok.strip().strip('"').strip("`").lower())
+    return explicit_low
+
+
+def _rule_hits_any(
+    raw_tok: str,
+    allow_wild: bool,
+    resolved: Sequence[Tuple[str, str]],
+    *,
+    default_schema: str,
+    escape_underscore: bool,
+    allow_any_schema_for_bare: bool = True,
+) -> bool:
+    """判断单条表规则是否至少命中了一张表."""
+    if allow_wild and raw_tok.lower() == "all":
+        return len(resolved) > 0
+    has_dot = "." in raw_tok
+    sp, tp, is_wild = compile_table_rule(
+        raw_tok,
+        default_schema="" if (not has_dot and allow_any_schema_for_bare) else default_schema,
+        escape_underscore=(escape_underscore if allow_wild else True),
+    )
+    if not tp:
+        return True
+    eff_esc = True if (not allow_wild or not is_wild) else escape_underscore
+    return any(
+        ((not sp) or pattern_matches(ms, sp, escape_underscore=eff_esc))
+        and pattern_matches(mt, tp, escape_underscore=eff_esc)
+        for (ms, mt) in resolved
+    )
+
+
+def _find_unmatched_ddl_rules(
+    selected_tables: Sequence[str],
+    table_patterns: str,
+    resolved: Sequence[Tuple[str, str]],
+    *,
+    default_schema: str,
+    escape_underscore: bool,
+) -> List[str]:
+    """检测哪些显式勾选表或规则在来源端未命中任何对象，供预检精准提示."""
+    unmatched: List[str] = []
+    for raw_tok, allow_wild in _split_raw_rule_tokens(selected_tables, table_patterns):
+        if not _rule_hits_any(
+            raw_tok,
+            allow_wild,
+            resolved,
+            default_schema=default_schema,
+            escape_underscore=escape_underscore,
+            allow_any_schema_for_bare=True,
+        ):
+            if raw_tok not in unmatched:
+                unmatched.append(raw_tok)
+    return unmatched
+
+
+def _collect_schemaless_fallback_rules(
+    selected_tables: Sequence[str],
+    table_patterns: str,
+    resolved: Sequence[Tuple[str, str]],
+    *,
+    default_schema: str,
+    escape_underscore: bool,
+) -> Tuple[List[str], List[str]]:
+    """收集在当前默认 Schema 下未命中的无 Schema 规则，回退至全用户 Schema 检索，返回 (exact_rules, wild_rules)."""
+    exact_fallbacks: List[str] = []
+    wild_fallbacks: List[str] = []
+    for raw_tok, allow_wild in _split_raw_rule_tokens(selected_tables, table_patterns):
+        if allow_wild and raw_tok.lower() == "all":
+            if not resolved and "%.%" not in wild_fallbacks:
+                wild_fallbacks.append("%.%" )
+            continue
+        if "." in raw_tok:
+            continue
+        if _rule_hits_any(
+            raw_tok,
+            allow_wild,
+            resolved,
+            default_schema=default_schema,
+            escape_underscore=escape_underscore,
+            allow_any_schema_for_bare=False,
+        ):
+            continue
+        _, tp, is_wild = compile_table_rule(
+            raw_tok,
+            default_schema="",
+            escape_underscore=(escape_underscore if allow_wild else True),
+        )
+        if not tp:
+            continue
+        fb = f"%.{tp}"
+        if allow_wild and is_wild:
+            if fb not in wild_fallbacks:
+                wild_fallbacks.append(fb)
+        else:
+            if fb not in exact_fallbacks:
+                exact_fallbacks.append(fb)
+    return exact_fallbacks, wild_fallbacks
+
+
 def _filter_items_by_selection(
     items: Sequence[Dict[str, Any]],
     *,
@@ -380,7 +518,7 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.1.0",
+            version="1.2.1",
             summary=(
                 "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS 双向方言清洗、双库直连同步与离线快照搬迁、"
                 "63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"
@@ -448,16 +586,62 @@ class DdlSyncTool(BaseTool):
             src_dialect.probe_runtime_mode(sess)
             src_env = src_dialect.probe_ddl_env(sess)
             cur_schema = src_dialect.get_current_schema(sess)
+            esc_under = bool(options["escape_underscore_in_patterns"])
             eff_patterns = _normalize_pattern_for_all(table_patterns, cur_schema)
             resolved = src_dialect.resolve_tables(
                 sess,
                 selected_tables=selected_tables,
                 table_patterns=eff_patterns,
-                escape_underscore=options["escape_underscore_in_patterns"],
+                escape_underscore=esc_under,
             )
 
-            # 过滤默认备份表/临时交换表（用户精确点选的表不误滤）
-            explicit_low = {str(x).strip().strip('"').lower() for x in (selected_tables or ())}
+            # 若不带 Schema 前缀的裸表名 / 'all' 在默认 Schema (常为 public) 未命中，自动回退至全部非系统用户 Schema 检索
+            exact_fbs, wild_fbs = _collect_schemaless_fallback_rules(
+                selected_tables,
+                table_patterns,
+                resolved,
+                default_schema=cur_schema,
+                escape_underscore=esc_under,
+            )
+            if exact_fbs or wild_fbs:
+                merged_seen = set(resolved)
+                if exact_fbs:
+                    for item_key in src_dialect.resolve_tables(
+                        sess,
+                        selected_tables=(),
+                        table_patterns=", ".join(exact_fbs),
+                        escape_underscore=True,
+                    ):
+                        if item_key not in merged_seen:
+                            merged_seen.add(item_key)
+                            resolved.append(item_key)
+                if wild_fbs:
+                    for item_key in src_dialect.resolve_tables(
+                        sess,
+                        selected_tables=(),
+                        table_patterns=", ".join(wild_fbs),
+                        escape_underscore=esc_under,
+                    ):
+                        if item_key not in merged_seen:
+                            merged_seen.add(item_key)
+                            resolved.append(item_key)
+                resolved.sort(key=lambda x: (x[0].lower(), x[1].lower()))
+
+            src_env["resolved_current_schema"] = cur_schema
+            src_env["unmatched_rules"] = _find_unmatched_ddl_rules(
+                selected_tables,
+                table_patterns,
+                resolved,
+                default_schema=cur_schema,
+                escape_underscore=esc_under,
+            )
+
+            # 过滤默认备份表/临时交换表（用户精确点选或精确输入的表不误滤）
+            explicit_low = _collect_explicit_table_keys(
+                selected_tables,
+                table_patterns,
+                escape_underscore=esc_under,
+            )
             filtered_tables: List[Tuple[str, str]] = []
             for sch, tbl in resolved:
                 fq = f"{sch}.{tbl}" if sch else tbl
@@ -624,6 +808,15 @@ class DdlSyncTool(BaseTool):
             if progress_cb:
                 progress_cb(100, "预检完成", f"已提取 {len(source_items)} 张表结构", len(source_items), max(1, len(plan_tables)))
 
+            ext_warnings: List[str] = []
+            if extract_errors:
+                ext_warnings.append(f"{len(extract_errors)} 个对象未能提取（视图或无权限）")
+            src_unmatched = list(src_env.get("unmatched_rules") or [])
+            if src_unmatched:
+                ext_warnings.append(
+                    f"来源库「{src_snap.get('connection_name') or src_conn_id}」中以下规则未匹配到物理表：{', '.join(src_unmatched[:10])}"
+                )
+
             return {
                 "ok": True,
                 "mode": mode,
@@ -649,7 +842,9 @@ class DdlSyncTool(BaseTool):
                     "transformed_count": 0,
                 },
                 "tables": plan_tables,
-                "warnings": [f"{len(extract_errors)} 个对象未能提取（视图或无权限）"] if extract_errors else [],
+                "unmatched_rules": src_unmatched,
+                "reversed_hits": [],
+                "warnings": ext_warnings,
             }
 
         # direct_sync / restore_snapshot：探查目标库并执行双向清洗预览
@@ -665,15 +860,62 @@ class DdlSyncTool(BaseTool):
         skip_cnt = 0
         transformed_cnt = 0
         warnings: List[str] = []
+        unmatched_rules: List[str] = (
+            list(src_env.get("unmatched_rules") or [])
+            if mode == "direct_sync"
+            else _find_unmatched_ddl_rules(
+                params.get("selected_tables") or [],
+                str(params.get("table_patterns") or ""),
+                [(str(it.get("schema_name") or ""), str(it.get("table_name") or "")) for it in source_items],
+                default_schema="",
+                escape_underscore=bool(options["escape_underscore_in_patterns"]),
+            )
+        )
+        reversed_hits: List[str] = []
 
         if mode == "direct_sync" and src_conn_id == tgt_conn_id and not options["target_schema_override"]:
-            warnings.append("来源与目标为同一数据源且未映射新 Schema，已有表将原地安全备份为 _bak_ 并重建回插。")
+            if source_items:
+                warnings.append("来源与目标为同一数据源且未映射新 Schema，已有表将原地安全备份为 _bak_ 并重建回插。")
+            elif unmatched_rules:
+                warnings.append(
+                    f"来源与目标均为「{src_snap.get('connection_name') or src_conn_id}」，且未在该库找到匹配物理表（请确认是否需将来源数据源切回原库）：{', '.join(unmatched_rules[:8])}"
+                )
 
         with open_readonly_session(ctx, tgt_conn_id, timeout_sec=60) as tgt_sess:
             tgt_dialect.probe_runtime_mode(tgt_sess)
             tgt_env = tgt_dialect.probe_ddl_env(tgt_sess)
             tgt_default_schema = tgt_dialect.get_current_schema(tgt_sess) or tgt_snap["default_schema"] or "public"
             tgt_dialect_id = "DWS" if tgt_env.get("is_dws") else tgt_dialect.capabilities.dialect_id
+
+            # 若直连同步中存在来源库未命中的表规则，快速核查目标库是否存在这些表，帮助第一时间识别来源/目标选反
+            if mode == "direct_sync" and unmatched_rules and src_conn_id != tgt_conn_id:
+                try:
+                    probe_pats: List[str] = []
+                    for tok in unmatched_rules[:20]:
+                        if tok.lower() == "all":
+                            continue
+                        probe_pats.append(tok if "." in tok else f"%.{tok}")
+                    if probe_pats:
+                        tgt_found = tgt_dialect.resolve_tables(
+                            tgt_sess,
+                            selected_tables=(),
+                            table_patterns=", ".join(probe_pats),
+                            escape_underscore=bool(options["escape_underscore_in_patterns"]),
+                        )
+                        reversed_hits = [f"{s}.{t}" if s else t for s, t in tgt_found[:10]]
+                except Exception:
+                    reversed_hits = []
+                if reversed_hits:
+                    warnings.append(
+                        f"来源库「{src_snap.get('connection_name') or src_conn_id}」未找到 [{', '.join(unmatched_rules[:6])}]，"
+                        f"但目标库「{tgt_snap.get('connection_name') or tgt_conn_id}」存在该表；请确认是否需要点击「⇄」对调来源与目标数据源。"
+                    )
+                else:
+                    warnings.append(
+                        f"来源库「{src_snap.get('connection_name') or src_conn_id}」中以下规则未匹配到物理表：{', '.join(unmatched_rules[:10])}"
+                    )
+            elif mode == "restore_snapshot" and unmatched_rules:
+                warnings.append(f"快照中未匹配到过滤规则：{', '.join(unmatched_rules[:10])}")
 
             total_items = len(source_items)
             for idx, it in enumerate(source_items, start=1):
@@ -716,7 +958,9 @@ class DdlSyncTool(BaseTool):
                     t_blockers.append("清洗后无可执行的建表 DDL 语句")
 
                 tgt_exists = bool(tgt_info.get("exists"))
+                tgt_schema_exists = bool(tgt_info.get("schema_exists", True))
                 tgt_has_data = bool(tgt_info.get("has_data"))
+                t_transforms = list(san.transformations)
 
                 if t_blockers:
                     action = "BLOCKED"
@@ -748,10 +992,12 @@ class DdlSyncTool(BaseTool):
                     action = "CREATE_NEW"
                     status = "READY"
                     create_new_cnt += 1
+                    if tgt_dialect_id != "SQLITE" and not tgt_schema_exists and eff_tgt_sch:
+                        t_transforms.insert(0, f"自动创建目标 Schema ({eff_tgt_sch})")
 
                 fk_cnt = len(san.deferred_fk_stmts)
                 total_fk += fk_cnt
-                if san.transformations:
+                if t_transforms:
                     transformed_cnt += 1
 
                 plan_tables.append(
@@ -771,10 +1017,11 @@ class DdlSyncTool(BaseTool):
                         "has_fk": fk_cnt > 0,
                         "fk_count": fk_cnt,
                         "target_exists": tgt_exists,
+                        "target_schema_exists": tgt_schema_exists,
                         "target_has_data": tgt_has_data,
                         "raw_ddl": it["ddl_content"],
                         "sanitized_ddl": san.preview_sql,
-                        "transformations": san.transformations,
+                        "transformations": t_transforms,
                         "warnings": t_warnings,
                         "blockers": t_blockers,
                         "item_payload": it,
@@ -850,6 +1097,8 @@ class DdlSyncTool(BaseTool):
                 "transformed_count": transformed_cnt,
             },
             "tables": plan_tables,
+            "unmatched_rules": unmatched_rules,
+            "reversed_hits": reversed_hits,
             "warnings": warnings,
         }
 
@@ -1440,7 +1689,7 @@ class DdlSyncTool(BaseTool):
                                 )
                                 continue
 
-                            # Stage 1: 安全备份老表
+                            # Stage 1: 安全备份老表（目标库无此表则直接新建）
                             bak_info: Optional[Dict[str, Any]] = None
                             if tgt_info.get("exists"):
                                 action_kind = "REBUILD"
@@ -1450,7 +1699,9 @@ class DdlSyncTool(BaseTool):
 
                             # Stage 2: 执行清洗后的建表/子分区/索引/注释语句
                             DDL_SYNC_PROGRESS_STORE.update(
-                                task_id, active_stage="重建结构", active_phase_idx=1
+                                task_id,
+                                active_stage="重建结构" if bak_info is not None else "创建新表",
+                                active_phase_idx=1,
                             )
                             for _, stmt_sql in san.executable_stmts:
                                 executed_sqls.append(stmt_sql)

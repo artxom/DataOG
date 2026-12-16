@@ -76,6 +76,7 @@ export class DdlSyncPanel {
   constructor({
     getConnections,
     getActiveConnectionId,
+    getTreeFocusTables = null,
     onSelectConnection,
     onSyncTreeSelection,
     getPresets,
@@ -90,6 +91,7 @@ export class DdlSyncPanel {
   }) {
     this.getConnections = getConnections;
     this.getActiveConnectionId = getActiveConnectionId;
+    this.getTreeFocusTables = getTreeFocusTables;
     this.onSelectConnection = onSelectConnection;
     this.onSyncTreeSelection = onSyncTreeSelection;
     this.getPresets = getPresets;
@@ -109,6 +111,7 @@ export class DdlSyncPanel {
 
     this.form = {
       mode: "direct_sync", // direct_sync | extract_only | restore_snapshot
+      sourceConnectionId: "",
       targetConnectionId: "",
       snapshotId: "",
       selectedTables: [],
@@ -167,18 +170,93 @@ export class DdlSyncPanel {
   }
 
   _activeConnection() {
-    const cid = this.getActiveConnectionId();
-    return (this.getConnections() || []).find((c) => c.connection_id === cid) || null;
+    const conns = this.getConnections() || [];
+    if (
+      !this.form.sourceConnectionId ||
+      !conns.some((c) => c.connection_id === this.form.sourceConnectionId)
+    ) {
+      const activeId = this.getActiveConnectionId();
+      const fallback = conns.some((c) => c.connection_id === activeId)
+        ? activeId
+        : conns[0]?.connection_id || "";
+      this.form.sourceConnectionId = fallback;
+      if (fallback && !this.form.selectedTables.length && this.getTreeFocusTables) {
+        const treeTables = this.getTreeFocusTables(fallback) || [];
+        if (treeTables.length) this.form.selectedTables = [...treeTables];
+      }
+    }
+    return conns.find((c) => c.connection_id === this.form.sourceConnectionId) || null;
   }
 
   _targetConnection() {
     const conns = this.getConnections() || [];
-    if (!this.form.targetConnectionId && conns.length) {
-      const activeId = this.getActiveConnectionId();
-      const alt = conns.find((c) => c.connection_id !== activeId);
-      this.form.targetConnectionId = alt ? alt.connection_id : activeId || conns[0].connection_id;
+    if (
+      !this.form.targetConnectionId ||
+      !conns.some((c) => c.connection_id === this.form.targetConnectionId)
+    ) {
+      const srcId = this.form.sourceConnectionId || this.getActiveConnectionId();
+      const alt = conns.find((c) => c.connection_id !== srcId);
+      this.form.targetConnectionId = alt ? alt.connection_id : srcId || conns[0]?.connection_id || "";
     }
     return conns.find((c) => c.connection_id === this.form.targetConnectionId) || null;
+  }
+
+  setSourceConnection(connId, { treeTables = null, syncHost = true } = {}) {
+    if (this.busyExec || !connId) return;
+    const conns = this.getConnections() || [];
+    if (!conns.some((c) => c.connection_id === connId)) return;
+    const prevSrc = this.form.sourceConnectionId;
+    this.form.sourceConnectionId = connId;
+    if (this.form.mode === "direct_sync") {
+      if (this.form.targetConnectionId === connId && prevSrc && prevSrc !== connId) {
+        this.form.targetConnectionId = prevSrc;
+      } else if (
+        !this.form.targetConnectionId ||
+        !conns.some((c) => c.connection_id === this.form.targetConnectionId)
+      ) {
+        const alt = conns.find((c) => c.connection_id !== connId);
+        this.form.targetConnectionId = alt ? alt.connection_id : connId;
+      }
+    }
+    this.form.selectedTables = Array.isArray(treeTables)
+      ? [...treeTables]
+      : this.getTreeFocusTables
+      ? [...(this.getTreeFocusTables(connId) || [])]
+      : [];
+    this.planResult = null;
+    this.selectedPlanKeys.clear();
+    if (this.step === 2) this._setStep(1);
+    if (syncHost) {
+      this.onSelectConnection(connId, { syncTablesFromTree: false, fromDdlPanel: true });
+    }
+    this.render();
+  }
+
+  swapSourceAndTarget({ rerunPlan = false } = {}) {
+    if (this.busyExec || this.busyPlan || this.form.mode !== "direct_sync") return;
+    const srcId = this._activeConnection()?.connection_id || "";
+    const tgtId = this._targetConnection()?.connection_id || "";
+    if (!srcId || !tgtId || srcId === tgtId) return;
+    this.form.sourceConnectionId = tgtId;
+    this.form.targetConnectionId = srcId;
+    if (!rerunPlan && this.getTreeFocusTables) {
+      this.form.selectedTables = [...(this.getTreeFocusTables(tgtId) || [])];
+    }
+    this.planResult = null;
+    this.selectedPlanKeys.clear();
+    this._setStep(1);
+    this.onSelectConnection(tgtId, { syncTablesFromTree: false, fromDdlPanel: true });
+    this.render();
+    if (rerunPlan) {
+      this.handlePlan();
+    }
+  }
+
+  getDisplayedConnectionId() {
+    if (this.form.mode === "restore_snapshot") {
+      return this._targetConnection()?.connection_id || this.getActiveConnectionId();
+    }
+    return this._activeConnection()?.connection_id || this.getActiveConnectionId();
   }
 
   _selectedSnapshot() {
@@ -206,33 +284,56 @@ export class DdlSyncPanel {
     return keys.some((k) => cur[k] !== def[k]);
   }
 
-  handleConnectionChanged(connId, treeTables = []) {
+  handleConnectionChanged(connId, treeTables = [], { fromSidebarBrowse = false } = {}) {
     if (this.busyExec) return;
     if (this.form.mode === "restore_snapshot") {
       if (connId) this.form.targetConnectionId = connId;
-    } else {
-      this.form.selectedTables = Array.isArray(treeTables) ? [...treeTables] : [];
+      this.planResult = null;
+      this.selectedPlanKeys.clear();
+      if (this.step === 2) this._setStep(1);
+      this.render();
+      return;
+    }
+    // 跨库直连模式下，在左侧目录树点击/展开目标库仅用于查看表结构，不静默劫持来源数据源
+    if (fromSidebarBrowse && this.form.mode === "direct_sync") {
       const conns = this.getConnections() || [];
-      if (!this.form.targetConnectionId || !conns.some((c) => c.connection_id === this.form.targetConnectionId)) {
-        const alt = conns.find((c) => c.connection_id !== connId);
-        this.form.targetConnectionId = alt ? alt.connection_id : connId || "";
+      if (this.form.sourceConnectionId && conns.some((c) => c.connection_id === this.form.sourceConnectionId)) {
+        return;
       }
     }
-    this.planResult = null;
-    this.selectedPlanKeys.clear();
-    if (this.step === 2) this._setStep(1);
-    this.render();
+    if (connId) {
+      this.setSourceConnection(connId, { treeTables, syncHost: false });
+    }
   }
 
   setSelectedTablesFromTree(tables) {
+    this.handleTreeFocusChanged(this._activeConnection()?.connection_id || "", tables);
+  }
+
+  handleTreeFocusChanged(connId, tables = []) {
     if (this.busyExec || this.form.mode === "restore_snapshot") return;
-    this.form.selectedTables = Array.isArray(tables) ? [...tables] : [];
-    if (this.step === 2) {
-      this.planResult = null;
-      this.selectedPlanKeys.clear();
-      this._setStep(1);
+    const nextTables = Array.isArray(tables) ? [...tables] : [];
+    const curSrc = this._activeConnection()?.connection_id || "";
+    if (!connId || connId === curSrc) {
+      this.form.selectedTables = nextTables;
+      if (this.step === 2) {
+        this.planResult = null;
+        this.selectedPlanKeys.clear();
+        this._setStep(1);
+      }
+      this.render();
+      return;
     }
-    this.render();
+    // 用户主动在另一连接勾选表时，将来源切至该库，并在与目标冲突时自动对调目标库，避免退化为同库自同步
+    if (nextTables.length > 0) {
+      const prevTgt = this.form.targetConnectionId;
+      this.setSourceConnection(connId, { treeTables: nextTables, syncHost: false });
+      if (this.form.mode === "direct_sync" && prevTgt === connId && curSrc && curSrc !== connId) {
+        const newSrcName = this._activeConnection()?.name || connId;
+        const newTgtName = this._targetConnection()?.name || curSrc;
+        Toast.info(`已将来源切至「${newSrcName}」，目标自动对调为「${newTgtName}」`);
+      }
+    }
   }
 
   applyPrefillFromRun(run, { retryFailedOnly = false, failedTables = [], parentRunId = "" } = {}) {
@@ -241,8 +342,11 @@ export class DdlSyncPanel {
     const opts = run.options || {};
     const mode = p.mode || "direct_sync";
     this.form.mode = mode;
-    if (p.source_connection_id && p.source_connection_id !== this.getActiveConnectionId()) {
-      this.onSelectConnection(p.source_connection_id, { syncTablesFromTree: false });
+    if (p.source_connection_id) {
+      this.form.sourceConnectionId = p.source_connection_id;
+      if (p.source_connection_id !== this.getActiveConnectionId()) {
+        this.onSelectConnection(p.source_connection_id, { syncTablesFromTree: false, fromDdlPanel: true });
+      }
     }
     if (p.target_connection_id) {
       this.form.targetConnectionId = p.target_connection_id;
@@ -284,10 +388,15 @@ export class DdlSyncPanel {
 
   _buildPayload({ fromSelectedPlan = false, confirmRestore = false } = {}) {
     const mode = this.form.mode;
-    const srcConnId = mode === "restore_snapshot" ? "" : this.getActiveConnectionId();
-    const tgtConnId = mode === "extract_only" ? "" : this._targetConnection()?.connection_id || "";
+    const planSrc = fromSelectedPlan ? this.planResult?.source_connection_id || "" : "";
+    const planTgt = fromSelectedPlan ? this.planResult?.target_connection_id || "" : "";
+    const srcConnId =
+      mode === "restore_snapshot" ? "" : planSrc || this._activeConnection()?.connection_id || "";
+    const tgtConnId =
+      mode === "extract_only" ? "" : planTgt || this._targetConnection()?.connection_id || "";
 
-    let selTables = [...this.form.selectedTables];
+    // 快照还原模式界面不展示左侧树勾选表，严禁静默携带历史 selectedTables 导致快照表被误滤
+    let selTables = mode === "restore_snapshot" ? [] : [...this.form.selectedTables];
     let pat = String(this.form.tablePatterns || "").trim();
 
     if (fromSelectedPlan && this.planResult?.tables) {
@@ -359,7 +468,22 @@ export class DdlSyncPanel {
       );
       this._setStep(2);
       const cnt = Number(res.summary?.total || 0);
-      Toast.success(cnt > 0 ? `预检完成，命中 ${cnt} 张表` : "未匹配到符合条件的物理表");
+      if (cnt > 0) {
+        const createCnt = Number(res.summary?.create_new || 0);
+        const rebuildCnt = Number(res.summary?.backup_rebuild || 0);
+        const detail =
+          mode === "extract_only"
+            ? `预检完成，命中 ${cnt} 张表`
+            : `预检完成：全新创建 ${createCnt} 表 / 备份重建 ${rebuildCnt} 表`;
+        Toast.success(detail);
+      } else {
+        const srcName = res.source_connection_name || srcConn?.name || "来源库";
+        Toast.warn(
+          mode === "restore_snapshot"
+            ? "快照中未匹配到符合条件的物理表"
+            : `在来源库「${srcName}」中未找到符合条件的物理表`
+        );
+      }
     } catch (err) {
       if (!isAbortError(err)) {
         Toast.error(err.message || "结构预检失败");
@@ -925,12 +1049,21 @@ export class DdlSyncPanel {
                   onClick: () => {
                     const cfg = p.config || {};
                     if (cfg.mode) this.form.mode = cfg.mode;
+                    if (cfg.sourceConnectionId || p.connection_id) {
+                      this.form.sourceConnectionId = cfg.sourceConnectionId || p.connection_id;
+                    }
                     if (cfg.targetConnectionId) this.form.targetConnectionId = cfg.targetConnectionId;
                     if (Array.isArray(cfg.selectedTables)) this.form.selectedTables = [...cfg.selectedTables];
                     if (typeof cfg.tablePatterns === "string") this.form.tablePatterns = cfg.tablePatterns;
                     if (cfg.options) this.form.options = { ...defaultDdlOptions(), ...cfg.options };
-                    if (p.connection_id && p.connection_id !== this.getActiveConnectionId()) {
-                      this.onSelectConnection(p.connection_id, { syncTablesFromTree: false });
+                    if (this.form.sourceConnectionId && this.form.sourceConnectionId !== this.getActiveConnectionId()) {
+                      this.onSelectConnection(this.form.sourceConnectionId, {
+                        syncTablesFromTree: false,
+                        fromDdlPanel: true,
+                      });
+                    }
+                    if (this.form.sourceConnectionId && this.form.mode !== "restore_snapshot") {
+                      this.onSyncTreeSelection(this.form.sourceConnectionId, this.form.selectedTables);
                     }
                     Modal.close("apply");
                     this.render();
@@ -978,9 +1111,10 @@ export class DdlSyncPanel {
                 await toolkitApi.savePreset({
                   tool_id: TOOL_ID,
                   name: nm,
-                  connection_id: this.getActiveConnectionId(),
+                  connection_id: this._activeConnection()?.connection_id || this.getActiveConnectionId(),
                   config: {
                     mode: this.form.mode,
+                    sourceConnectionId: this._activeConnection()?.connection_id || "",
                     targetConnectionId: this.form.targetConnectionId,
                     selectedTables: [...this.form.selectedTables],
                     tablePatterns: this.form.tablePatterns,
@@ -1282,7 +1416,7 @@ export class DdlSyncPanel {
           "aria-label": "选择来源数据源",
           onChange: (e) => {
             syncSelectTitle(e.target);
-            this.onSelectConnection(e.target.value, { syncTablesFromTree: true });
+            this.setSourceConnection(e.target.value);
           },
         },
         conns.length
@@ -1364,6 +1498,12 @@ export class DdlSyncPanel {
         ? "离线快照"
         : `${srcConn?.db_type || activeSnap?.source_db_type || "DDL"} → ${tgtConn?.db_type || "-"}`;
 
+    const canSwap =
+      mode === "direct_sync" &&
+      Boolean(srcConn?.connection_id) &&
+      Boolean(tgtConn?.connection_id) &&
+      srcConn.connection_id !== tgtConn.connection_id;
+
     const flowRow = el(
       "div",
       { className: "tk-inset-row" },
@@ -1375,7 +1515,16 @@ export class DdlSyncPanel {
         el(
           "div",
           { className: "tk-date-arrow-col" },
-          el("span", { className: "tk-arrow-glyph", text: "→" }),
+          canSwap
+            ? el("button", {
+                type: "button",
+                className: "tk-swap-btn",
+                title: "对调来源与目标数据源",
+                "aria-label": "对调来源与目标数据源",
+                text: "⇄",
+                onClick: () => this.swapSourceAndTarget(),
+              })
+            : el("span", { className: "tk-arrow-glyph", text: "→" }),
           el("span", { className: "tk-pill is-neutral", text: dirBadgeText })
         ),
         rightFlowBox
@@ -1391,7 +1540,7 @@ export class DdlSyncPanel {
           ? "可选过滤表名（留空还原快照全部表）"
           : this.form.selectedTables.length
           ? "继续追加通配规则…"
-          : "左侧勾选表，或输入 rdam.fact_% / all",
+          : "左侧勾选来源表，或输入 表名 / rdam.fact_% / all",
       value: this.form.tablePatterns,
       onInput: (e) => {
         this.form.tablePatterns = e.target.value;
@@ -1414,7 +1563,7 @@ export class DdlSyncPanel {
                 text: "×",
                 onClick: () => {
                   this.form.selectedTables = this.form.selectedTables.filter((x) => x !== fq);
-                  const cid = this.getActiveConnectionId();
+                  const cid = this._activeConnection()?.connection_id || "";
                   if (cid) this.onSyncTreeSelection(cid, this.form.selectedTables);
                   this.render();
                 },
@@ -1429,10 +1578,22 @@ export class DdlSyncPanel {
       el(
         "div",
         { className: "tk-row-between" },
-        el("span", {
-          className: "tk-field-label",
-          text: mode === "restore_snapshot" ? "快照表过滤" : "目标表范围",
-        }),
+        el(
+          "div",
+          { className: "tk-row" },
+          el("span", {
+            className: "tk-field-label",
+            text:
+              mode === "restore_snapshot"
+                ? "快照表过滤"
+                : mode === "extract_only"
+                ? "提取表范围"
+                : "来源表范围",
+          }),
+          mode !== "restore_snapshot" && srcConn
+            ? el("span", { className: "tk-muted-line", text: `来自 ${srcConn.name}` })
+            : null
+        ),
         mode !== "restore_snapshot" && (this.form.selectedTables.length > 0 || this.form.tablePatterns.trim())
           ? el("button", {
               type: "button",
@@ -1441,7 +1602,7 @@ export class DdlSyncPanel {
               onClick: () => {
                 this.form.selectedTables = [];
                 this.form.tablePatterns = "";
-                const cid = this.getActiveConnectionId();
+                const cid = this._activeConnection()?.connection_id || "";
                 if (cid) this.onSyncTreeSelection(cid, []);
                 this.render();
               },
@@ -1485,7 +1646,7 @@ export class DdlSyncPanel {
     const footMeta =
       mode === "extract_only"
         ? "导出工作区快照 · 兼容 ddl_sync_meta CSV"
-        : `5s 锁超时保护 · Pass 2 延迟外键`;
+        : `目标缺表自动新建 · ${opts.lock_timeout_sec}s 锁超时 · 延迟外键`;
 
     return el(
       "section",
@@ -1616,10 +1777,20 @@ export class DdlSyncPanel {
           const isBlocked = t.status === "BLOCKED";
           const checked = !isBlocked && this.selectedPlanKeys.has(t.fq_name);
           const act = actionVisualMeta(t.action);
+          const firstTransform = t.transformations?.length ? t.transformations[0] : null;
+          const createHint =
+            t.action === "CREATE_NEW"
+              ? t.target_schema_exists === false && firstTransform && firstTransform.includes("Schema")
+                ? null
+                : t.target_schema_exists === false
+                ? "目标库自动建 Schema 并新建表"
+                : "目标库无此表，将新建"
+              : null;
           const subParts = [
             `${t.col_count || 0} 列`,
             t.storage_type || null,
-            t.transformations?.length ? t.transformations[0] : null,
+            createHint,
+            firstTransform,
             t.warnings?.length ? t.warnings[0] : null,
             t.blockers?.length ? t.blockers[0] : null,
           ].filter(Boolean);
@@ -1679,8 +1850,26 @@ export class DdlSyncPanel {
       : [
           el(
             "div",
-            { className: "tk-inset-row tk-receipt-empty" },
-            el("span", { className: "tk-muted-line", text: "未命中任何物理表，请返回调整表范围" })
+            { className: "tk-inset-row tk-receipt-empty tk-empty-stack" },
+            el("span", {
+              className: "tk-muted-line",
+              text:
+                plan.mode === "restore_snapshot"
+                  ? "快照中未命中符合过滤条件的物理表，请返回调整过滤规则"
+                  : `来源库「${plan.source_connection_name || "来源库"}」未命中物理表，请返回检查来源库或表范围`,
+            }),
+            plan.mode === "direct_sync" &&
+              plan.source_connection_id &&
+              plan.target_connection_id &&
+              plan.source_connection_id !== plan.target_connection_id &&
+              (plan.reversed_hits || []).length > 0
+              ? el("button", {
+                  type: "button",
+                  className: "mac-btn btn-xs mac-btn-primary",
+                  text: "⇄ 对调来源与目标并重试",
+                  onClick: () => this.swapSourceAndTarget({ rerunPlan: true }),
+                })
+              : null
           ),
         ];
 

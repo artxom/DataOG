@@ -201,17 +201,30 @@ class DwsDialectAdapter(DialectAdapter):
         if not rules:
             return []
 
-        rows = session.query_all(
+        rows = session.probe_all(
             """
             SELECT n.nspname, c.relname, c.relkind
             FROM pg_class c
             JOIN pg_namespace n ON c.relnamespace = n.oid
-            WHERE c.relkind IN ('r', 'v', 'm')
+            WHERE c.relkind IN ('r', 'p', 'v', 'm')
+              AND NOT COALESCE(c.relispartition, false)
               AND n.nspname NOT LIKE 'pg_temp_%'
               AND n.nspname NOT LIKE 'pg_toast%'
             ORDER BY 1, 2
             """
         )
+        if rows is None:
+            rows = session.query_all(
+                """
+                SELECT n.nspname, c.relname, c.relkind
+                FROM pg_class c
+                JOIN pg_namespace n ON c.relnamespace = n.oid
+                WHERE c.relkind IN ('r', 'v', 'm')
+                  AND n.nspname NOT LIKE 'pg_temp_%'
+                  AND n.nspname NOT LIKE 'pg_toast%'
+                ORDER BY 1, 2
+                """
+            )
         matched: List[Tuple[str, str]] = []
         seen: set[Tuple[str, str]] = set()
         for r in rows:
@@ -221,8 +234,8 @@ class DwsDialectAdapter(DialectAdapter):
             if nsp.lower() in SYSTEM_SCHEMAS:
                 continue
             for sp, tp, is_wild in rules:
-                # 通配符仅匹配物理表；显式精确点名的视图仍纳入以便预检显式标红阻断
-                if is_wild and relkind != "r":
+                # 通配符仅匹配物理表（含分区父表）；显式精确点名的视图仍纳入以便预检显式标红阻断
+                if is_wild and relkind not in ("r", "p"):
                     continue
                 eff_esc = True if not is_wild else escape_underscore
                 if pattern_matches(nsp, sp, escape_underscore=eff_esc) and pattern_matches(
