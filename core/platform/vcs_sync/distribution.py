@@ -6,7 +6,7 @@
 2. 零信任验签：永不盲信 `catalog.json` 元信息，每个候选包均经 Ed25519 + SHA-256 真实字节流验签
    （增量更新包走 `update_bootstrap`，应用插件走 `core.platform.plugin_package`），并按 `(rel_path, size, mtime_ns, pubkey_fp)` 缓存加速；
 3. 精准同版本兼容筛选：
-   - 增量更新包严格要求与当前客户端底座处于同一二级版本系列 (`X.Y.x`) 且高于当前生效版本；
+   - 增量更新包严格要求与当前客户端底座处于同一大版本系列 (`X.x`，默认自 `X.0.0` 起累计兼容且底座不低于 `min_base_version`) 且高于当前生效版本；
    - 外置应用插件严格校验 ABI 版本与 `[min_platform_version, max_platform_version]` 兼容范围，识别「新插件」与「插件升级」；
 4. 本地个人静默偏好（Layer 2 私有库）：支持「不再提示此版本」与「不再提示此插件」及随时恢复，绝不污染团队共享工作区。
 """
@@ -243,7 +243,7 @@ def inspect_distribution_package_bytes(
                     "plugin_id": "",
                     "name": f"Data.O.G v{ver}",
                     "version": ver,
-                    "series": manifest["series"],
+                    "series": update_bootstrap.format_series(ver),
                     "min_base_version": min_base,
                     "min_platform_version": min_base,
                     "max_platform_version": "",
@@ -468,7 +468,7 @@ def scan_worktree_distribution(
     dismissed_versions: Dict[str, Dict[str, Any]] = prefs["dismissed_versions"]
     muted_plugins: Dict[str, Dict[str, Any]] = prefs["muted_plugins"]
 
-    base_ver = str(getattr(update_hub, "base_version", "") or "5.2.0")
+    base_ver = str(getattr(update_hub, "base_version", "") or "5.3.0")
     running_ver = str(
         getattr(update_hub, "running_version", "")
         or getattr(plugin_hub, "platform_version", "")
@@ -533,7 +533,7 @@ def scan_worktree_distribution(
                 except OSError:
                     continue
 
-                cache_sig = f"{fsize}:{mtime_ns}:{pk_fp}"
+                cache_sig = f"v2:{fsize}:{mtime_ns}:{pk_fp}"
                 cached_entry = old_cache.get(rel_path)
                 inspected: Optional[Dict[str, Any]] = None
                 err_reason = ""
@@ -699,12 +699,19 @@ def scan_worktree_distribution(
                     }
                 )
 
-    # 同类可安装候选包自动去重：仅对每个系列更新 / 每个插件的最高兼容版本触发提醒
+    # 同类可安装候选包自动去重：仅对每个大版本系列更新 / 每个插件的最高兼容版本触发提醒
     best_by_group: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for item in valid_items:
         if item["install_state"] != "available":
             continue
-        grp_key = (item["kind"], item["series"] if item["kind"] == "update" else item["target_id"])
+        if item["kind"] == "update":
+            try:
+                upd_group = update_bootstrap.format_series(item["version"])
+            except ValueError:
+                upd_group = str(item.get("series") or "")
+            grp_key = ("update", upd_group)
+        else:
+            grp_key = (item["kind"], item["target_id"])
         cur_best = best_by_group.get(grp_key)
         try:
             ver_t = update_bootstrap.parse_semver(item["version"])

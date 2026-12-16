@@ -8,6 +8,27 @@
 
 ---
 
+## [5.3.0] - 2026-12-16
+
+> **同大版本起点累计增量更新体系（`X.0.0 → X.Y.Z`）与 GitHub Actions 累计更新包自动化构建校验**：将增量更新兼容性由「同二级版本 (`X.Y.0+`)」正式升级为「**同大版本累计 (`X.0.0+`)**」，例如 `5.3.0` 起发出的增量更新包默认以 `5.0.0` 为起点覆盖整个 `5.x` 大版本，支持跨二级特性版本零重装平滑直升（并保留 `--min-base-version` / `DATAOG_UPDATE_MIN_BASE_VERSION` / `workflow_dispatch` 安全底线覆盖阀以应对底层二进制依赖演进）；同时全面升级团队分发（SVN / Git `_dataog_dist/`）的跨小版本匹配、新旧系列号去重与旧包自动替换逻辑，并 100% 向下兼容历史 `X.Y` 系列号签名包验签。
+
+### Added
+- **同大版本起点累计更新包契约与安全底线覆盖阀 (`update_bootstrap.py`, `build_update_pack.py`, `.github/workflows/ci.yml`)**：
+  - 将 `format_series()` 升级为大版本系列号 `X`（如 `5.3.0 -> "5"`）、`compute_min_base_version()` 升级为同大版本起点 `X.0.0`（如 `5.3.0 -> "5.0.0"`），`check_version_compatibility()` 允许同大版本内跨二级版本直接升级（`patch.major == base.major` 且 `min_base_version <= base_version <= patch_version`），跨大版本与降级继续严格拦截；
+  - `build_update_pack.py` 新增 `resolve_min_base_version()`，支持按「显式 `--min-base-version` → 环境变量 `DATAOG_UPDATE_MIN_BASE_VERSION` → 默认同大版本起点 `X.0.0`」解析最低兼容底座，构建期双重闭环验签校验起点底座 (`min_base_version`) 与目标底座 (`version`)，并在 `UPDATE_README.txt` 自动附带历史 `v5.0.0 ~ v5.2.0` 旧引导器一次性覆盖升级提示；
+  - `.github/workflows/ci.yml` 升级为默认以同大版本起点 (`X.0.0 -> X.Y.Z`) 构建 `DataOG-Update-vX.Y.Z.zip`，支持 `workflow_dispatch` 可选输入 `min_base_version` 自定义底线，并在发版前强校验产出包覆盖 `[min_base_version, target_version]` 且严格拒绝跨大版本；
+  - `_validate_manifest_dict()` 同时兼容新大版本系列号 `X` 与历史二级系列号 `X.Y` 清单验签，确保老签名包校验零破坏。
+
+### Changed
+- **团队分发 (`_dataog_dist/`) 与前端「版本与升级 / 团队分发」同大版本对齐 (`core/platform/update_hub.py`, `core/platform/vcs_sync/distribution.py`, `core/platform/vcs_sync/hub.py`, `static/js/views/updates_view.js`, `static/js/views/vcs_sync_view.js`)**：
+  - `UpdateHub.get_bootstrap_summary()` 补充返回 `min_compatible_base`，`distribution.py` 升级扫描缓存键 (`v2:`) 并按大版本系列归一分组去重（仓库同时存在历史 `series="5.2"` 与新版 `series="5"` 更新包时仅推最高兼容版本），`VcsSyncHub` 推送新更新包开启「替换同大版本旧更新包」时精准替换同大版本旧包而不误删其他大版本；
+  - 更新「系统配置 → 版本与升级」与「版本同步 → 团队分发」的系列徽章（`系列 5.x`）、适用范围（`v5.0.0+`）与规则说明文案。
+- **全仓版本声明与回归测试同步 (`tests/test_incremental_updates.py`, `tests/test_vcs_distribution_and_winlock.py`, `tests/test_modular_architecture.py`)**：
+  - 同步升级 `5.2.0 -> 5.3.0` 至全仓版本声明与文档（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 全面升级增量更新与团队分发测试覆盖（新增真实子进程跨二级版本热加载验证、CI 同款 CLI 累计包构建校验及新旧系列号去重替换单测），全量 219 项单元测试与 `--smoke-test` 100% 通过。
+
+---
+
 ## [5.2.0] - 2026-12-15
 
 > **SVN / Git 团队软件更新与插件分发中枢、三态静默提醒闭环，以及 Windows `[WinError 5]` 拒绝访问文件锁根治**：新增基于仓库 `_dataog_dist/` 的双轨团队分发能力（支持应用内一键验签推送/替换/下架，亦兼容 TortoiseSVN 等手工提交至 `_dataog_dist/`），成员端同步后自动按同二级版本 (`X.Y.x`) 与插件 ABI/版本范围筛选兼容更新与插件，弹出 Apple HIG 三选项确认窗（**立即更新/安装 · 现在不安装 · 不再提示此版本/此插件**）并提供顶栏静默入口与一键重启生效；同时从根因彻底修复 Windows 下 SVN 同步替换工作区偶发 `[WinError 5] 拒绝访问。: '<private>/<private>' -> '<private>/<private>'` 的历史痛点，引入路径归一化、`TRUNCATE` 检查点、消除诊断探针未加锁直连、退避重试与**原子工作区文件名轮换 + 只读复制兜底**机制。

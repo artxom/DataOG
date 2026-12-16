@@ -1182,6 +1182,8 @@ process.exit(0);
             self.assertIn("--smoke-test-out", ci_src)
             self.assertIn("DATAOG_SVN_CACHE_DIR", ci_src)
             self.assertIn("bundled_svn=True", ci_src)
+            self.assertIn("compute_min_base_version", ci_src)
+            self.assertIn("--min-base-version", ci_src)
 
 
 if __name__ == "__main__":

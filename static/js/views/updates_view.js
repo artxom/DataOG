@@ -275,11 +275,15 @@ export class UpdatesView {
 
   render() {
     const bootSummary = store.state.updateSummary || {};
+    const fallbackSeries = bootSummary.series || "5";
+    const fallbackMinBase =
+      bootSummary.min_compatible_base ||
+      (String(fallbackSeries).includes(".") ? `${fallbackSeries}.0` : `${fallbackSeries}.0.0`);
     const st = this.status || {
-      running_version: store.state.version || bootSummary.running_version || "5.2.0",
-      base_version: bootSummary.base_version || store.state.version || "5.2.0",
-      series: bootSummary.series || "5.1",
-      min_compatible_base: `${bootSummary.series || "5.1"}.0`,
+      running_version: store.state.version || bootSummary.running_version || "5.3.0",
+      base_version: bootSummary.base_version || store.state.version || "5.3.0",
+      series: fallbackSeries,
+      min_compatible_base: fallbackMinBase,
       patch_active: Boolean(bootSummary.patch_active),
       running_patch_version: bootSummary.running_patch_version || null,
       active_patch_version: bootSummary.active_patch_version || null,
@@ -298,9 +302,12 @@ export class UpdatesView {
     const busy = Boolean(this.busyAction);
 
     // 1. 当前版本状态总览卡片
+    const minBaseDisplay =
+      st.min_compatible_base ||
+      (String(st.series || "").includes(".") ? `${st.series}.0` : `${st.series}.0.0`);
     const statusHeaderBadges = [
       st.patch_active ? badge("增量补丁已激活", "info") : badge("内置底座版", "neutral"),
-      badge(`适用 ${st.min_compatible_base ? `v${st.min_compatible_base}+` : `${st.series}.x`} 同系列增量包`, "success"),
+      badge(`适用 ${minBaseDisplay ? `v${minBaseDisplay}+` : `${st.series}.x`} 同大版本增量包`, "success"),
       st.restart_required ? badge("待重启生效", "warn") : null,
     ].filter(Boolean);
 
@@ -490,10 +497,10 @@ export class UpdatesView {
       el(
         "div",
         { className: "ws-arch-card" },
-        el("div", { className: "ws-arch-card-head" }, svgIcon("shield", 14), el("span", { text: "方式二：应用内上传 & 同系列累积规则" })),
+        el("div", { className: "ws-arch-card-head" }, svgIcon("shield", 14), el("span", { text: "方式二：应用内上传 & 同大版本累积规则" })),
         el("div", {
           className: "ws-security-banner-sub",
-          text: `点击上方「上传增量更新包」直接上传 .zip、.dgp 或改名 .dat 文件即可自动解密校验并就地更新。同二级版本 (v${st.series}.0+) 累积通用；跨二级版本（如 ${st.series}.x → 下一特性版）请下载完整客户端。`,
+          text: `点击上方「上传增量更新包」直接上传 .zip、.dgp 或改名 .dat 文件即可自动解密校验并就地更新。同大版本同系列 (v${minBaseDisplay}+) 累积通用，支持跨小版本平滑直升；跨大版本（如 ${st.series}.x → 下一大版本）请下载完整客户端。`,
         })
       )
     );
