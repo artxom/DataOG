@@ -5,7 +5,8 @@
 use crate::archive::{stream_archive_shard_to_pg_csv, AtomicArchiveShardWriter};
 use crate::inceptor_wire::{
     drop_inceptor_table_if_exists, merge_inceptor_staging_to_target, prepare_inceptor_target_table,
-    qualify_inceptor_table, quote_inceptor_ident, write_csv_chunk_to_inceptor, InceptorConn,
+    qualify_inceptor_table, quote_inceptor_ident, write_csv_chunk_to_inceptor_with_state,
+    InceptorConn, InceptorTableWriteState,
 };
 use crate::masking::{CsvChunkSplitter, RowMasker};
 use crate::mysql_wire::{
@@ -728,6 +729,7 @@ fn run_chunk_fanout_to_target<R>(
     target_cols: &[String],
     target_partition_keys: &[String],
     target_table_columns: &[TargetColumnSpec],
+    inceptor_state: Option<&Arc<InceptorTableWriteState>>,
     masker: Option<RowMasker>,
     fanout_writers: usize,
     writer_slot_base: usize,
@@ -823,6 +825,7 @@ where
         let cols = target_cols.to_vec();
         let part_keys = target_partition_keys.to_vec();
         let tbl_cols = target_table_columns.to_vec();
+        let inc_state_w = inceptor_state.cloned();
         let cancel_w = cancel.clone();
         let src_cancel_w = shard_src_cancel.clone();
         let tele_w = telemetry.clone();
@@ -870,6 +873,7 @@ where
                     &cols,
                     &part_keys,
                     &tbl_cols,
+                    inc_state_w.as_ref(),
                     w_slot,
                     &w_failed,
                     &r_failed,
@@ -1310,6 +1314,7 @@ fn inceptor_batch_writer(
     target_cols: &[String],
     target_partition_keys: &[String],
     target_table_columns: &[TargetColumnSpec],
+    inceptor_state: Option<&Arc<InceptorTableWriteState>>,
     writer_slot: usize,
     writer_failed: &AtomicBool,
     reader_failed: &AtomicBool,
@@ -1340,7 +1345,7 @@ fn inceptor_batch_writer(
             if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let written = write_csv_chunk_to_inceptor(
+            let written = write_csv_chunk_to_inceptor_with_state(
                 &mut conn,
                 schema,
                 table,
@@ -1348,6 +1353,8 @@ fn inceptor_batch_writer(
                 target_partition_keys,
                 target_table_columns,
                 &chunk.bytes,
+                inceptor_state,
+                Some(cancel),
             )
             .map_err(|(sql, msg)| (if sql.is_empty() { None } else { Some(sql) }, msg))?;
             chunk.release_in_flight();
@@ -1645,6 +1652,12 @@ fn run_db2db_job(
     let failed_shards = Arc::new(AtomicU64::new(0));
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let error_details: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let inceptor_table_state: Option<Arc<InceptorTableWriteState>> =
+        if matches!(tgt_fam, DialectFamily::Inceptor) {
+            Some(Arc::new(InceptorTableWriteState::new()))
+        } else {
+            None
+        };
 
     // SQLite target must serialize shard writes (1 writer at a time)
     let shard_parallel = if matches!(tgt_fam, DialectFamily::Sqlite) {
@@ -1682,6 +1695,7 @@ fn run_db2db_job(
         } else {
             env.target_table_columns.clone()
         };
+        let inc_state_c = inceptor_table_state.clone();
         let masker_c = masker.clone();
         let cancel_c = cancel.clone();
         let tele_c = telemetry.clone();
@@ -1732,6 +1746,7 @@ fn run_db2db_job(
                         &target_cols,
                         &target_part_keys,
                         &target_tbl_cols,
+                        inc_state_c.as_ref(),
                         masker_c.clone(),
                         fanout_writers,
                         w_slot_base,
@@ -2217,6 +2232,12 @@ fn run_restore_job(
     let mut failed_shards = 0u64;
     let mut errors: Vec<String> = Vec::new();
     let mut error_details: Vec<Value> = Vec::new();
+    let inceptor_restore_state: Option<Arc<InceptorTableWriteState>> =
+        if matches!(tgt_fam, DialectFamily::Inceptor) {
+            Some(Arc::new(InceptorTableWriteState::new()))
+        } else {
+            None
+        };
 
     let restore_source_cols: Vec<String> = env
         .column_mappings
@@ -2270,6 +2291,7 @@ fn run_restore_job(
             &env.target_cols,
             eff_part_keys,
             eff_tbl_cols,
+            inceptor_restore_state.as_ref(),
             masker.clone(),
             eff_writers,
             sh.shard_idx.saturating_mul(eff_writers.max(1)),

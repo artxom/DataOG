@@ -16,7 +16,10 @@ use socket2::{SockRef, TcpKeepalive};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const T_STOP: u8 = 0;
 const T_BOOL: u8 = 2;
@@ -40,7 +43,57 @@ const SASL_COMPLETE: u8 = 5;
 const THRIFT_CALL_VERSION_1: u32 = 0x8001_0001;
 const MAX_INSERT_SQL_BYTES: usize = 384 * 1024;
 const MAX_INSERT_ROWS_PER_STMT: usize = 100;
+const MAX_INSERT_EXPR_BUDGET: usize = 3000;
 const MAX_OPEN_PART_BUFFERS: usize = 64;
+const LOCK_RETRY_BACKOFFS_MS: [u64; 3] = [300, 800, 1500];
+
+/// Shared per-table write coordination across concurrent Inceptor writers and shards:
+/// serializes `ALTER TABLE ADD PARTITION`, caches ensured partitions, and propagates
+/// Stargate pre-create / dynamic-partition fallback state.
+pub struct InceptorTableWriteState {
+    ensured_partitions: Mutex<HashSet<String>>,
+    stargate_precreate: AtomicBool,
+    prefer_dynamic_partition: AtomicBool,
+}
+
+impl InceptorTableWriteState {
+    pub fn new() -> Self {
+        Self {
+            ensured_partitions: Mutex::new(HashSet::new()),
+            stargate_precreate: AtomicBool::new(false),
+            prefer_dynamic_partition: AtomicBool::new(false),
+        }
+    }
+
+    fn is_ensured(&self, key: &str) -> bool {
+        self.ensured_partitions
+            .lock()
+            .map(|g| g.contains(key))
+            .unwrap_or(false)
+    }
+
+    fn is_stargate_precreate(&self) -> bool {
+        self.stargate_precreate.load(Ordering::Relaxed)
+    }
+
+    fn set_stargate_precreate(&self) {
+        self.stargate_precreate.store(true, Ordering::Relaxed);
+    }
+
+    fn prefers_dynamic_partition(&self) -> bool {
+        self.prefer_dynamic_partition.load(Ordering::Relaxed)
+    }
+
+    fn set_prefer_dynamic_partition(&self) {
+        self.prefer_dynamic_partition.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Default for InceptorTableWriteState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FramingMode {
@@ -145,6 +198,12 @@ pub struct InceptorConn {
     pub protocol_used: String,
     pub use_system_dual: bool,
     pub dynamic_partition_enabled: bool,
+    pub crud_dynamic_partition_enabled: bool,
+    pub force_dynamic_partition: bool,
+    pub txn_type_set: bool,
+    pub bucket_enforced: bool,
+    pub var_substitute_disabled: bool,
+    local_table_state: Arc<InceptorTableWriteState>,
 }
 
 fn configure_tcp(tcp: &TcpStream, timeout: Duration) {
@@ -278,6 +337,12 @@ impl InceptorConn {
                         protocol_used: format!("HS2-V{}", proto_ver + 1),
                         use_system_dual: !ep.db_type.trim().eq_ignore_ascii_case("HIVE"),
                         dynamic_partition_enabled: false,
+                        crud_dynamic_partition_enabled: false,
+                        force_dynamic_partition: false,
+                        txn_type_set: false,
+                        bucket_enforced: false,
+                        var_substitute_disabled: false,
+                        local_table_state: Arc::new(InceptorTableWriteState::new()),
                     };
 
                     if framing == FramingMode::Sasl {
@@ -572,7 +637,27 @@ impl InceptorConn {
         }
         let _ = self.execute_statement_no_result("SET hive.exec.dynamic.partition=true");
         let _ = self.execute_statement_no_result("SET hive.exec.dynamic.partition.mode=nonstrict");
+        let _ = self.execute_statement_no_result("SET stargate.dynamic.partition.enabled=true");
+        let _ = self.execute_statement_no_result("SET hive.exec.max.dynamic.partitions=100000");
+        let _ = self.execute_statement_no_result("SET hive.exec.max.dynamic.partitions.pernode=10000");
         self.dynamic_partition_enabled = true;
+    }
+
+    pub fn ensure_crud_dynamic_partition_enabled(&mut self) {
+        if self.crud_dynamic_partition_enabled {
+            return;
+        }
+        let _ = self.execute_statement_no_result("SET hive.crud.dynamic.partition=true");
+        self.crud_dynamic_partition_enabled = true;
+        self.force_dynamic_partition = true;
+    }
+
+    pub fn disable_var_substitute_if_needed(&mut self, sql: &str) {
+        if self.var_substitute_disabled || !sql.contains("${") {
+            return;
+        }
+        let _ = self.execute_statement_no_result("SET hive.variable.substitute=false");
+        self.var_substitute_disabled = true;
     }
 
     pub fn query_sample_version(&mut self) -> String {
@@ -726,6 +811,7 @@ fn escape_inceptor_sql_literal(cell: &str) -> String {
             '\'' => out.push_str("\\'"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
             '\0' => {}
             other => out.push(other),
         }
@@ -876,40 +962,252 @@ fn is_plain_float_num(s: &str) -> bool {
     false
 }
 
-fn normalize_date_prefix(s: &str) -> &str {
-    let b = s.as_bytes();
-    if b.len() >= 19
-        && b[0..4].iter().all(|c| c.is_ascii_digit())
-        && b[4] == b'-'
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[7] == b'-'
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
-        && (b[10] == b' ' || b[10] == b'T')
-        && b[11..13].iter().all(|c| c.is_ascii_digit())
-        && b[13] == b':'
-    {
-        &s[..10]
+fn is_nan_or_inf_str(s: &str) -> bool {
+    matches!(
+        s.to_lowercase().as_str(),
+        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+    )
+}
+
+/// Exact string-level scientific notation expander (e.g. `0E-8` -> `0.00000000`, `1.25E-5` -> `0.0000125`,
+/// `-1.23e+4` -> `-12300`) with zero IEEE-754 float rounding. Returns `None` for empty / NaN / Inf.
+fn expand_scientific_decimal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_nan_or_inf_str(trimmed) {
+        return None;
+    }
+    let e_pos = match trimmed.find(['e', 'E']) {
+        Some(p) => p,
+        None => return Some(trimmed.to_string()),
+    };
+    let (mant_raw, exp_raw) = (&trimmed[..e_pos], &trimmed[e_pos + 1..]);
+    let exp_clean = exp_raw.strip_prefix('+').unwrap_or(exp_raw);
+    let exp_val: i32 = match exp_clean.parse::<i32>() {
+        Ok(v) if (-200..=200).contains(&v) => v,
+        _ => return Some(trimmed.to_string()),
+    };
+    let (neg, mant_abs) = if let Some(rest) = mant_raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = mant_raw.strip_prefix('+') {
+        (false, rest)
     } else {
-        s
+        (false, mant_raw)
+    };
+    if !is_plain_decimal_num(mant_abs) {
+        return Some(trimmed.to_string());
+    }
+    let (int_part, frac_part) = match mant_abs.find('.') {
+        Some(dp) => (&mant_abs[..dp], &mant_abs[dp + 1..]),
+        None => (mant_abs, ""),
+    };
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    // Original decimal point position is at `int_part.len()` from the left of `digits`.
+    let new_pos: i32 = (int_part.len() as i32) + exp_val;
+    let mut out = String::new();
+    if neg && digits.bytes().any(|b| b != b'0') {
+        out.push('-');
+    }
+    if new_pos <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-new_pos) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else if (new_pos as usize) >= digits.len() {
+        let stripped = digits.trim_start_matches('0');
+        if stripped.is_empty() {
+            out.push('0');
+        } else {
+            out.push_str(stripped);
+            for _ in 0..((new_pos as usize) - digits.len()) {
+                out.push('0');
+            }
+        }
+    } else {
+        let split = new_pos as usize;
+        let left = digits[..split].trim_start_matches('0');
+        if left.is_empty() {
+            out.push('0');
+        } else {
+            out.push_str(left);
+        }
+        out.push('.');
+        out.push_str(&digits[split..]);
+    }
+    Some(out)
+}
+
+fn strip_zero_fraction(s: &str) -> &str {
+    if let Some(dot) = s.find('.') {
+        let frac = &s[dot + 1..];
+        if !frac.is_empty() && frac.bytes().all(|b| b == b'0') && is_plain_int(&s[..dot]) {
+            return &s[..dot];
+        }
+    }
+    s
+}
+
+fn parse_ymd_prefix(s: &str) -> Option<(u32, u32, u32, usize)> {
+    let b = s.as_bytes();
+    if b.len() < 8 {
+        return None;
+    }
+    // Check 8-digit compact YYYYMMDD (exact 8 chars)
+    if b.len() == 8 && b.iter().all(|c| c.is_ascii_digit()) {
+        let yr: u32 = s[0..4].parse().ok()?;
+        let mo: u32 = s[4..6].parse().ok()?;
+        let dy: u32 = s[6..8].parse().ok()?;
+        if (1..=12).contains(&mo) && (1..=31).contains(&dy) {
+            return Some((yr, mo, dy, 8));
+        }
+        return None;
+    }
+    // Check YYYY-M-D or YYYY/M/D (1 or 2 digits for month & day)
+    if !b[0..4].iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let sep = b[4];
+    if sep != b'-' && sep != b'/' {
+        return None;
+    }
+    let yr: u32 = s[0..4].parse().ok()?;
+    let mut i = 5usize;
+    let mo_start = i;
+    while i < b.len() && b[i].is_ascii_digit() && i - mo_start < 2 {
+        i += 1;
+    }
+    if i == mo_start || i >= b.len() || b[i] != sep {
+        return None;
+    }
+    let mo: u32 = s[mo_start..i].parse().ok()?;
+    i += 1;
+    let dy_start = i;
+    while i < b.len() && b[i].is_ascii_digit() && i - dy_start < 2 {
+        i += 1;
+    }
+    if i == dy_start {
+        return None;
+    }
+    let dy: u32 = s[dy_start..i].parse().ok()?;
+    if (1..=12).contains(&mo) && (1..=31).contains(&dy) {
+        Some((yr, mo, dy, i))
+    } else {
+        None
     }
 }
 
-fn normalize_iso_timestamp(s: &str) -> String {
-    let b = s.as_bytes();
-    if b.len() >= 19
-        && b[0..4].iter().all(|c| c.is_ascii_digit())
-        && b[4] == b'-'
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[7] == b'-'
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
-        && b[10] == b'T'
-        && b[11..13].iter().all(|c| c.is_ascii_digit())
-        && b[13] == b':'
-    {
-        format!("{} {}", &s[..10], &s[11..])
-    } else {
-        s.to_string()
+fn normalize_inceptor_date(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((yr, mo, dy, end_pos)) = parse_ymd_prefix(trimmed) {
+        let rest = &trimmed[end_pos..];
+        if rest.is_empty()
+            || rest.starts_with(' ')
+            || rest.starts_with('T')
+            || rest.starts_with('t')
+        {
+            return format!("{:04}-{:02}-{:02}", yr, mo, dy);
+        }
     }
+    trimmed.to_string()
+}
+
+fn strip_trailing_tz_suffix(s: &str) -> &str {
+    let t = s.trim_end();
+    if t.is_empty() {
+        return t;
+    }
+    let b = t.as_bytes();
+    if b[b.len() - 1] == b'Z' || b[b.len() - 1] == b'z' {
+        return t[..b.len() - 1].trim_end();
+    }
+    // Check trailing +HH:MM / -HH:MM (len 6)
+    if b.len() >= 6 {
+        let tail = &b[b.len() - 6..];
+        if (tail[0] == b'+' || tail[0] == b'-')
+            && tail[1].is_ascii_digit()
+            && tail[2].is_ascii_digit()
+            && tail[3] == b':'
+            && tail[4].is_ascii_digit()
+            && tail[5].is_ascii_digit()
+        {
+            return t[..b.len() - 6].trim_end();
+        }
+    }
+    // Check trailing +HHMM / -HHMM (len 5)
+    if b.len() >= 5 {
+        let tail = &b[b.len() - 5..];
+        if (tail[0] == b'+' || tail[0] == b'-')
+            && tail[1..5].iter().all(|c| c.is_ascii_digit())
+        {
+            return t[..b.len() - 5].trim_end();
+        }
+    }
+    // Check trailing +HH / -HH (len 3, e.g. PG TIMESTAMPTZ `+08`)
+    if b.len() >= 3 {
+        let tail = &b[b.len() - 3..];
+        if (tail[0] == b'+' || tail[0] == b'-')
+            && tail[1].is_ascii_digit()
+            && tail[2].is_ascii_digit()
+        {
+            return t[..b.len() - 3].trim_end();
+        }
+    }
+    t
+}
+
+fn normalize_inceptor_timestamp(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (yr, mo, dy, end_pos) = match parse_ymd_prefix(trimmed) {
+        Some(v) => v,
+        None => return trimmed.to_string(),
+    };
+    let date_part = format!("{:04}-{:02}-{:02}", yr, mo, dy);
+    let rest = &trimmed[end_pos..];
+    if rest.is_empty() {
+        return format!("{} 00:00:00", date_part);
+    }
+    let first = rest.as_bytes()[0];
+    if first != b' ' && first != b'T' && first != b't' {
+        return trimmed.to_string();
+    }
+    let time_no_tz = strip_trailing_tz_suffix(&rest[1..]).trim();
+    if time_no_tz.is_empty() {
+        return format!("{} 00:00:00", date_part);
+    }
+    let (hms_raw, frac_raw) = match time_no_tz.find('.') {
+        Some(dp) => (&time_no_tz[..dp], Some(&time_no_tz[dp + 1..])),
+        None => (time_no_tz, None),
+    };
+    let t_parts: Vec<&str> = hms_raw.split(':').collect();
+    if t_parts.len() < 2 || t_parts.len() > 3 || !t_parts.iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())) {
+        return trimmed.to_string();
+    }
+    let hh: u32 = match t_parts[0].parse() {
+        Ok(v) => v,
+        Err(_) => return trimmed.to_string(),
+    };
+    let mm: u32 = match t_parts[1].parse() {
+        Ok(v) => v,
+        Err(_) => return trimmed.to_string(),
+    };
+    let ss: u32 = if t_parts.len() == 3 {
+        match t_parts[2].parse() {
+            Ok(v) => v,
+            Err(_) => return trimmed.to_string(),
+        }
+    } else {
+        0
+    };
+    let base = format!("{} {:02}:{:02}:{:02}", date_part, hh, mm, ss);
+    if let Some(fr) = frac_raw {
+        if !fr.is_empty() && fr.bytes().all(|c| c.is_ascii_digit()) {
+            let cut = fr.len().min(9);
+            return format!("{}.{}", base, &fr[..cut]);
+        }
+    }
+    base
 }
 
 fn format_inceptor_typed_expr(cell_opt: Option<&str>, kind: &InceptorColKind) -> String {
@@ -935,19 +1233,20 @@ fn format_inceptor_typed_expr(cell_opt: Option<&str>, kind: &InceptorColKind) ->
         | InceptorColKind::SmallInt
         | InceptorColKind::Int
         | InceptorColKind::BigInt => {
-            let trimmed = cell.trim();
-            if trimmed.is_empty() {
-                return format!("CAST(NULL AS {})", cast_t);
-            }
-            if is_plain_decimal_num(trimmed) {
-                format!("CAST({} AS {})", trimmed, cast_t)
+            let expanded = match expand_scientific_decimal(cell) {
+                Some(v) => v,
+                None => return format!("CAST(NULL AS {})", cast_t),
+            };
+            let clean = strip_zero_fraction(&expanded);
+            if is_plain_decimal_num(clean) {
+                format!("CAST({} AS {})", clean, cast_t)
             } else {
-                format!("CAST({} AS {})", escape_inceptor_sql_literal(trimmed), cast_t)
+                format!("CAST({} AS {})", escape_inceptor_sql_literal(clean), cast_t)
             }
         }
         InceptorColKind::Float | InceptorColKind::Double => {
             let trimmed = cell.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || is_nan_or_inf_str(trimmed) {
                 return format!("CAST(NULL AS {})", cast_t);
             }
             if is_plain_float_num(trimmed) {
@@ -957,29 +1256,37 @@ fn format_inceptor_typed_expr(cell_opt: Option<&str>, kind: &InceptorColKind) ->
             }
         }
         InceptorColKind::Decimal(_) => {
-            let trimmed = cell.trim();
-            if trimmed.is_empty() {
-                return format!("CAST(NULL AS {})", cast_t);
-            }
-            format!("CAST({} AS {})", escape_inceptor_sql_literal(trimmed), cast_t)
+            let expanded = match expand_scientific_decimal(cell) {
+                Some(v) => v,
+                None => return format!("CAST(NULL AS {})", cast_t),
+            };
+            format!("CAST({} AS {})", escape_inceptor_sql_literal(&expanded), cast_t)
         }
         InceptorColKind::Date => {
             let trimmed = cell.trim();
             if trimmed.is_empty() {
                 return "CAST(NULL AS DATE)".to_string();
             }
-            let norm = normalize_date_prefix(trimmed);
-            format!("CAST({} AS DATE)", escape_inceptor_sql_literal(norm))
+            let norm = normalize_inceptor_date(trimmed);
+            format!("CAST({} AS DATE)", escape_inceptor_sql_literal(&norm))
         }
         InceptorColKind::Timestamp => {
             let trimmed = cell.trim();
             if trimmed.is_empty() {
                 return "CAST(NULL AS TIMESTAMP)".to_string();
             }
-            let norm = normalize_iso_timestamp(trimmed);
+            let norm = normalize_inceptor_timestamp(trimmed);
             format!("CAST({} AS TIMESTAMP)", escape_inceptor_sql_literal(&norm))
         }
         InceptorColKind::Binary => {
+            if let Some(hex) = cell.strip_prefix("\\x") {
+                if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if hex.is_empty() {
+                        return "CAST('' AS BINARY)".to_string();
+                    }
+                    return format!("UNHEX('{}')", hex);
+                }
+            }
             format!("CAST({} AS BINARY)", escape_inceptor_sql_literal(cell))
         }
     }
@@ -990,13 +1297,118 @@ fn format_inceptor_partition_literal(cell_opt: Option<&str>, kind: &InceptorColK
     if trimmed.is_empty() {
         return None;
     }
-    if kind.is_integer() && is_plain_int(trimmed) {
-        return Some(trimmed.to_string());
-    }
     if matches!(kind, InceptorColKind::Date) {
-        return Some(escape_inceptor_sql_literal(normalize_date_prefix(trimmed)));
+        let norm = normalize_inceptor_date(trimmed);
+        return if norm.is_empty() {
+            None
+        } else {
+            Some(escape_inceptor_sql_literal(&norm))
+        };
+    }
+    if matches!(kind, InceptorColKind::Timestamp) {
+        let norm = normalize_inceptor_timestamp(trimmed);
+        return if norm.is_empty() {
+            None
+        } else {
+            Some(escape_inceptor_sql_literal(&norm))
+        };
+    }
+    if matches!(kind, InceptorColKind::Boolean) {
+        return match trimmed.to_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" | "y" => Some("true".to_string()),
+            "false" | "f" | "0" | "no" | "n" => Some("false".to_string()),
+            _ => Some(escape_inceptor_sql_literal(trimmed)),
+        };
+    }
+    if kind.is_integer() {
+        let expanded = expand_scientific_decimal(trimmed)?;
+        let clean = strip_zero_fraction(&expanded);
+        if is_plain_int(clean) {
+            return Some(clean.to_string());
+        }
+        return Some(escape_inceptor_sql_literal(clean));
     }
     Some(escape_inceptor_sql_literal(trimmed))
+}
+
+fn extract_quoted_rhs_literal(rhs: &str) -> Option<String> {
+    let r = rhs.trim();
+    // 1) Plain single-quoted literal `'...'`
+    if r.len() >= 2 && r.starts_with('\'') && r.ends_with('\'') {
+        let inner = &r[1..r.len() - 1];
+        if inner.contains('\'') && !inner.contains("''") && !inner.contains("\\'") {
+            return None;
+        }
+        let unescaped = inner.replace("''", "'").replace("\\'", "'");
+        return Some(escape_inceptor_sql_literal(&unescaped));
+    }
+    // 2) `DATE '...'` or `TIMESTAMP '...'`
+    let up = r.to_uppercase();
+    for prefix in ["DATE", "TIMESTAMP"] {
+        if let Some(rest_up) = up.strip_prefix(prefix) {
+            let tail = &r[prefix.len()..];
+            let trimmed_tail = tail.trim_start();
+            if (tail.len() > trimmed_tail.len() || rest_up.starts_with('\''))
+                && trimmed_tail.len() >= 2
+                && trimmed_tail.starts_with('\'')
+                && trimmed_tail.ends_with('\'')
+            {
+                return extract_quoted_rhs_literal(trimmed_tail);
+            }
+        }
+    }
+    // 3) `CAST('...' AS DATE|TIMESTAMP|STRING|VARCHAR...|CHAR...)`
+    if up.starts_with("CAST") && r.ends_with(')') {
+        let after_cast = r[4..r.len() - 1].trim_start();
+        if let Some(inner) = after_cast.strip_prefix('(') {
+            let inner_t = inner.trim();
+            if inner_t.starts_with('\'') {
+                // Find matching closing single quote
+                let bytes = inner_t.as_bytes();
+                let mut i = 1usize;
+                let mut closed_at = None;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        closed_at = Some(i);
+                        break;
+                    }
+                    i += 1;
+                }
+                if let Some(q_end) = closed_at {
+                    let q_lit = &inner_t[..=q_end];
+                    let after_q = inner_t[q_end + 1..].trim();
+                    let after_q_up = after_q.to_uppercase();
+                    if let Some(type_part) = after_q_up.strip_prefix("AS") {
+                        if type_part.starts_with(char::is_whitespace) {
+                            let tname = type_part.trim();
+                            let valid_type = matches!(tname, "DATE" | "TIMESTAMP" | "STRING" | "VARCHAR" | "CHAR")
+                                || ((tname.starts_with("VARCHAR") || tname.starts_with("CHAR"))
+                                    && tname.ends_with(')')
+                                    && tname.find('(').is_some_and(|lp| {
+                                        let prefix = tname[..lp].trim();
+                                        let inner_len = tname[lp + 1..tname.len() - 1].trim();
+                                        matches!(prefix, "VARCHAR" | "CHAR")
+                                            && !inner_len.is_empty()
+                                            && inner_len.bytes().all(|c| c.is_ascii_digit())
+                                    }));
+                            if valid_type {
+                                return extract_quoted_rhs_literal(q_lit);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_exact_partition_equality_where(
@@ -1010,9 +1422,6 @@ fn parse_exact_partition_equality_where(
         .filter(|k| !k.is_empty())
         .collect();
     if raw.is_empty() || pks.is_empty() {
-        return None;
-    }
-    if raw.contains('(') || raw.contains(')') {
         return None;
     }
     let up = raw.to_uppercase();
@@ -1029,6 +1438,16 @@ fn parse_exact_partition_equality_where(
     while i < bytes.len() {
         let ch = bytes[i];
         if ch == b'\'' {
+            if in_sq && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                cur.push_str("''");
+                i += 2;
+                continue;
+            }
+            if in_sq && cur.ends_with('\\') {
+                cur.push('\'');
+                i += 1;
+                continue;
+            }
             in_sq = !in_sq;
             cur.push('\'');
             i += 1;
@@ -1062,7 +1481,11 @@ fn parse_exact_partition_equality_where(
     let mut found: HashMap<String, String> = HashMap::new();
     for seg in &parts {
         let eq_pos = seg.find('=')?;
-        let lhs = clean_ident_name(&seg[..eq_pos]);
+        let raw_lhs = seg[..eq_pos].trim();
+        if raw_lhs.contains('(') || raw_lhs.contains(')') {
+            return None;
+        }
+        let lhs = clean_ident_name(raw_lhs);
         let rhs = seg[eq_pos + 1..].trim();
         if lhs.is_empty() || rhs.is_empty() || rhs.starts_with('=') {
             return None;
@@ -1071,14 +1494,8 @@ fn parse_exact_partition_equality_where(
         if !pk_lookup.contains_key(&lhs_low) || found.contains_key(&lhs_low) {
             return None;
         }
-        let lit = if rhs.len() >= 2 && rhs.starts_with('\'') && rhs.ends_with('\'') {
-            let inner = &rhs[1..rhs.len() - 1];
-            // Reject unescaped embedded single quotes
-            let unescaped = inner.replace("''", "'").replace("\\'", "'");
-            if inner.contains('\'') && !inner.contains("''") && !inner.contains("\\'") {
-                return None;
-            }
-            escape_inceptor_sql_literal(&unescaped)
+        let lit = if let Some(q_lit) = extract_quoted_rhs_literal(rhs) {
+            q_lit
         } else if is_plain_int(rhs) {
             rhs.to_string()
         } else {
@@ -1096,6 +1513,208 @@ fn parse_exact_partition_equality_where(
         out.push((pk, lit));
     }
     Some(out)
+}
+
+fn is_system_dual_missing_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("dual")
+        && (low.contains("table not found")
+            || low.contains("does not exist")
+            || low.contains("invalid table")
+            || low.contains("semanticexception")
+            || low.contains("10001"))
+}
+
+fn is_nonexist_static_partition_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("20014")
+        || low.contains("stargate_nonexist_static_partition")
+        || low.contains("nonexist_static_partition")
+        || low.contains("non-existence partit")
+        || low.contains("non-existent partit")
+        || low.contains("doesn't support insert into a non-existence")
+        || low.contains("partition does not exist")
+        || low.contains("partition not found")
+        || low.contains("partition is not found")
+        || low.contains("no such partition")
+}
+
+fn is_already_exists_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("already exists")
+        || low.contains("alreadyexistsexception")
+        || low.contains("duplicate partition")
+        || low.contains("已存在")
+}
+
+fn is_if_not_exists_syntax_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("parseexception")
+        || low.contains("cannot recognize input")
+        || low.contains("mismatched input")
+        || low.contains("no viable alternative")
+        || low.contains("syntax error")
+}
+
+fn is_crud_dynamic_partition_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    if low.contains("hive.crud.dynamic.partition")
+        || low.contains("crud.dynamic.partition")
+        || low.contains("crud dynamic partition")
+    {
+        return true;
+    }
+    if (low.contains("partition") || low.contains("crud")) && contains_crud_dyn_code(&low) {
+        return true;
+    }
+    false
+}
+
+fn contains_crud_dyn_code(low: &str) -> bool {
+    let bytes = low.as_bytes();
+    if bytes.len() < 5 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 5 {
+        if &bytes[i..i + 3] == b"113" && bytes[i + 3].is_ascii_digit() && bytes[i + 4].is_ascii_digit() {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 5 == bytes.len() || !bytes[i + 5].is_ascii_digit();
+            if prev_ok && next_ok {
+                if let Ok(code) = low[i..i + 5].parse::<u32>() {
+                    if (11335..=11397).contains(&code) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_transaction_type_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("transaction.type") || low.contains("20132")
+}
+
+fn is_bucketing_enforce_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("hive.enforce.bucketing")
+        || low.contains("hive.enforce.sorting")
+        || (low.contains("bucket") && (low.contains("enforce") || low.contains("clustered")))
+}
+
+fn is_transient_lock_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("lockexception")
+        || low.contains("unable to acquire lock")
+        || low.contains("failed to acquire lock")
+        || low.contains("lock timeout")
+        || low.contains("lock wait")
+        || low.contains("bulk_transaction")
+        || low.contains("transaction conflict")
+        || low.contains("concurrent modification")
+        || low.contains("deadlock")
+        || low.contains("try again")
+        || low.contains("resource temporarily unavailable")
+}
+
+fn is_batch_too_large_error(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("stackoverflowerror")
+        || low.contains("method code too large")
+        || low.contains("constant pool")
+        || low.contains("janino")
+        || low.contains("internalcompilerexception")
+        || low.contains("codegenerator")
+        || low.contains("statement too large")
+        || low.contains("query too large")
+        || low.contains("sql too large")
+        || low.contains("packet too large")
+        || low.contains("gc overhead")
+        || low.contains("outofmemory")
+}
+
+fn exec_with_lock_retry(
+    conn: &mut InceptorConn,
+    sql: &str,
+    cancel: Option<&CancelCoordinator>,
+) -> Result<(), String> {
+    let mut attempt = 0usize;
+    loop {
+        match conn.execute_statement_no_result(sql) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt < LOCK_RETRY_BACKOFFS_MS.len() && is_transient_lock_error(&err) {
+                    if let Some(c) = cancel {
+                        if c.is_aborted() {
+                            return Err("任务已强行中止".to_string());
+                        }
+                    }
+                    let wait_ms = LOCK_RETRY_BACKOFFS_MS[attempt];
+                    attempt += 1;
+                    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+                    while Instant::now() < deadline {
+                        if let Some(c) = cancel {
+                            if c.is_aborted() {
+                                return Err("任务已强行中止".to_string());
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn ensure_static_partition(
+    conn: &mut InceptorConn,
+    fq: &str,
+    part_pairs: &str,
+    state: &InceptorTableWriteState,
+    force: bool,
+    cancel: Option<&CancelCoordinator>,
+) -> (bool, String) {
+    let cache_key = format!("{}|{}", fq.to_lowercase(), part_pairs);
+    let mut guard = match state.ensured_partitions.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !force && guard.contains(&cache_key) {
+        return (true, String::new());
+    }
+    let add_sql = format!("ALTER TABLE {} ADD IF NOT EXISTS PARTITION ({})", fq, part_pairs);
+    match exec_with_lock_retry(conn, &add_sql, cancel) {
+        Ok(()) => {
+            guard.insert(cache_key);
+            (true, String::new())
+        }
+        Err(err) => {
+            if is_already_exists_error(&err) {
+                guard.insert(cache_key);
+                return (true, String::new());
+            }
+            if is_if_not_exists_syntax_error(&err) {
+                let plain_sql = format!("ALTER TABLE {} ADD PARTITION ({})", fq, part_pairs);
+                match exec_with_lock_retry(conn, &plain_sql, cancel) {
+                    Ok(()) => {
+                        guard.insert(cache_key);
+                        return (true, String::new());
+                    }
+                    Err(err2) => {
+                        if is_already_exists_error(&err2) {
+                            guard.insert(cache_key);
+                            return (true, String::new());
+                        }
+                        return (false, err2);
+                    }
+                }
+            }
+            (false, err)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1126,8 +1745,7 @@ pub fn prepare_inceptor_target_table(
         match conn.execute_statement_no_result(create_ddl) {
             Ok(()) => proofs.push(create_ddl.to_string()),
             Err(e) => {
-                let low = e.to_lowercase();
-                if !low.contains("already exists") && !low.contains("已存在") {
+                if !is_already_exists_error(&e) {
                     return Err(e);
                 }
             }
@@ -1137,8 +1755,30 @@ pub fn prepare_inceptor_target_table(
     if !is_resume {
         if mode == "truncate" {
             let sql = format!("TRUNCATE TABLE {}", fq);
-            conn.execute_statement_no_result(&sql)?;
-            proofs.push(sql);
+            match exec_with_lock_retry(conn, &sql, None) {
+                Ok(()) => proofs.push(sql),
+                Err(trunc_err) => {
+                    let low_t = trunc_err.to_lowercase();
+                    if !low_t.contains("non-managed") && !low_t.contains("external") {
+                        let del_all = format!("DELETE FROM {}", fq);
+                        match exec_with_lock_retry(conn, &del_all, None) {
+                            Ok(()) => proofs.push(del_all),
+                            Err(d_err) if is_transaction_type_error(&d_err) => {
+                                let _ = conn.execute_statement_no_result("SET transaction.type=inceptor");
+                                conn.txn_type_set = true;
+                                if exec_with_lock_retry(conn, &del_all, None).is_ok() {
+                                    proofs.push(del_all);
+                                } else {
+                                    return Err(trunc_err);
+                                }
+                            }
+                            Err(_) => return Err(trunc_err),
+                        }
+                    } else {
+                        return Err(trunc_err);
+                    }
+                }
+            }
         } else if mode == "delete_insert" {
             let clean_where = delete_where_sql.trim();
             let sql = if clean_where.is_empty() {
@@ -1146,23 +1786,79 @@ pub fn prepare_inceptor_target_table(
             } else {
                 format!("DELETE FROM {} WHERE {}", fq, clean_where)
             };
-            match conn.execute_statement_no_result(&sql) {
-                Ok(()) => proofs.push(sql),
-                Err(del_err) => {
-                    // For non-transactional partitioned Inceptor tables where DELETE FROM is unsupported,
-                    // safely fall back to DROP PARTITION ONLY when WHERE strictly equals all partition keys.
-                    if let Some(exact_parts) = parse_exact_partition_equality_where(clean_where, target_partition_keys) {
-                        let spec = exact_parts
-                            .iter()
-                            .map(|(pk, lit)| format!("{} = {}", quote_inceptor_ident(pk), lit))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let drop_part_sql = format!("ALTER TABLE {} DROP IF EXISTS PARTITION ({})", fq, spec);
-                        conn.execute_statement_no_result(&drop_part_sql)?;
-                        proofs.push(drop_part_sql);
+            let mut pending_del_err: Option<String> = match exec_with_lock_retry(conn, &sql, None) {
+                Ok(()) => {
+                    proofs.push(sql.clone());
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            if let Some(ref derr) = pending_del_err {
+                if is_transaction_type_error(derr) && !conn.txn_type_set {
+                    let _ = conn.execute_statement_no_result("SET transaction.type=inceptor");
+                    conn.txn_type_set = true;
+                    match exec_with_lock_retry(conn, &sql, None) {
+                        Ok(()) => {
+                            proofs.push(sql.clone());
+                            pending_del_err = None;
+                        }
+                        Err(e2) => pending_del_err = Some(e2),
+                    }
+                }
+            }
+            if let Some(del_err) = pending_del_err {
+                if clean_where.is_empty() {
+                    let trunc_sql = format!("TRUNCATE TABLE {}", fq);
+                    if exec_with_lock_retry(conn, &trunc_sql, None).is_ok() {
+                        proofs.push(trunc_sql);
                     } else {
                         return Err(del_err);
                     }
+                } else if let Some(exact_parts) =
+                    parse_exact_partition_equality_where(clean_where, target_partition_keys)
+                {
+                    let spec = exact_parts
+                        .iter()
+                        .map(|(pk, lit)| format!("{} = {}", quote_inceptor_ident(pk), lit))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let drop_part_sql = format!("ALTER TABLE {} DROP IF EXISTS PARTITION ({})", fq, spec);
+                    match exec_with_lock_retry(conn, &drop_part_sql, None) {
+                        Ok(()) => proofs.push(drop_part_sql),
+                        Err(dp_err) => {
+                            let low_dp = dp_err.to_lowercase();
+                            if is_nonexist_static_partition_error(&dp_err)
+                                || (!low_dp.contains("table")
+                                    && (low_dp.contains("not found")
+                                        || low_dp.contains("does not exist")
+                                        || low_dp.contains("non-exist")))
+                            {
+                                proofs.push(drop_part_sql);
+                            } else if is_if_not_exists_syntax_error(&dp_err) {
+                                let plain_drop = format!("ALTER TABLE {} DROP PARTITION ({})", fq, spec);
+                                match exec_with_lock_retry(conn, &plain_drop, None) {
+                                    Ok(()) => proofs.push(plain_drop),
+                                    Err(dp2) => {
+                                        let low2 = dp2.to_lowercase();
+                                        if is_nonexist_static_partition_error(&dp2)
+                                            || (!low2.contains("table")
+                                                && (low2.contains("not found")
+                                                    || low2.contains("does not exist")
+                                                    || low2.contains("non-exist")))
+                                        {
+                                            proofs.push(plain_drop);
+                                        } else {
+                                            return Err(dp2);
+                                        }
+                                    }
+                                }
+                            } else {
+                                return Err(dp_err);
+                            }
+                        }
+                    }
+                } else {
+                    return Err(del_err);
                 }
             }
         }
@@ -1306,16 +2002,6 @@ fn build_inceptor_select_insert_sql(
     out
 }
 
-fn is_system_dual_missing_error(err: &str) -> bool {
-    let low = err.to_lowercase();
-    low.contains("dual")
-        && (low.contains("table not found")
-            || low.contains("does not exist")
-            || low.contains("invalid table")
-            || low.contains("semanticexception")
-            || low.contains("10001"))
-}
-
 fn truncate_sql_for_diag(sql: &str) -> String {
     if sql.chars().count() <= 3500 {
         sql.to_string()
@@ -1326,6 +2012,63 @@ fn truncate_sql_for_diag(sql: &str) -> String {
     }
 }
 
+fn exec_inceptor_select_batch(
+    conn: &mut InceptorConn,
+    fq: &str,
+    part_clause: &str,
+    select_rows: &[String],
+    is_dynamic: bool,
+    cancel: Option<&CancelCoordinator>,
+) -> Result<(), (String, String)> {
+    if select_rows.is_empty() {
+        return Ok(());
+    }
+    let sql = build_inceptor_select_insert_sql(fq, part_clause, select_rows, conn.use_system_dual);
+    conn.disable_var_substitute_if_needed(&sql);
+    match exec_with_lock_retry(conn, &sql, cancel) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if let Some(c) = cancel {
+                if c.is_aborted() {
+                    return Err((truncate_sql_for_diag(&sql), err));
+                }
+            }
+            // 1) Pure Apache Hive without system.dual -> disable system.dual permanently on this conn
+            if conn.use_system_dual && is_system_dual_missing_error(&err) {
+                conn.use_system_dual = false;
+                return exec_inceptor_select_batch(conn, fq, part_clause, select_rows, is_dynamic, cancel);
+            }
+            // 2) Explicit transaction.type=inceptor requirement (Error 20132)
+            if is_transaction_type_error(&err) && !conn.txn_type_set {
+                let _ = conn.execute_statement_no_result("SET transaction.type=inceptor");
+                conn.txn_type_set = true;
+                return exec_inceptor_select_batch(conn, fq, part_clause, select_rows, is_dynamic, cancel);
+            }
+            // 3) Bucketed / sorted table enforcement flags
+            if is_bucketing_enforce_error(&err) && !conn.bucket_enforced {
+                let _ = conn.execute_statement_no_result("SET hive.enforce.bucketing=true");
+                let _ = conn.execute_statement_no_result("SET hive.enforce.sorting=true");
+                conn.bucket_enforced = true;
+                return exec_inceptor_select_batch(conn, fq, part_clause, select_rows, is_dynamic, cancel);
+            }
+            // 4) CRUD single-value dynamic partition gate (Code 11335..11397 / hive.crud.dynamic.partition)
+            if is_dynamic && is_crud_dynamic_partition_error(&err) && !conn.crud_dynamic_partition_enabled {
+                conn.ensure_crud_dynamic_partition_enabled();
+                return exec_inceptor_select_batch(conn, fq, part_clause, select_rows, true, cancel);
+            }
+            // 5) Wide-table AST stack overflow or Spark/Janino 64KB codegen limit -> bisect batch cleanly
+            if select_rows.len() > 1 && is_batch_too_large_error(&err) {
+                let mid = select_rows.len() / 2;
+                exec_inceptor_select_batch(conn, fq, part_clause, &select_rows[..mid], is_dynamic, cancel)?;
+                exec_inceptor_select_batch(conn, fq, part_clause, &select_rows[mid..], is_dynamic, cancel)?;
+                return Ok(());
+            }
+            Err((truncate_sql_for_diag(&sql), err))
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn write_csv_chunk_to_inceptor(
     conn: &mut InceptorConn,
     schema_name: &str,
@@ -1335,68 +2078,177 @@ pub fn write_csv_chunk_to_inceptor(
     target_table_columns: &[TargetColumnSpec],
     csv_bytes: &[u8],
 ) -> Result<u64, (String, String)> {
+    write_csv_chunk_to_inceptor_with_state(
+        conn,
+        schema_name,
+        table_name,
+        target_cols,
+        target_partition_keys,
+        target_table_columns,
+        csv_bytes,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn write_csv_chunk_to_inceptor_with_state(
+    conn: &mut InceptorConn,
+    schema_name: &str,
+    table_name: &str,
+    target_cols: &[String],
+    target_partition_keys: &[String],
+    target_table_columns: &[TargetColumnSpec],
+    csv_bytes: &[u8],
+    shared_state: Option<&Arc<InceptorTableWriteState>>,
+    cancel: Option<&CancelCoordinator>,
+) -> Result<u64, (String, String)> {
     if csv_bytes.is_empty() || target_cols.is_empty() {
         return Ok(0);
     }
     let fq = qualify_inceptor_table(schema_name, table_name);
     let plan = build_inceptor_write_plan(target_cols, target_partition_keys, target_table_columns)
         .map_err(|e| (String::new(), e))?;
+    let state: Arc<InceptorTableWriteState> = shared_state
+        .cloned()
+        .unwrap_or_else(|| conn.local_table_state.clone());
 
-    // Map key: Some(part_literals) for static PARTITION (...), None for non-partitioned or NULL/empty dynamic partition
-    let mut buffers: HashMap<Option<Vec<String>>, (Vec<String>, usize)> = HashMap::new();
+    let total_cols = (plan.non_part_slots.len() + plan.part_slots.len()).max(1);
+    let eff_max_rows = (MAX_INSERT_EXPR_BUDGET / total_cols).clamp(10, MAX_INSERT_ROWS_PER_STMT);
+    let dyn_part_clause = if !plan.part_slots.is_empty() {
+        let pcols = plan
+            .part_slots
+            .iter()
+            .map(|(pk, _, _)| quote_inceptor_ident(pk))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" PARTITION ({})", pcols)
+    } else {
+        String::new()
+    };
+
+    // Map key: Some(part_literals) for static PARTITION (...), None for non-partitioned or dynamic partition
+    // Map val: (select_rows, byte_size, part_typed_suffix)
+    let mut buffers: HashMap<Option<Vec<String>>, (Vec<String>, usize, String)> = HashMap::new();
     let mut total_written = 0u64;
 
     let flush_group = |conn: &mut InceptorConn,
                        group_key: &Option<Vec<String>>,
-                       select_rows: &[String]|
+                       select_rows: &[String],
+                       part_typed_suffix: &str|
      -> Result<(), (String, String)> {
         if select_rows.is_empty() {
             return Ok(());
         }
-        let part_clause = if !plan.part_slots.is_empty() {
-            if let Some(lits) = group_key {
-                let pairs = plan
-                    .part_slots
-                    .iter()
-                    .zip(lits.iter())
-                    .map(|((pk, _, _), lit)| format!("{} = {}", quote_inceptor_ident(pk), lit))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(" PARTITION ({})", pairs)
-            } else {
-                conn.ensure_dynamic_partition_enabled();
-                let pcols = plan
-                    .part_slots
-                    .iter()
-                    .map(|(pk, _, _)| quote_inceptor_ident(pk))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!(" PARTITION ({})", pcols)
-            }
-        } else {
-            String::new()
+        if plan.part_slots.is_empty() {
+            return exec_inceptor_select_batch(conn, &fq, "", select_rows, false, cancel);
+        }
+
+        let Some(lits) = group_key else {
+            conn.ensure_dynamic_partition_enabled();
+            return exec_inceptor_select_batch(conn, &fq, &dyn_part_clause, select_rows, true, cancel);
         };
 
-        let sql = build_inceptor_select_insert_sql(&fq, &part_clause, select_rows, conn.use_system_dual);
-        match conn.execute_statement_no_result(&sql) {
+        // Never mix static partition syntax once crud_dynamic_partition or dynamic-fallback mode is active
+        if conn.force_dynamic_partition || state.prefers_dynamic_partition() {
+            let dyn_rows: Vec<String> = select_rows
+                .iter()
+                .map(|r| format!("{}{}", r, part_typed_suffix))
+                .collect();
+            conn.ensure_dynamic_partition_enabled();
+            return exec_inceptor_select_batch(conn, &fq, &dyn_part_clause, &dyn_rows, true, cancel);
+        }
+
+        let part_pairs = plan
+            .part_slots
+            .iter()
+            .zip(lits.iter())
+            .map(|((pk, _, _), lit)| format!("{} = {}", quote_inceptor_ident(pk), lit))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let part_clause = format!(" PARTITION ({})", part_pairs);
+        let cache_key = format!("{}|{}", fq.to_lowercase(), part_pairs);
+
+        let mut add_part_err = String::new();
+        let mut tried_add_before = false;
+        let mut add_ok_before = false;
+        if state.is_stargate_precreate() {
+            tried_add_before = true;
+            let (ok, err_s) = ensure_static_partition(conn, &fq, &part_pairs, &state, false, cancel);
+            add_ok_before = ok;
+            add_part_err = err_s;
+        }
+        let was_ensured_before = state.is_ensured(&cache_key);
+
+        match exec_inceptor_select_batch(conn, &fq, &part_clause, select_rows, false, cancel) {
             Ok(()) => Ok(()),
-            Err(err) => {
-                if conn.use_system_dual && is_system_dual_missing_error(&err) {
-                    conn.use_system_dual = false;
-                    let fb_sql = build_inceptor_select_insert_sql(&fq, &part_clause, select_rows, false);
-                    return conn
-                        .execute_statement_no_result(&fb_sql)
-                        .map_err(|fb_err| (truncate_sql_for_diag(&fb_sql), fb_err));
+            Err((failed_sql, err_msg)) => {
+                if !is_nonexist_static_partition_error(&err_msg) {
+                    return Err((failed_sql, err_msg));
                 }
-                Err((truncate_sql_for_diag(&sql), err))
+
+                // Stargate / Holodesk Code=20014 (STARGATE_NONEXIST_STATIC_PARTITION):
+                // Phase 1: serialized idempotent `ALTER TABLE ... ADD IF NOT EXISTS PARTITION (...)` + retry static INSERT
+                state.set_stargate_precreate();
+                let ensured_ok = if tried_add_before && !add_ok_before {
+                    false
+                } else {
+                    let (ok2, err2) = ensure_static_partition(
+                        conn,
+                        &fq,
+                        &part_pairs,
+                        &state,
+                        was_ensured_before,
+                        cancel,
+                    );
+                    if !err2.is_empty() {
+                        add_part_err = err2;
+                    }
+                    ok2
+                };
+
+                if ensured_ok {
+                    match exec_inceptor_select_batch(conn, &fq, &part_clause, select_rows, false, cancel) {
+                        Ok(()) => return Ok(()),
+                        Err((rsql, rerr)) => {
+                            if !is_nonexist_static_partition_error(&rerr) {
+                                return Err((rsql, rerr));
+                            }
+                        }
+                    }
+                }
+
+                // Phase 2: fallback to Stargate Dynamic Partition INSERT (works even without ALTER privilege)
+                let dyn_rows: Vec<String> = select_rows
+                    .iter()
+                    .map(|r| format!("{}{}", r, part_typed_suffix))
+                    .collect();
+                conn.ensure_dynamic_partition_enabled();
+                match exec_inceptor_select_batch(conn, &fq, &dyn_part_clause, &dyn_rows, true, cancel) {
+                    Ok(()) => {
+                        state.set_prefer_dynamic_partition();
+                        Ok(())
+                    }
+                    Err((dsql, derr)) => {
+                        if !add_part_err.is_empty() && !derr.contains(&add_part_err) {
+                            Err((
+                                dsql,
+                                format!("{} | 前置自动创建分区失败: {}", derr, add_part_err),
+                            ))
+                        } else {
+                            Err((dsql, derr))
+                        }
+                    }
+                }
             }
         }
     };
 
+    let mut force_dyn_conn = conn.force_dynamic_partition || state.prefers_dynamic_partition();
     let mut row_err: Option<(String, String)> = None;
     let parse_res = for_each_pg_csv_row(csv_bytes, |row| {
-        let mut is_dynamic_row = false;
-        let group_key: Option<Vec<String>> = if !plan.part_slots.is_empty() {
+        let mut is_dynamic_row = force_dyn_conn && !plan.part_slots.is_empty();
+        let group_key: Option<Vec<String>> = if !plan.part_slots.is_empty() && !is_dynamic_row {
             let mut lits = Vec::with_capacity(plan.part_slots.len());
             for (_pk, src_idx, kind) in &plan.part_slots {
                 let cell = row.get(*src_idx).and_then(|c| c.as_deref());
@@ -1426,11 +2278,29 @@ pub fn write_csv_chunk_to_inceptor(
             exprs.push(format!("{} AS `c{}`", format_inceptor_typed_expr(cell, kind), col_out_idx));
             col_out_idx += 1;
         }
-        if !plan.part_slots.is_empty() && is_dynamic_row {
-            for (_pk, src_idx, kind) in &plan.part_slots {
-                let cell = row.get(*src_idx).and_then(|c| c.as_deref());
-                exprs.push(format!("{} AS `c{}`", format_inceptor_typed_expr(cell, kind), col_out_idx));
-                col_out_idx += 1;
+        let mut part_typed_suffix = String::new();
+        if !plan.part_slots.is_empty() {
+            if is_dynamic_row {
+                for (_pk, src_idx, kind) in &plan.part_slots {
+                    let cell = row.get(*src_idx).and_then(|c| c.as_deref());
+                    exprs.push(format!("{} AS `c{}`", format_inceptor_typed_expr(cell, kind), col_out_idx));
+                    col_out_idx += 1;
+                }
+            } else if !buffers.contains_key(&group_key) {
+                let mut p_exprs = Vec::with_capacity(plan.part_slots.len());
+                let mut p_idx = col_out_idx;
+                for (_pk, src_idx, kind) in &plan.part_slots {
+                    let cell = row.get(*src_idx).and_then(|c| c.as_deref()).map(|s| {
+                        if matches!(kind, InceptorColKind::String) {
+                            s.trim()
+                        } else {
+                            s
+                        }
+                    });
+                    p_exprs.push(format!("{} AS `c{}`", format_inceptor_typed_expr(cell, kind), p_idx));
+                    p_idx += 1;
+                }
+                part_typed_suffix = format!(", {}", p_exprs.join(", "));
             }
         }
         let row_sql = exprs.join(", ");
@@ -1439,31 +2309,39 @@ pub fn write_csv_chunk_to_inceptor(
         if !buffers.contains_key(&group_key) && buffers.len() >= MAX_OPEN_PART_BUFFERS {
             if let Some(largest_k) = buffers
                 .iter()
-                .max_by_key(|(_, (_, bytes))| *bytes)
+                .max_by_key(|(_, (_, bytes, _))| *bytes)
                 .map(|(k, _)| k.clone())
             {
-                if let Some((old_rows, _)) = buffers.remove(&largest_k) {
-                    if let Err(e) = flush_group(conn, &largest_k, &old_rows) {
+                if let Some((old_rows, _, old_suffix)) = buffers.remove(&largest_k) {
+                    if let Err(e) = flush_group(conn, &largest_k, &old_rows, &old_suffix) {
                         row_err = Some(e);
                         return Err("inceptor_write_err".to_string());
+                    }
+                    if conn.force_dynamic_partition || state.prefers_dynamic_partition() {
+                        force_dyn_conn = true;
                     }
                 }
             }
         }
 
         let should_flush = {
-            let entry = buffers.entry(group_key.clone()).or_insert_with(|| (Vec::new(), 0));
+            let entry = buffers
+                .entry(group_key.clone())
+                .or_insert_with(|| (Vec::new(), 0, part_typed_suffix));
             entry.0.push(row_sql);
             entry.1 += row_bytes;
-            entry.0.len() >= MAX_INSERT_ROWS_PER_STMT || entry.1 >= MAX_INSERT_SQL_BYTES
+            entry.0.len() >= eff_max_rows || entry.1 >= MAX_INSERT_SQL_BYTES
         };
         total_written += 1;
 
         if should_flush {
-            if let Some((ready_rows, _)) = buffers.remove(&group_key) {
-                if let Err(e) = flush_group(conn, &group_key, &ready_rows) {
+            if let Some((ready_rows, _, saved_suffix)) = buffers.remove(&group_key) {
+                if let Err(e) = flush_group(conn, &group_key, &ready_rows, &saved_suffix) {
                     row_err = Some(e);
                     return Err("inceptor_write_err".to_string());
+                }
+                if conn.force_dynamic_partition || state.prefers_dynamic_partition() {
+                    force_dyn_conn = true;
                 }
             }
         }
@@ -1477,12 +2355,12 @@ pub fn write_csv_chunk_to_inceptor(
         return Err((String::new(), e));
     }
 
-    let remaining: Vec<(Option<Vec<String>>, Vec<String>)> = buffers
+    let remaining: Vec<(Option<Vec<String>>, Vec<String>, String)> = buffers
         .into_iter()
-        .map(|(k, (rows, _))| (k, rows))
+        .map(|(k, (rows, _, suffix))| (k, rows, suffix))
         .collect();
-    for (gk, ready_rows) in remaining {
-        flush_group(conn, &gk, &ready_rows)?;
+    for (gk, ready_rows, saved_suffix) in remaining {
+        flush_group(conn, &gk, &ready_rows, &saved_suffix)?;
     }
 
     Ok(total_written)
@@ -1498,11 +2376,27 @@ pub fn merge_inceptor_staging_to_target(
 ) -> Result<String, String> {
     let fq_stg = qualify_inceptor_table(schema_name, staging_table);
     let fq_tgt = qualify_inceptor_table(schema_name, target_table);
-    let keys: Vec<&String> = key_cols.iter().filter(|k| target_cols.contains(k)).collect();
+    let tgt_lookup: HashMap<String, String> = target_cols
+        .iter()
+        .map(|c| (c.trim().to_lowercase(), c.clone()))
+        .collect();
+    let mut keys: Vec<String> = Vec::new();
+    let mut key_lowers: HashSet<String> = HashSet::new();
+    for k in key_cols {
+        let kl = k.trim().to_lowercase();
+        if let Some(real_c) = tgt_lookup.get(&kl) {
+            if key_lowers.insert(kl) {
+                keys.push(real_c.clone());
+            }
+        }
+    }
     if keys.is_empty() {
         return Err("主键合并模式 (STAGE_UPSERT) 必须至少指定 1 个主键列".to_string());
     }
-    let non_keys: Vec<&String> = target_cols.iter().filter(|c| !keys.contains(c)).collect();
+    let non_keys: Vec<&String> = target_cols
+        .iter()
+        .filter(|c| !key_lowers.contains(&c.trim().to_lowercase()))
+        .collect();
     let cols_csv = target_cols
         .iter()
         .map(|c| quote_inceptor_ident(c))
@@ -1535,7 +2429,15 @@ pub fn merge_inceptor_staging_to_target(
             fq_tgt, fq_stg, on_clause, cols_csv, src_vals
         )
     };
-    conn.execute_statement_no_result(&sql)?;
+    if let Err(err) = exec_with_lock_retry(conn, &sql, None) {
+        if is_transaction_type_error(&err) && !conn.txn_type_set {
+            let _ = conn.execute_statement_no_result("SET transaction.type=inceptor");
+            conn.txn_type_set = true;
+            exec_with_lock_retry(conn, &sql, None)?;
+        } else {
+            return Err(err);
+        }
+    }
     Ok(sql)
 }
 
@@ -2450,5 +3352,319 @@ mod tests {
         let err4 = check_tstatus(Some(&ThriftVal::Struct(st4))).unwrap_err();
         assert!(err4.contains("Code=10965"), "got: {}", err4);
         assert!(err4.contains("partition column not allowed"), "got: {}", err4);
+    }
+
+    fn write_err_tstatus(dst: &mut Vec<u8>, sql_state: &str, err_code: i32, msg: &str) {
+        write_field_hdr(dst, T_STRUCT, 1);
+        write_field_hdr(dst, T_I32, 1);
+        dst.extend_from_slice(&3i32.to_be_bytes()); // ERROR_STATUS
+        write_field_hdr(dst, T_STRING, 3);
+        write_binary(dst, sql_state.as_bytes());
+        write_field_hdr(dst, T_I32, 4);
+        dst.extend_from_slice(&err_code.to_be_bytes());
+        write_field_hdr(dst, T_STRING, 5);
+        write_binary(dst, msg.as_bytes());
+        dst.push(T_STOP);
+    }
+
+    fn reply_exec_ok(s: &mut TcpStream, seq: i32) {
+        let mut body = Vec::new();
+        write_field_hdr(&mut body, T_STRUCT, 0);
+        write_ok_tstatus(&mut body);
+        write_field_hdr(&mut body, T_STRUCT, 2);
+        write_field_hdr(&mut body, T_STRUCT, 1);
+        write_handle_id(&mut body, b"opguid1234567890", b"opsec_1234567890");
+        write_field_hdr(&mut body, T_I32, 2);
+        body.extend_from_slice(&0i32.to_be_bytes());
+        write_field_hdr(&mut body, T_BOOL, 3);
+        body.push(0);
+        body.push(T_STOP);
+        body.push(T_STOP);
+        s.write_all(&pack_thrift_reply("ExecuteStatement", seq, &body, true)).unwrap();
+    }
+
+    fn reply_exec_err(s: &mut TcpStream, seq: i32, sql_state: &str, err_code: i32, msg: &str) {
+        let mut body = Vec::new();
+        write_field_hdr(&mut body, T_STRUCT, 0);
+        write_err_tstatus(&mut body, sql_state, err_code, msg);
+        body.push(T_STOP);
+        s.write_all(&pack_thrift_reply("ExecuteStatement", seq, &body, true)).unwrap();
+    }
+
+    fn spawn_mock_stargate_server<F>(handler: F) -> (u16, thread::JoinHandle<Vec<String>>)
+    where
+        F: Fn(&str, &mut HashSet<String>, &mut HashSet<String>) -> Result<(), (&'static str, i32, String)>
+            + Send
+            + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hdr = [0u8; 5];
+            s.read_exact(&mut hdr).unwrap();
+            let l1 = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            let mut mech = vec![0u8; l1];
+            s.read_exact(&mut mech).unwrap();
+            s.read_exact(&mut hdr).unwrap();
+            let l2 = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+            let mut creds = vec![0u8; l2];
+            s.read_exact(&mut creds).unwrap();
+            s.write_all(&[SASL_COMPLETE, 0, 0, 0, 0]).unwrap();
+            s.flush().unwrap();
+
+            let mut executed: Vec<String> = Vec::new();
+            let mut existing_parts: HashSet<String> = HashSet::new();
+            let mut session_flags: HashSet<String> = HashSet::new();
+            loop {
+                let (method, seq, fields) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    read_framed_rpc(&mut s)
+                })) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                match method.as_str() {
+                    "OpenSession" => {
+                        let mut body = Vec::new();
+                        write_field_hdr(&mut body, T_STRUCT, 0);
+                        write_ok_tstatus(&mut body);
+                        write_field_hdr(&mut body, T_I32, 2);
+                        body.extend_from_slice(&4i32.to_be_bytes());
+                        write_field_hdr(&mut body, T_STRUCT, 3);
+                        write_handle_struct(&mut body, b"0123456789abcdef", b"fedcba9876543210");
+                        body.push(T_STOP);
+                        s.write_all(&pack_thrift_reply("OpenSession", seq, &body, true)).unwrap();
+                    }
+                    "ExecuteStatement" => {
+                        let sql = fields
+                            .get(&1)
+                            .and_then(|v| v.as_struct())
+                            .and_then(|m| m.get(&2))
+                            .and_then(|v| v.as_bytes())
+                            .map(|b| String::from_utf8_lossy(b).to_string())
+                            .unwrap_or_default();
+                        executed.push(sql.clone());
+                        if sql.to_uppercase().starts_with("SET ") {
+                            session_flags.insert(sql.trim().to_lowercase());
+                            reply_exec_ok(&mut s, seq);
+                        } else if sql.to_uppercase().starts_with("USE ") {
+                            reply_exec_ok(&mut s, seq);
+                        } else {
+                            match handler(&sql, &mut existing_parts, &mut session_flags) {
+                                Ok(()) => reply_exec_ok(&mut s, seq),
+                                Err((st, code, msg)) => reply_exec_err(&mut s, seq, st, code, &msg),
+                            }
+                        }
+                    }
+                    "CloseOperation" | "CloseSession" => {
+                        let mut body = Vec::new();
+                        write_field_hdr(&mut body, T_STRUCT, 0);
+                        write_ok_tstatus(&mut body);
+                        body.push(T_STOP);
+                        s.write_all(&pack_thrift_reply(&method, seq, &body, true)).unwrap();
+                        if method == "CloseSession" {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+                s.flush().unwrap();
+            }
+            executed
+        });
+        (port, handle)
+    }
+
+    fn make_test_inceptor_ep(port: u16) -> EndpointConfig {
+        EndpointConfig {
+            db_type: "INCEPTOR".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            dbname: "ods".to_string(),
+            default_schema: "ods".to_string(),
+            user: "inc_user".to_string(),
+            password: "inc_pass".to_string(),
+            sslmode: "prefer".to_string(),
+            auth_mode: "LDAP".to_string(),
+            sqlite_path: String::new(),
+            extra_props: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn test_inceptor_stargate_20014_auto_add_partition_and_precreate_sticky() {
+        let (port, srv) = spawn_mock_stargate_server(|sql, parts, _flags| {
+            if let Some(pidx) = sql.find("ADD IF NOT EXISTS PARTITION (") {
+                let tail = &sql[pidx + "ADD IF NOT EXISTS PARTITION (".len()..];
+                if let Some(end) = tail.find(')') {
+                    parts.insert(tail[..end].to_string());
+                }
+                return Ok(());
+            }
+            if let Some(pidx) = sql.find("PARTITION (`dw_snsh_dt` = ") {
+                let tail = &sql[pidx + "PARTITION (".len()..];
+                if let Some(end) = tail.find(')') {
+                    let spec = &tail[..end];
+                    if !parts.contains(spec) {
+                        return Err((
+                            "42000",
+                            20014,
+                            "COMPILE FAILED: Semantic error: [Error 20014] Stargate partition table doesn't support insert into a non-existence partiton".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        });
+
+        let ep = make_test_inceptor_ep(port);
+        let mut conn = InceptorConn::connect(&ep, 5).unwrap();
+        let shared = Arc::new(InceptorTableWriteState::new());
+        let cols = vec!["id".to_string(), "dw_snsh_dt".to_string()];
+        let pks = vec!["dw_snsh_dt".to_string()];
+        let tcols = vec![
+            TargetColumnSpec { column_name: "id".to_string(), data_type: "INT".to_string() },
+            TargetColumnSpec { column_name: "dw_snsh_dt".to_string(), data_type: "DATE".to_string() },
+        ];
+
+        // Chunk 1: '2026-03-24' does not exist -> hits 20014 once -> ADD IF NOT EXISTS PARTITION -> retries INSERT -> OK!
+        let n1 = write_csv_chunk_to_inceptor_with_state(
+            &mut conn, "ods", "t_sg", &cols, &pks, &tcols, b"1,2026-03-24\n2,2026-03-24\n", Some(&shared), None
+        ).unwrap();
+        assert_eq!(n1, 2);
+
+        // Chunk 2: same partition '2026-03-24' -> zero redundant ADD PARTITION!
+        let n2 = write_csv_chunk_to_inceptor_with_state(
+            &mut conn, "ods", "t_sg", &cols, &pks, &tcols, b"3,2026-03-24\n", Some(&shared), None
+        ).unwrap();
+        assert_eq!(n2, 1);
+
+        // Chunk 3: brand new partition '2026-03-25' -> sticky precreate runs ADD BEFORE INSERT (zero 2nd 20014!)
+        let n3 = write_csv_chunk_to_inceptor_with_state(
+            &mut conn, "ods", "t_sg", &cols, &pks, &tcols, b"4,2026-03-25\n", Some(&shared), None
+        ).unwrap();
+        assert_eq!(n3, 1);
+
+        drop(conn);
+        let sqls = srv.join().unwrap();
+        let add24: Vec<_> = sqls.iter().filter(|s| s.contains("ADD IF NOT EXISTS PARTITION (`dw_snsh_dt` = '2026-03-24')")).collect();
+        assert_eq!(add24.len(), 1, "must ADD 2026-03-24 exactly once: {:?}", sqls);
+        let add25_idx = sqls.iter().position(|s| s.contains("ADD IF NOT EXISTS PARTITION (`dw_snsh_dt` = '2026-03-25')")).expect("must proactively ADD 2026-03-25");
+        let ins25_positions: Vec<usize> = sqls.iter().enumerate().filter(|(_, s)| s.contains("INSERT INTO TABLE `ods`.`t_sg` PARTITION (`dw_snsh_dt` = '2026-03-25')")).map(|(i, _)| i).collect();
+        assert_eq!(ins25_positions.len(), 1, "2026-03-25 must succeed on first INSERT without hitting 20014: {:?}", sqls);
+        assert!(add25_idx < ins25_positions[0], "ADD 2026-03-25 must precede INSERT 2026-03-25");
+    }
+
+    #[test]
+    fn test_inceptor_stargate_20014_no_alter_priv_dynamic_and_crud_fallback() {
+        let (port, srv) = spawn_mock_stargate_server(|sql, _parts, flags| {
+            if sql.contains("ADD IF NOT EXISTS PARTITION") || sql.contains("ADD PARTITION") {
+                return Err(("42000", 40000, "HiveAccessControlException: Permission denied: user does not have ALTER privilege".to_string()));
+            }
+            if sql.contains("PARTITION (`dw_snsh_dt` = ") {
+                return Err(("42000", 20014, "Stargate partition table doesn't support insert into a non-existence partiton".to_string()));
+            }
+            if sql.contains("PARTITION (`dw_snsh_dt`)") {
+                if !flags.contains("set stargate.dynamic.partition.enabled=true") {
+                    return Err(("42000", 20015, "stargate.dynamic.partition.enabled is false".to_string()));
+                }
+                if !flags.contains("set hive.crud.dynamic.partition=true") {
+                    return Err(("42000", 11335, "SemanticException [Error 11335]: Please set hive.crud.dynamic.partition=true for CRUD dynamic partition".to_string()));
+                }
+                return Ok(());
+            }
+            Ok(())
+        });
+
+        let ep = make_test_inceptor_ep(port);
+        let mut conn = InceptorConn::connect(&ep, 5).unwrap();
+        let shared = Arc::new(InceptorTableWriteState::new());
+        let cols = vec!["id".to_string(), "dw_snsh_dt".to_string()];
+        let pks = vec!["dw_snsh_dt".to_string()];
+        let tcols = vec![
+            TargetColumnSpec { column_name: "id".to_string(), data_type: "INT".to_string() },
+            TargetColumnSpec { column_name: "dw_snsh_dt".to_string(), data_type: "DATE".to_string() },
+        ];
+
+        // Chunk 1: static hits 20014 -> ADD denied -> switches to Stargate dynamic -> hits 11335 -> sets hive.crud.dynamic.partition=true -> OK!
+        let n1 = write_csv_chunk_to_inceptor_with_state(
+            &mut conn, "ods", "t_crud", &cols, &pks, &tcols, b"1,2026-03-24\n2,2026-03-24\n", Some(&shared), None
+        ).unwrap();
+        assert_eq!(n1, 2);
+
+        // Chunk 2: must go straight to pure dynamic partition (zero static syntax & zero ADD attempts!)
+        let n2 = write_csv_chunk_to_inceptor_with_state(
+            &mut conn, "ods", "t_crud", &cols, &pks, &tcols, b"3,2026-03-25\n", Some(&shared), None
+        ).unwrap();
+        assert_eq!(n2, 1);
+
+        drop(conn);
+        let sqls = srv.join().unwrap();
+        assert!(sqls.iter().any(|s| s == "SET stargate.dynamic.partition.enabled=true"));
+        assert!(sqls.iter().any(|s| s == "SET hive.exec.max.dynamic.partitions=100000"));
+        assert!(sqls.iter().any(|s| s == "SET hive.crud.dynamic.partition=true"));
+        let dyn25 = sqls.iter().find(|s| s.contains("PARTITION (`dw_snsh_dt`)") && s.contains("CAST('2026-03-25' AS DATE)")).expect("chunk 2 must use dynamic partition");
+        assert!(!dyn25.contains("`dw_snsh_dt` = '2026-03-25'"));
+        let add_cnt = sqls.iter().filter(|s| s.contains("ADD IF NOT EXISTS PARTITION")).count();
+        assert_eq!(add_cnt, 1, "chunk 2 must not repeat failing ADD PARTITION: {:?}", sqls);
+    }
+
+    #[test]
+    fn test_inceptor_bisection_lock_retry_and_type_edge_cases() {
+        // 1) Pure formatting edge cases
+        assert_eq!(expand_scientific_decimal("0E-8").as_deref(), Some("0.00000000"));
+        assert_eq!(expand_scientific_decimal("1.25E-5").as_deref(), Some("0.0000125"));
+        assert_eq!(expand_scientific_decimal("-1.23e+4").as_deref(), Some("-12300"));
+        assert_eq!(expand_scientific_decimal("NaN"), None);
+        assert_eq!(expand_scientific_decimal("Infinity"), None);
+        assert_eq!(normalize_inceptor_date("2026/3/4"), "2026-03-04");
+        assert_eq!(normalize_inceptor_date("20260324"), "2026-03-24");
+        assert_eq!(normalize_inceptor_timestamp("2026-03-24T12:34:56.123456789999+08:00"), "2026-03-24 12:34:56.123456789");
+        assert_eq!(normalize_inceptor_timestamp("2026-03-24"), "2026-03-24 00:00:00");
+        assert_eq!(format_inceptor_typed_expr(Some("\\xdeadbeef"), &InceptorColKind::Binary), "UNHEX('deadbeef')");
+        assert_eq!(format_inceptor_typed_expr(Some("42.00"), &InceptorColKind::Int), "CAST(42 AS INT)");
+        assert_eq!(format_inceptor_typed_expr(Some("NaN"), &InceptorColKind::Double), "CAST(NULL AS DOUBLE)");
+        assert_eq!(format_inceptor_typed_expr(Some("0E-8"), &InceptorColKind::Decimal("DECIMAL(18,8)".to_string())), "CAST('0.00000000' AS DECIMAL(18,8))");
+
+        // 2) parse_exact_partition_equality_where supports DATE '...' and CAST('...' AS DATE) while rejecting invalid tails
+        let pks = vec!["dw_snsh_dt".to_string()];
+        assert_eq!(
+            parse_exact_partition_equality_where("dw_snsh_dt = DATE '2026-03-24'", &pks),
+            Some(vec![("dw_snsh_dt".to_string(), "'2026-03-24'".to_string())])
+        );
+        assert_eq!(
+            parse_exact_partition_equality_where("dw_snsh_dt = CAST('2026-03-24' AS DATE)", &pks),
+            Some(vec![("dw_snsh_dt".to_string(), "'2026-03-24'".to_string())])
+        );
+        assert!(parse_exact_partition_equality_where("dw_snsh_dt = CAST('2026-03-24' AS DATE + 1)", &pks).is_none());
+
+        // 3) Bisection on Janino Method code too large + transient lock retry + lazy variable.substitute=false
+        let lock_fired = Arc::new(AtomicBool::new(false));
+        let lock_fired_c = lock_fired.clone();
+        let (port, srv) = spawn_mock_stargate_server(move |sql, _parts, _flags| {
+            if sql.contains("UNION ALL") {
+                return Err(("42000", 40000, "CodeGenerator: org.codehaus.janino.InternalCompilerException: Method code too large".to_string()));
+            }
+            if sql.contains("INSERT INTO TABLE") && !lock_fired_c.swap(true, Ordering::SeqCst) {
+                return Err(("42000", 10293, "LockException: Unable to acquire lock on bulk_transaction".to_string()));
+            }
+            Ok(())
+        });
+        let ep = make_test_inceptor_ep(port);
+        let mut conn = InceptorConn::connect(&ep, 5).unwrap();
+        let cols = vec!["id".to_string(), "note".to_string()];
+        let tcols = vec![
+            TargetColumnSpec { column_name: "id".to_string(), data_type: "INT".to_string() },
+            TargetColumnSpec { column_name: "note".to_string(), data_type: "STRING".to_string() },
+        ];
+        let n = write_csv_chunk_to_inceptor(
+            &mut conn, "ods", "t_wide", &cols, &[], &tcols, b"1,tpl_${dt}\n2,row2\n"
+        ).unwrap();
+        assert_eq!(n, 2);
+        drop(conn);
+        let sqls = srv.join().unwrap();
+        assert!(sqls.iter().any(|s| s == "SET hive.variable.substitute=false"));
+        let single_inserts: Vec<_> = sqls.iter().filter(|s| s.starts_with("INSERT INTO TABLE") && !s.contains("UNION ALL")).collect();
+        assert!(single_inserts.len() >= 3, "expected 1 lock retry + 2 single-row bisected inserts: {:?}", sqls);
     }
 }

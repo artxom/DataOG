@@ -8,6 +8,31 @@
 
 ---
 
+## [5.3.5] - 2026-12-17
+
+> **彻底解决星环 Inceptor Stargate / Holodesk 单值分区表写入触发 `Code=20014` (`STARGATE_NONEXIST_STATIC_PARTITION`) 并系统排除星环数据插入全链路障碍，同步发布 `data_migrator v1.4.4`（Rust Sidecar `v1.3.3`）**：在 Rust Sidecar 与 Python 内置写入通道双轨实现「静态分区不存在自动串行幂等建分区 + 粘性新分区预建 + 无 `ALTER` 权限零失真回退 Stargate 动态分区 + CRUD/事务/分桶会话参数按需自愈 + `${` 变量替换隔离 + 宽表自适应行宽与 AST/Janino 超限二分拆批 + Shiva/Hive 锁冲突指数退避重试 + 科学计数法/日期/时区时间戳/二进制全类型规整」，同时加固底座 `# Range/List Partition Information` 识别与 Inceptor 建表类型映射。
+
+### Fixed
+- **官方外置插件 `data_migrator v1.4.4`（Rust Sidecar `v1.3.3`）星环 Inceptor / Stargate / Holodesk 全链路写入自愈 (`plugins/data_migrator/`)**：
+  - **彻底根治 `Code=20014` (`Stargate partition table doesn't support insert into a non-existence partiton`) (`engines/inceptor.py`, `sidecar/src/inceptor_wire.rs`, `service.py`, `sidecar/src/pipeline.rs`)**：
+    - 引入跨并发写入线程共享的 `InceptorTableWriteState`：常规已存在分区与普通 Hive 表零额外 DDL 开销；首次命中 `Code=20014` 时自动加锁串行执行幂等 `ALTER TABLE ... ADD IF NOT EXISTS PARTITION (...)`（兼容老版本无 `IF NOT EXISTS` 语法自动降级 `ADD PARTITION` 并忽略并发 `AlreadyExistsException`）后立即重放静态写入，并粘性开启本表新分区预建避免重复触发 `20014`；
+    - 当运行账号缺少 `ALTER` 权限或存储引擎拒绝 `ADD PARTITION` 时，利用各静态分组预先保留的强类型分区列后缀无缝切换至 Stargate 动态分区写入（完整设置 `hive.exec.dynamic.partition=true`、`hive.exec.dynamic.partition.mode=nonstrict`、`stargate.dynamic.partition.enabled=true`、`hive.exec.max.dynamic.partitions=100000` 与 `hive.exec.max.dynamic.partitions.pernode=10000`），且自动标记后续批次直走动态分区避免无效重试；
+  - **系统排除星环其余高频插入与准备阶段障碍 (`engines/inceptor.py`, `sidecar/src/inceptor_wire.rs`, `engines/base.py`, `type_mapper.py`)**：
+    - **会话参数按需自愈**：命中 `Code=11335..11397` / `hive.crud.dynamic.partition` 时自动执行 `SET hive.crud.dynamic.partition=true` 并锁定该连接严禁混发静态分区语句；命中 `Code=20132` / `transaction.type` 时自动执行 `SET transaction.type=inceptor`（覆盖 `INSERT`/`DELETE`/`MERGE`/同实例直传）；命中分桶排序约束时自动开启 `hive.enforce.bucketing=true` 与 `hive.enforce.sorting=true`；仅当写入 SQL 含 `${` 时按需执行 `SET hive.variable.substitute=false` 防止业务文本被 Hive 变量替换破坏；
+    - **宽表与高并发稳定性**：按目标列宽自适应收窄单条 `UNION ALL` 行上限 (`min(100, max(10, 3000 // col_count))`)，遇到 ANTLR `StackOverflowError` 或 Spark/Janino `Method code too large` / `OutOfMemory` 自动二分拆批提交；遇到 Shiva/Holodesk `bulk_transaction`、`LockException` 或瞬态事务冲突执行可中断有界指数退避重试 (`0.3s / 0.8s / 1.5s`)；
+    - **全类型字面量与 DDL 兼容**：精确展开科学计数法金融小数（如 `0E-8`、`1.25E-5`，零浮点舍入）并将 `NaN`/`Inf` 规整为 `CAST(NULL AS T)`；整型自动去除 `.00` 尾零；`DATE` 兼容 `YYYY/M/D`、`YYYYMMDD` 与日期时间前缀；`TIMESTAMP` 自动剥离时区偏移 (`+08:00`/`Z`)、替换 ISO `T` 并截断至纳秒 9 位；`BINARY` 兼容 `bytes`/`\x...` 转为 `UNHEX(...)`；修复 `type_mapper.py` 与 `engines/base.py` 将 Inceptor `binary`/`json`/兜底列误映射为 `BLOB`/`TEXT` 及建表附带 `NOT NULL` 的问题；
+    - **准备阶段增强**：`parse_exact_partition_equality_where` 兼容 `DATE '...'` 与 `CAST('...' AS DATE|TIMESTAMP|STRING|VARCHAR|CHAR)`；`DROP IF EXISTS PARTITION` 兼容老版本降级 `DROP PARTITION` 并安全忽略分区不存在；无 `WHERE` 整表 `DELETE` 失败自动回退 `TRUNCATE TABLE`，非外部表 `TRUNCATE` 失败回退 `DELETE FROM`；
+  - **专项故障诊断升级 (`diagnostics.py`)**：新增 `Code=20014`（Stargate 分区不存在）、范围分区越界、`Code=10044` 目标列数不匹配、`hive.crud.dynamic.partition` / `transaction.type=inceptor`、外部表禁止 `TRUNCATE` 及 Shiva/Hive 锁冲突的精准归因与可操作建议。
+- **底座星环元数据分区头精确识别 (`core/platform/metadata_hub.py`, `plugins/data_migrator/backend/compare_bridge.py`)**：
+  - 加固 `_probe_inceptor_table` 精确区分 `# Range Partition Information`、`# List Partition Information`、`# Partition Information` 并忽略 `# Not a partitioned table` 与 `# Partition Parameters:`，同步写入合法 `PARTITION BY RANGE/LIST (...)` 供 `compare_bridge` 在 `SHOW CREATE TABLE` 受限时仍能准确识别范围/列表分区，避免误按单值分区语法写入。
+
+### Changed
+- **全仓版本声明与回归测试同步 (`tests/test_core.py`, `plugins/data_migrator/tests/test_plugin.py`, `plugins/data_migrator/sidecar/`)**：
+  - 同步升级主程序 `5.3.4 -> 5.3.5`、插件 `data_migrator 1.4.3 -> 1.4.4` 与 Rust Sidecar `1.3.2 -> 1.3.3`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 新增 Rust Sidecar 3 组模拟 Thrift 服务端测试（覆盖 20014 自动建分区与粘性预建、无 `ALTER` 权限动态分区与 `hive.crud.dynamic.partition` 回退、宽表二分拆批/锁重试/科学计数法/时区时间戳/二进制 `UNHEX`）、插件 `test_36_inceptor_stargate_20014_and_comprehensive_insert_hardening` 与主仓 `# Range Partition Information` / 非分区头单测，全量 225 项主仓单测、36 项插件单测与 21 项 Rust 单测 100% 通过。
+
+---
+
 ## [5.3.4] - 2026-12-17
 
 > **彻底修复星环 Inceptor 分区表 (`PARTITIONED BY`) 与非事务表写入触发 `SQLSTATE=42000 / Code=10965` 的语法与表格式限制，同步发布 `data_migrator v1.4.3`（Rust Sidecar `v1.3.2`）**：在插件后端、Rust Sidecar 与平台底座全链路贯通目标表分区元数据 (`partition_keys` / `partition_mode`)，将星环 Inceptor 写入升级为兼容普通非事务 ORC/TextFile、事务表 TORC 与 Holodesk 的强类型分区对齐 `INSERT INTO TABLE ... [PARTITION (...)] SELECT * FROM (... FROM system.dual UNION ALL ...) _dog_u` 通用写入引擎，并补全无 `.cursor()` 内置通道、`DROP PARTITION` 精确等值兜底与漏映射分区键预检护栏。

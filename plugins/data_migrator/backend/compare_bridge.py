@@ -634,6 +634,7 @@ def find_matching_compare_pairs(
 def parse_inceptor_partition_info(
     raw_ddl: str,
     existing_part_keys: Sequence[str] = (),
+    partition_clause: str = "",
 ) -> Tuple[List[str], str]:
     """解析星环 Inceptor / Hive 表的分区键与分区模式 (none | single_value | range)."""
     cleaned_existing: List[str] = []
@@ -645,7 +646,10 @@ def parse_inceptor_partition_info(
             cleaned_existing.append(ck)
 
     ddl = str(raw_ddl or "")
-    if ddl and re.search(r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\b", ddl, flags=re.IGNORECASE):
+    pclause = str(partition_clause or "")
+    if (ddl and re.search(r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\b", ddl, flags=re.IGNORECASE)) or (
+        pclause and re.search(r"\bPARTITION(?:ED)?\s+BY\s+(?:RANGE|LIST)\b", pclause, flags=re.IGNORECASE)
+    ):
         return cleaned_existing, "range"
 
     if cleaned_existing:
@@ -751,8 +755,9 @@ def try_get_table_metadata(
 
         raw_part_keys = list(d.get("partition_keys") or [])
         raw_ddl = str(d.get("raw_ddl") or "")
-        # 若 Inceptor 历史缓存既无 partition_keys 又无 raw_ddl，主动轻量强刷一次元数据以防陈旧缓存漏判分区表
-        if db_type_up in ("INCEPTOR", "ARGODB", "HIVE") and not raw_part_keys and not raw_ddl:
+        raw_part_clause = str(d.get("partition_clause") or "")
+        # 若 Inceptor 历史缓存既无 raw_ddl 又缺 partition_clause，主动轻量强刷一次元数据以防陈旧缓存漏判单值/范围分区表
+        if db_type_up in ("INCEPTOR", "ARGODB", "HIVE") and not raw_ddl and (not raw_part_keys or not raw_part_clause):
             try:
                 refreshed = ctx.metadata_hub.get_table_metadata(cid, eff_sch, tbl, force_refresh=True)
                 rd = refreshed.to_dict() if hasattr(refreshed, "to_dict") else (dict(refreshed) if isinstance(refreshed, dict) else {})
@@ -761,11 +766,16 @@ def try_get_table_metadata(
                     cols = list(d.get("columns") or [])
                     raw_part_keys = list(d.get("partition_keys") or [])
                     raw_ddl = str(d.get("raw_ddl") or "")
+                    raw_part_clause = str(d.get("partition_clause") or "")
             except Exception:
                 pass
 
         if db_type_up in ("INCEPTOR", "ARGODB", "HIVE"):
-            part_keys, part_mode = parse_inceptor_partition_info(raw_ddl, raw_part_keys)
+            part_keys, part_mode = parse_inceptor_partition_info(
+                raw_ddl,
+                raw_part_keys,
+                partition_clause=raw_part_clause,
+            )
         else:
             part_keys = [clean_ident(k) for k in raw_part_keys if clean_ident(k)]
             part_mode = "range" if part_keys else "none"

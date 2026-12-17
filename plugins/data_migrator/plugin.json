@@ -3,7 +3,7 @@
   "api_version": "4.0",
   "plugin_id": "data_migrator",
   "name": "数据迁移",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "summary": "高性能跨异构数据库同步、数据对比映射复用、极速归档与轧差验收工作台",
   "author": "artxom",
   "min_platform_version": "4.0.0",

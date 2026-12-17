@@ -163,6 +163,51 @@ def classify_error_hint(message: str, sqlstate: str = "", db_detail: str = "") -
             "当前连接账号缺少所需操作权限（如 SELECT / INSERT / CREATE / TRUNCATE / COPY / Guardian 权限）。请联系 DBA 授予权限或更换有权限账号。",
         )
     if (
+        "20014" in hay
+        or "stargate_nonexist_static_partition" in hay
+        or "non-existence partit" in hay
+        or "non-existent partit" in hay
+        or "nonexist_static_partition" in hay
+    ):
+        return (
+            "星环 Stargate 分区不存在或静态写入受限 (20014)",
+            "目标星环 Stargate/Holodesk 分区表拒绝向不存在的静态分区直接写入。系统会自动尝试 ADD IF NOT EXISTS PARTITION 或切换 Stargate 动态分区；若仍报错，请核查账号是否具备目标表 ALTER/INSERT 权限，或目标表是否为 RANGE 范围分区表。",
+        )
+    if (
+        "does not map to any" in hay
+        or "doesn't match any partition" in hay
+        or "no partition for" in hay
+        or ("inserted partition key" in hay and "partition" in hay)
+    ):
+        return (
+            "目标范围分区表缺少覆盖分区",
+            "待写入数据的分区键值超出目标 RANGE/LIST 范围分区表已有分区边界。请先在目标库执行 ALTER TABLE ... ADD PARTITION ... VALUES LESS THAN (...) 补充对应区间分区后重试。",
+        )
+    if (
+        "10044" in hay
+        or "target_table_column_mismatch" in hay
+        or "column number/types are different" in hay
+    ):
+        return (
+            "目标表字段数或类型不匹配 (10044)",
+            "写入字段数量、顺序或类型与目标星环表结构不一致。请刷新目标连接元数据缓存，在「映射与切片」中核对目标列类型与分区键映射后重试。",
+        )
+    if (
+        "hive.crud.dynamic.partition" in hay
+        or "crud.dynamic.partition" in hay
+        or "transaction.type" in hay
+        or "20132" in hay
+    ):
+        return (
+            "星环事务或 CRUD 动态分区参数受限",
+            "目标星环事务表要求会话启用对应事务/动态分区开关（如 transaction.type=inceptor / stargate.dynamic.partition.enabled=true / hive.crud.dynamic.partition=true），请确认集群策略未禁止会话级 SET 参数。",
+        )
+    if "cannot truncate non-managed table" in hay:
+        return (
+            "外部表不支持 TRUNCATE 清空",
+            "目标星环表为 EXTERNAL 外部表，Inceptor 禁止执行 TRUNCATE TABLE。请改用「追加写入」或先在外部存储清理数据后再执行同步。",
+        )
+    if (
         "need to specify partition" in hay
         or "10062" in hay
         or "10965" in hay
@@ -201,7 +246,18 @@ def classify_error_hint(message: str, sqlstate: str = "", db_detail: str = "") -
             "SQL 编译或引擎执行异常 (42000)",
             "请结合上方完整错误正文与下方关联失败 SQL 排查：常见原因包括语法/语义校验失败、权限受限、非事务表执行 INSERT/DELETE 或高并发会话触及集群队列限制（可尝试调低读/写并发数）。",
         )
-    if code in ("40P01", "55P03") or "deadlock" in hay or "lock timeout" in hay or "lock wait timeout" in hay or "database is locked" in hay:
+    if (
+        code in ("40P01", "55P03")
+        or "deadlock" in hay
+        or "lock timeout" in hay
+        or "lock wait timeout" in hay
+        or "database is locked" in hay
+        or "lockexception" in hay
+        or "unable to acquire lock" in hay
+        or "failed to acquire lock" in hay
+        or "bulk_transaction" in hay
+        or "transaction conflict" in hay
+    ):
         return (
             "数据库锁争用或死锁",
             "目标表正被其它作业持有排他锁或高并发写入引发锁冲突。建议适当降低写入并发数、错峰执行或重试未完成分片。",
