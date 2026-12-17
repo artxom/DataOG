@@ -468,7 +468,7 @@ def scan_worktree_distribution(
     dismissed_versions: Dict[str, Dict[str, Any]] = prefs["dismissed_versions"]
     muted_plugins: Dict[str, Dict[str, Any]] = prefs["muted_plugins"]
 
-    base_ver = str(getattr(update_hub, "base_version", "") or "5.3.3")
+    base_ver = str(getattr(update_hub, "base_version", "") or "5.3.4")
     running_ver = str(
         getattr(update_hub, "running_version", "")
         or getattr(plugin_hub, "platform_version", "")

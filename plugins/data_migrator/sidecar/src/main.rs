@@ -697,6 +697,14 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             tgt_table,
             select_exprs,
             target_cols,
+            target_partition_keys: tbl
+                .get("target_partition_keys")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            target_table_columns: tbl
+                .get("target_table_columns")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
             column_mappings: mappings,
             mask_salt: env::var("DATAOG_MASK_SALT").unwrap_or_else(|_| "dataog-migrator".to_string()),
             write_mode,

@@ -45,6 +45,14 @@ fn default_auth_mode() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TargetColumnSpec {
+    #[serde(default)]
+    pub column_name: String,
+    #[serde(default)]
+    pub data_type: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ColumnMappingSpec {
     #[serde(default)]
     pub source_column: String,
@@ -194,6 +202,10 @@ pub struct JobEnvelope {
     pub select_exprs: Vec<String>,
     #[serde(default)]
     pub target_cols: Vec<String>,
+    #[serde(default)]
+    pub target_partition_keys: Vec<String>,
+    #[serde(default)]
+    pub target_table_columns: Vec<TargetColumnSpec>,
     #[serde(default)]
     pub column_mappings: Vec<ColumnMappingSpec>,
     #[serde(default = "default_salt")]

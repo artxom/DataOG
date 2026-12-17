@@ -8,6 +8,29 @@
 
 ---
 
+## [5.3.4] - 2026-12-17
+
+> **彻底修复星环 Inceptor 分区表 (`PARTITIONED BY`) 与非事务表写入触发 `SQLSTATE=42000 / Code=10965` 的语法与表格式限制，同步发布 `data_migrator v1.4.3`（Rust Sidecar `v1.3.2`）**：在插件后端、Rust Sidecar 与平台底座全链路贯通目标表分区元数据 (`partition_keys` / `partition_mode`)，将星环 Inceptor 写入升级为兼容普通非事务 ORC/TextFile、事务表 TORC 与 Holodesk 的强类型分区对齐 `INSERT INTO TABLE ... [PARTITION (...)] SELECT * FROM (... FROM system.dual UNION ALL ...) _dog_u` 通用写入引擎，并补全无 `.cursor()` 内置通道、`DROP PARTITION` 精确等值兜底与漏映射分区键预检护栏。
+
+### Fixed
+- **官方外置插件 `data_migrator v1.4.3`（Rust Sidecar `v1.3.2`）星环 Inceptor 分区表与非事务表写入根治 (`plugins/data_migrator/`)**：
+  - **元数据分区感知与范围分区区分 (`compare_bridge.py`, `service.py`, `protocol.rs`)**：`try_get_table_metadata` 完整提取并透传 `partition_keys`、`partition_mode` (`none`/`single_value`/`range`) 与 `raw_ddl`（含 `PARTITIONED BY (...)` 括号配平解析及陈旧缓存轻量强刷兜底），精确区分单值分区表与范围分区表 (`PARTITIONED BY RANGE/LIST`)；`preflight` 透传 `target_partition_keys` 与 `target_write_columns` 至 Rust Sidecar `JobEnvelope` 及内置通道，对漏映射的必填分区键提前触发缺失必填列护栏，`recreate` 重建模式与 `STAGE_UPSERT` 临时表阶段自动清零分区键避免误传；
+  - **Rust Sidecar & Python 双引擎通用无 `VALUES` 分区写入 (`sidecar/src/inceptor_wire.rs`, `sidecar/src/pipeline.rs`, `backend/engines/inceptor.py`)**：
+    - 彻底淘汰在星环非事务 ORC/TextFile 表受限、在单值分区表混入分区列触发 `Code=10965` 的 `INSERT INTO tbl (..., dw_snsh_dt) VALUES (...)` 写法；
+    - 统一升级为按目标表真实非分区列序对齐（未映射列自动补 `CAST(NULL AS <type>)`）、免脆弱 `(col_list)`、强类型防 `UNION ALL` `void`/精度错配（`DECIMAL` 字符串 `CAST` 保 38 位金融精度、`DATE` 自动规整 `YYYY-MM-DD`）的 **`INSERT INTO TABLE db.tbl PARTITION (`dw_snsh_dt` = '2026-03-24') SELECT * FROM (SELECT ... FROM system.dual UNION ALL ...) `_dog_u``** 通用批量写入；
+    - 同一数据块跨多分区时按静态分区值自动分组批量提交（不受 `hive.exec.dynamic.partition.mode=strict` 限制、有界内存上限 64 组），遇到空值分区键自动开启会话动态分区并切入动态分区语句；若遇纯 Apache Hive 环境无 `system.dual` 自动无缝降级为无 `FROM` 语法；写入失败时精确回传真实执行 SQL 片段供诊断面板展示；
+  - **内置 Inceptor 通道无 `.cursor()` 全套适配与 `delete_insert` 兜底 (`engines/inceptor.py`, `engines/base.py`, `diagnostics.py`)**：补全 `InceptorAdapter` 的 `prepare_target_table`、`drop_table_if_exists`、`merge_staging_to_target` 与 Tier 0 同实例内推 `execute_in_db_pushdown`（动态分区列尾对齐）无 `.cursor()` 兼容；`delete_insert` 在非事务分区表不支持 `DELETE FROM` 且 `WHERE` 严格精确匹配全部分区键（零额外条件）时安全等价回退为 `ALTER TABLE ... DROP IF EXISTS PARTITION (...)`；诊断分类新增 `Code=10965`/`10062`/`10797` 分区与非事务写入专项提示。
+- **底座星环 Inceptor 元数据分区兜底与 `TStatus` 末级防丢 (`core/platform/metadata_hub.py`, `core/platform/inceptor_client.py`)**：
+  - 加固 `_probe_inceptor_table` 的 `# Partition Information` 段边界判定，并在 `DESCRIBE FORMATTED` 退化为 `DESCRIBE` 时自动从 `SHOW CREATE TABLE` 括号配平解析单值 `PARTITIONED BY (...)` 分区键（支持 `VARCHAR(16)` / `DECIMAL(10,0)` 等带括号类型）；
+  - 为 `InceptorThriftClient._extract_info_causes` 与 Rust `extract_tstatus_info_causes` 增加末级兜底：当 `errorMessage (field 5)` 为空且 `infoMessages (field 2)` 仅含带 `.java:` 的异常行时仍保留真实错误文本。
+
+### Changed
+- **全仓版本声明与回归测试同步 (`tests/test_core.py`, `plugins/data_migrator/tests/test_plugin.py`, `plugins/data_migrator/sidecar/`)**：
+  - 同步升级主程序 `5.3.3 -> 5.3.4`、插件 `data_migrator 1.4.2 -> 1.4.3` 与 Rust Sidecar `1.3.1 -> 1.3.2`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 新增 Rust Sidecar 分区表分组/缺列对齐/动态空分区/精确等值 `WHERE` 单测、插件 `test_35_inceptor_partitioned_target_write_and_metadata` 与主仓 `SHOW CREATE TABLE` 分区兜底单测，全量 224 项主仓单测、35 项插件单测与 18 项 Rust 单测 100% 通过。
+
+---
+
 ## [5.3.3] - 2026-12-16
 
 > **修复星环 Inceptor `TStatus` 错误正文被吞仅报 `42000` 缺陷，并同步发布 `data_migrator v1.4.2`（Rust Sidecar `v1.3.1`）精确失败 SQL/阶段归因与 Inceptor 分区 `WHERE` 剪枝**：根治底座 `InceptorThriftClient` 与 Rust Sidecar 误读 HiveServer2 `TStatus` 第 3 字段 (`sqlState`) 而丢失第 5 字段 (`errorMessage`)、第 4 字段 (`errorCode`) 与第 2 字段 (`infoMessages`) 的缺陷；同步修复 Rust Sidecar 失败诊断盲目挂接 `sql_proofs[-1]` 导致的“展示 SQL 与实际失败语句不符”问题，并加固 Inceptor 分区 `WHERE` 精准剪枝、范围分区误判防御及跨库轧差无 `.cursor()` 兼容。

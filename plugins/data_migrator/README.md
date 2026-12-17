@@ -2,7 +2,7 @@
 
 基于 **Data.O.G 4.0 Plugin SDK (`v5.1.0` / ABI `v4.0`)** 构建的官方外置可拼插应用插件：**高性能异构数据库迁移、极速摆渡归档与轧差验收工作台**。
 
-## 核心能力 (`v1.4.2`)
+## 核心能力 (`v1.4.3`)
 
 - **深度复用「数据对比」映射与自由异构同步（双轨融合）**：零耦合只读读取工作区 `cmp_links` / `cross_table_bindings` / `cross_column_bindings`，支持第 1 步「从数据对比导入」（按链路分组勾选与一键反向 `目标 → 来源` 翻转）及手动选表静默自动命中；自动继承异名表/列、目标侧翻译后的合并主键 (`STAGE_UPSERT`) 与双端过滤条件 (`where_sql` / `tgt_where_sql`，贯通 `DELETE_INSERT` 与轧差核对)，安全跳过多源副表字段并将 `transform_expr` 保留为参考提示由用户按需一键开启源端 SQL 表达式下推；目标表已存在时主动探测真实结构（默认跳过建表、仅写已映射列、逐列严检截断/精度与未映射 `NOT NULL` 无默认值列护栏并可一键补常量）；未命中对比映射时内置目标表检索选择器与本地零延迟智能配对（`field_standard_bindings.std_code` 同标准 > 同名 > 归一化与注释相似度），并支持方案集编辑回填与一键从数据对比刷新最新映射。
 
@@ -29,6 +29,6 @@ python3 tools/ci_plugin_runner.py verify data_migrator
 python3 app.py --dev-plugin plugins/data_migrator
 
 # 4. 触发 GitHub Actions 独立插件签名打包与多平台 Rust Sidecar (.exe / macOS / Linux) Release 发布
-git tag -a plugin/data_migrator/v1.4.2 -m "Release plugin data_migrator v1.4.2"
-git push origin plugin/data_migrator/v1.4.2
+git tag -a plugin/data_migrator/v1.4.3 -m "Release plugin data_migrator v1.4.3"
+git push origin plugin/data_migrator/v1.4.3
 ```

@@ -2038,6 +2038,8 @@ class MetadataHub:
                     section = "DETAILED"
                 elif "col_name" in low_hdr and section != "PARTITION":
                     section = "COLUMNS"
+                elif section == "PARTITION" and "col_name" not in low_hdr:
+                    section = "DETAILED"
                 continue
 
             if section == "DETAILED":
@@ -2113,6 +2115,69 @@ class MetadataHub:
                 obj_type = "VIEW"
         except Exception:
             raw_ddl = ""
+
+        # 若 DESCRIBE FORMATTED 退化为 DESCRIBE 未返回 # Partition Information，则从 SHOW CREATE TABLE 补齐单值分区键
+        if not part_keys and raw_ddl and not re.search(r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\b", raw_ddl, flags=re.IGNORECASE):
+            m_part_hdr = re.search(r"\bPARTITIONED\s+BY\s*\(", raw_ddl, flags=re.IGNORECASE)
+            if m_part_hdr:
+                # 括号配平提取 PARTITIONED BY (...) 块，兼容 VARCHAR(16)/DECIMAL(10,0) 等带括号类型
+                depth = 1
+                pos = m_part_hdr.end()
+                end_pos = pos
+                while pos < len(raw_ddl) and depth > 0:
+                    ch = raw_ddl[pos]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            end_pos = pos
+                            break
+                    pos += 1
+                part_block = raw_ddl[m_part_hdr.end() : end_pos] if depth == 0 else ""
+                # 按顶层逗号拆分字段定义（跳过类型括号内逗号如 DECIMAL(10, 0)）
+                segments: List[str] = []
+                cur_seg: List[str] = []
+                p_depth = 0
+                in_sq = False
+                for ch in part_block:
+                    if ch == "'" and (not cur_seg or cur_seg[-1] != "\\"):
+                        in_sq = not in_sq
+                    elif not in_sq:
+                        if ch == "(":
+                            p_depth += 1
+                        elif ch == ")":
+                            p_depth = max(0, p_depth - 1)
+                        elif ch == "," and p_depth == 0:
+                            segments.append("".join(cur_seg))
+                            cur_seg = []
+                            continue
+                    cur_seg.append(ch)
+                if cur_seg:
+                    segments.append("".join(cur_seg))
+                for raw_item in segments:
+                    seg = raw_item.strip()
+                    if not seg:
+                        continue
+                    m_col = re.match(
+                        r"^(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))\s+([A-Za-z][A-Za-z0-9_]*(?:\s*\([^)]*\))?)",
+                        seg,
+                    )
+                    if not m_col:
+                        continue
+                    pk_name = (m_col.group(1) or m_col.group(2) or m_col.group(3) or "").strip()
+                    pk_type = re.sub(r"\s+", " ", (m_col.group(4) or "").strip())
+                    if pk_name and pk_name not in part_keys:
+                        part_keys.append(pk_name)
+                        if not any(ec.column_name.lower() == pk_name.lower() for ec in cols):
+                            cols.append(
+                                ColumnMeta(
+                                    ordinal_position=len(cols) + 1,
+                                    column_name=pk_name,
+                                    data_type=pk_type or "STRING",
+                                    column_comment="",
+                                )
+                            )
 
         view_def_sql = raw_ddl if obj_type == "VIEW" and raw_ddl else "\n".join(view_def_lines).strip()
 

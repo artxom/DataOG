@@ -631,6 +631,83 @@ def find_matching_compare_pairs(
 # =============================================================================
 
 
+def parse_inceptor_partition_info(
+    raw_ddl: str,
+    existing_part_keys: Sequence[str] = (),
+) -> Tuple[List[str], str]:
+    """解析星环 Inceptor / Hive 表的分区键与分区模式 (none | single_value | range)."""
+    cleaned_existing: List[str] = []
+    seen_low: Set[str] = set()
+    for k in existing_part_keys or ():
+        ck = clean_ident(k)
+        if ck and ck.lower() not in seen_low:
+            seen_low.add(ck.lower())
+            cleaned_existing.append(ck)
+
+    ddl = str(raw_ddl or "")
+    if ddl and re.search(r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\b", ddl, flags=re.IGNORECASE):
+        return cleaned_existing, "range"
+
+    if cleaned_existing:
+        return cleaned_existing, "single_value"
+
+    if ddl:
+        m_part_hdr = re.search(r"\bPARTITIONED\s+BY\s*\(", ddl, flags=re.IGNORECASE)
+        if m_part_hdr:
+            depth = 1
+            pos = m_part_hdr.end()
+            end_pos = pos
+            while pos < len(ddl) and depth > 0:
+                ch = ddl[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end_pos = pos
+                        break
+                pos += 1
+            part_block = ddl[m_part_hdr.end() : end_pos] if depth == 0 else ""
+            segments: List[str] = []
+            cur_seg: List[str] = []
+            p_depth = 0
+            in_sq = False
+            for ch in part_block:
+                if ch == "'" and (not cur_seg or cur_seg[-1] != "\\"):
+                    in_sq = not in_sq
+                elif not in_sq:
+                    if ch == "(":
+                        p_depth += 1
+                    elif ch == ")":
+                        p_depth = max(0, p_depth - 1)
+                    elif ch == "," and p_depth == 0:
+                        segments.append("".join(cur_seg))
+                        cur_seg = []
+                        continue
+                cur_seg.append(ch)
+            if cur_seg:
+                segments.append("".join(cur_seg))
+            parsed_keys: List[str] = []
+            for raw_item in segments:
+                seg = raw_item.strip()
+                if not seg:
+                    continue
+                m_col = re.match(
+                    r"^(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))\s+[A-Za-z]",
+                    seg,
+                )
+                if not m_col:
+                    continue
+                pk = clean_ident(m_col.group(1) or m_col.group(2) or m_col.group(3) or "")
+                if pk and pk.lower() not in seen_low:
+                    seen_low.add(pk.lower())
+                    parsed_keys.append(pk)
+            if parsed_keys:
+                return parsed_keys, "single_value"
+
+    return [], "none"
+
+
 def try_get_table_metadata(
     ctx: PlatformContext,
     connection_id: str,
@@ -641,12 +718,25 @@ def try_get_table_metadata(
     cid = str(connection_id or "").strip()
     tbl = clean_ident(table_name)
     sch = clean_ident(schema_name)
+    empty_meta = {
+        "exists": False,
+        "schema_name": sch,
+        "table_name": tbl,
+        "columns": [],
+        "primary_keys": [],
+        "unique_keys": [],
+        "distribute_keys": [],
+        "partition_keys": [],
+        "partition_mode": "none",
+        "raw_ddl": "",
+    }
     if not cid or not tbl:
-        return {"exists": False, "schema_name": sch, "table_name": tbl, "columns": [], "primary_keys": [], "unique_keys": [], "distribute_keys": []}
+        return empty_meta
 
     try:
         prof = ctx.connection_hub.get_profile(cid)
         eff_sch = sch or (getattr(prof, "default_schema", "") if prof else "") or "main"
+        db_type_up = str(getattr(prof, "db_type", "") or "").strip().upper()
         meta = ctx.metadata_hub.get_table_metadata(cid, eff_sch, tbl)
         if hasattr(meta, "to_dict"):
             d = meta.to_dict()
@@ -657,7 +747,29 @@ def try_get_table_metadata(
         exists_flag = bool(d.get("exists", True))
         cols = list(d.get("columns") or [])
         if not exists_flag or not cols:
-            return {"exists": False, "schema_name": eff_sch, "table_name": tbl, "columns": [], "primary_keys": [], "unique_keys": [], "distribute_keys": []}
+            return {**empty_meta, "schema_name": eff_sch}
+
+        raw_part_keys = list(d.get("partition_keys") or [])
+        raw_ddl = str(d.get("raw_ddl") or "")
+        # 若 Inceptor 历史缓存既无 partition_keys 又无 raw_ddl，主动轻量强刷一次元数据以防陈旧缓存漏判分区表
+        if db_type_up in ("INCEPTOR", "ARGODB", "HIVE") and not raw_part_keys and not raw_ddl:
+            try:
+                refreshed = ctx.metadata_hub.get_table_metadata(cid, eff_sch, tbl, force_refresh=True)
+                rd = refreshed.to_dict() if hasattr(refreshed, "to_dict") else (dict(refreshed) if isinstance(refreshed, dict) else {})
+                if rd and bool(rd.get("exists", True)) and (rd.get("columns") or []):
+                    d = rd
+                    cols = list(d.get("columns") or [])
+                    raw_part_keys = list(d.get("partition_keys") or [])
+                    raw_ddl = str(d.get("raw_ddl") or "")
+            except Exception:
+                pass
+
+        if db_type_up in ("INCEPTOR", "ARGODB", "HIVE"):
+            part_keys, part_mode = parse_inceptor_partition_info(raw_ddl, raw_part_keys)
+        else:
+            part_keys = [clean_ident(k) for k in raw_part_keys if clean_ident(k)]
+            part_mode = "range" if part_keys else "none"
+
         pks = list(d.get("primary_keys") or [])
         if not pks:
             pks = [str(c.get("column_name")) for c in cols if c.get("is_primary_key") and c.get("column_name")]
@@ -669,9 +781,12 @@ def try_get_table_metadata(
             "primary_keys": pks,
             "unique_keys": list(d.get("unique_keys") or []),
             "distribute_keys": list(d.get("distribute_keys") or []),
+            "partition_keys": part_keys,
+            "partition_mode": part_mode,
+            "raw_ddl": raw_ddl,
         }
     except Exception:
-        return {"exists": False, "schema_name": sch, "table_name": tbl, "columns": [], "primary_keys": [], "unique_keys": [], "distribute_keys": []}
+        return empty_meta
 
 
 def list_target_catalog(

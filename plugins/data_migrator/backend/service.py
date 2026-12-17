@@ -1060,6 +1060,9 @@ class DataMigratorService:
                 "primary_keys": [],
                 "unique_keys": [],
                 "distribute_keys": [],
+                "partition_keys": [],
+                "partition_mode": "none",
+                "raw_ddl": "",
             }
             if job_mode != "export" and tgt_conn_id and tgt_table:
                 tgt_meta = try_get_table_metadata(self.ctx, tgt_conn_id, tgt_schema, tgt_table)
@@ -1067,6 +1070,13 @@ class DataMigratorService:
             target_exists = bool(tgt_meta.get("exists"))
             use_existing_target_schema = target_exists and eff_write_mode != "recreate"
             tgt_cols_meta = list(tgt_meta.get("columns") or [])
+            tgt_part_mode = str(tgt_meta.get("partition_mode") or "none").strip().lower()
+            tgt_single_part_keys = (
+                [str(k).strip() for k in (tgt_meta.get("partition_keys") or []) if str(k).strip()]
+                if (use_existing_target_schema and tgt_db_type == "INCEPTOR" and tgt_part_mode == "single_value")
+                else []
+            )
+            tgt_single_part_set = {k.lower() for k in tgt_single_part_keys}
             tgt_col_by_lower = {
                 str(tc.get("column_name") or "").strip().lower(): tc
                 for tc in tgt_cols_meta
@@ -1254,23 +1264,27 @@ class DataMigratorService:
                     dtc = str(d["target_column"]).strip()
                     kept_tgt_lookup[dtc.lower()] = dtc
 
-            # 4) 识别已存在目标表中未映射的 NOT NULL 无默认值列（强护栏）
+            # 4) 识别已存在目标表中未映射的 NOT NULL 无默认值列及星环单值分区键（强护栏）
             missing_required_target_cols: List[Dict[str, Any]] = []
             if use_existing_target_schema:
                 for tc in tgt_cols_meta:
                     tcn = str(tc.get("column_name") or "").strip()
                     if not tcn or tcn.lower() in kept_tgt_lookup:
                         continue
+                    is_req_part = tcn.lower() in tgt_single_part_set
                     dflt = tc.get("column_default")
                     has_default = dflt is not None and str(dflt).strip() != ""
-                    if bool(tc.get("is_not_null")) and not has_default:
+                    if is_req_part or (bool(tc.get("is_not_null")) and not has_default):
                         tct = str(tc.get("data_type") or "TEXT")
+                        base_comm = str(tc.get("column_comment") or "").strip()
+                        comm = (f"分区键（必填）· {base_comm}" if base_comm else "分区键（必填）") if is_req_part else base_comm
                         missing_required_target_cols.append(
                             {
                                 "column_name": tcn,
                                 "data_type": tct,
                                 "is_primary_key": bool(tc.get("is_primary_key")),
-                                "column_comment": str(tc.get("column_comment") or ""),
+                                "is_partition_key": is_req_part,
+                                "column_comment": comm,
                                 "suggested_expr": _suggest_required_default_expr(tcn, tct),
                             }
                         )
@@ -1350,6 +1364,26 @@ class DataMigratorService:
                     enforce_financial_guard=(not use_existing_target_schema),
                 )
 
+            target_write_columns = (
+                [
+                    {
+                        "column_name": str(tc.get("column_name") or "").strip(),
+                        "data_type": str(tc.get("data_type") or "").strip(),
+                    }
+                    for tc in tgt_cols_meta
+                    if str(tc.get("column_name") or "").strip()
+                ]
+                if use_existing_target_schema
+                else [
+                    {
+                        "column_name": str(dc.get("target_column") or "").strip(),
+                        "data_type": str(dc.get("target_type") or "").strip(),
+                    }
+                    for dc in ddl_cols
+                    if str(dc.get("target_column") or "").strip()
+                ]
+            )
+
             highway = select_adaptive_highway(
                 job_mode=job_mode,
                 src_profile=src_prof,
@@ -1406,7 +1440,10 @@ class DataMigratorService:
                 "tgt_table": tgt_table,
                 "target_exists": target_exists,
                 "target_columns": tgt_cols_meta,
+                "target_write_columns": target_write_columns,
                 "target_primary_keys": list(tgt_meta.get("primary_keys") or []),
+                "target_partition_keys": tgt_single_part_keys,
+                "target_partition_mode": tgt_part_mode if use_existing_target_schema else "none",
                 "missing_required_target_cols": missing_required_target_cols,
                 "missing_required_count": len(missing_required_target_cols),
                 "skipped_multi_source_columns": skipped_multi_source,
@@ -2059,6 +2096,8 @@ class DataMigratorService:
                 "tgt_table": tplan["tgt_table"],
                 "select_exprs": select_exprs,
                 "target_cols": target_cols,
+                "target_partition_keys": list(tplan.get("target_partition_keys") or []),
+                "target_table_columns": list(tplan.get("target_write_columns") or []),
                 "column_mappings": [
                     c
                     for c in (tplan["column_mappings"] or [])
@@ -2675,18 +2714,33 @@ class DataMigratorService:
                     prep_ok = True
                     try:
                         with open_writable_conn(self.ctx, tgt_conn_id, timeout_sec=120) as tconn:
-                            sql_proofs.extend(
-                                tgt_adapter.prepare_target_table(
-                                    tconn,
-                                    schema_name=tplan["tgt_schema"],
-                                    table_name=tplan["tgt_table"],
-                                    create_ddl=tplan["create_ddl"],
-                                    write_mode=tplan["write_mode"],
-                                    delete_where_sql=rendered_del_where,
-                                    auto_create=bool(tplan.get("auto_create_target", True)),
-                                    is_resume=is_resume,
+                            if tgt_adapter.dialect_name == "INCEPTOR":
+                                sql_proofs.extend(
+                                    tgt_adapter.prepare_target_table(
+                                        tconn,
+                                        schema_name=tplan["tgt_schema"],
+                                        table_name=tplan["tgt_table"],
+                                        create_ddl=tplan["create_ddl"],
+                                        write_mode=tplan["write_mode"],
+                                        delete_where_sql=rendered_del_where,
+                                        auto_create=bool(tplan.get("auto_create_target", True)),
+                                        is_resume=is_resume,
+                                        target_partition_keys=tplan.get("target_partition_keys") or [],
+                                    )
                                 )
-                            )
+                            else:
+                                sql_proofs.extend(
+                                    tgt_adapter.prepare_target_table(
+                                        tconn,
+                                        schema_name=tplan["tgt_schema"],
+                                        table_name=tplan["tgt_table"],
+                                        create_ddl=tplan["create_ddl"],
+                                        write_mode=tplan["write_mode"],
+                                        delete_where_sql=rendered_del_where,
+                                        auto_create=bool(tplan.get("auto_create_target", True)),
+                                        is_resume=is_resume,
+                                    )
+                                )
                     except Exception as prep_exc:
                         prep_ok = False
                         ed = extract_exception_diagnostics(
@@ -2752,14 +2806,26 @@ class DataMigratorService:
                                             eff_cols = list(headers)
                                             proj_b = batch
                                         out_b = [row_transformer(r) for r in proj_b] if row_transformer else proj_b
-                                        written = tgt_adapter.write_batch(
-                                            wconn,
-                                            tplan["tgt_schema"],
-                                            tplan["tgt_table"],
-                                            eff_cols,
-                                            out_b,
-                                            profile=tgt_prof,
-                                        )
+                                        if tgt_adapter.dialect_name == "INCEPTOR":
+                                            written = tgt_adapter.write_batch(
+                                                wconn,
+                                                tplan["tgt_schema"],
+                                                tplan["tgt_table"],
+                                                eff_cols,
+                                                out_b,
+                                                profile=tgt_prof,
+                                                target_partition_keys=tplan.get("target_partition_keys") or [],
+                                                target_table_columns=tplan.get("target_write_columns") or [],
+                                            )
+                                        else:
+                                            written = tgt_adapter.write_batch(
+                                                wconn,
+                                                tplan["tgt_schema"],
+                                                tplan["tgt_table"],
+                                                eff_cols,
+                                                out_b,
+                                                profile=tgt_prof,
+                                            )
                                         sh_rows += written
                                         b_est = written * 48
                                         t_bytes += b_est
@@ -2886,6 +2952,8 @@ class DataMigratorService:
                     cancel_token=live.cancel_token,
                     is_resume=is_resume,
                     auto_create=bool(tplan.get("auto_create_target", True)),
+                    target_partition_keys=tplan.get("target_partition_keys") or [],
+                    target_table_columns=tplan.get("target_write_columns") or [],
                     on_shard_update=_on_shard_update,
                     on_progress=lambda r, b, m, _ti=t_idx: live.add_progress(r, b, m, t_idx=_ti),
                     on_read_progress=lambda r, b, m, _ti=t_idx: live.add_read_progress(r, b, m, t_idx=_ti),

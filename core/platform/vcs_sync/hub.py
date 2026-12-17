@@ -2494,7 +2494,7 @@ class VcsSyncHub:
         return None
 
     def _get_runtime_versions(self) -> Tuple[str, str]:
-        base_ver = str(getattr(self.update_hub, "base_version", "") or "5.3.3")
+        base_ver = str(getattr(self.update_hub, "base_version", "") or "5.3.4")
         running_ver = str(
             getattr(self.update_hub, "running_version", "")
             or getattr(self.plugin_hub, "platform_version", "")

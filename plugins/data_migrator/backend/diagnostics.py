@@ -163,6 +163,27 @@ def classify_error_hint(message: str, sqlstate: str = "", db_detail: str = "") -
             "当前连接账号缺少所需操作权限（如 SELECT / INSERT / CREATE / TRUNCATE / COPY / Guardian 权限）。请联系 DBA 授予权限或更换有权限账号。",
         )
     if (
+        "need to specify partition" in hay
+        or "10062" in hay
+        or "10965" in hay
+        or "dynamic.partition" in hay
+        or ("partition" in hay and "insert" in hay and ("code=10" in hay or "semanticexception" in hay))
+    ):
+        return (
+            "分区表写入或分区语法异常",
+            "目标分区表的分区键需通过 PARTITION (...) 子句写入且不能缺失映射。请刷新目标表元数据缓存，在「映射与切片」中确认分区键已正确映射（或补充常量派生列）后重试。",
+        )
+    if (
+        "only allow to single insert" in hay
+        or "10797" in hay
+        or "non-transactional" in hay
+        or ("transactional" in hay and "not supported" in hay)
+    ):
+        return (
+            "目标表事务/存储格式写入受限",
+            "目标星环 Inceptor 表为非事务 ORC/Text 表或受单条事务 DML 限制。建议改用普通追加/清空写入，或将目标表建为 ORC 事务表 (TORC) / Holodesk。",
+        )
+    if (
         code == "42601"
         or "syntax error" in hay
         or "parseexception" in hay
