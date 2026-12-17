@@ -1624,9 +1624,75 @@ ENABLE ROW MOVEMENT;"""
         self.assertIn("SQLSTATE=42000", msg2)
         self.assertIn("Permission denied: user [etl]", msg2)
 
-        # 3) 成功状态码 (0 / 1) 不抛异常
+        # 3) field 5 为空且 field 2 仅含带 .java: 的单行异常时，末级兜底仍保留真实正文
+        with self.assertRaises(RuntimeError) as ctx3:
+            InceptorThriftClient._check_status(
+                {
+                    1: 3,
+                    2: [
+                        b"SemanticException [Error 10965]: partition column not allowed in column list (SemanticAnalyzer.java:910)"
+                    ],
+                    3: b"42000",
+                    4: 10965,
+                }
+            )
+        msg3 = str(ctx3.exception)
+        self.assertIn("Code=10965", msg3)
+        self.assertIn("partition column not allowed", msg3)
+
+        # 4) 成功状态码 (0 / 1) 不抛异常
         InceptorThriftClient._check_status({1: 0})
         InceptorThriftClient._check_status({1: 1, 2: [b"warn"]})
+
+    def test_probe_inceptor_table_ddl_partition_fallback(self) -> None:
+        """验证 _probe_inceptor_table 在 DESCRIBE 未返回 # Partition Information 时可从 SHOW CREATE TABLE 补齐单值分区键（含带括号类型）."""
+        from core.platform.context import PlatformContext
+        from core.platform.inceptor_client import InceptorThriftClient
+        from core.platform.models import ConnectionProfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = PlatformContext(private_root=tmp, legacy_data_dir="")
+            try:
+                prof = ConnectionProfile(
+                    connection_id="conn_inc_ddl_part",
+                    name="inc_ddl_part",
+                    db_type="INCEPTOR",
+                    host="127.0.0.1",
+                    port=10000,
+                    dbname="ods",
+                    default_schema="ods",
+                )
+
+                class _FakeClient(InceptorThriftClient):
+                    def __init__(self) -> None:
+                        super().__init__("127.0.0.1", 10000, "ods", "hive", "", "NOSASL")
+
+                    def execute_query(self, sql: str, max_rows: int = 500):
+                        _ = max_rows
+                        up = sql.upper()
+                        if up.startswith("DESCRIBE FORMATTED"):
+                            raise RuntimeError("DESCRIBE FORMATTED restricted")
+                        if up.startswith("DESCRIBE "):
+                            return [["id", "int", ""], ["name", "string", ""]]
+                        if up.startswith("SHOW CREATE TABLE"):
+                            return [
+                                [
+                                    "CREATE TABLE `ods`.`t_part` (`id` int, `name` string)\n"
+                                    "PARTITIONED BY (`dw_snsh_dt` date, `branch_cd` varchar(16))\n"
+                                    "STORED AS ORC"
+                                ]
+                            ]
+                        return []
+
+                meta = ctx.metadata_hub._probe_inceptor_table(_FakeClient(), prof, "ods", "t_part")
+                self.assertTrue(meta.exists)
+                self.assertEqual(meta.partition_keys, ["dw_snsh_dt", "branch_cd"])
+                col_names = [c.column_name for c in meta.columns]
+                self.assertEqual(col_names, ["id", "name", "dw_snsh_dt", "branch_cd"])
+                dt_col = next(c for c in meta.columns if c.column_name == "dw_snsh_dt")
+                self.assertEqual(dt_col.data_type.lower(), "date")
+            finally:
+                ctx.close()
 
 
 if __name__ == "__main__":

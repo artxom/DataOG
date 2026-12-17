@@ -17,7 +17,9 @@ use crate::pg_wire::{
     merge_pg_staging_to_target, normalize_pg_dialect, prepare_pg_target_table, qualify_pg_table,
     quote_pg_ident, PgConn,
 };
-use crate::protocol::{ArchiveShardSpec, CancelCoordinator, Emitter, EndpointConfig, JobEnvelope, ShardSpec};
+use crate::protocol::{
+    ArchiveShardSpec, CancelCoordinator, Emitter, EndpointConfig, JobEnvelope, ShardSpec, TargetColumnSpec,
+};
 use crate::sqlite_engine::{
     drop_sqlite_table_if_exists, merge_sqlite_staging_to_target, open_sqlite_readonly,
     open_sqlite_writable, prepare_sqlite_target_table, qualify_sqlite_table, quote_sqlite_ident,
@@ -269,6 +271,8 @@ impl StageError {
     }
 }
 
+type WriterErr = (Option<String>, String);
+
 #[derive(Debug, Clone)]
 struct ShardFailure {
     stage: String,
@@ -282,6 +286,7 @@ fn format_target_write_sql(
     schema_name: &str,
     table_name: &str,
     target_cols: &[String],
+    target_partition_keys: &[String],
 ) -> String {
     match family {
         DialectFamily::PgDws(_) => {
@@ -295,12 +300,24 @@ fn format_target_write_sql(
         }
         DialectFamily::Inceptor => {
             let fq = qualify_inceptor_table(schema_name, table_name);
-            let cols = target_cols
+            let clean_pks: Vec<String> = target_partition_keys
                 .iter()
-                .map(|c| quote_inceptor_ident(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("INSERT INTO {} ({}) VALUES (...)", fq, cols)
+                .map(|k| k.trim().trim_matches('`').trim_matches('"').to_string())
+                .filter(|k| !k.is_empty())
+                .collect();
+            if clean_pks.is_empty() {
+                format!("INSERT INTO TABLE {} SELECT ... FROM system.dual", fq)
+            } else {
+                let pspec = clean_pks
+                    .iter()
+                    .map(|k| format!("{} = ...", quote_inceptor_ident(k)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "INSERT INTO TABLE {} PARTITION ({}) SELECT ... FROM system.dual",
+                    fq, pspec
+                )
+            }
         }
         DialectFamily::Mysql => {
             let fq = qualify_mysql_table(schema_name, table_name);
@@ -526,6 +543,7 @@ fn prepare_target_and_staging(
                         &env.delete_where_sql,
                         env.auto_create_target,
                         env.is_resume,
+                        &env.target_partition_keys,
                     )
                     .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
                 );
@@ -708,6 +726,8 @@ fn run_chunk_fanout_to_target<R>(
     tgt_schema: &str,
     write_table: &str,
     target_cols: &[String],
+    target_partition_keys: &[String],
+    target_table_columns: &[TargetColumnSpec],
     masker: Option<RowMasker>,
     fanout_writers: usize,
     writer_slot_base: usize,
@@ -792,7 +812,7 @@ where
         };
 
     let mut writer_handles = Vec::with_capacity(effective_writers);
-    let first_writer_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let first_writer_err: Arc<Mutex<Option<WriterErr>>> = Arc::new(Mutex::new(None));
 
     for w_idx in 0..effective_writers {
         let rx = write_rx.clone();
@@ -801,6 +821,8 @@ where
         let schema = tgt_schema.to_string();
         let tbl = write_table.to_string();
         let cols = target_cols.to_vec();
+        let part_keys = target_partition_keys.to_vec();
+        let tbl_cols = target_table_columns.to_vec();
         let cancel_w = cancel.clone();
         let src_cancel_w = shard_src_cancel.clone();
         let tele_w = telemetry.clone();
@@ -812,9 +834,9 @@ where
         let lag_ok = lag_probe_supported.clone();
         let w_slot = writer_slot_base.saturating_add(w_idx);
 
-        writer_handles.push(thread::spawn(move || -> Result<(), String> {
+        writer_handles.push(thread::spawn(move || -> Result<(), (Option<String>, String)> {
             tele_w.inc_writers();
-            let res = match fam {
+            let res: Result<(), (Option<String>, String)> = match fam {
                 DialectFamily::PgDws(_) => pg_persistent_copy_writer(
                     &ep,
                     &schema,
@@ -831,19 +853,36 @@ where
                     &tele_w,
                     &s_rows,
                     &s_bytes,
-                ),
+                )
+                .map_err(|e| (None, e)),
                 DialectFamily::Doris => doris_stream_load_writer(
                     &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
-                ),
+                )
+                .map_err(|e| (None, e)),
                 DialectFamily::Mysql => mysql_batch_writer(
                     &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
-                ),
+                )
+                .map_err(|e| (None, e)),
                 DialectFamily::Inceptor => inceptor_batch_writer(
-                    &ep, &schema, &tbl, &cols, w_slot, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
+                    &ep,
+                    &schema,
+                    &tbl,
+                    &cols,
+                    &part_keys,
+                    &tbl_cols,
+                    w_slot,
+                    &w_failed,
+                    &r_failed,
+                    &rx,
+                    &cancel_w,
+                    &tele_w,
+                    &s_rows,
+                    &s_bytes,
                 ),
                 DialectFamily::Sqlite => sqlite_batch_writer(
                     &ep, &schema, &tbl, &cols, &w_failed, &r_failed, &rx, &cancel_w, &tele_w, &s_rows, &s_bytes,
-                ),
+                )
+                .map_err(|e| (None, e)),
             };
             tele_w.dec_writers();
             if let Err(ref e) = res {
@@ -896,7 +935,7 @@ where
 
     let read_err: Option<(String, String)> = read_res.err();
     let mut mask_err: Option<String> = None;
-    let mut writer_err: Option<String> = None;
+    let mut writer_err: Option<(Option<String>, String)> = None;
 
     for mh in mask_handles {
         match mh.join() {
@@ -924,7 +963,7 @@ where
             }
             Err(_) => {
                 if writer_err.is_none() {
-                    writer_err = Some("目标写入线程异常崩溃".to_string());
+                    writer_err = Some((None, "目标写入线程异常崩溃".to_string()));
                 }
             }
         }
@@ -937,12 +976,21 @@ where
         .and_then(|g| g.clone())
         .or(writer_err);
     let committed_rows = shard_rows.load(Ordering::Relaxed);
-    let write_sql = format_target_write_sql(tgt_fam, tgt_schema, write_table, target_cols);
+    let fallback_write_sql = format_target_write_sql(
+        tgt_fam,
+        tgt_schema,
+        write_table,
+        target_cols,
+        target_partition_keys,
+    );
     if writer_failed.load(Ordering::Relaxed) {
-        if let Some(msg) = root_writer_err {
+        if let Some((actual_sql, msg)) = root_writer_err {
+            let eff_sql = actual_sql
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_write_sql);
             return Err(ShardFailure {
                 stage: "write".to_string(),
-                sql: write_sql,
+                sql: eff_sql,
                 message: msg,
                 committed_rows,
             });
@@ -980,10 +1028,13 @@ where
                 committed_rows,
             });
         }
-        if let Some(msg) = root_writer_err {
+        if let Some((actual_sql, msg)) = root_writer_err {
+            let eff_sql = actual_sql
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(fallback_write_sql);
             return Err(ShardFailure {
                 stage: "write".to_string(),
-                sql: write_sql,
+                sql: eff_sql,
                 message: msg,
                 committed_rows,
             });
@@ -1257,6 +1308,8 @@ fn inceptor_batch_writer(
     schema: &str,
     table: &str,
     target_cols: &[String],
+    target_partition_keys: &[String],
+    target_table_columns: &[TargetColumnSpec],
     writer_slot: usize,
     writer_failed: &AtomicBool,
     reader_failed: &AtomicBool,
@@ -1265,29 +1318,38 @@ fn inceptor_batch_writer(
     telemetry: &Telemetry,
     shard_rows: &AtomicU64,
     shard_bytes: &AtomicU64,
-) -> Result<(), String> {
+) -> Result<(), (Option<String>, String)> {
     let first = match rx.recv() {
         Ok(c) => c,
         Err(_) => return Ok(()),
     };
     if cancel.is_aborted() {
-        return Err("任务已强行中止".to_string());
+        return Err((None, "任务已强行中止".to_string()));
     }
     if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
         return Ok(());
     }
-    let mut conn = InceptorConn::connect_with_slot(ep, 60, writer_slot)?;
+    let mut conn = InceptorConn::connect_with_slot(ep, 60, writer_slot).map_err(|e| (None, e))?;
     let hook_id = conn.register_cancel(cancel);
-    let res = (|| -> Result<(), String> {
+    let res = (|| -> Result<(), (Option<String>, String)> {
         for mut chunk in std::iter::once(first).chain(rx.iter()) {
             let blen = chunk.bytes.len();
             if cancel.is_aborted() {
-                return Err("任务已强行中止".to_string());
+                return Err((None, "任务已强行中止".to_string()));
             }
             if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let written = write_csv_chunk_to_inceptor(&mut conn, schema, table, target_cols, &chunk.bytes)?;
+            let written = write_csv_chunk_to_inceptor(
+                &mut conn,
+                schema,
+                table,
+                target_cols,
+                target_partition_keys,
+                target_table_columns,
+                &chunk.bytes,
+            )
+            .map_err(|(sql, msg)| (if sql.is_empty() { None } else { Some(sql) }, msg))?;
             chunk.release_in_flight();
             telemetry.set_queue_depth(rx.len());
             telemetry.add_written(written, blen as u64);
@@ -1610,6 +1672,16 @@ fn run_db2db_job(
         let write_tbl = write_table.clone();
         let select_exprs = env.select_exprs.clone();
         let target_cols = env.target_cols.clone();
+        let target_part_keys = if use_staging {
+            Vec::new()
+        } else {
+            env.target_partition_keys.clone()
+        };
+        let target_tbl_cols = if use_staging {
+            Vec::new()
+        } else {
+            env.target_table_columns.clone()
+        };
         let masker_c = masker.clone();
         let cancel_c = cancel.clone();
         let tele_c = telemetry.clone();
@@ -1658,6 +1730,8 @@ fn run_db2db_job(
                         &tgt_schema,
                         &write_tbl,
                         &target_cols,
+                        &target_part_keys,
+                        &target_tbl_cols,
                         masker_c.clone(),
                         fanout_writers,
                         w_slot_base,
@@ -2176,12 +2250,26 @@ fn run_restore_job(
         let t0 = Instant::now();
         emitter.emit_shard_update(&sh, "running", 0, 0, 0, "");
 
+        let empty_part_keys: Vec<String> = Vec::new();
+        let empty_tbl_cols: Vec<TargetColumnSpec> = Vec::new();
+        let eff_part_keys: &[String] = if use_staging {
+            &empty_part_keys
+        } else {
+            &env.target_partition_keys
+        };
+        let eff_tbl_cols: &[TargetColumnSpec] = if use_staging {
+            &empty_tbl_cols
+        } else {
+            &env.target_table_columns
+        };
         let res = run_chunk_fanout_to_target(
             tgt_ep,
             &tgt_fam,
             &env.tgt_schema,
             &write_table,
             &env.target_cols,
+            eff_part_keys,
+            eff_tbl_cols,
             masker.clone(),
             eff_writers,
             sh.shard_idx.saturating_mul(eff_writers.max(1)),
@@ -2395,10 +2483,22 @@ mod tests {
     #[test]
     fn test_format_target_write_sql_and_prepare_hint_per_dialect() {
         let cols = vec!["id".to_string(), "dw_snsh_dt".to_string()];
-        let inc_sql = format_target_write_sql(&DialectFamily::Inceptor, "dw_bank", "t_out", &cols);
-        assert_eq!(inc_sql, "INSERT INTO `dw_bank`.`t_out` (`id`, `dw_snsh_dt`) VALUES (...)");
+        let inc_plain = format_target_write_sql(&DialectFamily::Inceptor, "dw_bank", "t_out", &cols, &[]);
+        assert_eq!(inc_plain, "INSERT INTO TABLE `dw_bank`.`t_out` SELECT ... FROM system.dual");
 
-        let pg_sql = format_target_write_sql(&DialectFamily::PgDws("DWS".to_string()), "dw", "t_out", &cols);
+        let inc_part = format_target_write_sql(
+            &DialectFamily::Inceptor,
+            "dw_bank",
+            "t_out",
+            &cols,
+            &["dw_snsh_dt".to_string()],
+        );
+        assert_eq!(
+            inc_part,
+            "INSERT INTO TABLE `dw_bank`.`t_out` PARTITION (`dw_snsh_dt` = ...) SELECT ... FROM system.dual"
+        );
+
+        let pg_sql = format_target_write_sql(&DialectFamily::PgDws("DWS".to_string()), "dw", "t_out", &cols, &[]);
         assert!(pg_sql.starts_with("COPY \"dw\".\"t_out\" (\"id\", \"dw_snsh_dt\") FROM STDIN"));
 
         let del_hint = infer_prepare_sql_hint(

@@ -5549,6 +5549,320 @@ class TestDataMigratorPlugin(unittest.TestCase):
             self.assertNotIn("2026-07-31", err_list[0]["sql"])
             self.assertIn("Only transactional table supports INSERT VALUES", err_list[0]["message"])
 
+    def test_35_inceptor_partitioned_target_write_and_metadata(self) -> None:
+        """验证星环 Inceptor 分区表元数据传递、无 VALUES 通用 SELECT...system.dual 分区写入、Tier0 下推、无 cursor 兼容与预检护栏."""
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.compare_bridge import parse_inceptor_partition_info
+            from dataog_plugins.data_migrator.diagnostics import classify_error_hint
+            from dataog_plugins.data_migrator.engines.inceptor import (
+                InceptorAdapter,
+                parse_exact_partition_equality_where,
+            )
+            from dataog_plugins.data_migrator.service import DataMigratorService
+
+            # 1) parse_inceptor_partition_info: 单值分区 / 多键带括号类型 / 范围分区 / 非分区
+            pks1, mode1 = parse_inceptor_partition_info(
+                "CREATE TABLE `ods`.`t_acct` (`id` int, `name` string) PARTITIONED BY (`dw_snsh_dt` date) STORED AS ORC"
+            )
+            self.assertEqual(pks1, ["dw_snsh_dt"])
+            self.assertEqual(mode1, "single_value")
+
+            pks2, mode2 = parse_inceptor_partition_info(
+                "CREATE TABLE t (id int) PARTITIONED BY (`dw_snsh_dt` date, `branch_cd` varchar(16), `bucket_no` decimal(10,0))"
+            )
+            self.assertEqual(pks2, ["dw_snsh_dt", "branch_cd", "bucket_no"])
+            self.assertEqual(mode2, "single_value")
+
+            pks3, mode3 = parse_inceptor_partition_info(
+                "CREATE TABLE t (id int, dw_snsh_dt date) PARTITIONED BY RANGE (`dw_snsh_dt` date) (PARTITION p1 VALUES LESS THAN ('2026-04-01'))",
+                existing_part_keys=["dw_snsh_dt"],
+            )
+            self.assertEqual(mode3, "range")
+            self.assertEqual(pks3, ["dw_snsh_dt"])
+
+            pks4, mode4 = parse_inceptor_partition_info("CREATE TABLE t (id int) STORED AS ORC")
+            self.assertEqual((pks4, mode4), ([], "none"))
+
+            # 2) InceptorAdapter.write_batch（无 cursor() 的模拟 InceptorThriftClient）：静态分组 + 缺列补 CAST(NULL) + 日期规范化 + NULL 走动态分区
+            class _FakeInceptorConn:
+                def __init__(self, *, reject_dual: bool = False, reject_delete: bool = False) -> None:
+                    self.sqls: List[str] = []
+                    self.reject_dual = reject_dual
+                    self.reject_delete = reject_delete
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if self.reject_dual and "system.dual" in sql.lower():
+                        raise RuntimeError("SemanticException [Error 10001]: Table not found system.dual")
+                    if self.reject_delete and sql.upper().startswith("DELETE FROM"):
+                        raise RuntimeError("SemanticException [Error 10294]: Non-transactional table does not support DELETE")
+
+                def execute_query(self, sql: str, max_rows: int = 100) -> List[List[Any]]:
+                    _ = max_rows
+                    self.sqls.append(sql)
+                    if sql.upper().startswith("SELECT COUNT(*)"):
+                        return [[4]]
+                    return []
+
+            adapter = InceptorAdapter()
+            fake_prof = types.SimpleNamespace(db_type="INCEPTOR")
+            tgt_table_cols = [
+                {"column_name": "id", "data_type": "INT"},
+                {"column_name": "extra_amt", "data_type": "DECIMAL(18,2)"},
+                {"column_name": "name", "data_type": "VARCHAR(64)"},
+                {"column_name": "dw_snsh_dt", "data_type": "DATE"},
+            ]
+            c1 = _FakeInceptorConn()
+            written = adapter.write_batch(
+                c1,
+                "ods",
+                "t_acct",
+                ["id", "name", "dw_snsh_dt"],
+                [
+                    [1, "Alice", "2026-03-24 00:00:00"],
+                    [2, "Bob", "2026-03-24"],
+                    [3, "Carol", "2026-03-25"],
+                    [4, "Dave", None],
+                ],
+                profile=fake_prof,
+                target_partition_keys=["dw_snsh_dt"],
+                target_table_columns=tgt_table_cols,
+            )
+            self.assertEqual(written, 4)
+            s24 = [s for s in c1.sqls if "PARTITION (`dw_snsh_dt` = '2026-03-24')" in s]
+            self.assertEqual(len(s24), 1, f"应将同分区行合并为 1 条批量语句: {c1.sqls}")
+            self.assertIn("INSERT INTO TABLE `ods`.`t_acct` PARTITION (`dw_snsh_dt` = '2026-03-24')", s24[0])
+            self.assertIn("CAST(1 AS INT) AS `c0`, CAST(NULL AS DECIMAL(18,2)) AS `c1`, 'Alice' AS `c2` FROM system.dual", s24[0])
+            self.assertIn("UNION ALL", s24[0])
+            self.assertNotIn("VALUES", s24[0])
+
+            s25 = [s for s in c1.sqls if "PARTITION (`dw_snsh_dt` = '2026-03-25')" in s]
+            self.assertEqual(len(s25), 1)
+            self.assertIn("CAST(3 AS INT) AS `c0`, CAST(NULL AS DECIMAL(18,2)) AS `c1`, 'Carol' AS `c2` FROM system.dual", s25[0])
+
+            self.assertIn("SET hive.exec.dynamic.partition=true", c1.sqls)
+            self.assertIn("SET hive.exec.dynamic.partition.mode=nonstrict", c1.sqls)
+            sdyn = [s for s in c1.sqls if "PARTITION (`dw_snsh_dt`)" in s]
+            self.assertEqual(len(sdyn), 1)
+            self.assertIn("CAST(NULL AS DATE) AS `c3`", sdyn[0])
+
+            # 缺分区键映射必须立即报清晰中文错
+            with self.assertRaises(ValueError) as cm_miss:
+                adapter.write_batch(
+                    c1,
+                    "ods",
+                    "t_acct",
+                    ["id", "name"],
+                    [[1, "Alice"]],
+                    profile=fake_prof,
+                    target_partition_keys=["dw_snsh_dt"],
+                    target_table_columns=tgt_table_cols,
+                )
+            self.assertIn("dw_snsh_dt", str(cm_miss.exception))
+
+            # system.dual 不存在时（如纯 Apache Hive 误配为 INCEPTOR）自动无损回退为无 FROM SELECT
+            c_hive = _FakeInceptorConn(reject_dual=True)
+            n_fb = adapter.write_batch(
+                c_hive,
+                "ods",
+                "t_acct",
+                ["id", "name", "dw_snsh_dt"],
+                [[1, "Alice", "2026-03-24"]],
+                profile=fake_prof,
+                target_partition_keys=["dw_snsh_dt"],
+                target_table_columns=tgt_table_cols,
+            )
+            self.assertEqual(n_fb, 1)
+            self.assertTrue(any("FROM system.dual" not in s and "PARTITION (`dw_snsh_dt` = '2026-03-24')" in s for s in c_hive.sqls))
+
+            # 3) prepare_target_table（无 cursor）在非事务表 DELETE 失败时，仅对精确分区等值条件安全回退 DROP PARTITION
+            self.assertEqual(
+                parse_exact_partition_equality_where("`dw_snsh_dt` = '2026-03-24'", ["dw_snsh_dt"]),
+                [("dw_snsh_dt", "'2026-03-24'")],
+            )
+            self.assertIsNone(
+                parse_exact_partition_equality_where("dw_snsh_dt = '2026-03-24' AND id = 1", ["dw_snsh_dt"])
+            )
+            c_del = _FakeInceptorConn(reject_delete=True)
+            prep_proofs = adapter.prepare_target_table(
+                c_del,
+                schema_name="ods",
+                table_name="t_acct",
+                create_ddl="",
+                write_mode="delete_insert",
+                delete_where_sql="`dw_snsh_dt` = '2026-03-24'",
+                auto_create=False,
+                is_resume=False,
+                target_partition_keys=["dw_snsh_dt"],
+            )
+            self.assertTrue(
+                any("ALTER TABLE `ods`.`t_acct` DROP IF EXISTS PARTITION (`dw_snsh_dt` = '2026-03-24')" in s for s in prep_proofs)
+            )
+            # 非纯分区条件绝不误删整分区
+            with self.assertRaises(RuntimeError):
+                adapter.prepare_target_table(
+                    _FakeInceptorConn(reject_delete=True),
+                    schema_name="ods",
+                    table_name="t_acct",
+                    create_ddl="",
+                    write_mode="delete_insert",
+                    delete_where_sql="dw_snsh_dt = '2026-03-24' AND id = 1",
+                    auto_create=False,
+                    is_resume=False,
+                    target_partition_keys=["dw_snsh_dt"],
+                )
+
+            # 4) Tier 0 同实例直传 execute_in_db_pushdown（无 cursor + 动态分区列尾对齐）
+            c_push = _FakeInceptorConn()
+            rc_push, push_sql = adapter.execute_in_db_pushdown(
+                c_push,
+                src_schema="stg",
+                src_table="s_acct",
+                tgt_schema="ods",
+                tgt_table="t_acct",
+                select_exprs=["`id`", "`name`", "`dw_snsh_dt`"],
+                target_cols=["id", "name", "dw_snsh_dt"],
+                predicate_sql="`dw_snsh_dt` = '2026-03-24'",
+                target_partition_keys=["dw_snsh_dt"],
+                target_table_columns=tgt_table_cols,
+            )
+            self.assertEqual(rc_push, 4)
+            self.assertIn("INSERT INTO TABLE `ods`.`t_acct` PARTITION (`dw_snsh_dt`)", push_sql)
+            self.assertIn("SELECT `id`, CAST(NULL AS DECIMAL(18,2)), `name`, `dw_snsh_dt` FROM `stg`.`s_acct`", push_sql)
+
+            # 5) preflight 端到端透传 target_partition_keys / target_write_columns，并在漏映射分区键时触发缺失必填列护栏
+            svc = DataMigratorService(ctx)
+            mock_inc_prof = types.SimpleNamespace(
+                connection_id="conn_mock_inceptor_tgt",
+                name="Mock Inceptor Target",
+                db_type="INCEPTOR",
+                host="127.0.0.1",
+                port=10000,
+                dbname="ods",
+                default_schema="ods",
+                user="hive",
+                password="",
+                sslmode="prefer",
+                auth_mode="NOSASL",
+                sqlite_path="",
+                extra_props={},
+            )
+            mock_tgt_meta = {
+                "exists": True,
+                "schema_name": "ods",
+                "table_name": "t_acct",
+                "columns": tgt_table_cols,
+                "primary_keys": [],
+                "unique_keys": [],
+                "distribute_keys": [],
+                "partition_keys": ["dw_snsh_dt"],
+                "partition_mode": "single_value",
+                "raw_ddl": "CREATE TABLE `ods`.`t_acct` (`id` int, `extra_amt` decimal(18,2), `name` varchar(64)) PARTITIONED BY (`dw_snsh_dt` date) STORED AS ORC",
+            }
+            orig_get_prof = ctx.connection_hub.get_profile
+            orig_req_prof = ctx.connection_hub.require_profile
+
+            def _mock_get_prof(cid: str):
+                if cid == "conn_mock_inceptor_tgt":
+                    return mock_inc_prof
+                return orig_get_prof(cid)
+
+            def _mock_req_prof(cid: str):
+                if cid == "conn_mock_inceptor_tgt":
+                    return mock_inc_prof
+                return orig_req_prof(cid)
+
+            with mock.patch.object(ctx.connection_hub, "get_profile", side_effect=_mock_get_prof), \
+                 mock.patch.object(ctx.connection_hub, "require_profile", side_effect=_mock_req_prof), \
+                 mock.patch("dataog_plugins.data_migrator.service.try_get_table_metadata", return_value=mock_tgt_meta):
+                plan_ok = svc.preflight(
+                    {
+                        "job_mode": "db2db",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "tgt_conn_id": "conn_mock_inceptor_tgt",
+                        "write_mode": "append",
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "dim_customer",
+                                "tgt_schema": "ods",
+                                "tgt_table": "t_acct",
+                                "column_mappings": [
+                                    {"source_column": "cust_id", "target_column": "id", "keep": True},
+                                    {"source_column": "cust_name", "target_column": "name", "keep": True},
+                                ],
+                                "derived_columns": [
+                                    {"expr": "'2026-03-24'", "target_column": "dw_snsh_dt", "target_type": "DATE", "keep": True}
+                                ],
+                            }
+                        ],
+                    }
+                )
+                tp0 = plan_ok["tables"][0]
+                self.assertEqual(tp0["target_partition_keys"], ["dw_snsh_dt"])
+                self.assertEqual(tp0["target_partition_mode"], "single_value")
+                self.assertEqual(len(tp0["target_write_columns"]), 4)
+                self.assertEqual(tp0["missing_required_target_cols"], [])
+
+                # 漏映射分区键时必须告警
+                plan_miss = svc.preflight(
+                    {
+                        "job_mode": "db2db",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "tgt_conn_id": "conn_mock_inceptor_tgt",
+                        "write_mode": "append",
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "dim_customer",
+                                "tgt_schema": "ods",
+                                "tgt_table": "t_acct",
+                                "column_mappings": [
+                                    {"source_column": "cust_id", "target_column": "id", "keep": True},
+                                ],
+                            }
+                        ],
+                    }
+                )
+                miss_cols = plan_miss["tables"][0]["missing_required_target_cols"]
+                self.assertEqual(len(miss_cols), 1)
+                self.assertEqual(miss_cols[0]["column_name"], "dw_snsh_dt")
+                self.assertTrue(miss_cols[0]["is_partition_key"])
+
+                # recreate 模式重建新表时不得沿用旧表分区键
+                plan_recreate = svc.preflight(
+                    {
+                        "job_mode": "db2db",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "tgt_conn_id": "conn_mock_inceptor_tgt",
+                        "write_mode": "recreate",
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "dim_customer",
+                                "tgt_schema": "ods",
+                                "tgt_table": "t_acct",
+                                "column_mappings": [
+                                    {"source_column": "cust_id", "target_column": "id", "keep": True},
+                                ],
+                            }
+                        ],
+                    }
+                )
+                self.assertEqual(plan_recreate["tables"][0]["target_partition_keys"], [])
+
+            # 6) 诊断分类覆盖 10965 / 10797
+            cat_10965, hint_10965 = classify_error_hint("星环 Inceptor 执行异常 [SQLSTATE=42000, Code=10965]", sqlstate="42000")
+            self.assertIn("分区", cat_10965)
+            self.assertIn("PARTITION", hint_10965)
+            cat_10797, _ = classify_error_hint("星环 Inceptor 执行异常 [SQLSTATE=42000, Code=10797]: Only allow to single insert", sqlstate="42000")
+            self.assertIn("事务", cat_10797)
+
 
 if __name__ == "__main__":
     unittest.main()

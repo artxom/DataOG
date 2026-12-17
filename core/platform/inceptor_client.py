@@ -305,10 +305,13 @@ class InceptorThriftClient:
         primary_low = primary_msg.lower()
         causes: List[str] = []
         fallback_first = ""
+        fallback_any = ""
         for item in raw_infos:
             txt = cls._decode_thrift_text(item)
             if not txt:
                 continue
+            if not fallback_any and txt.lower() not in primary_low:
+                fallback_any = txt
             if txt.startswith("*"):
                 cleaned = txt.lstrip("*").strip()
                 # Hive infoMessages 异常头格式常见为: *org.apache.hive...Exception:真实报错:28:27
@@ -326,6 +329,8 @@ class InceptorThriftClient:
                     fallback_first = txt
         if not causes and fallback_first:
             causes.append(fallback_first)
+        if not causes and not primary_msg.strip() and fallback_any:
+            causes.append(fallback_any)
         joined = " ; ".join(causes)
         return joined[:450]
 

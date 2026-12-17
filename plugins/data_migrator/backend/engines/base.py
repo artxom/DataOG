@@ -440,6 +440,8 @@ def run_decoupled_db2db_table(
     cancel_token: CancelToken,
     is_resume: bool = False,
     auto_create: bool = True,
+    target_partition_keys: Sequence[str] = (),
+    target_table_columns: Sequence[Dict[str, Any]] = (),
     on_shard_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_progress: Optional[Callable[[int, int, int], None]] = None,
     on_read_progress: Optional[Callable[[int, int, int], None]] = None,
@@ -485,20 +487,36 @@ def run_decoupled_db2db_table(
             pass
 
     # 1. 目标表准备（断点续跑严格禁清表/禁重建）
+    eff_write_part_keys: Sequence[str] = () if use_staging else tuple(target_partition_keys or ())
+    eff_write_table_cols: Sequence[Dict[str, Any]] = () if use_staging else tuple(target_table_columns or ())
+    is_inceptor_target = tgt_adapter.dialect_name == "INCEPTOR"
     prep_t0 = time.perf_counter()
     prep_sql_cur = ""
     try:
         with open_writable_conn(ctx, tgt_conn_id, timeout_sec=120) as tconn:
-            prep_sqls = tgt_adapter.prepare_target_table(
-                tconn,
-                schema_name=tgt_schema,
-                table_name=tgt_table,
-                create_ddl=create_ddl,
-                write_mode=("append" if use_staging else mode),
-                delete_where_sql=delete_where_sql,
-                auto_create=auto_create,
-                is_resume=is_resume,
-            )
+            if is_inceptor_target:
+                prep_sqls = tgt_adapter.prepare_target_table(
+                    tconn,
+                    schema_name=tgt_schema,
+                    table_name=tgt_table,
+                    create_ddl=create_ddl,
+                    write_mode=("append" if use_staging else mode),
+                    delete_where_sql=delete_where_sql,
+                    auto_create=auto_create,
+                    is_resume=is_resume,
+                    target_partition_keys=target_partition_keys,
+                )
+            else:
+                prep_sqls = tgt_adapter.prepare_target_table(
+                    tconn,
+                    schema_name=tgt_schema,
+                    table_name=tgt_table,
+                    create_ddl=create_ddl,
+                    write_mode=("append" if use_staging else mode),
+                    delete_where_sql=delete_where_sql,
+                    auto_create=auto_create,
+                    is_resume=is_resume,
+                )
             sql_proofs.extend(prep_sqls)
             if prep_sqls:
                 _emit_log("INFO", "prepare", f"目标表准备完成（已执行 {len(prep_sqls)} 条准备语句）", sql=prep_sqls[-1])
@@ -517,15 +535,20 @@ def run_decoupled_db2db_table(
                 )
                 tgt_adapter.drop_table_if_exists(tconn, tgt_schema, write_table)
                 prep_sql_cur = stg_ddl_exact if stg_ddl_exact != create_ddl else stg_ddl
-                cur = tconn.cursor()
-                try:
-                    cur.execute(prep_sql_cur)
-                    if hasattr(tconn, "commit"):
-                        tconn.commit()
-                    sql_proofs.append(f"-- 创建高速临时表 {write_table}\n{prep_sql_cur}")
-                    _emit_log("INFO", "prepare", f"已创建主键合并临时表 {write_table}", sql=prep_sql_cur)
-                finally:
-                    cur.close()
+                if hasattr(tconn, "execute_statement"):
+                    tconn.execute_statement(prep_sql_cur)
+                elif hasattr(tconn, "execute_query") and not hasattr(tconn, "cursor"):
+                    tconn.execute_query(prep_sql_cur, max_rows=1)
+                else:
+                    cur = tconn.cursor()
+                    try:
+                        cur.execute(prep_sql_cur)
+                        if hasattr(tconn, "commit"):
+                            tconn.commit()
+                    finally:
+                        cur.close()
+                sql_proofs.append(f"-- 创建高速临时表 {write_table}\n{prep_sql_cur}")
+                _emit_log("INFO", "prepare", f"已创建主键合并临时表 {write_table}", sql=prep_sql_cur)
     except Exception as prep_exc:
         prep_ms = int((time.perf_counter() - prep_t0) * 1000)
         failed_sql = str(getattr(prep_exc, "_dm_failed_sql", "") or prep_sql_cur or create_ddl or "").strip()
@@ -593,16 +616,30 @@ def run_decoupled_db2db_table(
             with open_writable_conn(ctx, tgt_conn_id, timeout_sec=300) as conn:
                 hkey = cancel_token.register_handle(conn, tgt_adapter.dialect_name)
                 try:
-                    rc, push_sql = tgt_adapter.execute_in_db_pushdown(
-                        conn,
-                        src_schema=src_schema,
-                        src_table=src_table,
-                        tgt_schema=tgt_schema,
-                        tgt_table=write_table,
-                        select_exprs=select_exprs,
-                        target_cols=target_cols,
-                        predicate_sql=str(sh.get("predicate_sql") or ""),
-                    )
+                    if is_inceptor_target:
+                        rc, push_sql = tgt_adapter.execute_in_db_pushdown(
+                            conn,
+                            src_schema=src_schema,
+                            src_table=src_table,
+                            tgt_schema=tgt_schema,
+                            tgt_table=write_table,
+                            select_exprs=select_exprs,
+                            target_cols=target_cols,
+                            predicate_sql=str(sh.get("predicate_sql") or ""),
+                            target_partition_keys=eff_write_part_keys,
+                            target_table_columns=eff_write_table_cols,
+                        )
+                    else:
+                        rc, push_sql = tgt_adapter.execute_in_db_pushdown(
+                            conn,
+                            src_schema=src_schema,
+                            src_table=src_table,
+                            tgt_schema=tgt_schema,
+                            tgt_table=write_table,
+                            select_exprs=select_exprs,
+                            target_cols=target_cols,
+                            predicate_sql=str(sh.get("predicate_sql") or ""),
+                        )
                 finally:
                     cancel_token.unregister_handle(hkey)
             sql_proofs.append(push_sql)
@@ -877,14 +914,26 @@ def run_decoupled_db2db_table(
                                             lag_probe_enabled[0] = False
                                         elif lag > lag_limit_ms:
                                             time.sleep(min(2.0, lag / 1000.0))
-                                    written = tgt_adapter.write_batch(
-                                        wconn,
-                                        tgt_schema,
-                                        write_table,
-                                        target_cols,
-                                        batch_rows,
-                                        profile=tgt_prof,
-                                    )
+                                    if is_inceptor_target:
+                                        written = tgt_adapter.write_batch(
+                                            wconn,
+                                            tgt_schema,
+                                            write_table,
+                                            target_cols,
+                                            batch_rows,
+                                            profile=tgt_prof,
+                                            target_partition_keys=eff_write_part_keys,
+                                            target_table_columns=eff_write_table_cols,
+                                        )
+                                    else:
+                                        written = tgt_adapter.write_batch(
+                                            wconn,
+                                            tgt_schema,
+                                            write_table,
+                                            target_cols,
+                                            batch_rows,
+                                            profile=tgt_prof,
+                                        )
                                     with stats_lock:
                                         shard_rows[0] += written
                                         shard_bytes[0] += b_size

@@ -63,7 +63,7 @@ from core.platform.storage_paths import (
     resolve_private_storage_layout,
 )
 
-APP_VERSION = "5.3.3"
+APP_VERSION = "5.3.4"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
