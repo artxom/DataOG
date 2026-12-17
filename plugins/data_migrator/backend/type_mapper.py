@@ -232,6 +232,8 @@ def from_canonical_type(canon: Dict[str, Any], target_db_type: str) -> Tuple[str
     if kind == "binary":
         if dt in ("DWS", "PGSQL", "KINGBASE"):
             return "BYTEA", "semantic_warn", "二进制列需确认编码一致"
+        if dt == "INCEPTOR":
+            return "BINARY", "semantic_warn", "二进制列需确认编码一致"
         if dt == "SQLITE":
             return "BLOB", "semantic_warn", "二进制列"
         return "BLOB", "semantic_warn", "二进制列需确认编码一致"
@@ -241,6 +243,8 @@ def from_canonical_type(canon: Dict[str, Any], target_db_type: str) -> Tuple[str
             return "JSONB", "lossless", "无损兼容"
         if dt in ("MYSQL", "DORIS", "STARROCKS"):
             return "JSON", "lossless", "无损兼容"
+        if dt == "INCEPTOR":
+            return "STRING", "semantic_warn", "目标库无原生 JSON 类型，按 STRING 文本保存"
         return "TEXT" if dt != "ORACLE" else "CLOB", "semantic_warn", "目标库无原生 JSON 类型，按文本保存"
 
     return "VARCHAR(512)" if dt != "SQLITE" else "TEXT", "manual_confirm", f"源类型 {canon.get('raw')} 需人工确认目标映射"
@@ -522,7 +526,7 @@ def build_create_table_ddl(
         if src_t and enforce_financial_guard:
             validate_no_financial_downgrade(src_t, ctype)
         valid_col_lookup[cname.lower()] = cname
-        nn = " NOT NULL" if col.get("is_not_null") else ""
+        nn = " NOT NULL" if (col.get("is_not_null") and dt != "INCEPTOR") else ""
         col_defs.append(f"    {quote_ident(cname, dt)} {ctype}{nn}")
 
     pks: List[str] = []

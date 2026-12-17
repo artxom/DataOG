@@ -490,6 +490,11 @@ def run_decoupled_db2db_table(
     eff_write_part_keys: Sequence[str] = () if use_staging else tuple(target_partition_keys or ())
     eff_write_table_cols: Sequence[Dict[str, Any]] = () if use_staging else tuple(target_table_columns or ())
     is_inceptor_target = tgt_adapter.dialect_name == "INCEPTOR"
+    inceptor_table_state: Any = None
+    if is_inceptor_target:
+        from .inceptor import InceptorTableWriteState
+
+        inceptor_table_state = InceptorTableWriteState()
     prep_t0 = time.perf_counter()
     prep_sql_cur = ""
     try:
@@ -521,10 +526,11 @@ def run_decoupled_db2db_table(
             if prep_sqls:
                 _emit_log("INFO", "prepare", f"目标表准备完成（已执行 {len(prep_sqls)} 条准备语句）", sql=prep_sqls[-1])
             if use_staging:
+                stg_fallback_type = "STRING" if is_inceptor_target else "TEXT"
                 stg_ddl = build_create_table_ddl(
                     tgt_schema,
                     write_table,
-                    [{"target_column": c, "target_type": "TEXT"} for c in target_cols],
+                    [{"target_column": c, "target_type": stg_fallback_type} for c in target_cols],
                     tgt_adapter.dialect_name,
                 )
                 # 复用正式表 DDL 替换表名以精确保留列类型（去掉目标表可能冲突的约束名）
@@ -924,6 +930,8 @@ def run_decoupled_db2db_table(
                                             profile=tgt_prof,
                                             target_partition_keys=eff_write_part_keys,
                                             target_table_columns=eff_write_table_cols,
+                                            table_state=inceptor_table_state,
+                                            cancel_token=cancel_token,
                                         )
                                     else:
                                         written = tgt_adapter.write_batch(

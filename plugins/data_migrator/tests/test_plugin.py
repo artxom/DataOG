@@ -5863,6 +5863,285 @@ class TestDataMigratorPlugin(unittest.TestCase):
             cat_10797, _ = classify_error_hint("星环 Inceptor 执行异常 [SQLSTATE=42000, Code=10797]: Only allow to single insert", sqlstate="42000")
             self.assertIn("事务", cat_10797)
 
+    def test_36_inceptor_stargate_20014_and_comprehensive_insert_hardening(self) -> None:
+        """全面验证星环 Inceptor/Stargate/Holodesk 数据写入 10 类障碍自愈：20014 自动预建/并发串行/无 ALTER 动态降级/CRUD 动态开关/宽表二分/锁重试/类型边角/DDL 净化/诊断."""
+        import decimal
+        import threading
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            from dataog_plugins.data_migrator.compare_bridge import parse_inceptor_partition_info
+            from dataog_plugins.data_migrator.diagnostics import classify_error_hint
+            from dataog_plugins.data_migrator.engines.inceptor import (
+                InceptorAdapter,
+                InceptorTableWriteState,
+                format_inceptor_partition_literal,
+                format_inceptor_typed_expr,
+                parse_exact_partition_equality_where,
+            )
+            from dataog_plugins.data_migrator.type_mapper import build_create_table_ddl, map_column_type
+
+            adapter = InceptorAdapter()
+            fake_prof = types.SimpleNamespace(db_type="INCEPTOR")
+            tcols = [
+                {"column_name": "id", "data_type": "INT"},
+                {"column_name": "amt", "data_type": "DECIMAL(18,8)"},
+                {"column_name": "ts", "data_type": "TIMESTAMP"},
+                {"column_name": "raw_bin", "data_type": "BINARY"},
+                {"column_name": "note", "data_type": "STRING"},
+                {"column_name": "dw_snsh_dt", "data_type": "DATE"},
+            ]
+
+            # 1) Stargate Code=20014 -> ADD IF NOT EXISTS PARTITION -> 重放成功；后续新分区自动预建零二次 20014
+            class _StargateMockConn:
+                def __init__(self, *, reject_if_not_exists: bool = False, deny_alter: bool = False, require_crud_dyn: bool = False) -> None:
+                    self.sqls: List[str] = []
+                    self.parts: set[str] = set()
+                    self.flags: set[str] = set()
+                    self.reject_if_not_exists = reject_if_not_exists
+                    self.deny_alter = deny_alter
+                    self.require_crud_dyn = require_crud_dyn
+                    self.lock = threading.Lock()
+
+                def execute_statement(self, sql: str) -> None:
+                    with self.lock:
+                        self.sqls.append(sql)
+                        up = sql.upper()
+                        if up.startswith("SET "):
+                            self.flags.add(sql.strip().lower())
+                            return
+                        if "ADD IF NOT EXISTS PARTITION (" in sql:
+                            if self.deny_alter:
+                                raise RuntimeError("HiveAccessControlException: Permission denied for ALTER")
+                            if self.reject_if_not_exists:
+                                raise RuntimeError("ParseException: cannot recognize input near 'IF' 'NOT' 'EXISTS'")
+                            spec = sql.split("ADD IF NOT EXISTS PARTITION (", 1)[1].split(")", 1)[0]
+                            self.parts.add(spec)
+                            return
+                        if "ADD PARTITION (" in sql:
+                            if self.deny_alter:
+                                raise RuntimeError("HiveAccessControlException: Permission denied for ALTER")
+                            spec = sql.split("ADD PARTITION (", 1)[1].split(")", 1)[0]
+                            if spec in self.parts:
+                                raise RuntimeError("AlreadyExistsException: Partition already exists")
+                            self.parts.add(spec)
+                            return
+                        if "PARTITION (`dw_snsh_dt` = " in sql:
+                            spec = sql.split("PARTITION (", 1)[1].split(")", 1)[0]
+                            if spec not in self.parts:
+                                raise RuntimeError(
+                                    "星环 Inceptor 执行异常 [SQLSTATE=42000, Code=20014]: Stargate partition table doesn't support insert into a non-existence partiton"
+                                )
+                            return
+                        if "PARTITION (`dw_snsh_dt`)" in sql:
+                            if "set stargate.dynamic.partition.enabled=true" not in self.flags:
+                                raise RuntimeError("Stargate dynamic partition disabled")
+                            if self.require_crud_dyn and "set hive.crud.dynamic.partition=true" not in self.flags:
+                                raise RuntimeError("SemanticException [Error 11335]: Please set hive.crud.dynamic.partition=true")
+                            return
+
+            c_sg = _StargateMockConn()
+            st_sg = InceptorTableWriteState()
+            n1 = adapter.write_batch(
+                c_sg, "ods", "t_sg",
+                ["id", "amt", "ts", "raw_bin", "note", "dw_snsh_dt"],
+                [
+                    [1, decimal.Decimal("0E-8"), "2026-03-24T12:34:56.123456+08:00", b"\xde\xad", "a\tb_${x}", "2026/3/24"],
+                    [2, "1.25E-5", "2026-03-24", memoryview(b"\xbe\xef"), "ok", "20260324"],
+                ],
+                profile=fake_prof,
+                target_partition_keys=["dw_snsh_dt"],
+                target_table_columns=tcols,
+                table_state=st_sg,
+            )
+            self.assertEqual(n1, 2)
+            self.assertIn("SET hive.variable.substitute=false", c_sg.sqls)
+            add24 = [s for s in c_sg.sqls if "ADD IF NOT EXISTS PARTITION (`dw_snsh_dt` = '2026-03-24')" in s]
+            self.assertEqual(len(add24), 1)
+            ins24 = [s for s in c_sg.sqls if s.startswith("INSERT INTO TABLE `ods`.`t_sg` PARTITION (`dw_snsh_dt` = '2026-03-24')")]
+            self.assertEqual(len(ins24), 2)  # 第 1 次 20014，ADD 后第 2 次成功
+            self.assertIn("CAST('0.00000000' AS DECIMAL(18,8))", ins24[0])
+            self.assertIn("CAST('0.0000125' AS DECIMAL(18,8))", ins24[0])
+            self.assertIn("CAST('2026-03-24 12:34:56.123456' AS TIMESTAMP)", ins24[0])
+            self.assertIn("CAST('2026-03-24 00:00:00' AS TIMESTAMP)", ins24[0])
+            self.assertIn("UNHEX('dead')", ins24[0])
+            self.assertIn("UNHEX('beef')", ins24[0])
+            self.assertIn("'a\\tb_${x}'", ins24[0])
+
+            # 后续新分区 2026-03-25 应主动预建（零二次 20014）
+            adapter.write_batch(
+                c_sg, "ods", "t_sg",
+                ["id", "dw_snsh_dt"],
+                [[3, "2026-03-25"]],
+                profile=fake_prof,
+                target_partition_keys=["dw_snsh_dt"],
+                target_table_columns=tcols,
+                table_state=st_sg,
+            )
+            add25_idx = next(i for i, s in enumerate(c_sg.sqls) if "ADD IF NOT EXISTS PARTITION (`dw_snsh_dt` = '2026-03-25')" in s)
+            ins25_idxs = [i for i, s in enumerate(c_sg.sqls) if s.startswith("INSERT INTO TABLE `ods`.`t_sg` PARTITION (`dw_snsh_dt` = '2026-03-25')")]
+            self.assertEqual(len(ins25_idxs), 1)
+            self.assertLess(add25_idx, ins25_idxs[0])
+
+            # 2) 老版本不支持 ADD IF NOT EXISTS 语法时自动降级 ADD PARTITION
+            c_old = _StargateMockConn(reject_if_not_exists=True)
+            adapter.write_batch(
+                c_old, "ods", "t_old", ["id", "dw_snsh_dt"], [[1, "2026-03-24"]],
+                profile=fake_prof, target_partition_keys=["dw_snsh_dt"], target_table_columns=tcols,
+            )
+            self.assertTrue(any("ALTER TABLE `ods`.`t_old` ADD PARTITION (`dw_snsh_dt` = '2026-03-24')" in s for s in c_old.sqls))
+
+            # 3) 多线程并发写入同一新分区时，共享 InceptorTableWriteState 保证仅执行一次 ADD PARTITION
+            shared_st = InceptorTableWriteState()
+            shared_parts: set[str] = set()
+            shared_lock = threading.Lock()
+            add_counter = [0]
+
+            class _ConcurrentStargateConn:
+                def execute_statement(self, sql: str) -> None:
+                    with shared_lock:
+                        if "ADD IF NOT EXISTS PARTITION (" in sql:
+                            add_counter[0] += 1
+                            spec = sql.split("ADD IF NOT EXISTS PARTITION (", 1)[1].split(")", 1)[0]
+                            shared_parts.add(spec)
+                            return
+                        if "PARTITION (`dw_snsh_dt` = " in sql:
+                            spec = sql.split("PARTITION (", 1)[1].split(")", 1)[0]
+                            if spec not in shared_parts:
+                                raise RuntimeError("Code=20014: Stargate partition table doesn't support insert into a non-existence partiton")
+
+            errs: List[Exception] = []
+            def _worker(rid: int) -> None:
+                try:
+                    adapter.write_batch(
+                        _ConcurrentStargateConn(), "ods", "t_conc", ["id", "dw_snsh_dt"], [[rid, "2026-07-31"]],
+                        profile=fake_prof, target_partition_keys=["dw_snsh_dt"], target_table_columns=tcols, table_state=shared_st,
+                    )
+                except Exception as exc:
+                    errs.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertEqual(errs, [])
+            self.assertEqual(add_counter[0], 1, "4 路并发写同一未建分区时仅应执行 1 次 ADD PARTITION")
+
+            # 4) 无 ALTER 权限 + CRUD 动态分区开关 (11335) -> 无缝切换 Stargate 动态分区并锁定连接
+            c_no_alt = _StargateMockConn(deny_alter=True, require_crud_dyn=True)
+            st_no_alt = InceptorTableWriteState()
+            adapter.write_batch(
+                c_no_alt, "ods", "t_noalt", ["id", "dw_snsh_dt"], [[1, "2026-03-24"], [2, "2026-03-24"]],
+                profile=fake_prof, target_partition_keys=["dw_snsh_dt"], target_table_columns=tcols, table_state=st_no_alt,
+            )
+            adapter.write_batch(
+                c_no_alt, "ods", "t_noalt", ["id", "dw_snsh_dt"], [[3, "2026-03-25"]],
+                profile=fake_prof, target_partition_keys=["dw_snsh_dt"], target_table_columns=tcols, table_state=st_no_alt,
+            )
+            self.assertIn("SET stargate.dynamic.partition.enabled=true", c_no_alt.sqls)
+            self.assertIn("SET hive.exec.max.dynamic.partitions=100000", c_no_alt.sqls)
+            self.assertIn("SET hive.crud.dynamic.partition=true", c_no_alt.sqls)
+            self.assertEqual(sum(1 for s in c_no_alt.sqls if "ADD IF NOT EXISTS PARTITION" in s), 1)
+            self.assertTrue(any("PARTITION (`dw_snsh_dt`)" in s and "CAST('2026-03-25' AS DATE)" in s for s in c_no_alt.sqls))
+
+            # 5) 宽表 Janino/CodeGenerator 64KB 报错自动二分拆批 + 锁冲突重试 + transaction.type + bucketing 自愈
+            class _ChaosConn:
+                def __init__(self) -> None:
+                    self.sqls: List[str] = []
+                    self.flags: set[str] = set()
+                    self.lock_once = False
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if sql.upper().startswith("SET "):
+                        self.flags.add(sql.strip().lower())
+                        return
+                    if "set transaction.type=inceptor" not in self.flags:
+                        raise RuntimeError("HiveException [Error 20132]: please set transaction.type=inceptor")
+                    if "set hive.enforce.bucketing=true" not in self.flags:
+                        raise RuntimeError("SemanticException: hive.enforce.bucketing must be true for bucketed table")
+                    if "UNION ALL" in sql:
+                        raise RuntimeError("org.codehaus.janino.InternalCompilerException: Method code too large")
+                    if not self.lock_once:
+                        self.lock_once = True
+                        raise RuntimeError("LockException: Unable to acquire lock on bulk_transaction")
+
+            c_chaos = _ChaosConn()
+            n_ch = adapter.write_batch(
+                c_chaos, "ods", "t_chaos", ["id", "note"], [[1, "r1"], [2, "r2"]],
+                profile=fake_prof, target_table_columns=[{"column_name": "id", "data_type": "INT"}, {"column_name": "note", "data_type": "STRING"}],
+            )
+            self.assertEqual(n_ch, 2)
+            self.assertIn("SET transaction.type=inceptor", c_chaos.sqls)
+            self.assertIn("SET hive.enforce.bucketing=true", c_chaos.sqls)
+
+            # 6) 边角格式化 + DATE/CAST 精确分区 WHERE + prepare 外部表/非事务回退
+            self.assertEqual(format_inceptor_typed_expr(float("nan"), "double", "DOUBLE"), "CAST(NULL AS DOUBLE)")
+            self.assertEqual(format_inceptor_typed_expr("42.00", "int", "INT"), "CAST(42 AS INT)")
+            self.assertEqual(format_inceptor_partition_literal(True, "boolean"), "true")
+            self.assertEqual(
+                parse_exact_partition_equality_where("dw_snsh_dt = DATE '2026-03-24'", ["dw_snsh_dt"]),
+                [("dw_snsh_dt", "'2026-03-24'")],
+            )
+            self.assertEqual(
+                parse_exact_partition_equality_where("dw_snsh_dt = CAST('2026-03-24' AS DATE)", ["dw_snsh_dt"]),
+                [("dw_snsh_dt", "'2026-03-24'")],
+            )
+
+            class _PrepEdgeConn:
+                def __init__(self, mode: str) -> None:
+                    self.mode = mode
+                    self.sqls: List[str] = []
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if self.mode == "del_empty" and sql.startswith("DELETE FROM"):
+                        raise RuntimeError("Non-transactional table does not support DELETE")
+                    if self.mode == "ext_trunc" and sql.startswith("TRUNCATE TABLE"):
+                        raise RuntimeError("SemanticException: Cannot truncate non-managed table `ods`.`t_ext`")
+
+            p_del_empty = adapter.prepare_target_table(
+                _PrepEdgeConn("del_empty"), schema_name="ods", table_name="t1", create_ddl="",
+                write_mode="delete_insert", delete_where_sql="", auto_create=False, is_resume=False,
+            )
+            self.assertIn("TRUNCATE TABLE `ods`.`t1`", p_del_empty)
+            with self.assertRaises(RuntimeError):
+                adapter.prepare_target_table(
+                    _PrepEdgeConn("ext_trunc"), schema_name="ods", table_name="t_ext", create_ddl="",
+                    write_mode="truncate", auto_create=False, is_resume=False,
+                )
+
+            # 7) type_mapper Inceptor DDL 修复 (BINARY / STRING / 禁 NOT NULL)
+            self.assertEqual(map_column_type("BYTEA", "PGSQL", "INCEPTOR")["target_type"], "BINARY")
+            self.assertEqual(map_column_type("JSONB", "PGSQL", "INCEPTOR")["target_type"], "STRING")
+            inc_ddl = build_create_table_ddl(
+                "ods", "t_new",
+                [{"target_column": "id", "target_type": "BIGINT", "is_not_null": True, "keep": True}],
+                "INCEPTOR",
+            )
+            self.assertNotIn("NOT NULL", inc_ddl)
+
+            # 8) parse_inceptor_partition_info 结合 partition_clause 在无 raw_ddl 时仍准确区分 RANGE
+            pks_r, mode_r = parse_inceptor_partition_info("", ["dw_snsh_dt"], partition_clause="PARTITION BY RANGE (dw_snsh_dt)")
+            self.assertEqual((pks_r, mode_r), (["dw_snsh_dt"], "range"))
+
+            # 9) diagnostics 全面分类覆盖 20014 / Range 越界 / 10044 / 20132 / 外部表 TRUNCATE / bulk_transaction 锁
+            c20014, h20014 = classify_error_hint("Code=20014 Stargate partition table doesn't support insert into a non-existence partiton", sqlstate="42000")
+            self.assertIn("20014", c20014)
+            self.assertIn("ADD IF NOT EXISTS PARTITION", h20014)
+            crng, _ = classify_error_hint("inserted partition key does not map to any partition")
+            self.assertIn("范围分区", crng)
+            c10044, _ = classify_error_hint("SemanticException [Error 10044]: TARGET_TABLE_COLUMN_MISMATCH")
+            self.assertIn("10044", c10044)
+            c20132, _ = classify_error_hint("Error 20132: you should set transaction.type before any DCL")
+            self.assertIn("事务", c20132)
+            cext, _ = classify_error_hint("Cannot truncate non-managed table ods.t_ext")
+            self.assertIn("外部表", cext)
+            clk, _ = classify_error_hint("LockException: Unable to acquire lock on bulk_transaction")
+            self.assertIn("锁", clk)
+
 
 if __name__ == "__main__":
     unittest.main()

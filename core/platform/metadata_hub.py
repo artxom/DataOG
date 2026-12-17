@@ -2018,6 +2018,7 @@ class MetadataHub:
 
         cols: List[ColumnMeta] = []
         part_keys: List[str] = []
+        range_or_list_kind = ""
         obj_type = "TABLE"
         tbl_comment = ""
         view_def_lines: List[str] = []
@@ -2032,13 +2033,26 @@ class MetadataHub:
             if c0.startswith("#"):
                 low_hdr = c0.lower()
                 capturing_view_text = False
-                if "partition" in low_hdr and "not partitioned" not in low_hdr:
-                    section = "PARTITION"
-                elif "detailed" in low_hdr or "storage" in low_hdr or "view" in low_hdr:
+                if "range partition" in low_hdr:
+                    section = "RANGE_PARTITION"
+                    range_or_list_kind = "RANGE"
+                elif "list partition" in low_hdr:
+                    section = "LIST_PARTITION"
+                    range_or_list_kind = "LIST"
+                elif (
+                    "not partitioned" in low_hdr
+                    or "not a partitioned" in low_hdr
+                    or "partition param" in low_hdr
+                    or "detailed" in low_hdr
+                    or "storage" in low_hdr
+                    or "view" in low_hdr
+                ):
                     section = "DETAILED"
-                elif "col_name" in low_hdr and section != "PARTITION":
+                elif low_hdr.startswith("# partition information") or ("partition info" in low_hdr and "not" not in low_hdr):
+                    section = "PARTITION"
+                elif "col_name" in low_hdr and section not in ("PARTITION", "RANGE_PARTITION", "LIST_PARTITION"):
                     section = "COLUMNS"
-                elif section == "PARTITION" and "col_name" not in low_hdr:
+                elif section in ("PARTITION", "RANGE_PARTITION", "LIST_PARTITION") and "col_name" not in low_hdr:
                     section = "DETAILED"
                 continue
 
@@ -2084,8 +2098,8 @@ class MetadataHub:
             if not c0:
                 continue
 
-            if section == "PARTITION":
-                if c0 not in part_keys:
+            if section in ("PARTITION", "RANGE_PARTITION", "LIST_PARTITION"):
+                if not any(pk.lower() == c0.lower() for pk in part_keys):
                     part_keys.append(c0)
                 if not any(ec.column_name.lower() == c0.lower() for ec in cols):
                     cols.append(
@@ -2206,11 +2220,25 @@ class MetadataHub:
                 for idx, vc in enumerate(parsed_v.get("columns", []), start=1)
             ]
 
+        if raw_ddl:
+            if re.search(r"\bPARTITIONED\s+BY\s+RANGE\b", raw_ddl, flags=re.IGNORECASE):
+                range_or_list_kind = "RANGE"
+            elif re.search(r"\bPARTITIONED\s+BY\s+LIST\b", raw_ddl, flags=re.IGNORECASE):
+                range_or_list_kind = "LIST"
+
+        part_clause = ""
+        if range_or_list_kind:
+            if part_keys:
+                part_clause = f"PARTITION BY {range_or_list_kind} ({', '.join(part_keys)})"
+            else:
+                part_clause = f"PARTITION BY {range_or_list_kind}"
+
         return TableMeta(
             schema_name=safe_db,
             table_name=safe_tbl,
             exists=True,
             table_comment=tbl_comment,
+            partition_clause=part_clause,
             partition_keys=part_keys,
             columns=cols,
             raw_ddl=raw_ddl,

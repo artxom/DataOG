@@ -1694,6 +1694,68 @@ ENABLE ROW MOVEMENT;"""
             finally:
                 ctx.close()
 
+    def test_probe_inceptor_table_range_partition_and_non_partition_headers(self) -> None:
+        """验证 _probe_inceptor_table 精确区分 # Range Partition Information 与 # Not a partitioned table / # Partition Parameters."""
+        from core.platform.context import PlatformContext
+        from core.platform.models import ConnectionProfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = PlatformContext(private_root=tmp, legacy_data_dir="")
+            try:
+                prof = ConnectionProfile(
+                    connection_id="inc_range_test",
+                    name="Inceptor Range Test",
+                    db_type="INCEPTOR",
+                    host="127.0.0.1",
+                    port=10000,
+                    dbname="ods",
+                )
+
+                class _FakeRangeClient:
+                    def execute_query(self, sql: str, max_rows: int = 100):
+                        _ = max_rows
+                        if sql.startswith("DESCRIBE FORMATTED"):
+                            return [
+                                ["# col_name", "data_type", "comment"],
+                                ["id", "int", ""],
+                                ["dw_snsh_dt", "date", ""],
+                                ["", "", ""],
+                                ["# Range Partition Information", "", ""],
+                                ["# col_name", "data_type", "comment"],
+                                ["dw_snsh_dt", "date", ""],
+                                ["", "", ""],
+                                ["# Detailed Table Information", "", ""],
+                                ["Table Type:", "MANAGED_TABLE", ""],
+                            ]
+                        if sql.startswith("SHOW CREATE TABLE"):
+                            raise RuntimeError("privilege denied on SHOW CREATE TABLE")
+                        return []
+
+                meta_r = ctx.metadata_hub._probe_inceptor_table(_FakeRangeClient(), prof, "ods", "t_rng")
+                self.assertTrue(meta_r.exists)
+                self.assertEqual(meta_r.partition_keys, ["dw_snsh_dt"])
+                self.assertEqual(meta_r.partition_clause, "PARTITION BY RANGE (dw_snsh_dt)")
+
+                class _FakeNonPartClient:
+                    def execute_query(self, sql: str, max_rows: int = 100):
+                        _ = max_rows
+                        if sql.startswith("DESCRIBE FORMATTED"):
+                            return [
+                                ["# col_name", "data_type", "comment"],
+                                ["id", "int", ""],
+                                ["# Not a partitioned table", "", ""],
+                                ["phantom_key", "string", ""],
+                                ["# Partition Parameters:", "", ""],
+                                ["param_k", "param_v", ""],
+                            ]
+                        return []
+
+                meta_np = ctx.metadata_hub._probe_inceptor_table(_FakeNonPartClient(), prof, "ods", "t_np")
+                self.assertEqual(meta_np.partition_keys, [])
+                self.assertEqual(meta_np.partition_clause, "")
+            finally:
+                ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2769,6 +2769,12 @@ class DataMigratorService:
                         if tplan["shards"]:
                             _on_shard_update({**tplan["shards"][0], "status": "failed", "error_msg": ed["message"]})
 
+                    restore_inc_state: Any = None
+                    if tgt_adapter.dialect_name == "INCEPTOR":
+                        from .engines.inceptor import InceptorTableWriteState
+
+                        restore_inc_state = InceptorTableWriteState()
+
                     for sh in (tplan["shards"] if prep_ok else []):
                         if live.cancel_token.pause_requested or live.cancel_token.abort_requested:
                             break
@@ -2816,6 +2822,8 @@ class DataMigratorService:
                                                 profile=tgt_prof,
                                                 target_partition_keys=tplan.get("target_partition_keys") or [],
                                                 target_table_columns=tplan.get("target_write_columns") or [],
+                                                table_state=restore_inc_state,
+                                                cancel_token=live.cancel_token,
                                             )
                                         else:
                                             written = tgt_adapter.write_batch(
