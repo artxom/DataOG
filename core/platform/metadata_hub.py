@@ -2130,11 +2130,13 @@ class MetadataHub:
         except Exception:
             raw_ddl = ""
 
-        # 若 DESCRIBE FORMATTED 退化为 DESCRIBE 未返回 # Partition Information，则从 SHOW CREATE TABLE 补齐单值分区键
-        if not part_keys and raw_ddl and not re.search(r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\b", raw_ddl, flags=re.IGNORECASE):
-            m_part_hdr = re.search(r"\bPARTITIONED\s+BY\s*\(", raw_ddl, flags=re.IGNORECASE)
+        # 若 DESCRIBE FORMATTED 退化为 DESCRIBE 未返回分区段落，则从 SHOW CREATE TABLE 补齐单值/范围/列表分区键
+        if not part_keys and raw_ddl:
+            m_part_hdr = re.search(r"\bPARTITIONED\s+BY\s+(?:(RANGE|LIST)\s*)?\(", raw_ddl, flags=re.IGNORECASE)
             if m_part_hdr:
-                # 括号配平提取 PARTITIONED BY (...) 块，兼容 VARCHAR(16)/DECIMAL(10,0) 等带括号类型
+                if m_part_hdr.group(1) and not range_or_list_kind:
+                    range_or_list_kind = m_part_hdr.group(1).upper()
+                # 括号配平提取 PARTITIONED BY [RANGE|LIST] (...) 块，兼容 VARCHAR(16)/DECIMAL(10,0) 等带括号类型
                 depth = 1
                 pos = m_part_hdr.end()
                 end_pos = pos
@@ -2174,14 +2176,14 @@ class MetadataHub:
                     if not seg:
                         continue
                     m_col = re.match(
-                        r"^(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))\s+([A-Za-z][A-Za-z0-9_]*(?:\s*\([^)]*\))?)",
+                        r"^(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))(?:\s+([A-Za-z][A-Za-z0-9_]*(?:\s*\([^)]*\))?)|\s*$)",
                         seg,
                     )
                     if not m_col:
                         continue
                     pk_name = (m_col.group(1) or m_col.group(2) or m_col.group(3) or "").strip()
                     pk_type = re.sub(r"\s+", " ", (m_col.group(4) or "").strip())
-                    if pk_name and pk_name not in part_keys:
+                    if pk_name and not any(ep.lower() == pk_name.lower() for ep in part_keys):
                         part_keys.append(pk_name)
                         if not any(ec.column_name.lower() == pk_name.lower() for ec in cols):
                             cols.append(

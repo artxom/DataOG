@@ -1076,7 +1076,11 @@ class DataMigratorService:
                 if (use_existing_target_schema and tgt_db_type == "INCEPTOR" and tgt_part_mode == "single_value")
                 else []
             )
-            tgt_single_part_set = {k.lower() for k in tgt_single_part_keys}
+            tgt_required_part_set = (
+                {str(k).strip().lower() for k in (tgt_meta.get("partition_keys") or []) if str(k).strip()}
+                if (use_existing_target_schema and tgt_db_type == "INCEPTOR" and tgt_part_mode in ("single_value", "range"))
+                else set()
+            )
             tgt_col_by_lower = {
                 str(tc.get("column_name") or "").strip().lower(): tc
                 for tc in tgt_cols_meta
@@ -1264,14 +1268,14 @@ class DataMigratorService:
                     dtc = str(d["target_column"]).strip()
                     kept_tgt_lookup[dtc.lower()] = dtc
 
-            # 4) 识别已存在目标表中未映射的 NOT NULL 无默认值列及星环单值分区键（强护栏）
+            # 4) 识别已存在目标表中未映射的 NOT NULL 无默认值列及星环单值/范围分区键（强护栏）
             missing_required_target_cols: List[Dict[str, Any]] = []
             if use_existing_target_schema:
                 for tc in tgt_cols_meta:
                     tcn = str(tc.get("column_name") or "").strip()
                     if not tcn or tcn.lower() in kept_tgt_lookup:
                         continue
-                    is_req_part = tcn.lower() in tgt_single_part_set
+                    is_req_part = tcn.lower() in tgt_required_part_set
                     dflt = tc.get("column_default")
                     has_default = dflt is not None and str(dflt).strip() != ""
                     if is_req_part or (bool(tc.get("is_not_null")) and not has_default):

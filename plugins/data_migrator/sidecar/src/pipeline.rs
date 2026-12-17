@@ -662,6 +662,7 @@ fn finalize_staging_merge(
                     &env.tgt_table,
                     &env.target_cols,
                     &env.key_columns,
+                    &env.target_partition_keys,
                 );
                 cancel.unregister_hook(hook_id);
                 let sql = res?;

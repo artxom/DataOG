@@ -124,7 +124,7 @@ export function openAboutDialog() {
     typeof document !== "undefined"
       ? document.querySelector?.('meta[name="dataog-ui-version"]')?.getAttribute?.("content")
       : "";
-  const ver = String(store.state.version || metaVer || "5.3.5");
+  const ver = String(store.state.version || metaVer || "5.3.6");
   const abi = String(store.state.platformAbi || "4.0");
   const about = store.state.about || {};
   const author = String(about.author || "artxom");
@@ -859,7 +859,7 @@ export function openWikiPackageDialog({
   const body = el("div", { className: "wiki-pkg-body" });
   const footerWrap = el("div", { className: "wiki-pkg-footer-row" });
 
-  const appVer = String(store.state.version || "5.3.5");
+  const appVer = String(store.state.version || "5.3.6");
   const expectedPkg = `DataOG-Wiki-Offline-v${appVer}.zip`;
 
   const renderReceipt = () => {

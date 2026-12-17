@@ -6142,6 +6142,303 @@ class TestDataMigratorPlugin(unittest.TestCase):
             clk, _ = classify_error_hint("LockException: Unable to acquire lock on bulk_transaction")
             self.assertIn("锁", clk)
 
+    def test_37_inceptor_r2_hardening_cli_bundle_merge_set_diag_and_range_guard(self) -> None:
+        """验证第二轮星环全链路加固：VARCHAR(>65535)->STRING、RANGE/LIST 解析与预检、CLI 清单元数据补齐、MERGE 禁更新分区键、集群预开 CRUD 动态开关、alter_denied/adaptive_max_rows 缓存、confwhitelist 透传与严格 WHERE."""
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.compare_bridge import parse_inceptor_partition_info
+            from dataog_plugins.data_migrator.diagnostics import classify_error_hint
+            from dataog_plugins.data_migrator.engines.inceptor import (
+                InceptorAdapter,
+                InceptorTableWriteState,
+                format_inceptor_partition_literal,
+                format_inceptor_typed_expr,
+                parse_exact_partition_equality_where,
+            )
+            from dataog_plugins.data_migrator.service import DataMigratorService
+            from dataog_plugins.data_migrator.sidecar_bridge import export_plan_cli_bundle
+            from dataog_plugins.data_migrator.type_mapper import map_column_type
+
+            # 1) type_mapper: Inceptor VARCHAR/CHAR > 65535 -> STRING，<= 65535 保留
+            self.assertEqual(map_column_type("VARCHAR(100000)", "PGSQL", "INCEPTOR")["target_type"], "STRING")
+            self.assertEqual(map_column_type("CHAR(70000)", "PGSQL", "INCEPTOR")["target_type"], "STRING")
+            self.assertEqual(map_column_type("VARCHAR(65535)", "PGSQL", "INCEPTOR")["target_type"], "VARCHAR(65535)")
+
+            # 2) compare_bridge: 无预设 partition_keys 时可从 PARTITIONED BY RANGE/LIST (...) 中抽取键
+            pks_rng, mode_rng = parse_inceptor_partition_info(
+                "CREATE TABLE `ods`.`t_r` (`id` int, `dw_snsh_dt` date) PARTITIONED BY RANGE (`dw_snsh_dt`) (PARTITION p1 VALUES LESS THAN ('2026-04-01'))",
+                [],
+            )
+            self.assertEqual((pks_rng, mode_rng), (["dw_snsh_dt"], "range"))
+            pks_lst, mode_lst = parse_inceptor_partition_info(
+                "CREATE TABLE `ods`.`t_l` (`id` int, `region_cd` string) PARTITIONED BY LIST (`region_cd`) (PARTITION p_sh VALUES IN ('SH'))",
+                [],
+            )
+            self.assertEqual((pks_lst, mode_lst), (["region_cd"], "range"))
+
+            # 3) service.preflight 对未映射的 RANGE 分区键也必须告警 + CLI 清单导出自动补齐 Inceptor 分区键与列序
+            svc = DataMigratorService(ctx)
+            mock_inc_prof = types.SimpleNamespace(
+                connection_id="conn_mock_inceptor_r2",
+                name="Mock Inceptor R2",
+                db_type="INCEPTOR",
+                host="127.0.0.1",
+                port=10000,
+                dbname="ods",
+                default_schema="ods",
+                user="hive",
+                password="",
+                sslmode="prefer",
+                auth_mode="NOSASL",
+                sqlite_path="",
+                extra_props={},
+            )
+            mock_rng_meta = {
+                "exists": True,
+                "schema_name": "ods",
+                "table_name": "t_rng",
+                "columns": [
+                    {"column_name": "id", "data_type": "int", "is_not_null": False, "column_default": None},
+                    {"column_name": "dw_snsh_dt", "data_type": "date", "is_not_null": False, "column_default": None},
+                ],
+                "primary_keys": [],
+                "unique_keys": [],
+                "distribute_keys": [],
+                "partition_keys": ["dw_snsh_dt"],
+                "partition_mode": "range",
+                "raw_ddl": "CREATE TABLE `ods`.`t_rng` (`id` int, `dw_snsh_dt` date) PARTITIONED BY RANGE (`dw_snsh_dt`) (PARTITION p1 VALUES LESS THAN ('2026-04-01'))",
+            }
+            mock_sv_meta = {
+                "exists": True,
+                "schema_name": "ods",
+                "table_name": "t_sv",
+                "columns": [
+                    {"column_name": "id", "data_type": "int"},
+                    {"column_name": "dw_snsh_dt", "data_type": "date"},
+                ],
+                "partition_keys": ["dw_snsh_dt"],
+                "partition_mode": "single_value",
+                "raw_ddl": "CREATE TABLE `ods`.`t_sv` (`id` int) PARTITIONED BY (`dw_snsh_dt` date)",
+            }
+            orig_get_prof = ctx.connection_hub.get_profile
+            orig_req_prof = ctx.connection_hub.require_profile
+
+            def _get_p(cid: str):
+                return mock_inc_prof if cid == "conn_mock_inceptor_r2" else orig_get_prof(cid)
+
+            def _req_p(cid: str):
+                return mock_inc_prof if cid == "conn_mock_inceptor_r2" else orig_req_prof(cid)
+
+            with mock.patch.object(ctx.connection_hub, "get_profile", side_effect=_get_p), \
+                 mock.patch.object(ctx.connection_hub, "require_profile", side_effect=_req_p), \
+                 mock.patch("dataog_plugins.data_migrator.service.try_get_table_metadata", return_value=mock_rng_meta), \
+                 mock.patch("dataog_plugins.data_migrator.sidecar_bridge.try_get_table_metadata", return_value=mock_sv_meta):
+                plan_rng = svc.preflight(
+                    {
+                        "job_mode": "db2db",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "tgt_conn_id": "conn_mock_inceptor_r2",
+                        "write_mode": "append",
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "dim_customer",
+                                "tgt_schema": "ods",
+                                "tgt_table": "t_rng",
+                                "column_mappings": [
+                                    {"source_column": "cust_id", "target_column": "id", "keep": True},
+                                ],
+                            }
+                        ],
+                    }
+                )
+                miss_rng = plan_rng["tables"][0]["missing_required_target_cols"]
+                self.assertEqual(len(miss_rng), 1)
+                self.assertEqual(miss_rng[0]["column_name"], "dw_snsh_dt")
+                self.assertTrue(miss_rng[0]["is_partition_key"])
+
+                cli_bundle = export_plan_cli_bundle(
+                    ctx,
+                    {
+                        "plan_id": "plan_r2_cli",
+                        "job_mode": "db2db",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "tgt_conn_id": "conn_mock_inceptor_r2",
+                        "write_mode": "append",
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "dim_customer",
+                                "tgt_schema": "ods",
+                                "tgt_table": "t_sv",
+                                "column_mappings": [
+                                    {"source_column": "cust_id", "target_column": "id", "keep": True},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                cli_tbl0 = cli_bundle["manifest"]["tables"][0]
+                self.assertEqual(cli_tbl0["target_partition_keys"], ["dw_snsh_dt"])
+                self.assertEqual([c["column_name"] for c in cli_tbl0["target_table_columns"]], ["id", "dw_snsh_dt"])
+
+            # 4) InceptorAdapter.merge_staging_to_target 排除分区键于 UPDATE SET + transaction.type 自愈
+            adapter = InceptorAdapter()
+            fake_prof = types.SimpleNamespace(db_type="INCEPTOR")
+
+            class _MergeConn:
+                def __init__(self) -> None:
+                    self.sqls: List[str] = []
+                    self.flags: set[str] = set()
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if sql.upper().startswith("SET "):
+                        self.flags.add(sql.strip().lower())
+                        return
+                    if "set transaction.type=inceptor" not in self.flags:
+                        raise RuntimeError("Error 20132: please set transaction.type=inceptor")
+
+            c_m = _MergeConn()
+            m_sql = adapter.merge_staging_to_target(
+                c_m,
+                schema_name="ods",
+                staging_table="stg_t",
+                target_table="tgt_t",
+                target_cols=["id", "val", "dw_snsh_dt"],
+                key_cols=["id"],
+                target_partition_keys=["dw_snsh_dt"],
+            )
+            self.assertIn("UPDATE SET t.`val` = s.`val`", m_sql)
+            self.assertNotIn("t.`dw_snsh_dt` =", m_sql)
+            self.assertIn("INSERT (`id`, `val`, `dw_snsh_dt`)", m_sql)
+            self.assertIn("SET transaction.type=inceptor", c_m.sqls)
+
+            # 5) 集群预开 hive.crud.dynamic.partition=true (Code=11340) 静态写入切动态 + Range 表 20015 自愈
+            tcols = [
+                {"column_name": "id", "data_type": "INT"},
+                {"column_name": "dw_snsh_dt", "data_type": "DATE"},
+            ]
+
+            class _ClusterCrudConn:
+                def __init__(self) -> None:
+                    self.sqls: List[str] = []
+                    self.flags: set[str] = set()
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if sql.upper().startswith("SET "):
+                        self.flags.add(sql.strip().lower())
+                        return
+                    if "PARTITION (`dw_snsh_dt` = " in sql:
+                        raise RuntimeError("SemanticException [Error 11340]: Cannot insert static partition when hive.crud.dynamic.partition=true")
+                    if "PARTITION (`dw_snsh_dt`)" in sql and "set stargate.dynamic.partition.enabled=true" not in self.flags:
+                        raise RuntimeError("Code=20015: stargate.dynamic.partition.enabled is false")
+
+            st_cc = InceptorTableWriteState()
+            c_cc = _ClusterCrudConn()
+            self.assertEqual(
+                adapter.write_batch(
+                    c_cc, "ods", "t_cc", ["id", "dw_snsh_dt"], [[1, "2026-03-24"]],
+                    profile=fake_prof, target_partition_keys=["dw_snsh_dt"], target_table_columns=tcols, table_state=st_cc,
+                ),
+                1,
+            )
+            self.assertTrue(st_cc.prefer_dynamic_partition)
+            self.assertTrue(any("PARTITION (`dw_snsh_dt`)" in s and "`dw_snsh_dt` =" not in s for s in c_cc.sqls))
+
+            class _Range20015Conn:
+                def __init__(self) -> None:
+                    self.sqls: List[str] = []
+                    self.flags: set[str] = set()
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if sql.upper().startswith("SET "):
+                        self.flags.add(sql.strip().lower())
+                        return
+                    if "set stargate.dynamic.partition.enabled=true" not in self.flags:
+                        raise RuntimeError("Code=20015: stargate.dynamic.partition.enabled is false")
+
+            c_r15 = _Range20015Conn()
+            self.assertEqual(
+                adapter.write_batch(
+                    c_r15, "ods", "t_r15", ["id", "dw_snsh_dt"], [[1, "2026-03-24"]],
+                    profile=fake_prof, target_partition_keys=[], target_table_columns=tcols,
+                ),
+                1,
+            )
+            self.assertIn("SET stargate.dynamic.partition.enabled=true", c_r15.sqls)
+
+            # 6) Janino 二分拆批后 adaptive_max_rows 持久收窄，后续批次不再盲打大 UNION ALL
+            class _ShrinkConn:
+                def __init__(self) -> None:
+                    self.sqls: List[str] = []
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if sql.count("UNION ALL") >= 2:
+                        raise RuntimeError("org.codehaus.janino.InternalCompilerException: Method code too large")
+
+            st_sh = InceptorTableWriteState()
+            c_sh = _ShrinkConn()
+            adapter.write_batch(
+                c_sh, "ods", "t_sh", ["id", "dw_snsh_dt"],
+                [[1, "2026-03-24"], [2, "2026-03-24"], [3, "2026-03-24"], [4, "2026-03-24"]],
+                profile=fake_prof, target_table_columns=tcols, table_state=st_sh,
+            )
+            self.assertEqual(st_sh.effective_max_rows(200), 2)
+            before_len = len(c_sh.sqls)
+            adapter.write_batch(
+                c_sh, "ods", "t_sh", ["id", "dw_snsh_dt"],
+                [[5, "2026-03-24"], [6, "2026-03-24"], [7, "2026-03-24"], [8, "2026-03-24"]],
+                profile=fake_prof, target_table_columns=tcols, table_state=st_sh,
+            )
+            second_batch_sqls = c_sh.sqls[before_len:]
+            self.assertTrue(all(s.count("UNION ALL") <= 1 for s in second_batch_sqls))
+
+            # 7) confwhitelist 拒绝 SET 时错误详情中透传失败 SET 摘要
+            class _WhitelistConn:
+                def execute_statement(self, sql: str) -> None:
+                    if sql.upper().startswith("SET "):
+                        raise RuntimeError("Cannot modify stargate.dynamic.partition.enabled at runtime (confwhitelist)")
+                    if "ADD IF NOT EXISTS PARTITION" in sql or "ADD PARTITION" in sql:
+                        raise RuntimeError("Permission denied: no ALTER privilege")
+                    raise RuntimeError("Code=20014: Stargate partition table doesn't support insert into a non-existence partiton")
+
+            with self.assertRaises(RuntimeError) as wl_ctx:
+                adapter.write_batch(
+                    _WhitelistConn(), "ods", "t_wl", ["id", "dw_snsh_dt"], [[1, "2026-03-24"]],
+                    profile=fake_prof, target_partition_keys=["dw_snsh_dt"], target_table_columns=tcols,
+                )
+            self.assertIn("会话参数设置被拒", str(wl_ctx.exception))
+            self.assertIn("confwhitelist", str(wl_ctx.exception))
+
+            # 8) 严格 WHERE 解析（外层括号 / TO_DATE / 拒绝 !=、<=、OR）+ 数字/字符串分区值边界
+            self.assertEqual(
+                parse_exact_partition_equality_where("((`dw_snsh_dt` = TO_DATE('2026/3/24')))", ["dw_snsh_dt"]),
+                [("dw_snsh_dt", "'2026-03-24'")],
+            )
+            self.assertIsNone(parse_exact_partition_equality_where("dw_snsh_dt != '2026-03-24'", ["dw_snsh_dt"]))
+            self.assertIsNone(parse_exact_partition_equality_where("dw_snsh_dt <= '2026-03-24'", ["dw_snsh_dt"]))
+            self.assertIsNone(parse_exact_partition_equality_where("dw_snsh_dt = '2026-03-24' OR dw_snsh_dt = '2026-03-25'", ["dw_snsh_dt"]))
+            self.assertEqual(format_inceptor_partition_literal("  A ", "string"), "'  A '")
+            self.assertEqual(format_inceptor_typed_expr("+.5", "decimal", "DECIMAL(10,2)"), "CAST('0.5' AS DECIMAL(10,2))")
+            self.assertEqual(format_inceptor_typed_expr("-.5", "decimal", "DECIMAL(10,2)"), "CAST('-0.5' AS DECIMAL(10,2))")
+            self.assertEqual(format_inceptor_typed_expr("123.", "decimal", "DECIMAL(10,2)"), "CAST('123' AS DECIMAL(10,2))")
+            self.assertEqual(format_inceptor_typed_expr(".5e2", "decimal", "DECIMAL(10,2)"), "CAST('50' AS DECIMAL(10,2))")
+
+            # 9) diagnostics 新增 11424 与 confwhitelist 诊断分类
+            c11424, _ = classify_error_hint("SemanticException [Error 11424]: INVALID_OP_ON_RANGEPARTITION")
+            self.assertIn("范围分区", c11424)
+            cwl, hwl = classify_error_hint("Cannot modify stargate.dynamic.partition.enabled at runtime")
+            self.assertIn("会话参数", cwl)
+            self.assertIn("confwhitelist", hwl)
+
 
 if __name__ == "__main__":
     unittest.main()

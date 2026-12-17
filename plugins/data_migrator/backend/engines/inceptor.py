@@ -24,7 +24,7 @@ _INT_LITERAL_RE = re.compile(r"^-?\d+$")
 _WHOLE_DEC_RE = re.compile(r"^(-?\d+)\.0+$")
 _NUM_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _FLOAT_LITERAL_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")
-_SCI_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$")
+_SCI_NUM_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$")
 _DATE_PREFIX_RE = re.compile(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T]\d{1,2}:\d{2}.*)?$")
 _COMPACT_YMD_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 _TS_MAIN_RE = re.compile(
@@ -33,26 +33,34 @@ _TS_MAIN_RE = re.compile(
 _PG_HEX_BYTEA_RE = re.compile(r"^\\x([0-9a-fA-F]*)$")
 _DECIMAL_PARAM_RE = re.compile(r"\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)")
 _CRUD_DYN_CODE_RE = re.compile(r"\b113(?:3[5-9]|[4-8]\d|9[0-7])\b")
-_EXACT_EQ_RE = re.compile(
-    r"^\s*(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))\s*=\s*"
-    r"(?:"
-    r"(?:DATE|TIMESTAMP)\s*'((?:''|\\'|[^'])*)'"
-    r"|CAST\s*\(\s*'((?:''|\\'|[^'])*)'\s+AS\s+(?:DATE|TIMESTAMP|STRING|VARCHAR(?:\s*\(\s*\d+\s*\))?|CHAR(?:\s*\(\s*\d+\s*\))?)\s*\)"
-    r"|'((?:''|\\'|[^'])*)'"
-    r"|(-?\d+)"
-    r")\s*$",
-    re.IGNORECASE,
-)
+_IDENT_ONLY_RE = re.compile(r"^(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))$")
+_CAST_TYPE_RE = re.compile(r"^(DATE|TIMESTAMP|STRING|(?:VARCHAR|CHAR)(?:\s*\(\s*\d+\s*\))?)$", re.IGNORECASE)
 
 
 class InceptorTableWriteState:
-    """单表多并发写入共享状态：串行化分区创建、缓存已确认分区、跨线程透传 Stargate 预建/动态分区模式."""
+    """单表多并发写入共享状态：串行化分区创建、缓存已确认分区、跨线程透传 Stargate 预建/动态分区模式与安全批宽."""
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.ensured_partitions: set[str] = set()
         self.stargate_precreate: bool = False
         self.prefer_dynamic_partition: bool = False
+        self.alter_partition_denied: bool = False
+        self.alter_denied_reason: str = ""
+        self.adaptive_max_rows: Optional[int] = None
+
+    def effective_max_rows(self, base_cap: int) -> int:
+        cap = max(1, int(base_cap or 1))
+        saved = self.adaptive_max_rows
+        if saved is not None and saved > 0:
+            return min(cap, saved)
+        return cap
+
+    def shrink_max_rows(self, new_cap: int) -> None:
+        clamped = max(1, int(new_cap or 1))
+        with self.lock:
+            if self.adaptive_max_rows is None or clamped < self.adaptive_max_rows:
+                self.adaptive_max_rows = clamped
 
 
 def _get_or_init_table_state(raw_conn: Any, table_state: Optional[InceptorTableWriteState]) -> InceptorTableWriteState:
@@ -72,7 +80,7 @@ def _get_or_init_table_state(raw_conn: Any, table_state: Optional[InceptorTableW
 def _calc_adaptive_max_rows(col_count: int) -> int:
     """按目标列宽自适应收窄单条 UNION ALL 行数，防止 100+ 宽表触发 ANTLR 栈溢出或 Janino 64KB 字节码超限."""
     eff_cols = max(1, int(col_count or 1))
-    return min(MAX_INCEPTOR_UNION_ROWS, max(10, MAX_INCEPTOR_EXPR_BUDGET // eff_cols))
+    return min(MAX_INCEPTOR_UNION_ROWS, max(1, MAX_INCEPTOR_EXPR_BUDGET // eff_cols))
 
 
 def _sql_literal_str(val: str) -> str:
@@ -95,6 +103,20 @@ def _sql_literal(v: Any) -> str:
     if isinstance(v, (int, float)):
         return str(v)
     return _sql_literal_str(str(v))
+
+
+def _normalize_plain_num_str(s: str) -> str:
+    """规范化正号前导 (+42 -> 42)、裸前导小数点 (.5 -> 0.5 / -.5 -> -0.5) 与裸尾随小数点 (123. -> 123)."""
+    t = s.strip()
+    if t.startswith("+") and len(t) > 1:
+        t = t[1:]
+    if t.startswith(".") and len(t) > 1 and t[1].isdigit():
+        t = "0" + t
+    elif t.startswith("-.") and len(t) > 2 and t[2].isdigit():
+        t = "-0." + t[2:]
+    if t.endswith(".") and len(t) > 1 and t[:-1].lstrip("-").isdigit():
+        t = t[:-1]
+    return t
 
 
 def _expand_decimal_str(val: Any) -> Optional[str]:
@@ -129,8 +151,8 @@ def _expand_decimal_str(val: Any) -> Optional[str]:
                 return None
             return format(d, "f")
         except Exception:
-            return s
-    return s
+            return _normalize_plain_num_str(s)
+    return _normalize_plain_num_str(s)
 
 
 def _normalize_inceptor_date_str(val: Any) -> str:
@@ -226,8 +248,30 @@ def _query_inceptor_scalar_int(raw_conn: Any, sql: str) -> int:
         cur.close()
 
 
+def _record_failed_set(raw_conn: Any, stmt: str, exc: BaseException) -> None:
+    try:
+        notes = getattr(raw_conn, "_dm_failed_sets", None)
+        if not isinstance(notes, list):
+            notes = []
+            setattr(raw_conn, "_dm_failed_sets", notes)
+        if len(notes) < 6:
+            msg = str(exc or "").strip().splitlines()[0][:180]
+            entry = f"{stmt} -> {msg}" if msg else stmt
+            if entry not in notes:
+                notes.append(entry)
+    except Exception:
+        pass
+
+
+def _get_failed_set_summary(raw_conn: Any) -> str:
+    notes = getattr(raw_conn, "_dm_failed_sets", None)
+    if isinstance(notes, list) and notes:
+        return "; ".join(notes[:3])
+    return ""
+
+
 def _enable_dynamic_partition(raw_conn: Any) -> None:
-    """开启完整 Hive + 星环 Stargate 动态分区与动态分区上限配置（每连接仅执行一次）."""
+    """开启完整 Hive + 星环 Stargate 动态分区与动态分区上限配置（每连接仅执行一次，保留失败 SET 诊断以备排障）."""
     if getattr(raw_conn, "_dm_dyn_part_enabled", False):
         return
     for stmt in (
@@ -239,8 +283,8 @@ def _enable_dynamic_partition(raw_conn: Any) -> None:
     ):
         try:
             _exec_inceptor_sql(raw_conn, stmt)
-        except Exception:
-            pass
+        except Exception as exc:
+            _record_failed_set(raw_conn, stmt, exc)
     try:
         setattr(raw_conn, "_dm_dyn_part_enabled", True)
     except Exception:
@@ -251,10 +295,11 @@ def _enable_crud_dynamic_partition(raw_conn: Any) -> None:
     """按需开启星环 CRUD 单值分区动态写入开关，并锁定当前会话仅发纯动态分区语句防止与静态分区冲突."""
     if getattr(raw_conn, "_dm_crud_dyn_enabled", False):
         return
+    stmt = "SET hive.crud.dynamic.partition=true"
     try:
-        _exec_inceptor_sql(raw_conn, "SET hive.crud.dynamic.partition=true")
-    except Exception:
-        pass
+        _exec_inceptor_sql(raw_conn, stmt)
+    except Exception as exc:
+        _record_failed_set(raw_conn, stmt, exc)
     try:
         setattr(raw_conn, "_dm_crud_dyn_enabled", True)
         setattr(raw_conn, "_dm_force_dyn_part", True)
@@ -322,6 +367,48 @@ def _is_if_not_exists_syntax_error(err: BaseException) -> bool:
         or "mismatched input" in low
         or "no viable alternative" in low
         or "syntax error" in low
+    )
+
+
+def _is_dynamic_partition_config_error(err: BaseException) -> bool:
+    """识别未开启 Stargate/Hive 动态分区或处于 strict 模式导致的错误（含 Range/List Holodesk 表）."""
+    low = str(err or "").lower()
+    if (
+        "stargate.dynamic.partition" in low
+        or "hive.exec.dynamic.partition" in low
+        or "dynamic partition strict mode" in low
+        or "dynamic_partition_strict_mode" in low
+        or "dynamic_partition_not_enabled" in low
+        or "10095" in low
+        or "10096" in low
+        or "20015" in low
+    ):
+        return True
+    if "dynamic partition" in low and (
+        "disabled" in low
+        or "not enabled" in low
+        or "strict" in low
+        or "false" in low
+        or "set " in low
+    ):
+        return True
+    return False
+
+
+def _is_alter_partition_denied_error(err: BaseException) -> bool:
+    """识别无 ALTER 权限或表引擎明确不支持 ADD PARTITION 的永久性拒绝，避免多并发写线程重复撞库."""
+    low = str(err or "").lower()
+    return (
+        "permission denied" in low
+        or "access denied" in low
+        or "insufficient privileges" in low
+        or "hiveaccesscontrolexception" in low
+        or ("does not have" in low and "privilege" in low)
+        or "not support" in low
+        or "unsupported" in low
+        or "cannot alter" in low
+        or "11424" in low
+        or "invalid_op_on_rangepartition" in low
     )
 
 
@@ -420,6 +507,8 @@ def _ensure_static_partition(
     """跨并发写线程串行幂等创建目标静态分区，兼容老版本不支持 IF NOT EXISTS 及并发 AlreadyExists."""
     cache_key = f"{fq.lower()}|{part_pairs}"
     with state.lock:
+        if state.alter_partition_denied:
+            return False, state.alter_denied_reason
         if not force and cache_key in state.ensured_partitions:
             return True, ""
         add_sql = f"ALTER TABLE {fq} ADD IF NOT EXISTS PARTITION ({part_pairs})"
@@ -445,7 +534,13 @@ def _ensure_static_partition(
                     if _is_already_exists_error(exc2):
                         state.ensured_partitions.add(cache_key)
                         return True, ""
+                    if _is_alter_partition_denied_error(exc2):
+                        state.alter_partition_denied = True
+                        state.alter_denied_reason = str(exc2)
                     return False, str(exc2)
+            if _is_alter_partition_denied_error(exc):
+                state.alter_partition_denied = True
+                state.alter_denied_reason = str(exc)
             return False, str(exc)
 
 
@@ -523,6 +618,7 @@ def format_inceptor_typed_expr(val: Any, kind: str, cast_type: str) -> str:
         s = str(val).strip()
         if not s or s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
             return f"CAST(NULL AS {cast_type})"
+        s = _normalize_plain_num_str(s)
         if _FLOAT_LITERAL_RE.match(s):
             return f"CAST({s} AS {cast_type})"
         return f"CAST({_sql_literal_str(s)} AS {cast_type})"
@@ -588,46 +684,228 @@ def format_inceptor_partition_literal(val: Any, kind: str) -> Optional[str]:
         if _INT_LITERAL_RE.match(s):
             return s
         return _sql_literal_str(s)
-    s = str(val).strip()
-    if not s:
+    if kind == "decimal":
+        s = _expand_decimal_str(val)
+        if not s:
+            return None
+        return _sql_literal_str(s)
+    if kind in ("float", "double"):
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return None
+        s = str(val).strip()
+        if not s or s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+            return None
+        s = _normalize_plain_num_str(s)
+        return _sql_literal_str(s)
+    raw_s = str(val)
+    if not raw_s.strip():
         return None
-    return _sql_literal_str(s)
+    return _sql_literal_str(raw_s)
 
 
-def _split_top_level_and(raw: str) -> List[str]:
-    """按单引号外的顶层 AND 拆分谓词，避免误拆字符串常量内部的 AND."""
+def _strip_outer_parens(expr: str) -> str:
+    """安全剥离包裹整个表达式的最外层配对圆括号（跳过单引号内部，绝不误拆 (a=1) AND (b=2)）."""
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        in_sq = False
+        i = 0
+        n = len(s)
+        wraps_all = True
+        while i < n:
+            ch = s[i]
+            if in_sq:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == "'":
+                    if i + 1 < n and s[i + 1] == "'":
+                        i += 2
+                        continue
+                    in_sq = False
+                i += 1
+                continue
+            if ch == "'":
+                in_sq = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < n - 1:
+                    wraps_all = False
+                    break
+            i += 1
+        if wraps_all and depth == 0 and not in_sq:
+            s = s[1:-1].strip()
+        else:
+            break
+    return s
+
+
+def _scan_sql_single_quoted(s: str) -> Optional[Tuple[str, int]]:
+    """严格从左到右解析单个 SQL 单引号字面量，精确处理 \\\\ / \\' / ''，返回 (原始值, 结束下标)."""
+    if not s or s[0] != "'":
+        return None
+    out: List[str] = []
+    i = 1
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "'":
+                out.append("'")
+            elif nxt == "\\":
+                out.append("\\")
+            elif nxt == "n":
+                out.append("\n")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "t":
+                out.append("\t")
+            else:
+                out.append("\\")
+                out.append(nxt)
+            i += 2
+            continue
+        if ch == "'":
+            if i + 1 < n and s[i + 1] == "'":
+                out.append("'")
+                i += 2
+                continue
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    return None
+
+
+def _extract_exact_rhs_literal(rhs: str) -> Optional[str]:
+    """严格提取精确分区等值条件右侧常量字面量（支持 '...'、DATE/TIMESTAMP '...'、TO_DATE('...')、CAST('...' AS T)、整数）."""
+    r = _strip_outer_parens(rhs)
+    if not r:
+        return None
+    # 1) 纯单引号字符串常量
+    if r[0] == "'":
+        scanned = _scan_sql_single_quoted(r)
+        if scanned is None or scanned[1] != len(r):
+            return None
+        return _sql_literal_str(scanned[0])
+    up = r.upper()
+    # 2) DATE '...' / TIMESTAMP '...'
+    for kw in ("DATE", "TIMESTAMP"):
+        if up.startswith(kw):
+            tail = r[len(kw) :]
+            trimmed_tail = tail.lstrip()
+            if (len(tail) > len(trimmed_tail) or trimmed_tail.startswith("'")) and trimmed_tail.startswith("'"):
+                scanned = _scan_sql_single_quoted(trimmed_tail)
+                if scanned is None or scanned[1] != len(trimmed_tail):
+                    return None
+                norm = (
+                    _normalize_inceptor_date_str(scanned[0])
+                    if kw == "DATE"
+                    else _normalize_inceptor_timestamp_str(scanned[0])
+                )
+                return _sql_literal_str(norm) if norm else None
+    # 3) TO_DATE('...')
+    if up.startswith("TO_DATE") and r.endswith(")"):
+        after_fn = r[7:-1].lstrip()
+        if after_fn.startswith("("):
+            inner = after_fn[1:].strip()
+            scanned = _scan_sql_single_quoted(inner)
+            if scanned is not None and scanned[1] == len(inner):
+                norm = _normalize_inceptor_date_str(scanned[0])
+                return _sql_literal_str(norm) if norm else None
+        return None
+    # 4) CAST('...' AS DATE|TIMESTAMP|STRING|VARCHAR[(n)]|CHAR[(n)])
+    if up.startswith("CAST") and r.endswith(")"):
+        after_cast = r[4:-1].lstrip()
+        if after_cast.startswith("("):
+            inner = after_cast[1:].strip()
+            scanned = _scan_sql_single_quoted(inner)
+            if scanned is not None:
+                val_txt, end_idx = scanned
+                after_q = inner[end_idx:].strip()
+                if len(after_q) >= 3 and after_q[:2].upper() == "AS" and after_q[2].isspace():
+                    tname = after_q[2:].strip()
+                    if _CAST_TYPE_RE.match(tname):
+                        t_up = tname.upper()
+                        if t_up == "DATE":
+                            norm = _normalize_inceptor_date_str(val_txt)
+                            return _sql_literal_str(norm) if norm else None
+                        if t_up == "TIMESTAMP":
+                            norm = _normalize_inceptor_timestamp_str(val_txt)
+                            return _sql_literal_str(norm) if norm else None
+                        return _sql_literal_str(val_txt)
+        return None
+    # 5) 纯整数常量（允许前导 +/-）
+    clean_int = _normalize_plain_num_str(r)
+    if _INT_LITERAL_RE.match(clean_int):
+        return clean_int
+    return None
+
+
+def _split_top_level_and(raw: str) -> Optional[List[str]]:
+    """按单引号与圆括号外的顶层 AND 拆分谓词（精确处理 \\\\ 与 '' 转义，遇顶层 OR 立即返回 None）."""
     parts: List[str] = []
     cur: List[str] = []
     in_sq = False
+    paren_depth = 0
     i = 0
     n = len(raw)
     while i < n:
         ch = raw[i]
-        if ch == "'":
-            if in_sq and i + 1 < n and raw[i + 1] == "'":
-                cur.append("''")
+        if in_sq:
+            if ch == "\\" and i + 1 < n:
+                cur.append(ch)
+                cur.append(raw[i + 1])
                 i += 2
                 continue
-            if in_sq and cur and cur[-1] == "\\":
-                cur.append(ch)
-                i += 1
-                continue
-            in_sq = not in_sq
+            if ch == "'":
+                if i + 1 < n and raw[i + 1] == "'":
+                    cur.append("''")
+                    i += 2
+                    continue
+                in_sq = False
             cur.append(ch)
             i += 1
             continue
-        if not in_sq and i + 3 <= n and raw[i : i + 3].upper() == "AND":
-            prev_ws = i == 0 or raw[i - 1].isspace()
-            next_ws = i + 3 == n or raw[i + 3].isspace()
-            if prev_ws and next_ws:
-                seg = "".join(cur).strip()
-                if seg:
+        if ch == "'":
+            in_sq = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == ")":
+            if paren_depth == 0:
+                return None
+            paren_depth -= 1
+            cur.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0:
+            prev_sep = i == 0 or raw[i - 1].isspace() or raw[i - 1] == ")"
+            if i + 2 <= n and raw[i : i + 2].upper() == "OR":
+                next_sep = i + 2 == n or raw[i + 2].isspace() or raw[i + 2] == "("
+                if prev_sep and next_sep:
+                    return None
+            if i + 3 <= n and raw[i : i + 3].upper() == "AND":
+                next_sep = i + 3 == n or raw[i + 3].isspace() or raw[i + 3] == "("
+                if prev_sep and next_sep:
+                    seg = "".join(cur).strip()
+                    if not seg:
+                        return None
                     parts.append(seg)
-                cur = []
-                i += 3
-                continue
+                    cur = []
+                    i += 3
+                    continue
         cur.append(ch)
         i += 1
+    if in_sq or paren_depth != 0:
+        return None
     tail = "".join(cur).strip()
     if tail:
         parts.append(tail)
@@ -638,35 +916,125 @@ def parse_exact_partition_equality_where(
     where_sql: str,
     partition_keys: Sequence[str],
 ) -> Optional[List[Tuple[str, str]]]:
-    """仅当 WHERE 条件严格为全部分区键的顶层 AND 等值匹配（支持字面量、DATE '...'、CAST('...' AS DATE)）时返回 [(pk, literal_sql), ...]."""
-    raw = str(where_sql or "").strip()
-    pks = [str(k or "").strip() for k in (partition_keys or ()) if str(k or "").strip()]
+    """仅当 WHERE 条件严格为全部分区键的顶层 AND 等值匹配（支持外层括号、字面量、DATE/TIMESTAMP、TO_DATE、CAST）时返回 [(pk, literal_sql), ...]."""
+    raw = _strip_outer_parens(str(where_sql or "").strip())
+    pks = [str(k or "").strip().strip("`").strip('"') for k in (partition_keys or ()) if str(k or "").strip()]
     if not raw or not pks:
         return None
     parts = _split_top_level_and(raw)
-    if len(parts) != len(pks):
+    if not parts or len(parts) != len(pks):
         return None
     pk_lookup = {k.lower(): k for k in pks}
     found: Dict[str, str] = {}
-    for seg in parts:
-        m = _EXACT_EQ_RE.match(seg)
-        if not m:
+    for raw_seg in parts:
+        seg = _strip_outer_parens(raw_seg)
+        eq_pos = -1
+        in_sq = False
+        p_depth = 0
+        j = 0
+        slen = len(seg)
+        while j < slen:
+            ch = seg[j]
+            if in_sq:
+                if ch == "\\" and j + 1 < slen:
+                    j += 2
+                    continue
+                if ch == "'":
+                    if j + 1 < slen and seg[j + 1] == "'":
+                        j += 2
+                        continue
+                    in_sq = False
+                j += 1
+                continue
+            if ch == "'":
+                in_sq = True
+            elif ch == "(":
+                p_depth += 1
+            elif ch == ")":
+                p_depth = max(0, p_depth - 1)
+            elif ch == "=" and p_depth == 0:
+                prev_ch = seg[j - 1] if j > 0 else ""
+                next_ch = seg[j + 1] if j + 1 < slen else ""
+                if prev_ch in ("!", "<", ">", "=") or next_ch == "=":
+                    return None
+                eq_pos = j
+                break
+            j += 1
+        if eq_pos <= 0:
             return None
-        col = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        lhs = seg[:eq_pos].strip()
+        rhs = seg[eq_pos + 1 :].strip()
+        m_id = _IDENT_ONLY_RE.match(lhs)
+        if not m_id:
+            return None
+        col = (m_id.group(1) or m_id.group(2) or m_id.group(3) or "").strip()
         col_low = col.lower()
         if col_low not in pk_lookup or col_low in found:
             return None
-        str_val = m.group(4) if m.group(4) is not None else (
-            m.group(5) if m.group(5) is not None else m.group(6)
-        )
-        if str_val is not None:
-            val_txt = str_val.replace("''", "'").replace("\\'", "'")
-            found[col_low] = _sql_literal_str(val_txt)
-        else:
-            found[col_low] = str(m.group(7))
+        lit = _extract_exact_rhs_literal(rhs)
+        if lit is None:
+            return None
+        found[col_low] = lit
     if len(found) != len(pks):
         return None
     return [(pk, found[pk.lower()]) for pk in pks]
+
+
+def _exec_dml_with_session_healing(
+    raw_conn: Any,
+    sql: str,
+    *,
+    allow_bucketing: bool = False,
+    cancel_token: Optional[CancelToken] = None,
+) -> None:
+    """带星环会话参数自愈循环执行 DML（支持 transaction.type / 动态分区 / hive.crud.dynamic.partition / 分桶参数组合需求）."""
+    _disable_var_substitute_if_needed(raw_conn, sql)
+    tried_txn = bool(getattr(raw_conn, "_dm_txn_type_set", False))
+    tried_dyn = bool(getattr(raw_conn, "_dm_dyn_part_enabled", False))
+    tried_crud = bool(getattr(raw_conn, "_dm_crud_dyn_enabled", False))
+    tried_bkt = bool(getattr(raw_conn, "_dm_bucket_enforced", False))
+    for _ in range(5):
+        try:
+            _exec_with_lock_retry(raw_conn, sql, cancel_token=cancel_token)
+            return
+        except JobAbortedError:
+            raise
+        except Exception as exc:
+            if _is_transaction_type_error(exc) and not tried_txn:
+                tried_txn = True
+                try:
+                    _exec_inceptor_sql(raw_conn, "SET transaction.type=inceptor")
+                except Exception as s_exc:
+                    _record_failed_set(raw_conn, "SET transaction.type=inceptor", s_exc)
+                try:
+                    setattr(raw_conn, "_dm_txn_type_set", True)
+                except Exception:
+                    pass
+                continue
+            if _is_dynamic_partition_config_error(exc) and not tried_dyn:
+                tried_dyn = True
+                _enable_dynamic_partition(raw_conn)
+                continue
+            if _is_crud_dynamic_partition_error(exc) and not tried_crud:
+                tried_crud = True
+                if not tried_dyn:
+                    tried_dyn = True
+                    _enable_dynamic_partition(raw_conn)
+                _enable_crud_dynamic_partition(raw_conn)
+                continue
+            if allow_bucketing and _is_bucketing_enforce_error(exc) and not tried_bkt:
+                tried_bkt = True
+                for s_stmt in ("SET hive.enforce.bucketing=true", "SET hive.enforce.sorting=true"):
+                    try:
+                        _exec_inceptor_sql(raw_conn, s_stmt)
+                    except Exception as s_exc:
+                        _record_failed_set(raw_conn, s_stmt, s_exc)
+                try:
+                    setattr(raw_conn, "_dm_bucket_enforced", True)
+                except Exception:
+                    pass
+                continue
+            raise
 
 
 def _build_inceptor_write_plan(
@@ -935,20 +1303,11 @@ class InceptorAdapter(BaseProtocolAdapter):
                         if "non-managed" not in low_t and "external" not in low_t:
                             del_all_sql = f"DELETE FROM {fq}"
                             try:
-                                _exec_with_lock_retry(raw_conn, del_all_sql)
+                                _exec_dml_with_session_healing(raw_conn, del_all_sql)
                                 executed_sqls.append(del_all_sql)
-                            except Exception as d_exc:
-                                if _is_transaction_type_error(d_exc):
-                                    try:
-                                        _exec_inceptor_sql(raw_conn, "SET transaction.type=inceptor")
-                                        _exec_with_lock_retry(raw_conn, del_all_sql)
-                                        executed_sqls.append(del_all_sql)
-                                    except Exception:
-                                        _tag_exc(trunc_exc, stage="prepare", sql=trunc_sql)
-                                        raise trunc_exc
-                                else:
-                                    _tag_exc(trunc_exc, stage="prepare", sql=trunc_sql)
-                                    raise trunc_exc
+                            except Exception:
+                                _tag_exc(trunc_exc, stage="prepare", sql=trunc_sql)
+                                raise trunc_exc
                         else:
                             _tag_exc(trunc_exc, stage="prepare", sql=trunc_sql)
                             raise
@@ -956,70 +1315,63 @@ class InceptorAdapter(BaseProtocolAdapter):
                     clean_where = str(delete_where_sql or "").strip()
                     del_sql = f"DELETE FROM {fq} WHERE {clean_where}" if clean_where else f"DELETE FROM {fq}"
                     current_sql = del_sql
+                    del_exc: Optional[Exception] = None
                     try:
-                        _exec_with_lock_retry(raw_conn, del_sql)
+                        _exec_dml_with_session_healing(raw_conn, del_sql)
                         executed_sqls.append(del_sql)
-                    except Exception as del_exc:
-                        if _is_transaction_type_error(del_exc):
+                    except Exception as exc_d:
+                        del_exc = exc_d
+                    if del_exc is not None:
+                        # 1) 无 WHERE 的整表 DELETE 在非事务表失败时，等价回退 TRUNCATE TABLE
+                        if not clean_where:
+                            trunc_sql = self._truncate_sql(fq)
+                            current_sql = trunc_sql
                             try:
-                                _exec_inceptor_sql(raw_conn, "SET transaction.type=inceptor")
-                                setattr(raw_conn, "_dm_txn_type_set", True)
-                                _exec_with_lock_retry(raw_conn, del_sql)
-                                executed_sqls.append(del_sql)
-                                del_exc = None  # type: ignore[assignment]
-                            except Exception as retry_exc:
-                                del_exc = retry_exc
-                        if del_exc is not None:
-                            # 1) 无 WHERE 的整表 DELETE 在非事务表失败时，等价回退 TRUNCATE TABLE
-                            if not clean_where:
-                                trunc_sql = self._truncate_sql(fq)
-                                current_sql = trunc_sql
-                                try:
-                                    _exec_with_lock_retry(raw_conn, trunc_sql)
-                                    executed_sqls.append(trunc_sql)
-                                    del_exc = None  # type: ignore[assignment]
-                                except Exception:
-                                    _tag_exc(del_exc, stage="prepare", sql=del_sql)
-                                    raise del_exc
-                        if del_exc is not None:
-                            # 2) 非事务单值分区表不支持行级 DELETE 时，仅在 WHERE 严格精确匹配全部分区键时等价回退 DROP PARTITION
-                            exact_part = parse_exact_partition_equality_where(clean_where, target_partition_keys)
-                            if exact_part:
-                                part_spec = ", ".join(f"{quote_ident(pk, 'INCEPTOR')} = {lit}" for pk, lit in exact_part)
-                                drop_part_sql = f"ALTER TABLE {fq} DROP IF EXISTS PARTITION ({part_spec})"
-                                current_sql = drop_part_sql
-                                try:
-                                    _exec_with_lock_retry(raw_conn, drop_part_sql)
-                                    executed_sqls.append(drop_part_sql)
-                                except Exception as dp_exc:
-                                    low_dp = str(dp_exc).lower()
-                                    if _is_nonexist_static_partition_error(dp_exc) or (
-                                        "table" not in low_dp
-                                        and ("not found" in low_dp or "does not exist" in low_dp or "non-exist" in low_dp)
-                                    ):
-                                        executed_sqls.append(drop_part_sql)
-                                    elif _is_if_not_exists_syntax_error(dp_exc):
-                                        plain_drop_sql = f"ALTER TABLE {fq} DROP PARTITION ({part_spec})"
-                                        current_sql = plain_drop_sql
-                                        try:
-                                            _exec_with_lock_retry(raw_conn, plain_drop_sql)
-                                            executed_sqls.append(plain_drop_sql)
-                                        except Exception as dp2_exc:
-                                            low_dp2 = str(dp2_exc).lower()
-                                            if _is_nonexist_static_partition_error(dp2_exc) or (
-                                                "table" not in low_dp2
-                                                and ("not found" in low_dp2 or "does not exist" in low_dp2 or "non-exist" in low_dp2)
-                                            ):
-                                                executed_sqls.append(plain_drop_sql)
-                                            else:
-                                                _tag_exc(dp2_exc, stage="prepare", sql=plain_drop_sql)
-                                                raise
-                                    else:
-                                        _tag_exc(dp_exc, stage="prepare", sql=drop_part_sql)
-                                        raise
-                            else:
+                                _exec_with_lock_retry(raw_conn, trunc_sql)
+                                executed_sqls.append(trunc_sql)
+                                del_exc = None
+                            except Exception:
                                 _tag_exc(del_exc, stage="prepare", sql=del_sql)
                                 raise del_exc
+                    if del_exc is not None:
+                        # 2) 非事务单值分区表不支持行级 DELETE 时，仅在 WHERE 严格精确匹配全部分区键时等价回退 DROP PARTITION
+                        exact_part = parse_exact_partition_equality_where(clean_where, target_partition_keys)
+                        if exact_part:
+                            part_spec = ", ".join(f"{quote_ident(pk, 'INCEPTOR')} = {lit}" for pk, lit in exact_part)
+                            drop_part_sql = f"ALTER TABLE {fq} DROP IF EXISTS PARTITION ({part_spec})"
+                            current_sql = drop_part_sql
+                            try:
+                                _exec_with_lock_retry(raw_conn, drop_part_sql)
+                                executed_sqls.append(drop_part_sql)
+                            except Exception as dp_exc:
+                                low_dp = str(dp_exc).lower()
+                                if _is_nonexist_static_partition_error(dp_exc) or (
+                                    "table" not in low_dp
+                                    and ("not found" in low_dp or "does not exist" in low_dp or "non-exist" in low_dp)
+                                ):
+                                    executed_sqls.append(drop_part_sql)
+                                elif _is_if_not_exists_syntax_error(dp_exc):
+                                    plain_drop_sql = f"ALTER TABLE {fq} DROP PARTITION ({part_spec})"
+                                    current_sql = plain_drop_sql
+                                    try:
+                                        _exec_with_lock_retry(raw_conn, plain_drop_sql)
+                                        executed_sqls.append(plain_drop_sql)
+                                    except Exception as dp2_exc:
+                                        low_dp2 = str(dp2_exc).lower()
+                                        if _is_nonexist_static_partition_error(dp2_exc) or (
+                                            "table" not in low_dp2
+                                            and ("not found" in low_dp2 or "does not exist" in low_dp2 or "non-exist" in low_dp2)
+                                        ):
+                                            executed_sqls.append(plain_drop_sql)
+                                        else:
+                                            _tag_exc(dp2_exc, stage="prepare", sql=plain_drop_sql)
+                                            raise
+                                else:
+                                    _tag_exc(dp_exc, stage="prepare", sql=drop_part_sql)
+                                    raise
+                        else:
+                            _tag_exc(del_exc, stage="prepare", sql=del_sql)
+                            raise del_exc
         except BaseException as exc:
             _tag_exc(exc, stage="prepare", sql=current_sql)
             raise
@@ -1041,6 +1393,7 @@ class InceptorAdapter(BaseProtocolAdapter):
         target_table: str,
         target_cols: Sequence[str],
         key_cols: Sequence[str],
+        target_partition_keys: Sequence[str] = (),
     ) -> str:
         fq_stg = qualify_table(schema_name, staging_table, "INCEPTOR")
         fq_tgt = qualify_table(schema_name, target_table, "INCEPTOR")
@@ -1048,7 +1401,16 @@ class InceptorAdapter(BaseProtocolAdapter):
         if not keys:
             raise ValueError("主键合并模式 (STAGE_UPSERT) 必须至少指定 1 个主键列")
         key_lowers = {k.lower() for k in keys}
-        non_keys = [c for c in target_cols if c.lower() not in key_lowers]
+        part_lowers = {
+            str(pk or "").strip().strip("`").strip('"').lower()
+            for pk in (target_partition_keys or ())
+            if str(pk or "").strip()
+        }
+        # Inceptor / Hive ACID 严禁在 MERGE UPDATE SET 中修改分区键列
+        non_keys = [
+            c for c in target_cols
+            if c.lower() not in key_lowers and c.lower() not in part_lowers
+        ]
         on_clause = " AND ".join(f"t.{quote_ident(k, 'INCEPTOR')} = s.{quote_ident(k, 'INCEPTOR')}" for k in keys)
         cols_csv = ", ".join(quote_ident(c, "INCEPTOR") for c in target_cols)
         src_vals = ", ".join(f"s.{quote_ident(c, 'INCEPTOR')}" for c in target_cols)
@@ -1065,18 +1427,7 @@ class InceptorAdapter(BaseProtocolAdapter):
                 f"WHEN NOT MATCHED THEN INSERT ({cols_csv}) VALUES ({src_vals})"
             )
         try:
-            try:
-                _exec_with_lock_retry(raw_conn, sql)
-            except Exception as exc:
-                if _is_transaction_type_error(exc) and not getattr(raw_conn, "_dm_txn_type_set", False):
-                    _exec_inceptor_sql(raw_conn, "SET transaction.type=inceptor")
-                    try:
-                        setattr(raw_conn, "_dm_txn_type_set", True)
-                    except Exception:
-                        pass
-                    _exec_with_lock_retry(raw_conn, sql)
-                else:
-                    raise
+            _exec_dml_with_session_healing(raw_conn, sql)
         except BaseException as exc:
             _tag_exc(exc, stage="merge", sql=sql)
             raise
@@ -1096,7 +1447,7 @@ class InceptorAdapter(BaseProtocolAdapter):
         target_partition_keys: Sequence[str] = (),
         target_table_columns: Sequence[Dict[str, Any]] = (),
     ) -> Tuple[int, str]:
-        """Tier 0：同实例星环 Inceptor 服务端直传（支持单值分区表 Stargate/CRUD 动态分区写入 + 瞬态锁重试 + 无 cursor 适配）."""
+        """Tier 0：同实例星环 Inceptor 服务端直传（支持单值/范围分区表 Stargate/CRUD 动态分区写入 + 组合参数自愈 + 瞬态锁重试）."""
         fq_src = qualify_table(src_schema, src_table, "INCEPTOR")
         fq_tgt = qualify_table(tgt_schema, tgt_table, "INCEPTOR")
         where = f" WHERE {predicate_sql}" if str(predicate_sql or "").strip() else ""
@@ -1125,36 +1476,7 @@ class InceptorAdapter(BaseProtocolAdapter):
             sql = f"INSERT INTO TABLE {fq_tgt} SELECT {sel_csv} FROM {fq_src}{where}"
 
         try:
-            try:
-                _exec_with_lock_retry(raw_conn, sql)
-            except Exception as exc:
-                retried = False
-                if part_slots and _is_crud_dynamic_partition_error(exc) and not getattr(raw_conn, "_dm_crud_dyn_enabled", False):
-                    _enable_crud_dynamic_partition(raw_conn)
-                    _exec_with_lock_retry(raw_conn, sql)
-                    retried = True
-                elif _is_transaction_type_error(exc) and not getattr(raw_conn, "_dm_txn_type_set", False):
-                    _exec_inceptor_sql(raw_conn, "SET transaction.type=inceptor")
-                    try:
-                        setattr(raw_conn, "_dm_txn_type_set", True)
-                    except Exception:
-                        pass
-                    _exec_with_lock_retry(raw_conn, sql)
-                    retried = True
-                elif _is_bucketing_enforce_error(exc) and not getattr(raw_conn, "_dm_bucket_enforced", False):
-                    for s_stmt in ("SET hive.enforce.bucketing=true", "SET hive.enforce.sorting=true"):
-                        try:
-                            _exec_inceptor_sql(raw_conn, s_stmt)
-                        except Exception:
-                            pass
-                    try:
-                        setattr(raw_conn, "_dm_bucket_enforced", True)
-                    except Exception:
-                        pass
-                    _exec_with_lock_retry(raw_conn, sql)
-                    retried = True
-                if not retried:
-                    raise
+            _exec_dml_with_session_healing(raw_conn, sql, allow_bucketing=True)
             rc = _query_inceptor_scalar_int(raw_conn, f"SELECT COUNT(*) FROM {fq_src}{where}")
             return rc, sql
         except BaseException as exc:
@@ -1189,11 +1511,16 @@ class InceptorAdapter(BaseProtocolAdapter):
         prof_db_type = str(getattr(profile, "db_type", "") or "INCEPTOR").strip().upper()
         use_dual_ref = [(prof_db_type != "HIVE") and (not bool(getattr(raw_conn, "_dm_no_system_dual", False)))]
         state = _get_or_init_table_state(raw_conn, table_state)
-        eff_max_rows = _calc_adaptive_max_rows(len(non_part_slots) + len(part_slots))
+        base_max_rows = _calc_adaptive_max_rows(len(non_part_slots) + len(part_slots))
         dyn_part_cols_sql = ", ".join(quote_ident(pk, "INCEPTOR") for pk, _, _, _ in part_slots) if part_slots else ""
 
         def _exec_select_batch(part_clause: str, select_rows: Sequence[str], *, is_dynamic: bool) -> None:
             if not select_rows:
+                return
+            cap = state.effective_max_rows(len(select_rows))
+            if len(select_rows) > cap:
+                for off in range(0, len(select_rows), cap):
+                    _exec_select_batch(part_clause, select_rows[off : off + cap], is_dynamic=is_dynamic)
                 return
             sql = _build_select_insert_sql(fq, part_clause, select_rows, use_dual=use_dual_ref[0])
             _disable_var_substitute_if_needed(raw_conn, sql)
@@ -1216,8 +1543,8 @@ class InceptorAdapter(BaseProtocolAdapter):
                 if _is_transaction_type_error(exc) and not getattr(raw_conn, "_dm_txn_type_set", False):
                     try:
                         _exec_inceptor_sql(raw_conn, "SET transaction.type=inceptor")
-                    except Exception:
-                        pass
+                    except Exception as s_exc:
+                        _record_failed_set(raw_conn, "SET transaction.type=inceptor", s_exc)
                     try:
                         setattr(raw_conn, "_dm_txn_type_set", True)
                     except Exception:
@@ -1229,22 +1556,29 @@ class InceptorAdapter(BaseProtocolAdapter):
                     for s_stmt in ("SET hive.enforce.bucketing=true", "SET hive.enforce.sorting=true"):
                         try:
                             _exec_inceptor_sql(raw_conn, s_stmt)
-                        except Exception:
-                            pass
+                        except Exception as s_exc:
+                            _record_failed_set(raw_conn, s_stmt, s_exc)
                     try:
                         setattr(raw_conn, "_dm_bucket_enforced", True)
                     except Exception:
                         pass
                     _exec_select_batch(part_clause, select_rows, is_dynamic=is_dynamic)
                     return
-                # 4) CRUD 单值分区动态写入开关 (Code 11335..11397 / hive.crud.dynamic.partition)
-                if is_dynamic and _is_crud_dynamic_partition_error(exc) and not getattr(raw_conn, "_dm_crud_dyn_enabled", False):
-                    _enable_crud_dynamic_partition(raw_conn)
-                    _exec_select_batch(part_clause, select_rows, is_dynamic=True)
+                # 4) 范围/列表分区表或动态分区写入要求开启 Stargate / Hive 动态分区参数 (10095/10096/20015)
+                if _is_dynamic_partition_config_error(exc) and not getattr(raw_conn, "_dm_dyn_part_enabled", False):
+                    _enable_dynamic_partition(raw_conn)
+                    _exec_select_batch(part_clause, select_rows, is_dynamic=is_dynamic)
                     return
-                # 5) 宽表/大批量触发 ANTLR 栈溢出或 Janino 64KB 字节码超限 -> 二分拆批自动自愈
+                # 5) CRUD 动态分区开关 (Code 11335..11397 / hive.crud.dynamic.partition)：覆盖单值动态分区与范围/列表 CRUD 分区表
+                if (is_dynamic or not part_slots) and _is_crud_dynamic_partition_error(exc) and not getattr(raw_conn, "_dm_crud_dyn_enabled", False):
+                    _enable_dynamic_partition(raw_conn)
+                    _enable_crud_dynamic_partition(raw_conn)
+                    _exec_select_batch(part_clause, select_rows, is_dynamic=is_dynamic)
+                    return
+                # 6) 宽表/大批量触发 ANTLR 栈溢出或 Janino 64KB 字节码超限 -> 二分拆批并记忆安全批宽，杜绝后续每批重复编译失败
                 if len(select_rows) > 1 and _is_batch_too_large_error(exc):
                     mid = len(select_rows) // 2
+                    state.shrink_max_rows(mid)
                     _exec_select_batch(part_clause, select_rows[:mid], is_dynamic=is_dynamic)
                     _exec_select_batch(part_clause, select_rows[mid:], is_dynamic=is_dynamic)
                     return
@@ -1287,7 +1621,7 @@ class InceptorAdapter(BaseProtocolAdapter):
             add_part_err = ""
             tried_add_before_insert = False
             add_ok_before_insert = False
-            if state.stargate_precreate:
+            if state.stargate_precreate and not state.alter_partition_denied:
                 tried_add_before_insert = True
                 add_ok_before_insert, add_part_err = _ensure_static_partition(
                     raw_conn, fq, part_pairs, state, force=False, cancel_token=cancel_token
@@ -1302,13 +1636,24 @@ class InceptorAdapter(BaseProtocolAdapter):
             except JobAbortedError:
                 raise
             except BaseException as exc:
+                # 集群全局默认启用了 hive.crud.dynamic.partition=true 时，静态分区语句直接被 11335..11397 拦截 -> 立即切换纯动态分区
+                if _is_crud_dynamic_partition_error(exc):
+                    dyn_rows = [f"{r}{part_typed_suffix}" for r in select_rows]
+                    _flush_dynamic_rows(dyn_rows)
+                    state.prefer_dynamic_partition = True
+                    return
+
                 if not _is_nonexist_static_partition_error(exc):
                     raise
 
                 # 命中星环 Stargate Code=20014 (STARGATE_NONEXIST_STATIC_PARTITION)：
                 # 阶段 1：串行幂等执行 ALTER TABLE ... ADD IF NOT EXISTS PARTITION (...) 后重放静态 INSERT
                 state.stargate_precreate = True
-                if tried_add_before_insert and not add_ok_before_insert:
+                if state.alter_partition_denied:
+                    ensured_ok = False
+                    if not add_part_err:
+                        add_part_err = state.alter_denied_reason
+                elif tried_add_before_insert and not add_ok_before_insert:
                     ensured_ok = False
                 else:
                     ensured_ok, add_err2 = _ensure_static_partition(
@@ -1328,7 +1673,7 @@ class InceptorAdapter(BaseProtocolAdapter):
                     except JobAbortedError:
                         raise
                     except BaseException as retry_exc:
-                        if not _is_nonexist_static_partition_error(retry_exc):
+                        if not _is_nonexist_static_partition_error(retry_exc) and not _is_crud_dynamic_partition_error(retry_exc):
                             raise
 
                 # 阶段 2：若账号无 ALTER 权限或存储引擎拒绝 ADD PARTITION，无缝切换 Stargate 动态分区写入
@@ -1340,10 +1685,15 @@ class InceptorAdapter(BaseProtocolAdapter):
                 except JobAbortedError:
                     raise
                 except BaseException as dyn_exc:
-                    if add_part_err and add_part_err not in str(dyn_exc):
-                        combined = RuntimeError(
-                            f"{dyn_exc} | 前置自动创建分区失败: {add_part_err}"
-                        )
+                    extra_parts: List[str] = []
+                    dyn_str = str(dyn_exc)
+                    if add_part_err and add_part_err not in dyn_str:
+                        extra_parts.append(f"前置自动创建分区失败: {add_part_err}")
+                    set_summary = _get_failed_set_summary(raw_conn)
+                    if set_summary and set_summary not in dyn_str:
+                        extra_parts.append(f"会话参数设置被拒: {set_summary}")
+                    if extra_parts:
+                        combined = RuntimeError(f"{dyn_exc} | {' | '.join(extra_parts)}")
                         _tag_exc(
                             combined,
                             stage="write",
@@ -1388,8 +1738,6 @@ class InceptorAdapter(BaseProtocolAdapter):
                     p_idx = col_out_idx
                     for _pk, src_idx, kind, cast_type in part_slots:
                         raw_pv = row[src_idx] if src_idx < len(row) else None
-                        if kind == "string" and raw_pv is not None:
-                            raw_pv = str(raw_pv).strip()
                         p_exprs.append(f"{format_inceptor_typed_expr(raw_pv, kind, cast_type)} AS `c{p_idx}`")
                         p_idx += 1
                     part_typed_suffix = ", " + ", ".join(p_exprs)
@@ -1399,6 +1747,8 @@ class InceptorAdapter(BaseProtocolAdapter):
                 largest_k = max(buffers.keys(), key=lambda k: buffers[k][1])
                 old_rows, _, old_suffix = buffers.pop(largest_k)
                 _flush_group(largest_k, old_rows, old_suffix)
+                if getattr(raw_conn, "_dm_force_dyn_part", False) or state.prefer_dynamic_partition:
+                    force_dyn_conn = True
 
             if part_key_tuple in buffers:
                 buf_rows, buf_bytes, saved_suffix = buffers[part_key_tuple]
@@ -1406,7 +1756,8 @@ class InceptorAdapter(BaseProtocolAdapter):
                 buf_rows, buf_bytes, saved_suffix = [], 0, part_typed_suffix
             buf_rows.append(row_sql)
             buf_bytes += len(row_sql) + 32
-            if len(buf_rows) >= eff_max_rows or buf_bytes >= MAX_INCEPTOR_SQL_BYTES:
+            cur_max_rows = state.effective_max_rows(base_max_rows)
+            if len(buf_rows) >= cur_max_rows or buf_bytes >= MAX_INCEPTOR_SQL_BYTES:
                 buffers.pop(part_key_tuple, None)
                 _flush_group(part_key_tuple, buf_rows, saved_suffix)
                 if getattr(raw_conn, "_dm_force_dyn_part", False) or state.prefer_dynamic_partition:

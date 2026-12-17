@@ -631,6 +631,88 @@ def find_matching_compare_pairs(
 # =============================================================================
 
 
+def _extract_inceptor_part_keys_from_clause(text: str, pattern: str) -> List[str]:
+    """从 PARTITIONED BY [RANGE|LIST] (...) 或 PARTITION BY RANGE/LIST (...) 括号块中提取分区列名."""
+    if not text:
+        return []
+    m_hdr = re.search(pattern, text, flags=re.IGNORECASE)
+    if not m_hdr:
+        return []
+    depth = 1
+    pos = m_hdr.end()
+    end_pos = pos
+    while pos < len(text) and depth > 0:
+        ch = text[pos]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                end_pos = pos
+                break
+        pos += 1
+    part_block = text[m_hdr.end() : end_pos] if depth == 0 else ""
+    if not part_block.strip():
+        return []
+    segments: List[str] = []
+    cur_seg: List[str] = []
+    p_depth = 0
+    in_sq = False
+    i = 0
+    while i < len(part_block):
+        ch = part_block[i]
+        if in_sq:
+            if ch == "\\" and i + 1 < len(part_block):
+                cur_seg.append(ch)
+                cur_seg.append(part_block[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < len(part_block) and part_block[i + 1] == "'":
+                    cur_seg.append("''")
+                    i += 2
+                    continue
+                in_sq = False
+            cur_seg.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            cur_seg.append(ch)
+        elif ch == "(":
+            p_depth += 1
+            cur_seg.append(ch)
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+            cur_seg.append(ch)
+        elif ch == "," and p_depth == 0:
+            segments.append("".join(cur_seg))
+            cur_seg = []
+        else:
+            cur_seg.append(ch)
+        i += 1
+    if cur_seg:
+        segments.append("".join(cur_seg))
+
+    parsed_keys: List[str] = []
+    seen_low: Set[str] = set()
+    for raw_item in segments:
+        seg = raw_item.strip()
+        if not seg:
+            continue
+        m_col = re.match(
+            r"^(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))(?:\s+[A-Za-z]|\s*$)",
+            seg,
+        )
+        if not m_col:
+            continue
+        pk = clean_ident(m_col.group(1) or m_col.group(2) or m_col.group(3) or "")
+        if pk and pk.lower() not in seen_low:
+            seen_low.add(pk.lower())
+            parsed_keys.append(pk)
+    return parsed_keys
+
+
 def parse_inceptor_partition_info(
     raw_ddl: str,
     existing_part_keys: Sequence[str] = (),
@@ -650,64 +732,22 @@ def parse_inceptor_partition_info(
     if (ddl and re.search(r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\b", ddl, flags=re.IGNORECASE)) or (
         pclause and re.search(r"\bPARTITION(?:ED)?\s+BY\s+(?:RANGE|LIST)\b", pclause, flags=re.IGNORECASE)
     ):
-        return cleaned_existing, "range"
+        if cleaned_existing:
+            return cleaned_existing, "range"
+        parsed_rl = _extract_inceptor_part_keys_from_clause(
+            ddl, r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\s*\("
+        ) or _extract_inceptor_part_keys_from_clause(
+            pclause, r"\bPARTITION(?:ED)?\s+BY\s+(?:RANGE|LIST)\s*\("
+        )
+        return parsed_rl, "range"
 
     if cleaned_existing:
         return cleaned_existing, "single_value"
 
     if ddl:
-        m_part_hdr = re.search(r"\bPARTITIONED\s+BY\s*\(", ddl, flags=re.IGNORECASE)
-        if m_part_hdr:
-            depth = 1
-            pos = m_part_hdr.end()
-            end_pos = pos
-            while pos < len(ddl) and depth > 0:
-                ch = ddl[pos]
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                    if depth == 0:
-                        end_pos = pos
-                        break
-                pos += 1
-            part_block = ddl[m_part_hdr.end() : end_pos] if depth == 0 else ""
-            segments: List[str] = []
-            cur_seg: List[str] = []
-            p_depth = 0
-            in_sq = False
-            for ch in part_block:
-                if ch == "'" and (not cur_seg or cur_seg[-1] != "\\"):
-                    in_sq = not in_sq
-                elif not in_sq:
-                    if ch == "(":
-                        p_depth += 1
-                    elif ch == ")":
-                        p_depth = max(0, p_depth - 1)
-                    elif ch == "," and p_depth == 0:
-                        segments.append("".join(cur_seg))
-                        cur_seg = []
-                        continue
-                cur_seg.append(ch)
-            if cur_seg:
-                segments.append("".join(cur_seg))
-            parsed_keys: List[str] = []
-            for raw_item in segments:
-                seg = raw_item.strip()
-                if not seg:
-                    continue
-                m_col = re.match(
-                    r"^(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_$]*))\s+[A-Za-z]",
-                    seg,
-                )
-                if not m_col:
-                    continue
-                pk = clean_ident(m_col.group(1) or m_col.group(2) or m_col.group(3) or "")
-                if pk and pk.lower() not in seen_low:
-                    seen_low.add(pk.lower())
-                    parsed_keys.append(pk)
-            if parsed_keys:
-                return parsed_keys, "single_value"
+        parsed_keys = _extract_inceptor_part_keys_from_clause(ddl, r"\bPARTITIONED\s+BY\s*\(")
+        if parsed_keys:
+            return parsed_keys, "single_value"
 
     return [], "none"
 
