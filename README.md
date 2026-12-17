@@ -1,4 +1,4 @@
-# Data.O.G v5.3.5 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.3.6 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -68,9 +68,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.3.5，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.3.6，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.3.5 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.3.6 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -213,7 +213,8 @@ DataOG/
 | **`v5.3.2`** | `fix/multi-schema-catalog-discovery` → `main` | **修复指定默认 Schema 后其余 Schema 表数为 0 的多模式采集缺陷**：放开星环 Inceptor 全库刷新仅扫描单个默认模式的限制（默认模式置顶并全量扫描其余所有非忽略模式，容错跳过无权限库，单模式刷新不再清零其他模式计数）；增强自定义 JDBC 目录探查在 `nullCatalogMeansCurrent=true` 或连接串绑定当前 schema 场景下的两阶段多模式自动补采与跨 Catalog 单表探查；统一跨方言与前端目录树的大小写不敏感归并，并优化新建连接默认值与空 Schema 展开一键刷新（222 项测试全绿） |
 | **`v5.3.3`** | `fix/inceptor-tstatus-and-diagnostics` → `main` | **修复星环 Inceptor `TStatus` 吞掉真实报错仅显 `42000` 及同步发布 `data_migrator v1.4.2`（Rust Sidecar `v1.3.1`）精准失败 SQL 归因与分区剪枝**：修正底座 `InceptorThriftClient` 与 Rust Sidecar 按 `TCLIService.thrift` 完整提取 `errorMessage (field 5)`、`errorCode (field 4)`、`sqlState (field 3)` 与 `infoMessages (field 2)` 根因；Rust Sidecar 分片与准备/合并失败精确回传真实 `stage` 与失败 `sql`，彻底消除 `sql_proofs[-1]` 错挂与重复错误卡；加固 Inceptor 分区 `WHERE` 精准剪枝、范围分区误判防御、引号/URL 解码及无 `.cursor()` 轧差兼容（223 项测试全绿） |
 | **`v5.3.4`** | `fix/inceptor-partitioned-insert` → `main` | **彻底修复星环 Inceptor 分区表 (`PARTITIONED BY`) 与非事务表写入触发 `Code=10965` 缺陷，同步发布 `data_migrator v1.4.3`（Rust Sidecar `v1.3.2`）**：全链路透传目标表分区元数据 (`partition_keys`/`partition_mode`) 并区分单值分区与范围分区，将 Rust Sidecar 与 Python 内置 Inceptor 写入统一升级为兼容非事务 ORC/TextFile、TORC 与 Holodesk 的强类型列对齐 `INSERT INTO TABLE ... [PARTITION (...)] SELECT * FROM (... FROM system.dual UNION ALL ...) _dog_u` 通用写入（支持多分区静态分组、空值动态分区回退、`system.dual` 纯 Hive 降级、精确分区 `DROP PARTITION` 兜底、无 `.cursor()` 全套适配与漏映射分区键预检护栏），并加固底座 `SHOW CREATE TABLE` 分区键解析与 `TStatus` 末级防丢（224 项测试全绿） |
-| **`v5.3.5`**（当前正式版） | `fix/inceptor-stargate-insert` → `main` | **彻底解决星环 Inceptor Stargate / Holodesk 分区表写入触发 `Code=20014` 并系统排除星环数据插入全链路障碍，同步发布 `data_migrator v1.4.4`（Rust Sidecar `v1.3.3`）**：Rust 与 Python 双引擎对齐实现「命中 `Code=20014` (`STARGATE_NONEXIST_STATIC_PARTITION`) 自动串行幂等 `ALTER TABLE ... ADD IF NOT EXISTS PARTITION` + 粘性新分区预建 + 无 `ALTER` 权限零失真切换 `stargate.dynamic.partition.enabled=true` 动态分区 + 按需开启 `hive.crud.dynamic.partition=true` / `transaction.type=inceptor` / `hive.enforce.bucketing` + `${` 变量替换隔离 + 宽表自适应行宽与 AST/Janino 超限二分拆批 + Shiva/Hive 锁冲突指数退避重试 + 科学计数法精确小数/日期/带时区时间戳/二进制 `UNHEX` 全类型规整」，并修复底座 `# Range/List Partition Information` 与 `# Not a partitioned table` 识别、`type_mapper` Inceptor `BINARY`/`STRING`/免 `NOT NULL` 与专项故障诊断（225 项测试全绿） |
+| **`v5.3.5`** | `fix/inceptor-stargate-insert` → `main` | **彻底解决星环 Inceptor Stargate / Holodesk 分区表写入触发 `Code=20014` 并系统排除星环数据插入全链路障碍，同步发布 `data_migrator v1.4.4`（Rust Sidecar `v1.3.3`）**：Rust 与 Python 双引擎对齐实现「命中 `Code=20014` (`STARGATE_NONEXIST_STATIC_PARTITION`) 自动串行幂等 `ALTER TABLE ... ADD IF NOT EXISTS PARTITION` + 粘性新分区预建 + 无 `ALTER` 权限零失真切换 `stargate.dynamic.partition.enabled=true` 动态分区 + 按需开启 `hive.crud.dynamic.partition=true` / `transaction.type=inceptor` / `hive.enforce.bucketing` + `${` 变量替换隔离 + 宽表自适应行宽与 AST/Janino 超限二分拆批 + Shiva/Hive 锁冲突指数退避重试 + 科学计数法精确小数/日期/带时区时间戳/二进制 `UNHEX` 全类型规整」，并修复底座 `# Range/List Partition Information` 与 `# Not a partitioned table` 识别、`type_mapper` Inceptor `BINARY`/`STRING`/免 `NOT NULL` 与专项故障诊断（225 项测试全绿） |
+| **`v5.3.6`**（当前正式版） | `fix/inceptor-stargate-hardening-r2` → `main` | **星环 Inceptor / Stargate / Holodesk 数据写入第二轮全链路深度边界加固，同步发布 `data_migrator v1.4.5`（Rust Sidecar `v1.3.4`）**：补齐集群全局预开 `hive.crud.dynamic.partition=true` (`11335..11397`) 静态切动态自愈、Range/List 分区表 `10095`/`10096`/`20015` 组合会话参数自愈、Janino 二分拆批后跨批持久收窄 `adaptive_max_rows` 与超宽表 1 行下限、`ALTER` 权限拒绝跨分区粘性短路、`confwhitelist` 拒 `SET` 错误摘要透传、`MERGE INTO` 剔除分区键禁改、`VARCHAR(>65535)` 映射 `STRING`、无界面 CLI 导出自动补齐分区元数据、Range 分区未映射键预检告警、`SHOW CREATE TABLE` 退化路径 Range/List 解析、`TO_DATE`/括号感知严格 `WHERE` 解析与 `Code=11424`/`confwhitelist` 专项诊断（225 项主仓单测 + 37 项插件单测 + 22 项 Rust 单测全绿） |
 
 ---
 

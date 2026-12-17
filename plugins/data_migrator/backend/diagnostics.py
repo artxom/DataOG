@@ -177,11 +177,13 @@ def classify_error_hint(message: str, sqlstate: str = "", db_detail: str = "") -
         "does not map to any" in hay
         or "doesn't match any partition" in hay
         or "no partition for" in hay
+        or "11424" in hay
+        or "invalid_op_on_rangepartition" in hay
         or ("inserted partition key" in hay and "partition" in hay)
     ):
         return (
-            "目标范围分区表缺少覆盖分区",
-            "待写入数据的分区键值超出目标 RANGE/LIST 范围分区表已有分区边界。请先在目标库执行 ALTER TABLE ... ADD PARTITION ... VALUES LESS THAN (...) 补充对应区间分区后重试。",
+            "目标范围分区表缺少覆盖分区或操作受限",
+            "待写入数据的分区键值超出目标 RANGE/LIST 范围分区表已有分区边界，或执行了范围分区表不支持的分区 DDL (11424)。请先在目标库执行 ALTER TABLE ... ADD PARTITION ... VALUES LESS THAN (...) 补充对应区间分区后重试。",
         )
     if (
         "10044" in hay
@@ -197,10 +199,12 @@ def classify_error_hint(message: str, sqlstate: str = "", db_detail: str = "") -
         or "crud.dynamic.partition" in hay
         or "transaction.type" in hay
         or "20132" in hay
+        or "cannot modify" in hay and "at runtime" in hay
+        or "confwhitelist" in hay
     ):
         return (
-            "星环事务或 CRUD 动态分区参数受限",
-            "目标星环事务表要求会话启用对应事务/动态分区开关（如 transaction.type=inceptor / stargate.dynamic.partition.enabled=true / hive.crud.dynamic.partition=true），请确认集群策略未禁止会话级 SET 参数。",
+            "星环事务或动态分区会话参数受限",
+            "目标星环事务/分区表要求会话启用对应参数（如 transaction.type=inceptor / stargate.dynamic.partition.enabled=true / hive.crud.dynamic.partition=true），若提示 Cannot modify ... at runtime，说明集群 SQLStdAuth/Guardian 参数白名单 (confwhitelist) 禁止会话级 SET，请联系 DBA 在服务端放行或预设参数。",
         )
     if "cannot truncate non-managed table" in hay:
         return (

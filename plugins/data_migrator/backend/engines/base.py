@@ -1179,14 +1179,25 @@ def run_decoupled_db2db_table(
                 with open_writable_conn(ctx, tgt_conn_id, timeout_sec=300) as mconn:
                     mhkey = cancel_token.register_handle(mconn, tgt_adapter.dialect_name)
                     try:
-                        merge_sql = tgt_adapter.merge_staging_to_target(
-                            mconn,
-                            schema_name=tgt_schema,
-                            staging_table=write_table,
-                            target_table=tgt_table,
-                            target_cols=target_cols,
-                            key_cols=key_cols,
-                        )
+                        if is_inceptor_target:
+                            merge_sql = tgt_adapter.merge_staging_to_target(
+                                mconn,
+                                schema_name=tgt_schema,
+                                staging_table=write_table,
+                                target_table=tgt_table,
+                                target_cols=target_cols,
+                                key_cols=key_cols,
+                                target_partition_keys=target_partition_keys,
+                            )
+                        else:
+                            merge_sql = tgt_adapter.merge_staging_to_target(
+                                mconn,
+                                schema_name=tgt_schema,
+                                staging_table=write_table,
+                                target_table=tgt_table,
+                                target_cols=target_cols,
+                                key_cols=key_cols,
+                            )
                         sql_proofs.append(merge_sql)
                         _emit_log("INFO", "merge", f"临时表 {write_table} 主键合并至 {tgt_key} 完成", sql=merge_sql)
                     finally:

@@ -8,6 +8,34 @@
 
 ---
 
+## [5.3.6] - 2026-12-17
+
+> **星环 Inceptor / Stargate / Holodesk 数据写入第二轮深度边界加固，同步发布 `data_migrator v1.4.5`（Rust Sidecar `v1.3.4`）**：在 `v5.3.5` 根治 `Code=20014` 基础上，进一步消除集群级预开 `hive.crud.dynamic.partition=true`、范围/列表分区动态参数与未映射分区键预检、`MERGE INTO` 禁改分区键、Janino 二分拆批后跨批持久收窄、`ALTER` 权限拒绝跨分区粘性短路、`confwhitelist` 拒 `SET` 透传、无界面 CLI 导出补齐分区元数据、`VARCHAR(>65535)` 超限建表与复杂括号/`TO_DATE` `WHERE` 解析等 12 类生产边界隐患。
+
+### Fixed
+- **官方外置插件 `data_migrator v1.4.5`（Rust Sidecar `v1.3.4`）星环全链路第二轮边界加固 (`plugins/data_migrator/`)**：
+  - **集群预开 CRUD 动态分区与范围分区自愈 (`engines/inceptor.py`, `sidecar/src/inceptor_wire.rs`)**：
+    - 识别集群侧已全局开启 `hive.crud.dynamic.partition=true` 时静态分区写入触发 `Code=11335..11397`，零报错立即切入动态分区并标记后续批次直走动态路径；
+    - 针对无单值分区槽位的 Range/List 分区表（如 Holodesk）补齐 `_is_dynamic_partition_config_error` (`10095`/`10096`/`20015`/`stargate.dynamic.partition`/`strict mode`) 会话自愈，并在 `prepare_target_table`/`merge_staging_to_target`/`execute_in_db_pushdown` 全链路统一走 5 轮组合会话参数自愈循环（兼容多参数同时缺失场景）；
+  - **持久化自适应批次与 `ALTER` 权限拒绝短路 (`engines/inceptor.py`, `sidecar/src/inceptor_wire.rs`)**：
+    - `InceptorTableWriteState` 新增跨线程/跨分区共享的 `alter_partition_denied` 永久短路缓存与 `adaptive_max_rows` 持久上限：一旦宽表触发 Janino/ANTLR 二分拆批，后续所有批次直接沿用安全行上限，400+ 列超宽表最小步长放宽至 `1` 行防卡死；
+    - 全量记录因 Guardian / SQLStdAuth 参数白名单 (`confwhitelist` / `Cannot modify ... at runtime`) 失败的会话 `SET` 语句，在最终异常详情中透传「会话参数设置被拒」摘要，避免静默吞错；
+  - **`MERGE INTO` / `VARCHAR(>65535)` / CLI 导出 / 范围分区预检与严格语法解析 (`engines/base.py`, `type_mapper.py`, `sidecar_bridge.py`, `service.py`, `compare_bridge.py`, `diagnostics.py`)**：
+    - `MERGE INTO` 主键合并（Python 与 Rust 双引擎）自动从 `WHEN MATCHED THEN UPDATE SET` 中剔除 `target_partition_keys`（星环/Hive ACID 严禁在 `UPDATE SET` 更新分区列），仅保留在 `INSERT` 分支；
+    - `type_mapper` 将星环 Inceptor 超过 `65535` 字符的 `CHAR`/`VARCHAR` 自动映射为 `STRING`，杜绝建表 DDL 失败；
+    - `export_plan_cli_bundle` 导出无界面 CLI 清单时自动补齐已存在星环目标表的 `target_partition_keys` 与 `target_table_columns`，避免离线 worker 触发 `10965`/`10044`；
+    - `compare_bridge.parse_inceptor_partition_info` 支持无预设键时从 `PARTITIONED BY RANGE/LIST (...)` 抽取分区列名，`service.preflight` 对未映射的 `RANGE` 分区键同样触发必填分区列告警；
+    - 升级 `parse_exact_partition_equality_where` 为严格引号与括号配平解析（支持外层冗余括号与 `TO_DATE('...')`，严格拒绝 `!=`/`<=`/`OR`）；字面量规整保留字符串分区键有意空格，并补齐 `+42`/`.5`/`-.5`/`123.`/`.5e2` 数值边角格式；`diagnostics.py` 新增 `Code=11424` (`INVALID_OP_ON_RANGEPARTITION`) 与 `confwhitelist` 诊断分类。
+- **底座 `SHOW CREATE TABLE` 退化路径范围/列表分区提取 (`core/platform/metadata_hub.py`)**：
+  - 当星环目标库 `DESCRIBE FORMATTED` 权限受限退化为普通 `DESCRIBE` 时，`_probe_inceptor_table` 从 `SHOW CREATE TABLE` 中同步提取 `PARTITIONED BY [RANGE|LIST] (...)`（兼容无内联类型声明的裸列名）并写入规范 `PARTITION BY RANGE/LIST (...)` 与大小写不敏感去重分区键。
+
+### Changed
+- **全仓版本声明与回归测试同步 (`tests/test_core.py`, `plugins/data_migrator/tests/test_plugin.py`, `plugins/data_migrator/sidecar/`)**：
+  - 同步升级主程序 `5.3.5 -> 5.3.6`、插件 `data_migrator 1.4.4 -> 1.4.5` 与 Rust Sidecar `1.3.3 -> 1.3.4`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 新增 Rust Sidecar `test_inceptor_r2_hardening_cluster_crud_dyn_alter_denied_merge_and_where_edges`（mock Thrift 服务端支持 `SET` 拒错回放）、插件 `test_37_inceptor_r2_hardening_cli_bundle_merge_set_diag_and_range_guard` 与主仓退化路径 `SHOW CREATE TABLE` Range 分区单测，全量 225 项主仓单测、37 项插件单测与 22 项 Rust 单测 100% 通过。
+
+---
+
 ## [5.3.5] - 2026-12-17
 
 > **彻底解决星环 Inceptor Stargate / Holodesk 单值分区表写入触发 `Code=20014` (`STARGATE_NONEXIST_STATIC_PARTITION`) 并系统排除星环数据插入全链路障碍，同步发布 `data_migrator v1.4.4`（Rust Sidecar `v1.3.3`）**：在 Rust Sidecar 与 Python 内置写入通道双轨实现「静态分区不存在自动串行幂等建分区 + 粘性新分区预建 + 无 `ALTER` 权限零失真回退 Stargate 动态分区 + CRUD/事务/分桶会话参数按需自愈 + `${` 变量替换隔离 + 宽表自适应行宽与 AST/Janino 超限二分拆批 + Shiva/Hive 锁冲突指数退避重试 + 科学计数法/日期/时区时间戳/二进制全类型规整」，同时加固底座 `# Range/List Partition Information` 识别与 Inceptor 建表类型映射。

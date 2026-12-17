@@ -1753,6 +1753,29 @@ ENABLE ROW MOVEMENT;"""
                 meta_np = ctx.metadata_hub._probe_inceptor_table(_FakeNonPartClient(), prof, "ods", "t_np")
                 self.assertEqual(meta_np.partition_keys, [])
                 self.assertEqual(meta_np.partition_clause, "")
+
+                class _FakeFallbackRangeShowCreateClient:
+                    def execute_query(self, sql: str, max_rows: int = 100):
+                        _ = max_rows
+                        if sql.startswith("DESCRIBE FORMATTED"):
+                            raise RuntimeError("DESCRIBE FORMATTED not permitted")
+                        if sql.startswith("DESCRIBE "):
+                            return [
+                                ["id", "int", ""],
+                                ["dw_snsh_dt", "date", ""],
+                            ]
+                        if sql.startswith("SHOW CREATE TABLE"):
+                            return [
+                                ["CREATE TABLE `ods`.`t_rng_fb` (`id` int, `dw_snsh_dt` date) PARTITIONED BY RANGE (`dw_snsh_dt`) (PARTITION p1 VALUES LESS THAN ('2026-04-01')) STORED AS HOLODESK"]
+                            ]
+                        return []
+
+                meta_fb = ctx.metadata_hub._probe_inceptor_table(
+                    _FakeFallbackRangeShowCreateClient(), prof, "ods", "t_rng_fb"
+                )
+                self.assertTrue(meta_fb.exists)
+                self.assertEqual(meta_fb.partition_keys, ["dw_snsh_dt"])
+                self.assertEqual(meta_fb.partition_clause, "PARTITION BY RANGE (dw_snsh_dt)")
             finally:
                 ctx.close()
 

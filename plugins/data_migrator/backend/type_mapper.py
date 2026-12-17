@@ -205,6 +205,8 @@ def from_canonical_type(canon: Dict[str, Any], target_db_type: str) -> Tuple[str
         if dt == "SQLITE":
             return "TEXT", "lossless", "无损兼容"
         if dt == "INCEPTOR":
+            if ln > 65535:
+                return "STRING", "precision_adjust", "超过 Inceptor VARCHAR(65535) 上限，自动映射为 STRING"
             return f"VARCHAR({ln})", "lossless", "无损兼容"
         return f"CHAR({ln})", "lossless", "无损兼容"
 
@@ -212,6 +214,8 @@ def from_canonical_type(canon: Dict[str, Any], target_db_type: str) -> Tuple[str
         ln = int(canon.get("length") or 255)
         if dt == "SQLITE":
             return "TEXT", "lossless", "无损兼容"
+        if dt == "INCEPTOR" and ln > 65535:
+            return "STRING", "precision_adjust", "超过 Inceptor VARCHAR(65535) 上限，自动映射为 STRING"
         if dt == "ORACLE":
             return (f"VARCHAR2({ln})" if ln <= 4000 else "CLOB"), ("semantic_warn" if ln > 4000 else "lossless"), (
                 "超 4000 字符转为 CLOB" if ln > 4000 else "无损兼容"

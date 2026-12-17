@@ -20,6 +20,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .compare_bridge import try_get_table_metadata
 from .db_session import get_profile_summary
 from .type_mapper import build_create_table_ddl, normalize_dialect
 
@@ -747,9 +748,40 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
 
     plan_id = str(plan.get("plan_id") or "plan")
     tgt_dt = normalize_dialect(getattr(tgt_prof, "db_type", "PGSQL")) if tgt_prof else ""
+    tgt_conn_id = str(plan.get("tgt_conn_id") or "").strip()
+    plan_write_mode = str(plan.get("write_mode") or "append").strip().lower()
     cli_tables: List[Dict[str, Any]] = []
     for raw_t in (plan.get("tables") or []):
         t = dict(raw_t)
+        eff_t_mode = str(t.get("write_mode") or plan_write_mode or "append").strip().lower()
+        t_schema = str(t.get("tgt_schema") or t.get("src_schema") or "")
+        t_table = str(t.get("tgt_table") or t.get("src_table") or "")
+        # 星环 Inceptor 已存在分区表导出无界面 CLI 清单时自动补齐分区键与目标列序，避免离线 worker 触发 10965/10044
+        if (
+            tgt_dt == "INCEPTOR"
+            and tgt_conn_id
+            and t_table
+            and eff_t_mode != "recreate"
+            and (not t.get("target_partition_keys") or not t.get("target_table_columns"))
+        ):
+            try:
+                tmeta = try_get_table_metadata(ctx, tgt_conn_id, t_schema, t_table)
+                if tmeta.get("exists"):
+                    if not t.get("target_partition_keys") and str(tmeta.get("partition_mode") or "").lower() == "single_value":
+                        t["target_partition_keys"] = [
+                            str(k).strip() for k in (tmeta.get("partition_keys") or []) if str(k).strip()
+                        ]
+                    if not t.get("target_table_columns"):
+                        t["target_table_columns"] = [
+                            {
+                                "column_name": str(c.get("column_name") or "").strip(),
+                                "data_type": str(c.get("data_type") or "").strip(),
+                            }
+                            for c in (tmeta.get("columns") or [])
+                            if str(c.get("column_name") or "").strip()
+                        ]
+            except Exception:
+                pass
         if not t.get("create_ddl") and tgt_dt and (t.get("column_mappings") or []):
             try:
                 ddl_cols = list(t.get("column_mappings") or []) + [
@@ -761,8 +793,8 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
                     for d in (t.get("derived_columns") or [])
                 ]
                 t["create_ddl"] = build_create_table_ddl(
-                    str(t.get("tgt_schema") or t.get("src_schema") or ""),
-                    str(t.get("tgt_table") or t.get("src_table") or ""),
+                    t_schema,
+                    t_table,
                     ddl_cols,
                     tgt_dt,
                     primary_keys=t.get("key_columns") or [],
