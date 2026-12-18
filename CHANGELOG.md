@@ -8,6 +8,35 @@
 
 ---
 
+## [5.4.0] - 2026-12-18
+
+> **「数据探查」新增全库图形化「分区透视」工作台（Apple macOS HIG 风格）**：面向系统内全部主流数据库提供 100% 只读的分区定义、数据分布、分区间倾斜与 MPP 物理节点/分桶倾斜可视化诊断能力，支持目录秒级估算与有界精确重算双模式、Schema 级分区表快速发现、任意字段倾斜试算及全链路 SQL 存证审计。
+
+### Added
+- **跨数据库分区与数据倾斜引擎 (`modules/data_explorer/partition_dialects.py`, `partition_metrics.py`, `partition_service.py`)**：
+  - **15+ 数据库引擎原生适配与运行时子引擎自动识别**：
+    - **华为云 GaussDB(DWS)**：采集 `pg_partition`（含一级/二级复合子分区与 `pg_partition_size` 容错回退）、`pg_get_tabledef`、`pgxc_class` 分布键与 `table_distribution` DataNode (DN) 零扫表物理存储倾斜，精确模式支持批次 `PARTITION (...)` 行数实测与 `xc_node_id` 节点精确行数分布；
+    - **PostgreSQL 10+ / openGauss / KingbaseES**：递归 `WITH RECURSIVE` 采集声明式多级分区树（`pg_partitioned_table` + `pg_inherits` + `pg_stat_user_tables` + 数据/索引分离容量），支持 openGauss `pg_partition` 与传统继承分区自动回退，精确模式采用单条 `GROUP BY tableoid` 零循环实测；
+    - **星环 Transwarp Inceptor / Hive / Holodesk / Stargate**：解析 `DESCRIBE FORMATTED`、`SHOW CREATE TABLE` 与 `SHOW PARTITIONS`（完整兼容单值、多级 URL 转义、`__HIVE_DEFAULT_PARTITION__` 及 RANGE/LIST 分区与分桶元数据），小分区数直读 Metastore 统计，精确模式支持单条 `GROUP BY` 同步暴露 0 行空分区；
+    - **MySQL 家族子引擎自动探测**：通过 `VERSION()` / `@@version_comment` 自动区分 **MySQL / MariaDB / OceanBase / TiDB / Apache Doris / StarRocks**：
+      - Doris / StarRocks 原生执行 `SHOW PARTITIONS FROM` + `SHOW TABLETS/TABLET FROM` 聚合 BE 节点与分桶倾斜，并在经 `MYSQL` 模板接入触发 `START TRANSACTION READ ONLY` 不兼容时安全回退只读探查会话；
+      - MySQL / MariaDB / OceanBase / TiDB 采集 `information_schema.PARTITIONS`（带精简列回退）、`SHOW CREATE TABLE` 及可选 TiKV Store / OB Leader 节点分布；
+    - **Oracle / 达梦 DM8 (JDBC)**：读取 `ALL_PART_TABLES`（兼容无 `INTERVAL` 列回退）、`ALL_PART_KEY_COLUMNS`、`ALL_TAB_PARTITIONS`（严格规避 `LONG` 类型 `HIGH_VALUE` 函数/排序陷阱）、`ALL_TAB_SUBPARTITIONS` 复合子分区、`USER_SEGMENTS` 及可选 `DBMS_METADATA.GET_DDL`（无权限自动合成可读分区 DDL 摘要）；
+    - **IBM Db2 / GBase 8a·8s / ClickHouse / SQL Server / SQLite / 自定义 JDBC**：覆盖 Db2 `SYSCAT.DATAPARTITIONS` + DPF 分布键 + `ADMINTABINFO`、GBase 8a `DISTRIBUTED BY` / 8s `sysfragments`、自定义 JDBC 自动嗅探 ClickHouse (`system.parts`) 与 SQL Server (`sys.partitions`)，以及 SQLite/未分区表的优雅降级与任意字段实时分布试算。
+  - **严谨统计倾斜与健康评级引擎 (`partition_metrics.py`)**：统一计算峰值/均值比 (`Max/Avg`)、峰值/中位比 (`Max/Med`)、基尼系数 (`Gini`)、变异系数 (`CV`)、MPP 节点倾斜率 (`(Max-Min)/Max`)、Top 1 / Top 10% 帕累托集中度、空分区占比与 0–100 综合倾斜指数，严防目录统计行数为 0 时误判「分布均衡」。
+  - **新增 3 项受控只读 API (`modules/data_explorer/router.py`, `schemas.py`)**：`POST /api/modules/data_explorer/partitions/inspect`（支持 `fast` / `exact` 双模式、进度推送与中止）、`POST /api/modules/data_explorer/partitions/profile-column`（带防注入 `WHERE` 过滤的字段 Top-N 倾斜试算）与 `POST /api/modules/data_explorer/partitions/scan-schema`（Schema 级分区表快速发现）。
+- **Apple macOS HIG 图形化「分区透视」工作台 (`static/js/views/explorer/partition_charts.js`, `partition_inspector_pane.js`, `sql_console_view.js`, `static/css/workbench.css`)**：
+  - 集成于「数据探查」顶栏三段式主切换（**`SQL 查询` | `分区透视` | `AI 探查`**），与左侧 `DatabaseTree` 点击联动（`SQL 查询` 标签栏同步提供 `分区透视 →` 快捷直达）；
+  - **纯原生 SVG 交互可视化（零第三方 CDN / 零 XSS / 浅深双色自适应）**：分区数据分布柱状图（支持行数/容量切换、定义序/按大小排序、均值/中位双参考线、毛玻璃悬浮提示与点击联动 `预览此分区 →`）、220° Apple Health 风格倾斜健康弧形仪表盘 + Apple Storage 分区构成堆叠条、MPP 物理节点（DN/BE/Store）横向偏差柱状图、宁静环形进度屏与字段值 Top-N 分布试算图；
+  - **三子视图清晰收敛**：`分布与倾斜`（4 格 `tabular-nums` KPI + 可视化图谱 + 字段倾斜试算）、`分区明细`（无失焦实时搜索 + 热点/偏高/正常/空分区胶囊筛选 + 迷你占比条 + 一键分区裁剪预览 SQL）与 `分区定义`（Apple Inset Grouped List + 分区 DDL）；次要能力收纳于顶栏「扫描表」「SQL 存证」（原生 `<dialog>` 展示每条探查 SQL、回退说明与耗时，支持复制/送入编辑器）与「导出」CSV。
+
+### Changed
+- **全仓版本声明与自动化回归门禁同步 (`tests/test_partition_inspector.py`)**：
+  - 升级主程序版本 `5.3.6 -> 5.4.0`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 新增 `tests/test_partition_inspector.py`（6 大项，全面覆盖倾斜数学引擎、15+ 方言识别与解析、真实 SQLite 端到端与注入拦截、DWS/PG/StarRocks/Inceptor/Oracle/Db2/TiDB/DM8/openGauss/ClickHouse/SQL Server/GBase 8s 全引擎仿真、前端零 XSS 扫描及 Node.js 真实 ES Module 渲染），全仓 231 项自动化单测 100% 通过并完成真实浏览器浅色/深色双模式逐屏视觉验收。
+
+---
+
 ## [5.3.6] - 2026-12-17
 
 > **星环 Inceptor / Stargate / Holodesk 数据写入第二轮深度边界加固，同步发布 `data_migrator v1.4.5`（Rust Sidecar `v1.3.4`）**：在 `v5.3.5` 根治 `Code=20014` 基础上，进一步消除集群级预开 `hive.crud.dynamic.partition=true`、范围/列表分区动态参数与未映射分区键预检、`MERGE INTO` 禁改分区键、Janino 二分拆批后跨批持久收窄、`ALTER` 权限拒绝跨分区粘性短路、`confwhitelist` 拒 `SET` 透传、无界面 CLI 导出补齐分区元数据、`VARCHAR(>65535)` 超限建表与复杂括号/`TO_DATE` `WHERE` 解析等 12 类生产边界隐患。

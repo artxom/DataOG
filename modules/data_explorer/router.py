@@ -18,15 +18,19 @@ from modules.data_explorer.data_editor_service import (
     RowMatchConflictError,
     VerificationCodeError,
 )
+from modules.data_explorer.partition_service import PartitionInspectorService
 from modules.data_explorer.schemas import (
     AskExplorerPayload,
     BrowseTablePayload,
     CommitDataEditsPayload,
     CreateExplorerSessionPayload,
     EditableSqlQueryPayload,
+    InspectPartitionPayload,
     IssueVerifyCodePayload,
     PreviewDataEditsPayload,
+    ProfileColumnDistributionPayload,
     RollbackEditBatchPayload,
+    ScanSchemaPartitionsPayload,
     UpdateExplorerSessionPayload,
 )
 from modules.data_explorer.service import DataExplorerService
@@ -333,6 +337,111 @@ async def api_editor_commit_changes(
         return json_error(str(exc), 400)
 
 
+# =========================================================================
+# 跨库分区表透视、数据分布与倾斜诊断 (/partitions/*)
+# =========================================================================
+
+
+@router.post("/partitions/inspect")
+async def api_inspect_table_partitions(
+    payload: InspectPartitionPayload,
+    request: Request,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    target_label = (
+        f"{payload.schema_name}.{payload.table_name}"
+        if payload.schema_name
+        else payload.table_name
+    )
+    mode_tag = "精确统计" if str(payload.mode).lower() == "exact" else "分区透视"
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title=f"{mode_tag} {target_label}",
+        start_detail=f"正在探查 {target_label} 的分区定义与数据分布...",
+        fn=PartitionInspectorService(ctx).inspect_table,
+        kwargs={
+            "connection_id": payload.connection_id,
+            "schema_name": payload.schema_name,
+            "table_name": payload.table_name,
+            "mode": payload.mode,
+            "timeout_sec": payload.timeout_sec,
+            "exact_max_partitions": payload.exact_max_partitions,
+        },
+        inject_cancel_check=True,
+        finish_stage="透视完成",
+        detail_fn=lambda r: (
+            f"已完成 {target_label} 分析（{int((r.get('summary') or {}).get('partition_count') or 0)} 个分区）"
+        ),
+        count_fn=lambda r: (
+            int((r.get("summary") or {}).get("partition_count") or 0),
+            int((r.get("summary") or {}).get("partition_count") or 0),
+        ),
+        response_fn=lambda r: {"ok": True, "report": r},
+    )
+
+
+@router.post("/partitions/profile-column")
+async def api_profile_column_distribution(
+    payload: ProfileColumnDistributionPayload,
+    request: Request,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    target_label = f"{payload.table_name}.{payload.column_name}"
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title=f"字段倾斜分析 {target_label}",
+        start_detail=f"正在统计 {target_label} 的基数与 Top {payload.top_n} 分布...",
+        fn=PartitionInspectorService(ctx).profile_column_distribution,
+        kwargs={
+            "connection_id": payload.connection_id,
+            "schema_name": payload.schema_name,
+            "table_name": payload.table_name,
+            "column_name": payload.column_name,
+            "where_clause": payload.where_clause,
+            "top_n": payload.top_n,
+            "timeout_sec": payload.timeout_sec,
+        },
+        inject_cancel_check=True,
+        finish_stage="分析完成",
+        detail_fn=lambda r: f"已统计 {target_label} 分布（基数 {int(r.get('distinct_count') or 0)}）",
+        count_fn=lambda r: (len(r.get("buckets") or []), len(r.get("buckets") or [])),
+        response_fn=lambda r: {"ok": True, "profile": r},
+    )
+
+
+@router.post("/partitions/scan-schema")
+async def api_scan_schema_partitions(
+    payload: ScanSchemaPartitionsPayload,
+    request: Request,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title="扫描分区表目录",
+        start_detail=f"正在扫描 Schema {payload.schema_name or '(默认)'} 下的分区表...",
+        fn=PartitionInspectorService(ctx).scan_schema_partitions,
+        kwargs={
+            "connection_id": payload.connection_id,
+            "schema_name": payload.schema_name,
+            "limit": payload.limit,
+        },
+        inject_cancel_check=True,
+        finish_stage="扫描完成",
+        detail_fn=lambda r: f"已发现 {int(r.get('total') or 0)} 张分区表",
+        count_fn=lambda r: (int(r.get("total") or 0), int(r.get("total") or 0)),
+        response_fn=lambda r: {"ok": True, **r},
+    )
+
+
 @router.get("/editor/logs")
 def api_editor_list_logs(
     connection_id: Optional[str] = Query(default=None),
@@ -422,3 +531,108 @@ async def api_editor_rollback_log(
         if tid and not ctx.task_progress.is_cancelled(tid):
             ctx.task_progress.fail(tid, str(exc))
         return json_error(str(exc), 400)
+
+
+# =========================================================================
+# 跨库分区表透视、数据分布与倾斜诊断 (/partitions/*)
+# =========================================================================
+
+
+@router.post("/partitions/inspect")
+async def api_inspect_table_partitions(
+    payload: InspectPartitionPayload,
+    request: Request,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    target_label = (
+        f"{payload.schema_name}.{payload.table_name}"
+        if payload.schema_name
+        else payload.table_name
+    )
+    mode_tag = "精确统计" if str(payload.mode).lower() == "exact" else "分区透视"
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title=f"{mode_tag} {target_label}",
+        start_detail=f"正在探查 {target_label} 的分区定义与数据分布...",
+        fn=PartitionInspectorService(ctx).inspect_table,
+        kwargs={
+            "connection_id": payload.connection_id,
+            "schema_name": payload.schema_name,
+            "table_name": payload.table_name,
+            "mode": payload.mode,
+            "timeout_sec": payload.timeout_sec,
+            "exact_max_partitions": payload.exact_max_partitions,
+        },
+        inject_cancel_check=True,
+        finish_stage="透视完成",
+        detail_fn=lambda r: (
+            f"已完成 {target_label} 分析（{int((r.get('summary') or {}).get('partition_count') or 0)} 个分区）"
+        ),
+        count_fn=lambda r: (
+            int((r.get("summary") or {}).get("partition_count") or 0),
+            int((r.get("summary") or {}).get("partition_count") or 0),
+        ),
+        response_fn=lambda r: {"ok": True, "report": r},
+    )
+
+
+@router.post("/partitions/profile-column")
+async def api_profile_column_distribution(
+    payload: ProfileColumnDistributionPayload,
+    request: Request,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    target_label = f"{payload.table_name}.{payload.column_name}"
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title=f"字段倾斜分析 {target_label}",
+        start_detail=f"正在统计 {target_label} 的基数与 Top {payload.top_n} 分布...",
+        fn=PartitionInspectorService(ctx).profile_column_distribution,
+        kwargs={
+            "connection_id": payload.connection_id,
+            "schema_name": payload.schema_name,
+            "table_name": payload.table_name,
+            "column_name": payload.column_name,
+            "where_clause": payload.where_clause,
+            "top_n": payload.top_n,
+            "timeout_sec": payload.timeout_sec,
+        },
+        inject_cancel_check=True,
+        finish_stage="分析完成",
+        detail_fn=lambda r: f"已统计 {target_label} 分布（基数 {int(r.get('distinct_count') or 0)}）",
+        count_fn=lambda r: (len(r.get("buckets") or []), len(r.get("buckets") or [])),
+        response_fn=lambda r: {"ok": True, "profile": r},
+    )
+
+
+@router.post("/partitions/scan-schema")
+async def api_scan_schema_partitions(
+    payload: ScanSchemaPartitionsPayload,
+    request: Request,
+    task_id: str = Query(default=""),
+    ctx: PlatformContext = Depends(get_platform_context),
+):
+    return await run_tracked_task(
+        request=request,
+        task_id=task_id,
+        ctx=ctx,
+        title="扫描分区表目录",
+        start_detail=f"正在扫描 Schema {payload.schema_name or '(默认)'} 下的分区表...",
+        fn=PartitionInspectorService(ctx).scan_schema_partitions,
+        kwargs={
+            "connection_id": payload.connection_id,
+            "schema_name": payload.schema_name,
+            "limit": payload.limit,
+        },
+        inject_cancel_check=True,
+        finish_stage="扫描完成",
+        detail_fn=lambda r: f"已发现 {int(r.get('total') or 0)} 张分区表",
+        count_fn=lambda r: (int(r.get("total") or 0), int(r.get("total") or 0)),
+        response_fn=lambda r: {"ok": True, **r},
+    )
