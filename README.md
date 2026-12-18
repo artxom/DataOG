@@ -1,4 +1,4 @@
-# Data.O.G v5.3.6 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.4.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -39,8 +39,9 @@
    - **版本与升级 (`UpdateHub`)**：提供基于 RFC 8032 Ed25519 双层签名、HMAC-SHA256 认证与 BLAKE2b-512-CTR 加密混淆 (`DGP2`) 的 **同大版本累计增量升级**（`DataOG-Update-vX.Y.Z.zip` 默认以同大版本起点 `vX.0.0` 为基线覆盖 `X.x` 跨小版本平滑直升，并支持 `--min-base-version` 显式抬高底线）。包内不含任何明文代码、脚本或嵌套 ZIP 头，可安全通过银行/企业邮件网关；支持 **系统目录 `updates/` 覆盖解压** 与 **应用内上传 `.zip`/`.dgp`/`.dat`** 双渠道升级，并内置启动自愈自动回退、一键回退上一补丁与恢复内置基础版本。
    - **性能诊断 (`DiagnosticsHub`)**：零写盘全内存链路追踪、端到端环回与磁盘/SQLite/DNS/鉴权/DB/AI 全栈基准压测 (`Benchmark`)、自动瓶颈研判（识别企业代理未豁免环回、EDR/慢盘 `fsync`、锁竞争、事件循环阻塞等）以及一键导出全量脱敏 `.json` 诊断日志包（顶部「执行日志」弹窗亦可快捷一键导出）。
 2. **数据探查 (`explorer`)**
-   - 顶栏分段切换 **`SQL 查询` | `AI 探查`**，左侧统一维持 **DataGrip 风格四级已连接数据库目录树**（`连接` → `Schema` → `表/视图` → `字段`）。
-   - **`SQL 查询`**：双击表快速抽样预览 + 沉浸式自由 SQL 编辑器（`⌘+Enter` 执行）+ `结果` / `结构` / `DDL` 三合一面板，支持双击原地编辑、直接 `⌘V` 粘贴 Excel / CSV 多行批量新增（智能表头/中文注释映射、跳过自增列与预览微调弹窗）、4 位验证码防误提交与一键回滚，以及一键导出 CSV / Excel `.xlsx` 或送入「多邻国」。
+   - 顶栏分段切换 **`SQL 查询` | `分区透视` | `AI 探查`**，左侧统一维持 **DataGrip 风格四级已连接数据库目录树**（`连接` → `Schema` → `表/视图` → `字段`）。
+   - **`SQL 查询`**：双击表快速抽样预览 + 沉浸式自由 SQL 编辑器（`⌘+Enter` 执行）+ `结果` / `结构` / `DDL` 三合一面板，支持双击原地编辑、直接 `⌘V` 粘贴 Excel / CSV 多行批量新增（智能表头/中文注释映射、跳过自增列与预览微调弹窗）、4 位验证码防误提交与一键回滚，以及一键导出 CSV / Excel `.xlsx`、进入「分区透视」或送入「多邻国」。
+   - **`分区透视`**：面向 DWS / PG / openGauss / Kingbase / Inceptor / MySQL / Doris / StarRocks / OceanBase / TiDB / Oracle / DM8 / Db2 / GBase / SQLite 等全库数据源的 Apple HIG 图形化分区表与倾斜诊断工作台，提供 Schema 分区表快速发现、目录估算/精确统计双模式、纯 SVG 分区分布柱状图（含均值/中位双参考线与毛玻璃悬浮提示）、倾斜健康弧形仪表盘、MPP 物理节点/BE 倾斜横向图、按字段分布试算、分区明细筛选与一键分区裁剪预览 SQL、Apple Inset Grouped 分区定义及全链路只读「SQL 存证」弹窗。
    - **`AI 探查`**：在左侧数据库清单直接勾选焦点表（支持 Schema 级全选/半选），结合 `MetadataHub` 与 `LLMHub` 自动规划执行多步只读采样查询（覆盖分布画像、空值/重复/脏数据诊断、主外键与跨表关联推断、业务指标核对），透明展开每一步采样 SQL 与行集依据，支持会话历史持久化与一键将探查 SQL 填入主编辑器；底层由**双模态词法白名单 + 数据库会话硬件只读事务 + 退出无条件回滚 + 行数/超时/步数熔断**四道硬防线 100% 阻断任何写操作。
 3. **数据标准 (`standard`)**
    - 顶栏分段切换三步递进工作流：**`1. 标准字典` | `2. 落标绑定与贯标` | `3. 贯标后代码调整`**：
@@ -68,9 +69,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.3.6，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.4.0，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.3.6 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.4.0 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -214,7 +215,8 @@ DataOG/
 | **`v5.3.3`** | `fix/inceptor-tstatus-and-diagnostics` → `main` | **修复星环 Inceptor `TStatus` 吞掉真实报错仅显 `42000` 及同步发布 `data_migrator v1.4.2`（Rust Sidecar `v1.3.1`）精准失败 SQL 归因与分区剪枝**：修正底座 `InceptorThriftClient` 与 Rust Sidecar 按 `TCLIService.thrift` 完整提取 `errorMessage (field 5)`、`errorCode (field 4)`、`sqlState (field 3)` 与 `infoMessages (field 2)` 根因；Rust Sidecar 分片与准备/合并失败精确回传真实 `stage` 与失败 `sql`，彻底消除 `sql_proofs[-1]` 错挂与重复错误卡；加固 Inceptor 分区 `WHERE` 精准剪枝、范围分区误判防御、引号/URL 解码及无 `.cursor()` 轧差兼容（223 项测试全绿） |
 | **`v5.3.4`** | `fix/inceptor-partitioned-insert` → `main` | **彻底修复星环 Inceptor 分区表 (`PARTITIONED BY`) 与非事务表写入触发 `Code=10965` 缺陷，同步发布 `data_migrator v1.4.3`（Rust Sidecar `v1.3.2`）**：全链路透传目标表分区元数据 (`partition_keys`/`partition_mode`) 并区分单值分区与范围分区，将 Rust Sidecar 与 Python 内置 Inceptor 写入统一升级为兼容非事务 ORC/TextFile、TORC 与 Holodesk 的强类型列对齐 `INSERT INTO TABLE ... [PARTITION (...)] SELECT * FROM (... FROM system.dual UNION ALL ...) _dog_u` 通用写入（支持多分区静态分组、空值动态分区回退、`system.dual` 纯 Hive 降级、精确分区 `DROP PARTITION` 兜底、无 `.cursor()` 全套适配与漏映射分区键预检护栏），并加固底座 `SHOW CREATE TABLE` 分区键解析与 `TStatus` 末级防丢（224 项测试全绿） |
 | **`v5.3.5`** | `fix/inceptor-stargate-insert` → `main` | **彻底解决星环 Inceptor Stargate / Holodesk 分区表写入触发 `Code=20014` 并系统排除星环数据插入全链路障碍，同步发布 `data_migrator v1.4.4`（Rust Sidecar `v1.3.3`）**：Rust 与 Python 双引擎对齐实现「命中 `Code=20014` (`STARGATE_NONEXIST_STATIC_PARTITION`) 自动串行幂等 `ALTER TABLE ... ADD IF NOT EXISTS PARTITION` + 粘性新分区预建 + 无 `ALTER` 权限零失真切换 `stargate.dynamic.partition.enabled=true` 动态分区 + 按需开启 `hive.crud.dynamic.partition=true` / `transaction.type=inceptor` / `hive.enforce.bucketing` + `${` 变量替换隔离 + 宽表自适应行宽与 AST/Janino 超限二分拆批 + Shiva/Hive 锁冲突指数退避重试 + 科学计数法精确小数/日期/带时区时间戳/二进制 `UNHEX` 全类型规整」，并修复底座 `# Range/List Partition Information` 与 `# Not a partitioned table` 识别、`type_mapper` Inceptor `BINARY`/`STRING`/免 `NOT NULL` 与专项故障诊断（225 项测试全绿） |
-| **`v5.3.6`**（当前正式版） | `fix/inceptor-stargate-hardening-r2` → `main` | **星环 Inceptor / Stargate / Holodesk 数据写入第二轮全链路深度边界加固，同步发布 `data_migrator v1.4.5`（Rust Sidecar `v1.3.4`）**：补齐集群全局预开 `hive.crud.dynamic.partition=true` (`11335..11397`) 静态切动态自愈、Range/List 分区表 `10095`/`10096`/`20015` 组合会话参数自愈、Janino 二分拆批后跨批持久收窄 `adaptive_max_rows` 与超宽表 1 行下限、`ALTER` 权限拒绝跨分区粘性短路、`confwhitelist` 拒 `SET` 错误摘要透传、`MERGE INTO` 剔除分区键禁改、`VARCHAR(>65535)` 映射 `STRING`、无界面 CLI 导出自动补齐分区元数据、Range 分区未映射键预检告警、`SHOW CREATE TABLE` 退化路径 Range/List 解析、`TO_DATE`/括号感知严格 `WHERE` 解析与 `Code=11424`/`confwhitelist` 专项诊断（225 项主仓单测 + 37 项插件单测 + 22 项 Rust 单测全绿） |
+| **`v5.3.6`** | `fix/inceptor-stargate-hardening-r2` → `main` | **星环 Inceptor / Stargate / Holodesk 数据写入第二轮全链路深度边界加固，同步发布 `data_migrator v1.4.5`（Rust Sidecar `v1.3.4`）**：补齐集群全局预开 `hive.crud.dynamic.partition=true` (`11335..11397`) 静态切动态自愈、Range/List 分区表 `10095`/`10096`/`20015` 组合会话参数自愈、Janino 二分拆批后跨批持久收窄 `adaptive_max_rows` 与超宽表 1 行下限、`ALTER` 权限拒绝跨分区粘性短路、`confwhitelist` 拒 `SET` 错误摘要透传、`MERGE INTO` 剔除分区键禁改、`VARCHAR(>65535)` 映射 `STRING`、无界面 CLI 导出自动补齐分区元数据、Range 分区未映射键预检告警、`SHOW CREATE TABLE` 退化路径 Range/List 解析、`TO_DATE`/括号感知严格 `WHERE` 解析与 `Code=11424`/`confwhitelist` 专项诊断（225 项主仓单测 + 37 项插件单测 + 22 项 Rust 单测全绿） |
+| **`v5.4.0`**（当前正式版） | `feat/partition-inspector` → `main` | **「数据探查」全新 Apple HIG 全库图形化「分区透视」工作台**：新增 `partition_dialects.py`、`partition_metrics.py`、`partition_service.py` 与 `/partitions/{inspect,profile-column,scan-schema}` 只读接口，覆盖 DWS（含 DN `table_distribution`/`xc_node_id` 节点倾斜）、PostgreSQL/openGauss/Kingbase（含递归多级分区与 `tableoid` 精确统计）、Inceptor/Hive（单值/多级/RANGE/LIST）、MySQL 家族子引擎自动识别（MySQL/MariaDB/OceanBase/TiDB TiKV/Doris & StarRocks BE Tablet 倾斜）、Oracle/DM8（规避 `LONG` 陷阱与复合子分区）、Db2（含 DPF 分布键）、GBase 8a·8s、ClickHouse、SQL Server 与 SQLite 优雅降级；前端内置零 XSS 纯 SVG 分区分布柱状图（含均值/中位双参考线、毛玻璃悬浮提示与点击裁剪预览）、倾斜健康弧形仪表盘、MPP 节点倾斜图、字段值倾斜试算、分区明细搜索筛选、Inset Grouped 分区定义及完整「SQL 存证」弹窗，浅深双色浏览器实测全通过（231 项测试全绿） |
 
 ---
 
@@ -225,7 +227,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（225 项，发布前本地执行）
+# 运行全量自动化单元测试（231 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

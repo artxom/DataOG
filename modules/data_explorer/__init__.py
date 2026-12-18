@@ -5,6 +5,7 @@
 
 from core.platform.module_registry import ModuleSpec
 from modules.data_explorer.data_editor_service import DataEditorService
+from modules.data_explorer.partition_service import PartitionInspectorService
 from modules.data_explorer.router import router
 from modules.data_explorer.service import DataExplorerService
 
@@ -16,7 +17,7 @@ def _init_module(ctx) -> None:
 MODULE_SPEC = ModuleSpec(
     module_id="data_explorer",
     title="数据探查与在线编辑",
-    subtitle="在线数据编辑、跨库智能行定位、变更回滚日志与 AI 只读探查",
+    subtitle="在线数据编辑、跨库分区与数据倾斜透视、变更回滚日志与 AI 只读探查",
     api_prefix="/api/modules/data_explorer",
     router=router,
     desktop_app_id="explorer",
@@ -30,4 +31,10 @@ MODULE_SPEC = ModuleSpec(
     order=40,
 )
 
-__all__ = ["DataEditorService", "DataExplorerService", "MODULE_SPEC", "router"]
+__all__ = [
+    "DataEditorService",
+    "DataExplorerService",
+    "MODULE_SPEC",
+    "PartitionInspectorService",
+    "router",
+]

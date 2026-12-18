@@ -77,4 +77,21 @@ export const explorerApi = {
       `/api/modules/data_explorer/editor/logs/${encodeURIComponent(batchId)}/rollback`,
       withRequestOpts({ method: "POST", body: payload }, opts)
     ),
+
+  // 跨库分区表透视、数据分布与倾斜分析
+  inspectPartitions: (payload, opts = {}) =>
+    requestJson(
+      "/api/modules/data_explorer/partitions/inspect",
+      withRequestOpts({ method: "POST", body: payload }, opts)
+    ),
+  profileColumnDistribution: (payload, opts = {}) =>
+    requestJson(
+      "/api/modules/data_explorer/partitions/profile-column",
+      withRequestOpts({ method: "POST", body: payload }, opts)
+    ),
+  scanSchemaPartitions: (payload, opts = {}) =>
+    requestJson(
+      "/api/modules/data_explorer/partitions/scan-schema",
+      withRequestOpts({ method: "POST", body: payload }, opts)
+    ),
 };

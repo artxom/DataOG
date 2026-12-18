@@ -35,7 +35,7 @@ function registerBuiltinDesktopApps() {
   registerDesktopApp({
     id: "explorer",
     title: "数据探查",
-    defaultSummary: "SQL 查询",
+    defaultSummary: "SQL · 分区 · AI",
     iconName: "explorer",
     order: 20,
     resetOnWorkspaceSwitch: true,

@@ -164,13 +164,13 @@ class WikiHub:
         *,
         install_dir: Optional[str] = None,
         tmp_dir: Optional[str] = None,
-        app_version: str = "5.3.6",
+        app_version: str = "5.4.0",
         store: Any = None,
     ) -> None:
         self._custom_install_dir = bool(install_dir)
         self.install_dir = update_bootstrap.resolve_install_dir(install_dir)
         self.tmp_dir = os.path.abspath(tmp_dir) if tmp_dir else os.path.join(self.install_dir, ".tmp_wiki")
-        self.app_version = str(app_version or "5.3.6").strip()
+        self.app_version = str(app_version or "5.4.0").strip()
         self.store = store
 
     def _redact(self, text: str) -> str:

@@ -23,11 +23,12 @@ import {
   openVirtualKeyModal,
 } from "./explorer/data_editor_modals.js";
 import { EditChangelogPanel } from "./explorer/edit_changelog_panel.js";
+import { PartitionInspectorPane } from "./explorer/partition_inspector_pane.js";
 import { ExplorerAiPane } from "./explorer_ai_pane.js";
 
 export class SqlConsoleView {
   constructor() {
-    this.mode = "sql"; // "sql" | "ai"
+    this.mode = "sql"; // "sql" | "partition" | "ai"
     this._aiInitialized = false;
     this.connectionId = store.state.connections[0]?.connection_id || "";
     this.schemaName = "";
@@ -68,7 +69,22 @@ export class SqlConsoleView {
     this.dbTree = new DatabaseTree(this.treeHost, {
       selectionMode: "single",
       onPreviewTable: ({ connectionId, schemaName, tableName }) => {
+        if (this.mode === "partition") {
+          this._openTablePartitionView({ connectionId, schemaName, tableName });
+          return;
+        }
         this._openTablePreviewWithGuard({ connectionId, schemaName, tableName });
+      },
+      onSelectSchema: ({ connectionId, schemaName }) => {
+        if (connectionId) this.connectionId = connectionId;
+        if (schemaName) {
+          this.schemaName = schemaName;
+          this.picker.setValue({ connectionId: this.connectionId, schemaName });
+          this.partitionPane?.syncContext({ connectionId: this.connectionId, schemaName });
+          if (this.mode === "partition" && this.partitionPane?.status === "idle") {
+            this.partitionPane.render();
+          }
+        }
       },
       onIgnoreSchema: async ({ connectionId, schemaName }) => {
         await this._ignoreSchema(connectionId || this.connectionId, schemaName);
@@ -96,13 +112,20 @@ export class SqlConsoleView {
         });
       },
       onActiveConnectionChange: (connId) => {
+        const nextConn = (store.state.connections || []).find((c) => c.connection_id === connId);
+        const nextDefSchema = nextConn?.default_schema || "";
         this.connectionId = connId;
-        this.picker.setValue({ connectionId: connId });
+        this.schemaName = nextDefSchema;
+        this.picker.setValue({ connectionId: connId, schemaName: nextDefSchema });
         this.changelogPanel.setContext({
           connectionId: connId,
           schemaName: this.schemaName,
           tableName: this.tableName,
         });
+        this.partitionPane?.syncContext({ connectionId: connId, schemaName: nextDefSchema });
+        if (this.mode === "partition" && this.partitionPane?.status === "idle") {
+          this.partitionPane.render();
+        }
         if (this.mode === "ai") {
           this.aiPane.syncScope({
             connectionId: connId,
@@ -111,6 +134,32 @@ export class SqlConsoleView {
             reloadSessions: true,
           });
         }
+      },
+    });
+
+    this.partitionPane = new PartitionInspectorPane({
+      onSendSqlToEditor: (sqlText, { autoRun = false } = {}) => {
+        if (!sqlText) return;
+        this.sqlBox.setValue(sqlText, `${this.tableName || "partition"}_preview.sql`);
+        this.switchMode("sql");
+        if (autoRun) {
+          this.runSql(sqlText);
+        } else {
+          Toast.success("SQL 已填入主编辑器");
+        }
+      },
+      onSelectTableTarget: ({ connectionId, schemaName, tableName }) => {
+        if (connectionId) this.connectionId = connectionId;
+        if (schemaName !== undefined) this.schemaName = schemaName;
+        if (tableName !== undefined) this.tableName = tableName;
+        this.picker.setValue({
+          connectionId: this.connectionId,
+          schemaName: this.schemaName,
+          tableName: this.tableName,
+        });
+      },
+      onHeaderStateChange: () => {
+        this.refreshHeader?.();
       },
     });
 
@@ -150,6 +199,7 @@ export class SqlConsoleView {
         this.connectionId = connectionId;
         this.schemaName = schemaName;
         this.tableName = tableName;
+        this.partitionPane?.syncContext({ connectionId, schemaName, tableName });
       },
     });
 
@@ -211,6 +261,7 @@ export class SqlConsoleView {
     this._sidebarResizerCtrl?.destroy();
     this.activityBar?.destroy();
     this.editorGrid?.destroy();
+    this.partitionPane?.destroy();
     this.dbTree.destroy();
     this.aiPane.destroy();
   }
@@ -345,8 +396,30 @@ export class SqlConsoleView {
     await this.previewSelectedTable({ resetFilter: true, skipGuard: true });
   }
 
+  async _openTablePartitionView({ connectionId, schemaName, tableName, mode = "fast" }) {
+    this.connectionId = connectionId || this.connectionId;
+    this.schemaName = schemaName ?? this.schemaName;
+    this.tableName = tableName || this.tableName;
+    this.picker.setValue({
+      connectionId: this.connectionId,
+      schemaName: this.schemaName,
+      tableName: this.tableName,
+    });
+    this.partitionPane.syncContext({
+      connectionId: this.connectionId,
+      schemaName: this.schemaName,
+      tableName: this.tableName,
+    });
+    await this.partitionPane.inspectTable({
+      connectionId: this.connectionId,
+      schemaName: this.schemaName,
+      tableName: this.tableName,
+      mode,
+    });
+  }
+
   async switchMode(nextMode) {
-    const target = nextMode === "ai" ? "ai" : "sql";
+    const target = nextMode === "ai" ? "ai" : nextMode === "partition" ? "partition" : "sql";
     this.mode = target;
     this.dbTree.setSelectionMode(target === "ai" ? "multi" : "single");
 
@@ -363,6 +436,15 @@ export class SqlConsoleView {
         focusTables: this.dbTree.getFocusTables(this.connectionId),
         reloadSessions: needLoad,
       });
+    } else if (target === "partition") {
+      if (!this.connectionId && store.state.connections.length > 0) {
+        this.connectionId = store.state.connections[0].connection_id;
+      }
+      this.partitionPane.syncContext({
+        connectionId: this.connectionId,
+        schemaName: this.schemaName,
+        tableName: this.tableName,
+      });
     }
 
     this.render();
@@ -376,6 +458,10 @@ export class SqlConsoleView {
     const summaryText =
       this.mode === "ai"
         ? "AI 探查"
+        : this.mode === "partition"
+        ? this.tableName
+          ? `分区 · ${this.tableName}`
+          : "分区透视"
         : this.tableName
         ? `${this.tableName}${dirtySuffix}`
         : `SQL 查询${dirtySuffix}`;
@@ -391,6 +477,31 @@ export class SqlConsoleView {
         className: `seg-btn ${this.mode === "sql" ? "is-active" : ""}`.trim(),
         text: "SQL 查询",
         onClick: () => this.switchMode("sql"),
+      }),
+      el("button", {
+        type: "button",
+        role: "tab",
+        "aria-selected": String(this.mode === "partition"),
+        className: `seg-btn ${this.mode === "partition" ? "is-active" : ""}`.trim(),
+        text: "分区透视",
+        onClick: () => {
+          const prevMode = this.mode;
+          this.switchMode("partition");
+          if (
+            prevMode !== "partition" &&
+            this.connectionId &&
+            this.tableName &&
+            (!this.partitionPane.report ||
+              this.partitionPane.report.table_name !== this.tableName ||
+              this.partitionPane.report.connection_id !== this.connectionId)
+          ) {
+            this._openTablePartitionView({
+              connectionId: this.connectionId,
+              schemaName: this.schemaName,
+              tableName: this.tableName,
+            });
+          }
+        },
       }),
       el("button", {
         type: "button",
@@ -433,12 +544,22 @@ export class SqlConsoleView {
 
     const center = el(
       "div",
-      { style: { display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+      {
+        style: {
+          display: "inline-flex",
+          alignItems: "center",
+          gap: "6px",
+          flexWrap: this.mode === "sql" ? "wrap" : "nowrap",
+        },
+      },
       centerChildren
     );
 
     if (this.mode === "ai") {
       return { center, right: this.aiPane.buildHeaderRightControls() };
+    }
+    if (this.mode === "partition") {
+      return { center, right: this.partitionPane.buildHeaderRightControls() };
     }
 
     const limitSelect = el(
@@ -518,6 +639,18 @@ export class SqlConsoleView {
         this.dbTree.addFocusTable(this.connectionId, this.schemaName, this.tableName);
       }
       await this.switchMode("ai");
+      return;
+    }
+
+    if (context?.mode === "partition") {
+      await this.switchMode("partition");
+      if (this.connectionId && this.tableName) {
+        await this._openTablePartitionView({
+          connectionId: this.connectionId,
+          schemaName: this.schemaName,
+          tableName: this.tableName,
+        });
+      }
       return;
     }
 
@@ -852,6 +985,18 @@ export class SqlConsoleView {
       return;
     }
 
+    if (this.mode === "partition") {
+      this.partitionPane.render();
+      clearEl(this.rightPane, this.partitionPane.root);
+      clearEl(
+        this.root,
+        this.sidebarVisible ? this.treeHost : null,
+        this.sidebarVisible ? this.sidebarResizer : null,
+        this.rightPane
+      );
+      return;
+    }
+
     const tabDefs = [
       { id: "rows", label: this._formatRowsTabLabel() },
       {
@@ -901,6 +1046,21 @@ export class SqlConsoleView {
               }`,
               this.lastResult.truncated ? "warn" : "success"
             )
+          : null,
+        this.tableName
+          ? el("button", {
+              type: "button",
+              className: "btn btn-xs btn-ghost",
+              text: "分区透视 →",
+              onClick: async () => {
+                await this.switchMode("partition");
+                await this._openTablePartitionView({
+                  connectionId: this.connectionId,
+                  schemaName: this.schemaName,
+                  tableName: this.tableName,
+                });
+              },
+            })
           : null,
         this.tableName
           ? el("button", {

@@ -98,3 +98,28 @@ class RollbackEditBatchPayload(BaseModel):
     challenge_id: str = Field(..., min_length=1, max_length=64)
     verification_code: str = Field(..., min_length=1, max_length=16)
     note: str = Field(default="", max_length=300)
+
+
+class InspectPartitionPayload(BaseModel):
+    connection_id: str = Field(..., min_length=1, max_length=128)
+    schema_name: str = Field(default="", max_length=128)
+    table_name: str = Field(..., min_length=1, max_length=256)
+    mode: str = Field(default="fast", max_length=16)  # fast | exact
+    timeout_sec: int = Field(default=15, ge=5, le=120)
+    exact_max_partitions: int = Field(default=120, ge=10, le=400)
+
+
+class ProfileColumnDistributionPayload(BaseModel):
+    connection_id: str = Field(..., min_length=1, max_length=128)
+    schema_name: str = Field(default="", max_length=128)
+    table_name: str = Field(..., min_length=1, max_length=256)
+    column_name: str = Field(..., min_length=1, max_length=256)
+    where_clause: str = Field(default="", max_length=2000)
+    top_n: int = Field(default=30, ge=5, le=200)
+    timeout_sec: int = Field(default=15, ge=5, le=120)
+
+
+class ScanSchemaPartitionsPayload(BaseModel):
+    connection_id: str = Field(..., min_length=1, max_length=128)
+    schema_name: str = Field(default="", max_length=128)
+    limit: int = Field(default=200, ge=10, le=500)

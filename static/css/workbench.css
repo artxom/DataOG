@@ -10274,3 +10274,1109 @@ dialog::backdrop {
   align-items: center;
   gap: 12px;
 }
+
+
+/* =========================================================================
+   跨数据库分区表与数据倾斜可视化工作台 (.part-*) — Apple macOS HIG 风格
+   ========================================================================= */
+
+.part-root {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--os-subtle-bg);
+  color: var(--os-text);
+}
+
+.part-root .tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.part-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 18px 22px 34px;
+}
+
+.part-stage {
+  max-width: 1180px;
+  margin: 0 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.part-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.part-stage-center {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 20px;
+}
+
+.part-card {
+  background: var(--os-win-bg);
+  border: 0.5px solid var(--os-border);
+  border-radius: 14px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.045);
+}
+
+.part-card-pad {
+  padding: 16px 18px;
+}
+
+/* 发现页与空状态 */
+.part-landing-card {
+  width: min(680px, 100%);
+  padding: 30px 28px 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.part-landing-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--os-accent);
+  background: color-mix(in srgb, var(--os-accent) 12%, transparent);
+  margin-bottom: 4px;
+}
+
+.part-landing-icon.is-danger {
+  color: var(--status-danger);
+  background: color-mix(in srgb, var(--status-danger) 12%, transparent);
+}
+
+.part-landing-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--os-text);
+}
+
+.part-landing-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--os-text-secondary);
+  line-height: 1.5;
+  max-width: 520px;
+}
+
+.part-landing-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.part-scan-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 14px;
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.part-section-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+}
+
+.part-scan-list {
+  width: 100%;
+  max-height: 320px;
+  overflow-y: auto;
+  text-align: left;
+}
+
+.part-scan-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-family: inherit;
+  color: inherit;
+  text-align: left;
+  transition: background 0.14s ease;
+}
+
+.part-scan-item:hover {
+  background: var(--os-hover);
+}
+
+.part-scan-left,
+.part-scan-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.part-scan-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.part-chevron {
+  color: var(--os-muted);
+  font-size: 16px;
+  line-height: 1;
+}
+
+.part-scan-empty-note {
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--os-text-secondary);
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+}
+
+/* Apple 宁静环形进度卡片 */
+.part-progress-card {
+  width: min(380px, 100%);
+  padding: 30px 26px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.part-progress-ring {
+  display: block;
+}
+
+.part-progress-arc {
+  transition: stroke-dashoffset 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.part-progress-pct {
+  font-size: 20px;
+  font-weight: 650;
+  fill: var(--os-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.part-progress-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.part-progress-focus {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--os-text-secondary);
+}
+
+.part-progress-detail {
+  font-size: 12px;
+  color: var(--os-muted);
+}
+
+.part-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--os-accent);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--os-accent) 45%, transparent);
+  animation: part-pulse 1.6s ease-out infinite;
+}
+
+@keyframes part-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--os-accent) 45%, transparent); }
+  75% { box-shadow: 0 0 0 8px color-mix(in srgb, var(--os-accent) 0%, transparent); }
+  100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--os-accent) 0%, transparent); }
+}
+
+/* 顶部表身份摘要栏 */
+.part-hero-bar {
+  padding: 13px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.part-hero-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.part-hero-title {
+  font-size: 15.5px;
+  font-weight: 650;
+  color: var(--os-text);
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.part-hero-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+/* 语义柔和胶囊与圆点 */
+.part-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.part-pill-xs {
+  padding: 1px 7px;
+  font-size: 11px;
+}
+
+.part-pill.is-ok {
+  background: color-mix(in srgb, var(--status-success) 14%, transparent);
+  color: var(--status-success);
+}
+
+.part-pill.is-info {
+  background: color-mix(in srgb, var(--os-accent) 13%, transparent);
+  color: var(--os-accent);
+}
+
+.part-pill.is-warn {
+  background: color-mix(in srgb, var(--status-warn) 15%, transparent);
+  color: var(--status-warn);
+}
+
+.part-pill.is-danger {
+  background: color-mix(in srgb, var(--status-danger) 14%, transparent);
+  color: var(--status-danger);
+}
+
+.part-pill.is-muted {
+  background: var(--os-seg-track);
+  color: var(--os-text-secondary);
+  font-weight: 500;
+}
+
+.part-pill-type {
+  opacity: 0.72;
+  font-weight: 400;
+  font-size: 10.5px;
+}
+
+.part-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.part-dot.is-ok { background: var(--status-success); }
+.part-dot.is-info { background: var(--os-accent); }
+.part-dot.is-warn { background: var(--status-warn); }
+.part-dot.is-danger { background: var(--status-danger); }
+.part-dot.is-muted { background: var(--os-muted); }
+
+/* 4 格精简 KPI 瓷砖 */
+.part-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (max-width: 900px) {
+  .part-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.part-kpi-card {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.part-kpi-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--os-text-secondary);
+}
+
+.part-kpi-value {
+  font-size: clamp(18px, 1.75vw, 22px);
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--os-text);
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.part-kpi-sub,
+.part-kpi-sub-row {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.part-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 诊断单行胶囊条 */
+.part-insights-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.part-insight-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--os-win-bg);
+  border: 0.5px solid var(--os-border);
+  color: var(--os-text);
+}
+
+.part-insight-chip.is-danger {
+  border-color: color-mix(in srgb, var(--status-danger) 32%, transparent);
+  background: color-mix(in srgb, var(--status-danger) 7%, var(--os-win-bg));
+}
+
+.part-insight-chip.is-warn {
+  border-color: color-mix(in srgb, var(--status-warn) 36%, transparent);
+  background: color-mix(in srgb, var(--status-warn) 8%, var(--os-win-bg));
+}
+
+.part-insight-link {
+  border: none;
+  background: transparent;
+  color: var(--os-accent);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.part-insight-link:hover {
+  text-decoration: underline;
+}
+
+/* 双栏可视化舞台 */
+.part-visual-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.62fr) minmax(290px, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+
+.part-visual-grid-mpp {
+  grid-template-columns: minmax(0, 1.55fr) minmax(250px, 0.95fr);
+  align-items: center;
+}
+
+@media (max-width: 980px) {
+  .part-visual-grid,
+  .part-visual-grid-mpp {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.part-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.part-card-title-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.part-card-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.part-card-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.part-seg-sm .seg-btn {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+/* SVG 柱状图与玻璃悬浮提示 */
+.part-chart-stage {
+  position: relative;
+  width: 100%;
+}
+
+.part-chart-scroll {
+  width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 4px;
+}
+
+.part-landing-picker {
+  flex-wrap: wrap;
+}
+
+.part-bar-svg {
+  display: block;
+  height: auto;
+  user-select: none;
+}
+
+.part-bar-svg.is-fit {
+  width: 100%;
+  max-width: 100%;
+}
+
+.part-bar-svg.is-scroll {
+  min-width: 100%;
+}
+
+.part-grid-line {
+  stroke: var(--os-border);
+  stroke-width: 1;
+}
+
+.part-axis-base {
+  stroke: var(--os-border-strong);
+  stroke-width: 1;
+}
+
+.part-axis-label {
+  font-size: 10.5px;
+  fill: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.part-axis-label.is-selected {
+  fill: var(--os-text);
+  font-weight: 600;
+}
+
+.part-bar-group {
+  cursor: pointer;
+  outline: none;
+}
+
+.part-bar-sel-bg {
+  fill: color-mix(in srgb, var(--os-accent) 9%, transparent);
+}
+
+.part-bar-rect {
+  transition: opacity 0.14s ease, filter 0.14s ease;
+}
+
+.part-bar-group:hover .part-bar-rect {
+  filter: brightness(1.08);
+}
+
+.part-ref-mean {
+  stroke: var(--os-accent);
+  stroke-width: 1.2;
+  stroke-dasharray: 4 3;
+  opacity: 0.78;
+}
+
+.part-ref-med {
+  stroke: var(--status-success);
+  stroke-width: 1.2;
+  stroke-dasharray: 2.5 3;
+  opacity: 0.78;
+}
+
+.part-ref-label {
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.part-ref-label-mean { fill: var(--os-accent); }
+.part-ref-label-med { fill: var(--status-success); }
+
+.part-tooltip {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+  min-width: 180px;
+  max-width: 240px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--os-drawer-bg);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 0.5px solid var(--os-border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.18);
+  font-size: 11.5px;
+  color: var(--os-text);
+}
+
+.part-tip-title {
+  font-weight: 650;
+  margin-bottom: 3px;
+  word-break: break-all;
+}
+
+.part-tip-bound {
+  font-size: 10.5px;
+  color: var(--os-muted);
+  margin-bottom: 6px;
+  word-break: break-all;
+}
+
+.part-tip-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+  align-items: center;
+}
+
+.part-tip-k {
+  color: var(--os-muted);
+}
+
+.part-tip-v {
+  text-align: right;
+  font-weight: 600;
+}
+
+.part-chart-footnote {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--os-muted);
+  text-align: right;
+}
+
+.part-chart-empty {
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--os-muted);
+  font-size: 13px;
+}
+
+.part-selected-strip {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.part-selected-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.part-selected-name {
+  font-weight: 650;
+  color: var(--os-text);
+}
+
+.part-selected-bound {
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 倾斜诊断弧形表盘 + Apple Storage 构成条 */
+.part-gauge-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.part-gauge-top {
+  display: flex;
+  justify-content: center;
+}
+
+.part-gauge-svg {
+  display: block;
+}
+
+.part-gauge-label {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.part-gauge-sub {
+  font-size: 11.5px;
+  fill: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.part-stack-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.part-stack-bar {
+  height: 8px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+  background: var(--os-seg-track);
+}
+
+.part-stack-seg {
+  height: 100%;
+  border-radius: 2px;
+}
+
+.part-stack-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 11px;
+  color: var(--os-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.part-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.part-legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.part-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.part-stat-cell {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.part-stat-k {
+  font-size: 11px;
+  color: var(--os-muted);
+}
+
+.part-stat-v {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--os-text);
+}
+
+/* MPP 节点与字段值横向柱状图 */
+.part-node-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 310px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.part-node-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 148px) minmax(120px, 1fr) 74px 60px;
+  gap: 10px;
+  align-items: center;
+  font-size: 12px;
+}
+
+.part-node-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--os-text);
+  font-weight: 500;
+}
+
+.part-node-name.is-null-val {
+  color: var(--status-warn);
+  font-style: italic;
+}
+
+.part-node-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--os-seg-track);
+  overflow: visible;
+}
+
+.part-node-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.part-node-mean-line {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 0;
+  border-left: 1.5px dashed var(--os-text-secondary);
+  opacity: 0.6;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.part-node-val,
+.part-node-share {
+  text-align: right;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.part-node-share {
+  color: var(--os-muted);
+  font-weight: 500;
+}
+
+.part-node-row.is-tail-row .part-node-name {
+  color: var(--os-muted);
+}
+
+/* 字段分布试算 */
+.part-col-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.part-where-input {
+  flex: 1;
+  min-width: 210px;
+}
+
+.part-col-error {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--status-danger);
+}
+
+.part-col-result {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 0.5px solid var(--os-border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.part-col-summary {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.part-col-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.part-col-mk {
+  font-size: 11px;
+  color: var(--os-muted);
+}
+
+.part-col-mv {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--os-text);
+}
+
+/* 分区明细表格 */
+.part-list-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.part-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.part-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.part-table th {
+  text-align: left;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+  border-bottom: 1px solid var(--os-border);
+  white-space: nowrap;
+}
+
+.part-table td {
+  padding: 9px 10px;
+  border-bottom: 0.5px solid var(--os-border);
+  vertical-align: middle;
+}
+
+.part-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.part-table tbody tr:hover {
+  background: var(--os-hover);
+}
+
+.part-align-right {
+  text-align: right !important;
+}
+
+.part-cell-strong {
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.part-cell-sub {
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+.part-cell-bound,
+.part-cell-ts {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.part-mini-share {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 110px;
+}
+
+.part-mini-track {
+  width: 58px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--os-seg-track);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.part-mini-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+.part-table-empty {
+  text-align: center;
+  padding: 28px 12px !important;
+  color: var(--os-muted);
+}
+
+/* Apple Inset Grouped List（分区定义与发现清单） */
+.part-inset-list {
+  overflow: hidden;
+}
+
+.part-inset-row {
+  padding: 12px 16px;
+  border-bottom: 0.5px solid var(--os-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.part-inset-row:last-child {
+  border-bottom: none;
+}
+
+.part-inset-key {
+  font-size: 12.5px;
+  color: var(--os-text-secondary);
+  font-weight: 500;
+}
+
+.part-inset-val {
+  font-size: 13px;
+  color: var(--os-text);
+  font-weight: 500;
+  text-align: right;
+  word-break: break-all;
+}
+
+.part-key-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.part-ddl-card {
+  overflow: hidden;
+}
+
+.part-ddl-head {
+  padding: 12px 16px 8px;
+  margin-bottom: 0;
+  border-bottom: 0.5px solid var(--os-border);
+}
+
+/* SQL 存证弹窗 Sheet */
+.part-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 62vh;
+  overflow-y: auto;
+}
+
+.part-audit-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+  border: 0.5px solid var(--os-border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.part-audit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.part-audit-step {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.part-audit-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.part-audit-sql {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--os-win-bg);
+  border: 0.5px solid var(--os-border);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.part-audit-params,
+.part-audit-note {
+  font-size: 11.5px;
+  color: var(--os-muted);
+}
