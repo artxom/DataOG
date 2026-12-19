@@ -510,6 +510,112 @@ class ManagedDbSession:
             return default
         return row[0]
 
+    @staticmethod
+    def _clean_probed_col_name(raw_name: Any) -> str:
+        s = str(raw_name or "").strip()
+        if "." in s:
+            s = s.rsplit(".", 1)[-1].strip()
+        return s.strip("`\"' \t\r\n\u00a0\u200b\ufeff")
+
+    def probe_query_columns(self, sql: str) -> Optional[List[Tuple[str, str]]]:
+        """零行元数据探针：从 Thrift GetResultSetMetadata 或 DB-API/JDBC 游标提取 [(column_name, data_type), ...].
+
+        - 查询被服务端拒绝（如列/表不存在）返回 None；
+        - 查询被服务端接受时返回列表（即使驱动未暴露列头也返回 []，可据此确认列存在性）；
+        - 全程事务安全，不污染 PG/DWS 事务。
+        """
+        clean_sql = strip_trailing_semicolon(sql)
+        if not clean_sql:
+            return None
+
+        if self._is_thrift:
+            try:
+                raw_cols: Any = None
+                if callable(getattr(self.raw_conn, "probe_query_schema", None)):
+                    raw_cols = self.raw_conn.probe_query_schema(clean_sql)
+                elif callable(getattr(self.raw_conn, "execute_query_with_meta", None)):
+                    raw_cols, _, _ = self.raw_conn.execute_query_with_meta(clean_sql, max_rows=1)
+                else:
+                    self._execute_thrift_query(clean_sql, max_rows=1)
+                    return []
+                out: List[Tuple[str, str]] = []
+                for item in raw_cols or ():
+                    if isinstance(item, dict):
+                        cn = self._clean_probed_col_name(item.get("column_name") or item.get("name"))
+                        ct = str(item.get("data_type") or item.get("raw_type") or "").strip()
+                    elif isinstance(item, (list, tuple)) and len(item) >= 1:
+                        cn = self._clean_probed_col_name(item[0])
+                        ct = str(item[1] if len(item) > 1 and item[1] is not None else "").strip()
+                    else:
+                        cn = self._clean_probed_col_name(getattr(item, "column_name", "") or getattr(item, "name", ""))
+                        ct = str(getattr(item, "data_type", "") or getattr(item, "raw_type", "") or "").strip()
+                    if cn:
+                        out.append((cn, ct))
+                return out
+            except Exception:
+                return None
+
+        def _extract_from_cursor() -> List[Tuple[str, str]]:
+            cur = self.raw_conn.cursor()
+            try:
+                cur.execute(clean_sql)
+                # 优先尝试 JDBC ResultSetMetaData 获取精确类型与长度（如 VARCHAR(8)）
+                rs = getattr(cur, "_rs", None)
+                if rs is not None and hasattr(rs, "getMetaData"):
+                    try:
+                        rsmd = rs.getMetaData()
+                        cnt = int(rsmd.getColumnCount())
+                        j_cols: List[Tuple[str, str]] = []
+                        for idx in range(1, cnt + 1):
+                            lbl = rsmd.getColumnLabel(idx) or rsmd.getColumnName(idx) or ""
+                            cn = self._clean_probed_col_name(lbl)
+                            if not cn:
+                                continue
+                            tname = str(rsmd.getColumnTypeName(idx) or "").strip()
+                            t_up = tname.upper()
+                            if t_up in ("VARCHAR", "VARCHAR2", "CHAR", "NVARCHAR", "NCHAR") and "(" not in tname:
+                                try:
+                                    prec = int(rsmd.getPrecision(idx) or rsmd.getColumnDisplaySize(idx) or 0)
+                                    if 0 < prec <= 65535:
+                                        tname = f"{tname}({prec})"
+                                except Exception:
+                                    pass
+                            j_cols.append((cn, tname))
+                        if j_cols:
+                            return j_cols
+                    except Exception:
+                        pass
+
+                out_cols: List[Tuple[str, str]] = []
+                for d in cur.description or ():
+                    if not d:
+                        continue
+                    cn = self._clean_probed_col_name(d[0])
+                    if not cn:
+                        continue
+                    ct = str(d[1]).strip() if len(d) > 1 and isinstance(d[1], str) else ""
+                    out_cols.append((cn, ct))
+                return out_cols
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+
+        if self._in_transaction and self.supports_savepoint:
+            self._probe_seq += 1
+            sp_name = f"sp_probe_{self._probe_seq}"
+            try:
+                with self.savepoint(sp_name):
+                    return _extract_from_cursor()
+            except Exception:
+                return None
+        try:
+            return _extract_from_cursor()
+        except Exception:
+            self._rollback_implicit_tx()
+            return None
+
     def reset_idle_transaction(self) -> None:
         """在开启显式写入事务或连续元信息只读探测后，清理底层可能残留的隐式读事务."""
         self._rollback_implicit_tx()

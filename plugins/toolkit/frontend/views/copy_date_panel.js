@@ -342,6 +342,7 @@ export class CopyDatePanel {
           .map((s) => ({
             name: String(s.column_name || s.name || "").trim(),
             raw_type: String(s.data_type || s.raw_type || "").trim(),
+            is_partition_key: Boolean(s.is_partition_key),
           }))
           .filter((s) => Boolean(s.name));
         if (!this.form.dateColumn && this.suggestedColumns.length) {
@@ -361,11 +362,12 @@ export class CopyDatePanel {
 
   _syncSuggestChipsDom() {
     if (!this._suggestHost || !this._suggestHost.isConnected) return;
-    const chips = this.suggestedColumns.slice(0, 4).map((s) =>
-      el("button", {
+    const chips = this.suggestedColumns.slice(0, 4).map((s) => {
+      const tipDetail = [s.raw_type || "", s.is_partition_key ? "分区键" : ""].filter(Boolean).join(" · ");
+      return el("button", {
         type: "button",
         className: `tk-col-chip ${this.form.dateColumn === s.name ? "is-active" : ""}`.trim(),
-        title: `${s.name} (${s.raw_type || ""})`,
+        title: tipDetail ? `${s.name} (${tipDetail})` : s.name,
         text: s.name,
         onClick: () => {
           this.form.dateColumn = s.name;
@@ -374,8 +376,8 @@ export class CopyDatePanel {
           this._syncSuggestChipsDom();
           this._syncStep1CtaDom();
         },
-      })
-    );
+      });
+    });
     clearEl(this._suggestHost, chips);
   }
 
@@ -1455,7 +1457,8 @@ export class CopyDatePanel {
           const stratTxt = String(t.strategy || t.strategy_summary || "");
           const colTypeTxt = String(t.date_column_type || t.date_col_type || "");
           const fmtTxt = String(t.detected_date_format || t.date_format || "");
-          const metaBadgeTxt = colTypeTxt && fmtTxt ? `${colTypeTxt} · ${fmtTxt}` : fmtTxt || colTypeTxt;
+          const isPartKey = Boolean(t.is_date_column_partition_key || t.date_col_is_partition_key);
+          const metaBadgeTxt = [colTypeTxt, fmtTxt, isPartKey ? "分区键" : ""].filter(Boolean).join(" · ");
           const subLine = `${stratTxt}${extraNote ? (stratTxt ? ` · ${extraNote}` : extraNote) : ""}`;
           const srcTxt =
             t.source_row_count != null && t.source_row_count >= 0

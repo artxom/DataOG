@@ -25,7 +25,7 @@ from ..dialects import (
     parse_single_date,
     parse_target_dates,
 )
-from ..dialects.base import compile_table_rule, pattern_matches
+from ..dialects.base import DayStepAction, clean_column_name_input, compile_table_rule, pattern_matches
 from .base import BaseTool, ToolCategory, ToolDescriptor
 
 _VALID_DATE_FORMATS = frozenset(
@@ -252,7 +252,7 @@ class CopyDateTool(BaseTool):
             tool_id="copy_date",
             name="批量日期数据复制",
             category=ToolCategory.DATA_OPS,
-            version="1.0.0",
+            version="1.2.4",
             summary=(
                 "脱胎于 rdam.copy_date 存储过程，支持多表精确勾选/通配批量按日复制、区间/离散多日补数、"
                 "DWS ORA 兼容模式与 MAXVALUE/空洞 SPLIT 分区、星环 Inceptor ORC ACID 与 ArgoDB Holodesk 表、单表原子回滚与不可变审计账本。"
@@ -279,7 +279,7 @@ class CopyDateTool(BaseTool):
         if not selected_tables and not table_patterns:
             raise ValueError("请在左侧目录树勾选至少一张表，或填写表名/通配符规则")
 
-        date_column = str(params.get("date_column") or "").strip()
+        date_column = clean_column_name_input(params.get("date_column") or "")
         if not date_column:
             raise ValueError("请填写日期字段名称 (date_column)")
 
@@ -343,6 +343,11 @@ class CopyDateTool(BaseTool):
             "is_partitioned": pinfo.is_partitioned,
             "partition_strategy": pinfo.strategy,
             "partition_keys": pinfo.partition_keys,
+            "date_col_is_partition_key": bool(pinfo.date_col_is_partition_key),
+            "is_date_column_partition_key": bool(
+                (meta.date_column is not None and meta.date_column.is_partition_key)
+                or pinfo.date_col_is_partition_key
+            ),
             "partition_count": len(pinfo.partitions),
             "has_maxvalue_partition": pinfo.has_maxvalue_partition,
             "has_global_index": pinfo.has_global_index,
@@ -828,59 +833,178 @@ class CopyDateTool(BaseTool):
                                         if norm_set in applied_session_sets:
                                             continue
 
-                                    executed_sql = step.sql
-                                    action_type = step.action_type
-                                    try:
-                                        if step.fallback_sql:
-                                            use_sp = bool(step.use_savepoint and session.in_transaction and supports_sp)
-                                            sp_name = f"sp_tk_{t_idx}_{d_idx}_{st_idx}"
-                                            try:
-                                                if use_sp:
-                                                    with session.savepoint(sp_name):
-                                                        res = session.execute(step.sql)
-                                                else:
-                                                    res = session.execute(step.sql)
-                                            except Exception as prim_exc:
-                                                if not use_sp and session.in_transaction:
-                                                    # 事务内无 SAVEPOINT 时无法安全降级（PG/DWS 事务已污染），直接抛出由外层回滚
-                                                    raise
-                                                audit.append_item(
-                                                    run_id=run_id,
-                                                    seq=_next_seq(),
-                                                    schema_name=sch,
-                                                    table_name=tbl,
-                                                    target_date=d_str,
-                                                    phase=step.phase,
-                                                    action_type=f"{step.action_type}_FALLBACK",
-                                                    status="SKIPPED",
-                                                    executed_sql=step.sql,
-                                                    error_message=(
-                                                        f"{'SAVEPOINT 回退并' if use_sp else '主语句受限，自动'}降级为 "
-                                                        f"{step.fallback_action_type or 'DELETE'}: {prim_exc}"
-                                                    ),
+                                    cur_step = step
+                                    executed_sql = cur_step.sql
+                                    action_type = cur_step.action_type
+                                    res = None
+                                    for recover_round in range(3):
+                                        executed_sql = cur_step.sql
+                                        action_type = cur_step.action_type
+                                        try:
+                                            if cur_step.fallback_sql:
+                                                use_sp = bool(
+                                                    cur_step.use_savepoint and session.in_transaction and supports_sp
                                                 )
-                                                executed_sql = step.fallback_sql
-                                                action_type = step.fallback_action_type or "DELETE"
-                                                res = session.execute(executed_sql)
-                                        else:
-                                            res = session.execute(step.sql)
-                                    except Exception as step_exc:
-                                        audit.append_item(
-                                            run_id=run_id,
-                                            seq=_next_seq(),
-                                            schema_name=sch,
-                                            table_name=tbl,
-                                            target_date=d_str,
-                                            phase=step.phase,
-                                            action_type=action_type,
-                                            status="FAILED",
-                                            executed_sql=executed_sql,
-                                            error_message=str(step_exc),
-                                        )
-                                        raise
+                                                sp_name = f"sp_tk_{t_idx}_{d_idx}_{st_idx}_{recover_round}"
+                                                try:
+                                                    if use_sp:
+                                                        with session.savepoint(sp_name):
+                                                            res = session.execute(cur_step.sql)
+                                                    else:
+                                                        res = session.execute(cur_step.sql)
+                                                except Exception as prim_exc:
+                                                    if not use_sp and session.in_transaction:
+                                                        # 事务内无 SAVEPOINT 时无法安全降级（PG/DWS 事务已污染），直接抛出由外层回滚
+                                                        raise
+                                                    audit.append_item(
+                                                        run_id=run_id,
+                                                        seq=_next_seq(),
+                                                        schema_name=sch,
+                                                        table_name=tbl,
+                                                        target_date=d_str,
+                                                        phase=cur_step.phase,
+                                                        action_type=f"{cur_step.action_type}_FALLBACK",
+                                                        status="SKIPPED",
+                                                        executed_sql=cur_step.sql,
+                                                        error_message=(
+                                                            f"{'SAVEPOINT 回退并' if use_sp else '主语句受限，自动'}降级为 "
+                                                            f"{cur_step.fallback_action_type or 'DELETE'}: {prim_exc}"
+                                                        ),
+                                                    )
+                                                    executed_sql = cur_step.fallback_sql
+                                                    action_type = cur_step.fallback_action_type or "DELETE"
+                                                    res = session.execute(executed_sql)
+                                            else:
+                                                res = session.execute(cur_step.sql)
+                                            break
+                                        except Exception as step_exc:
+                                            recovery = None
+                                            if recover_round < 2 and not session.in_transaction:
+                                                recovery = dialect.try_recover_step_error(
+                                                    session, meta, cur_step, src_date, tgt_d, step_exc, options
+                                                )
+                                            if recovery is not None:
+                                                prep_steps, retry_sql = recovery
+                                                pending_preps = [
+                                                    ps
+                                                    for ps in (prep_steps or [])
+                                                    if not (
+                                                        ps.action_type == "SET_SESSION"
+                                                        and ps.sql.strip().lower() in applied_session_sets
+                                                    )
+                                                ]
+                                                if pending_preps or (
+                                                    retry_sql and retry_sql.strip() != executed_sql.strip()
+                                                ):
+                                                    audit.append_item(
+                                                        run_id=run_id,
+                                                        seq=_next_seq(),
+                                                        schema_name=sch,
+                                                        table_name=tbl,
+                                                        target_date=d_str,
+                                                        phase=cur_step.phase,
+                                                        action_type=f"{action_type}_RECOVER",
+                                                        status="SKIPPED",
+                                                        executed_sql=executed_sql,
+                                                        error_message=f"触发自动兼容自愈并重试: {step_exc}",
+                                                    )
+                                                    executed_any_prep = False
+                                                    for prep_step in pending_preps:
+                                                        prep_sql = prep_step.sql
+                                                        prep_act = prep_step.action_type
+                                                        try:
+                                                            if prep_step.fallback_sql:
+                                                                try:
+                                                                    prep_res = session.execute(prep_step.sql)
+                                                                except Exception as p_exc:
+                                                                    audit.append_item(
+                                                                        run_id=run_id,
+                                                                        seq=_next_seq(),
+                                                                        schema_name=sch,
+                                                                        table_name=tbl,
+                                                                        target_date=d_str,
+                                                                        phase=prep_step.phase,
+                                                                        action_type=f"{prep_act}_FALLBACK",
+                                                                        status="SKIPPED",
+                                                                        executed_sql=prep_step.sql,
+                                                                        error_message=f"自愈语句主语法受限，自动降级重试: {p_exc}",
+                                                                    )
+                                                                    prep_sql = prep_step.fallback_sql
+                                                                    prep_act = prep_step.fallback_action_type or prep_act
+                                                                    prep_res = session.execute(prep_sql)
+                                                            else:
+                                                                prep_res = session.execute(prep_step.sql)
+                                                        except Exception as prep_exc:
+                                                            audit.append_item(
+                                                                run_id=run_id,
+                                                                seq=_next_seq(),
+                                                                schema_name=sch,
+                                                                table_name=tbl,
+                                                                target_date=d_str,
+                                                                phase=prep_step.phase,
+                                                                action_type=prep_act,
+                                                                status="FAILED",
+                                                                executed_sql=prep_sql,
+                                                                error_message=str(prep_exc),
+                                                            )
+                                                            raise
+                                                        executed_any_prep = True
+                                                        if prep_act == "SET_SESSION":
+                                                            applied_session_sets.add(prep_sql.strip().lower())
+                                                        p_rc = prep_res.rowcount if prep_res.rowcount >= 0 else 0
+                                                        if prep_act == "DELETE":
+                                                            day_del += p_rc
+                                                        elif prep_act == "TRUNCATE_PARTITION":
+                                                            day_trunc += 1
+                                                        elif prep_act in ("ADD_PARTITION", "CREATE_PARTITION"):
+                                                            day_add += 1
+                                                        elif prep_act == "SPLIT_PARTITION":
+                                                            day_split += 1
+                                                        audit.append_item(
+                                                            run_id=run_id,
+                                                            seq=_next_seq(),
+                                                            schema_name=sch,
+                                                            table_name=tbl,
+                                                            target_date=d_str,
+                                                            phase=prep_step.phase,
+                                                            action_type=prep_act,
+                                                            status="SUCCESS",
+                                                            affected_rows=p_rc,
+                                                            duration_ms=prep_res.elapsed_ms,
+                                                            executed_sql=prep_sql,
+                                                        )
+                                                    next_act = action_type
+                                                    if (
+                                                        action_type == "INSERT_OVERWRITE"
+                                                        and retry_sql.lstrip().upper().startswith("INSERT INTO")
+                                                    ):
+                                                        next_act = "INSERT"
+                                                    if executed_any_prep or retry_sql.strip() != executed_sql.strip():
+                                                        cur_step = DayStepAction(
+                                                            phase=cur_step.phase,
+                                                            action_type=next_act,
+                                                            sql=retry_sql,
+                                                            description=cur_step.description,
+                                                        )
+                                                        continue
 
+                                            audit.append_item(
+                                                run_id=run_id,
+                                                seq=_next_seq(),
+                                                schema_name=sch,
+                                                table_name=tbl,
+                                                target_date=d_str,
+                                                phase=cur_step.phase,
+                                                action_type=action_type,
+                                                status="FAILED",
+                                                executed_sql=executed_sql,
+                                                error_message=str(step_exc),
+                                            )
+                                            raise
+
+                                    assert res is not None
                                     if action_type == "SET_SESSION":
-                                        applied_session_sets.add(step.sql.strip().lower())
+                                        applied_session_sets.add(executed_sql.strip().lower())
 
                                     rc = res.rowcount if res.rowcount >= 0 else 0
                                     if action_type == "DELETE":

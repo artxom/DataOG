@@ -162,6 +162,69 @@ def match_query_against_tables(
     return hits
 
 
+def clean_column_name_input(raw: Any) -> str:
+    """清洗用户或元数据中的列名（剥离反引号、双引号、首尾空白及零宽/不间断空格）."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = s.strip(" \t\r\n\u00a0\u200b\ufeff")
+    if len(s) >= 2 and ((s[0] == "`" and s[-1] == "`") or (s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip(" \t\r\n\u00a0\u200b\ufeff")
+    return s.strip("`\"'")
+
+
+def extract_string_type_length(raw_type: str) -> Optional[int]:
+    """提取 VARCHAR(N) / VARCHAR2(N) / CHAR(N) / CHARACTER VARYING(N) 中的声明长度 N."""
+    rt = str(raw_type or "").strip().lower()
+    if not rt:
+        return None
+    m = re.search(r"(?:character\s+varying|varchar2?|nvarchar2?|character|char|nchar)\s*\(\s*(\d+)", rt)
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except Exception:
+        return None
+
+
+def classify_date_string_sample(sample: Any) -> Optional[Tuple[DateFormatKind, bool]]:
+    """根据字符串样本内容识别日期存储格式（校验合法年月日避免 8 位纯编号误判）."""
+    if sample is None:
+        return None
+    s = str(sample).strip().strip("'\"")
+    if not s:
+        return None
+    m8 = re.match(r"^(\d{4})(\d{2})(\d{2})$", s)
+    if m8:
+        try:
+            datetime.date(int(m8.group(1)), int(m8.group(2)), int(m8.group(3)))
+            return (DateFormatKind.YYYYMMDD, False)
+        except ValueError:
+            return None
+    m_dash = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", s)
+    if m_dash:
+        try:
+            datetime.date(int(m_dash.group(1)), int(m_dash.group(2)), int(m_dash.group(3)))
+            return (DateFormatKind.YYYY_MM_DD, False)
+        except ValueError:
+            return None
+    m_slash = re.match(r"^(\d{4})/(\d{2})/(\d{2})$", s)
+    if m_slash:
+        try:
+            datetime.date(int(m_slash.group(1)), int(m_slash.group(2)), int(m_slash.group(3)))
+            return (DateFormatKind.YYYY_SLASH_MM_DD, False)
+        except ValueError:
+            return None
+    m_ts = re.match(r"^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})", s)
+    if m_ts:
+        try:
+            datetime.date(int(m_ts.group(1)), int(m_ts.group(2)), int(m_ts.group(3)))
+            return (DateFormatKind.TIMESTAMP_RANGE, True)
+        except ValueError:
+            return None
+    return None
+
+
 def is_string_column_type(raw_type: str) -> bool:
     """判断数据库列底层是否为字符/文本类型（用于 TIMESTAMP_RANGE 字符串列安全生成 SQL）."""
     rt = str(raw_type or "").strip().lower()
@@ -716,7 +779,7 @@ class DialectAdapter(abc.ABC):
                 return (cand, "source_date_probe", False)
 
         # 探测字符列在源日是否存有带时分秒的时间戳字符串（如 '2026-03-01 14:25:30'）
-        if is_string_column_type(col.raw_type):
+        if is_string_column_type(col.raw_type) or not str(col.raw_type or "").strip():
             nxt = source_date + datetime.timedelta(days=1)
             lo_s = f"'{source_date.strftime('%Y-%m-%d')} 00:00:00'"
             hi_s = f"'{nxt.strftime('%Y-%m-%d')} 00:00:00'"
@@ -726,20 +789,23 @@ class DialectAdapter(abc.ABC):
             if hit_ts:
                 return (DateFormatKind.TIMESTAMP_RANGE, "source_date_ts_probe", True)
 
-        # 若源日无命中，再轻取 1 条非空样本推断格式
-        sample = session.probe_scalar(
-            self.format_limit_one_query(f"SELECT {qcol} FROM {fq} WHERE {qcol} IS NOT NULL")
-        )
-        if sample is not None:
-            s = str(sample).strip()
-            if re.match(r"^\d{8}$", s):
-                return (DateFormatKind.YYYYMMDD, "sample_row_probe", False)
-            if re.match(r"^\d{4}-\d{2}-\d{2}$", s):
-                return (DateFormatKind.YYYY_MM_DD, "sample_row_probe", False)
-            if re.match(r"^\d{4}/\d{2}/\d{2}$", s):
-                return (DateFormatKind.YYYY_SLASH_MM_DD, "sample_row_probe", False)
-            if re.match(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}", s):
-                return (DateFormatKind.TIMESTAMP_RANGE, "sample_row_probe", True)
+        # 若源日无命中，优先跳过空串轻取若干样本推断格式（防止首行为 '' 导致漏判 VARCHAR 真实格式）
+        sample_rows: Optional[List[Tuple[Any, ...]]] = None
+        if is_string_column_type(col.raw_type):
+            sample_rows = session.probe_all(
+                self.format_limit_one_query(f"SELECT {qcol} FROM {fq} WHERE {qcol} IS NOT NULL AND TRIM({qcol}) <> ''")
+            )
+        if not sample_rows:
+            sample = session.probe_scalar(
+                self.format_limit_one_query(f"SELECT {qcol} FROM {fq} WHERE {qcol} IS NOT NULL")
+            )
+            sample_rows = [(sample,)] if sample is not None else []
+        for srow in sample_rows or ():
+            if not srow:
+                continue
+            hit_cls = classify_date_string_sample(srow[0])
+            if hit_cls is not None:
+                return (hit_cls[0], "sample_row_probe", hit_cls[1])
         return (inferred, "type_fallback", False)
 
     def count_rows_for_date(
@@ -780,7 +846,7 @@ class DialectAdapter(abc.ABC):
         col_names_sql = ", ".join(self.quote_ident(c.name) for c in cols)
         select_exprs = [
             self.format_target_date_select_expr(c.name, source_date, target_date, fmt, c.raw_type)
-            if c.name == dcol.name
+            if c.name.lower() == dcol.name.lower()
             else self.quote_ident(c.name)
             for c in cols
         ]
@@ -825,6 +891,20 @@ class DialectAdapter(abc.ABC):
     ) -> List[DayStepAction]:
         """为指定表的指定目标日生成执行 SQL 步骤，并原地演进 live_part_info."""
         raise NotImplementedError
+
+    def try_recover_step_error(
+        self,
+        session: ManagedDbSession,
+        meta: TableInspectMeta,
+        step: DayStepAction,
+        source_date: datetime.date,
+        target_date: datetime.date,
+        exc: Exception,
+        options: Dict[str, Any],
+    ) -> Optional[Tuple[List[DayStepAction], str]]:
+        """单步 SQL 失败时的可选方言级自愈钩子：返回 (前置修复步骤, 重试 SQL) 或 None."""
+        _ = (session, meta, step, source_date, target_date, exc, options)
+        return None
 
     # ------------------------------------------------------------------
     # 后续工具扩展钩子（DDL 结构化批量提取、DWS 会话监听查杀、物理结构调优）
