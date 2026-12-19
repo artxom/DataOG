@@ -26,6 +26,7 @@ from .base import (
     PartitionInfo,
     PartitionRangeItem,
     TableInspectMeta,
+    clean_column_name_input,
     compile_table_rule,
     is_meta_monitor_query,
     is_string_column_type,
@@ -291,7 +292,7 @@ class PostgresDialectAdapter(DialectAdapter):
             (rel_oid,),
         )
         attnum_to_name: Dict[int, str] = {}
-        target_col_low = str(date_column or "").strip().lower()
+        target_col_low = clean_column_name_input(date_column).lower()
         for cr in col_rows:
             attnum = int(cr[0])
             cname = str(cr[1])

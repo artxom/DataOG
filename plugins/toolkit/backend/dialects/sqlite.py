@@ -21,6 +21,7 @@ from .base import (
     DialectCapabilities,
     PartitionInfo,
     TableInspectMeta,
+    clean_column_name_input,
     compile_table_rule,
     is_string_column_type,
     pattern_matches,
@@ -168,7 +169,7 @@ class SqliteDialectAdapter(DialectAdapter):
             col_rows = session.query_all(f"PRAGMA table_info({qtbl})")
             has_hidden = False
 
-        target_col_low = str(date_column or "").strip().lower()
+        target_col_low = clean_column_name_input(date_column).lower()
         pk_cols: List[Tuple[int, str]] = []
         for cr in col_rows:
             cid = int(cr[0])

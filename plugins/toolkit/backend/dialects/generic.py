@@ -21,6 +21,7 @@ from .base import (
     DialectCapabilities,
     PartitionInfo,
     TableInspectMeta,
+    clean_column_name_input,
     compile_table_rule,
     is_string_column_type,
     pattern_matches,
@@ -173,7 +174,7 @@ class OracleStyleDialectAdapter(DialectAdapter):
         if not col_rows:
             meta.blockers.append(f"物理表 [{schema_name}.{table_name}] 不存在或无权限读取列元数据")
             return meta
-        target_col_low = str(date_column or "").strip().lower()
+        target_col_low = clean_column_name_input(date_column).lower()
         for cr in col_rows:
             cname = str(cr[1])
             dtype = str(cr[2] or "")
@@ -355,7 +356,7 @@ class MysqlStyleDialectAdapter(DialectAdapter):
         if not col_rows:
             meta.blockers.append(f"物理表 [{schema_name}.{table_name}] 不存在或无权限读取列元数据")
             return meta
-        target_col_low = str(date_column or "").strip().lower()
+        target_col_low = clean_column_name_input(date_column).lower()
         for cr in col_rows:
             cname = str(cr[1])
             extra_s = str(cr[5] or "").lower()

@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import unquote as _url_unquote
 
 from ..db_session import ManagedDbSession
 from ..ddl_sanitizer import (
@@ -31,80 +32,541 @@ from .base import (
     PartitionInfo,
     PartitionRangeItem,
     TableInspectMeta,
+    classify_date_string_sample,
+    clean_column_name_input,
     compile_table_rule,
+    extract_string_type_length,
     is_string_column_type,
     pattern_matches,
     try_parse_boundary_date,
 )
 
-_RANGE_PART_DEF_RE = re.compile(
-    r"PARTITION\s+`?([a-zA-Z0-9_]+)`?\s+VALUES\s+LESS\s+THAN\s*\(([^)]+)\)",
-    re.IGNORECASE,
+_HIVE_DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
+_COL_IDENT_RE = re.compile(r"^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_$\u4e00-\u9fff]*$")
+_DDL_CONSTRAINT_HEADS = frozenset(
+    {
+        "primary",
+        "constraint",
+        "unique",
+        "check",
+        "foreign",
+        "index",
+        "key",
+        "shard",
+        "clustered",
+        "sorted",
+        "partition",
+        "subpartition",
+        "like",
+        "exclude",
+        "partial",
+    }
 )
+_DDL_NON_TYPE_HEADS = frozenset(
+    {
+        "comment",
+        "not",
+        "null",
+        "default",
+        "primary",
+        "unique",
+        "check",
+        "references",
+        "collate",
+        "generated",
+        "auto_increment",
+        "as",
+        "values",
+        "less",
+        "in",
+    }
+)
+_HOLODESK_STORAGE_TOKENS = (
+    "holodesk",
+    "argodb",
+    "memstore2",
+    "stargate",
+    "inceptor.crud",
+    "shiva.",
+    "stored as holodesk",
+    "stored as hyperbase",
+    "stored as hyperdrive",
+)
+_CRUD_DYN_CODE_RE = re.compile(r"\b113(?:3[5-9]|[4-8]\d|9[0-7])\b")
+
+
+def _find_matching_paren(text: str, open_idx: int) -> int:
+    """从 open_idx ('(') 出发扫描配对的 ')'，忽略单/双/反引号字面量与 SQL 注释."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return -1
+    depth = 0
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if in_bt:
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch == "`":
+            in_bt = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _split_top_level_csv(text: str) -> List[str]:
+    """按顶层逗号拆分片段（保留圆括号 `VARCHAR(8)`/`DECIMAL(18,2)` 与尖括号 `MAP<K,V>` 内部逗号）."""
+    parts: List[str] = []
+    cur: List[str] = []
+    p_depth = 0
+    a_depth = 0
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    i = 0
+    n = len(text or "")
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    cur.append('"')
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if in_bt:
+            cur.append(ch)
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch == "-" and i + 1 < n and text[i + 1] == "-":
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch == "'":
+            in_sq = True
+            cur.append(ch)
+        elif ch == '"':
+            in_dq = True
+            cur.append(ch)
+        elif ch == "`":
+            in_bt = True
+            cur.append(ch)
+        elif ch == "(":
+            p_depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+            cur.append(ch)
+        elif ch == "<":
+            a_depth += 1
+            cur.append(ch)
+        elif ch == ">":
+            a_depth = max(0, a_depth - 1)
+            cur.append(ch)
+        elif ch == "," and p_depth == 0 and a_depth == 0:
+            seg = "".join(cur).strip()
+            if seg:
+                parts.append(seg)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _strip_leading_sql_comments(text: str) -> str:
+    s = str(text or "").lstrip()
+    while s:
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = "" if nl < 0 else s[nl + 1 :].lstrip()
+        elif s.startswith("/*"):
+            end = s.find("*/", 2)
+            s = "" if end < 0 else s[end + 2 :].lstrip()
+        else:
+            break
+    return s
+
+
+def _extract_col_name_and_type(seg: str) -> Optional[Tuple[str, str]]:
+    """从单条列或分区键定义中提取 (列名, 类型字符串)；支持带括号类型如 VARCHAR(8)/DECIMAL(18,2) 与无类型分区键名."""
+    clean = _strip_leading_sql_comments(seg)
+    if not clean:
+        return None
+    m = re.match(r"^(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_$\u4e00-\u9fff]*))", clean)
+    if not m:
+        return None
+    quoted = bool(m.group(1) or m.group(2))
+    col_name = clean_column_name_input(m.group(1) or m.group(2) or m.group(3) or "")
+    if not col_name:
+        return None
+    if not quoted and col_name.lower() in _DDL_CONSTRAINT_HEADS:
+        return None
+
+    rest = clean[m.end() :].strip()
+    if not rest:
+        return (col_name, "")
+
+    m_head = re.match(r"^([A-Za-z][A-Za-z0-9_]*)", rest)
+    if not m_head:
+        return (col_name, "")
+    head_word = m_head.group(1)
+    if head_word.lower() in _DDL_NON_TYPE_HEADS:
+        return (col_name, "")
+
+    # 扫描完整类型声明（支持 CHARACTER VARYING(10) / DOUBLE PRECISION / VARCHAR2(10 BYTE) / MAP<STRING,STRING>）
+    pos = m_head.end()
+    low_head = head_word.lower()
+    if low_head in ("character", "char", "double", "unsigned", "national"):
+        m_next = re.match(r"^\s+(varying|precision|char|character|varchar|int|bigint|smallint|tinyint)\b", rest[pos:], re.IGNORECASE)
+        if m_next:
+            pos += m_next.end()
+    tail_ws = rest[pos:]
+    m_open = re.match(r"^\s*([(<])", tail_ws)
+    if m_open:
+        opener = m_open.group(1)
+        rel_open = pos + m_open.start(1)
+        if opener == "(":
+            rel_close = _find_matching_paren(rest, rel_open)
+            if rel_close != -1:
+                pos = rel_close + 1
+        else:
+            depth = 0
+            k = rel_open
+            while k < len(rest):
+                if rest[k] == "<":
+                    depth += 1
+                elif rest[k] == ">":
+                    depth -= 1
+                    if depth == 0:
+                        pos = k + 1
+                        break
+                k += 1
+
+    raw_type = re.sub(r"\s+", " ", rest[:pos].strip())
+    return (col_name, raw_type)
+
+
+def _is_plausible_col_ident(name: str) -> bool:
+    clean = clean_column_name_input(name)
+    if not clean or len(clean) > 128:
+        return False
+    low = clean.lower()
+    if low in ("null", "none", "col_name", "column_name", "data_type", "comment", "maxvalue", "default"):
+        return False
+    return bool(_COL_IDENT_RE.match(clean))
+
+
+def _is_plausible_sql_type(text: str) -> bool:
+    s = str(text or "").strip().lower()
+    if not s:
+        return False
+    return bool(
+        re.match(
+            r"^(?:string|varchar2?|nvarchar2?|char|nchar|character|text|clob|date|timestamp|datetime|"
+            r"tinyint|smallint|int|integer|bigint|float|double|decimal|numeric|number|boolean|bool|"
+            r"binary|varbinary|blob|array|map|struct|uniontype)\b",
+            s,
+        )
+    )
+
+
+def _normalize_describe_row(row: Sequence[Any]) -> Tuple[str, str, str]:
+    """统一清洗 DESCRIBE [FORMATTED] 单行：兼容 1/2/3/4+ 列、Tab/多空格单列与字符串化 NULL/None."""
+    raw0 = str(row[0] if len(row) > 0 and row[0] is not None else "")
+    raw1 = str(row[1] if len(row) > 1 and row[1] is not None else "")
+    raw2 = str(row[2] if len(row) > 2 and row[2] is not None else "")
+
+    c0 = raw0.strip()
+    c1 = raw1.strip()
+    c2 = raw2.strip()
+
+    # 兼容部分 JDBC/CLI 包装返回单列 Tab 或多空格对齐文本行
+    if c0 and not c1 and not c2:
+        if "\t" in raw0:
+            parts = [p.strip() for p in raw0.split("\t", 2)]
+            c0 = parts[0] if len(parts) > 0 else ""
+            c1 = parts[1] if len(parts) > 1 else ""
+            c2 = parts[2] if len(parts) > 2 else ""
+        elif not c0.startswith("#") and ":" not in c0 and re.search(r"\s{2,}", c0):
+            parts = re.split(r"\s{2,}", c0, maxsplit=2)
+            if len(parts) >= 2 and _is_plausible_col_ident(parts[0]):
+                c0 = parts[0].strip()
+                c1 = parts[1].strip()
+                c2 = parts[2].strip() if len(parts) > 2 else ""
+
+    if c0.lower() in ("null", "none"):
+        c0 = ""
+    if c1.lower() in ("null", "none"):
+        c1 = ""
+    if c2.lower() in ("null", "none"):
+        c2 = ""
+    return (c0, c1, c2)
 
 
 def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, Any]:
-    """解析 Inceptor / Hive / ArgoDB `DESCRIBE FORMATTED` 输出结构（兼容多版本 TDH 缩进与列布局）."""
+    """解析 Inceptor / Hive / ArgoDB `DESCRIBE FORMATTED` / `DESCRIBE` 输出结构.
+
+    全面兼容：
+    - 多版本 TDH 5/6/7/8/9、ArgoDB Holodesk、Stargate、Hive 1/2/3、Spark Thrift 缩进与列布局；
+    - `# col_name` / `#col_name` / 无 `#` 表头 / `# Table Columns` / `# Column Information`；
+    - `# Partition Information` / `# Single Value Partition` / `# Range Partition` / `# List Partition` / `# Subpartition`；
+    - 严防 `# Not a partitioned table`、`# Partition Parameters:` 与分区实例定义行污染列清单；
+    - 兼容分区键缺少类型列 (`c1=""`)、键值标签行 (`Range Partition Key: biz_dt`) 与缩进移位行 (`("", "biz_dt", "varchar(8)")`)。
+    """
     regular_cols: List[ColumnMeta] = []
     hive_part_cols: List[ColumnMeta] = []
     range_part_cols: List[str] = []
     range_part_col_metas: List[ColumnMeta] = []
+    list_part_cols: List[str] = []
+    list_part_col_metas: List[ColumnMeta] = []
     table_type = "MANAGED_TABLE"
     table_params: Dict[str, str] = {}
     storage_info: Dict[str, str] = {}
     col_comments: Dict[str, str] = {}
+    has_subpartitions = False
+
+    reg_seen: set[str] = set()
+    hive_seen: set[str] = set()
+    range_seen: set[str] = set()
+    list_seen: set[str] = set()
+    seen_meta_footer = False
 
     section = "columns"
     ordinal = 0
-    for row in rows:
-        c0 = str(row[0] if len(row) > 0 and row[0] is not None else "").strip()
-        c1 = str(row[1] if len(row) > 1 and row[1] is not None else "").strip()
-        c2 = str(row[2] if len(row) > 2 and row[2] is not None else "").strip()
-        low0 = c0.lower()
 
-        if low0.startswith("# col_name"):
+    def _record_part_col(target_sec: str, raw_name: str, raw_type: str, comment: str = "") -> None:
+        nonlocal ordinal
+        cname = clean_column_name_input(raw_name)
+        if not _is_plausible_col_ident(cname):
+            return
+        low_n = cname.lower()
+        ctype = raw_type.strip()
+        if comment and comment.lower() not in ("none", "null", "from deserializer"):
+            col_comments.setdefault(low_n, comment)
+        if target_sec == "hive_part":
+            if low_n not in hive_seen:
+                hive_seen.add(low_n)
+                ordinal += 1
+                hive_part_cols.append(ColumnMeta(name=cname, raw_type=ctype, ordinal=ordinal, is_partition_key=True))
+            elif ctype:
+                for ex in hive_part_cols:
+                    if ex.name.lower() == low_n and not ex.raw_type:
+                        ex.raw_type = ctype
+                        break
+        elif target_sec == "range_part":
+            if low_n not in range_seen:
+                range_seen.add(low_n)
+                range_part_cols.append(cname)
+                ordinal += 1
+                range_part_col_metas.append(ColumnMeta(name=cname, raw_type=ctype, ordinal=ordinal, is_partition_key=True))
+            elif ctype:
+                for ex in range_part_col_metas:
+                    if ex.name.lower() == low_n and not ex.raw_type:
+                        ex.raw_type = ctype
+                        break
+        elif target_sec == "list_part":
+            if low_n not in list_seen:
+                list_seen.add(low_n)
+                list_part_cols.append(cname)
+                ordinal += 1
+                list_part_col_metas.append(ColumnMeta(name=cname, raw_type=ctype, ordinal=ordinal, is_partition_key=True))
+            elif ctype:
+                for ex in list_part_col_metas:
+                    if ex.name.lower() == low_n and not ex.raw_type:
+                        ex.raw_type = ctype
+                        break
+
+    for row in rows or ():
+        c0, c1, c2 = _normalize_describe_row(row)
+        if not c0 and not c1 and not c2:
             continue
-        if low0.startswith("# partition information"):
-            section = "hive_part"
+
+        # 跳过无 `#` 前缀的标准表头行 ("col_name", "data_type", "comment")
+        if c0.lower() in ("col_name", "column_name") and c1.lower() in ("data_type", "type", "data type"):
             continue
-        if low0.startswith("# range partition"):
-            section = "range_part"
-            continue
-        if low0.startswith("# detailed table information"):
-            section = "detailed"
-            continue
-        if low0.startswith("# storage information") or low0.startswith("# storage desc"):
-            section = "storage"
-            continue
-        if low0.startswith("# "):
+
+        if c0.startswith("#"):
+            hdr = re.sub(r"\s+", " ", c0.lstrip("#").strip().lower())
+            # 1) 优先匹配明确的非列/终止段落表头（防止 # Not a partitioned table / # Partition Parameters 误入分区段）
+            if any(tok in hdr for tok in ("not partitioned", "not a partitioned", "partition param", "partition stat", "partition spec")):
+                section = "other"
+                continue
+            if any(tok in hdr for tok in ("partition name", "partition value", "partition definition", "partition list")):
+                section = "part_defs"
+                continue
+            if "detailed" in hdr or "view information" in hdr or hdr == "view text":
+                section = "detailed"
+                seen_meta_footer = True
+                continue
+            if "storage" in hdr:
+                section = "storage"
+                seen_meta_footer = True
+                continue
+            # 2) `# col_name` / `#col_name` 保持当前列/分区段落不变
+            if hdr.startswith("col_name") or hdr in ("column_name", "name", "field"):
+                if section == "other" and not seen_meta_footer and not regular_cols:
+                    section = "columns"
+                continue
+            # 3) 显式主列段落表头
+            if hdr in ("columns", "table columns", "column information", "schema", "table schema", "fields"):
+                section = "columns"
+                continue
+            # 4) Range / List / Single-Value / Hive / Subpartition 分区段落表头（优先于泛化尾注词，防含 sorted/indexed 后缀误拦截）
+            if "subpartition" in hdr or "sub-partition" in hdr or "sub partition" in hdr:
+                has_subpartitions = True
+            if any(tok in hdr for tok in ("range partition", "range-partition", "range key", "interval partition", "partitioned by range")):
+                section = "range_part"
+                continue
+            if any(tok in hdr for tok in ("list partition", "list-partition", "list key", "partitioned by list")):
+                section = "list_part"
+                continue
+            if any(
+                tok in hdr
+                for tok in (
+                    "single value partition",
+                    "single-value partition",
+                    "value partition",
+                    "partition information",
+                    "partition info",
+                    "partition column",
+                    "partition key",
+                    "partitioned by",
+                    "partitioning",
+                    "multi-level partition",
+                    "multilevel partition",
+                    "subpartition",
+                    "sub-partition",
+                    "sub partition",
+                )
+            ):
+                section = "hive_part"
+                continue
             section = "other"
-            continue
-        if not c0 and not c1:
             continue
 
         if section == "columns":
-            if c0 and c1 and not c0.startswith("#"):
-                ordinal += 1
-                regular_cols.append(ColumnMeta(name=c0, raw_type=c1, ordinal=ordinal))
-                if c2 and c2.lower() != "none":
-                    col_comments[c0.lower()] = c2
-        elif section == "hive_part":
-            if c0 and c1 and not c0.startswith("#"):
-                ordinal += 1
-                hive_part_cols.append(ColumnMeta(name=c0, raw_type=c1, ordinal=ordinal, is_partition_key=True))
-                if c2 and c2.lower() != "none":
-                    col_comments[c0.lower()] = c2
-        elif section == "range_part":
-            if c0 and not c0.startswith("#"):
-                range_part_cols.append(c0)
-                if c1:
+            if c0 and c1 and not c0.endswith(":"):
+                cname = clean_column_name_input(c0)
+                if _is_plausible_col_ident(cname) and cname.lower() not in reg_seen:
+                    reg_seen.add(cname.lower())
                     ordinal += 1
-                    range_part_col_metas.append(
-                        ColumnMeta(name=c0, raw_type=c1, ordinal=ordinal, is_partition_key=True)
-                    )
+                    regular_cols.append(ColumnMeta(name=cname, raw_type=c1, ordinal=ordinal))
+                    if c2 and c2.lower() not in ("none", "null", "from deserializer"):
+                        col_comments[cname.lower()] = c2
+        elif section in ("hive_part", "range_part", "list_part"):
+            # 拦截混入分区段落的分区实例定义行（如 PARTITION p1 VALUES LESS THAN (...) 或 p_20260301 | VALUES LESS THAN (...)）
+            if c0.upper().startswith("PARTITION ") or re.match(
+                r"^(?:VALUES\s+|LESS\s+THAN\b|IN\s*\(|MAXVALUE\b|\()", c1, re.IGNORECASE
+            ):
+                continue
+            # 兼容键值标签行，如 ("Range Partition Key:", "biz_dt", "") / ("Partition Columns:", "[biz_dt, org_cd]", "")
+            if c0 and (
+                c0.endswith(":")
+                or re.match(
+                    r"^(?:range|list|single[\s-]*value|sub)?\s*partition\s*(?:key|keys|col|cols|column|columns)\s*:?$",
+                    c0,
+                    re.IGNORECASE,
+                )
+            ):
+                if c1:
+                    raw_keys = [x.strip() for x in c1.strip("[]() ").split(",") if x.strip()]
+                    for rk in raw_keys:
+                        extracted = _extract_col_name_and_type(rk)
+                        if extracted:
+                            k_name, k_type = extracted
+                            if not k_type and len(raw_keys) == 1 and _is_plausible_sql_type(c2):
+                                k_type = c2
+                            _record_part_col(section, k_name, k_type)
+                continue
+            # 兼容缩进移位行 ("", "biz_dt", "varchar(8)")
+            if not c0 and c1:
+                if _is_plausible_col_ident(c1):
+                    _record_part_col(section, c1, c2 if _is_plausible_sql_type(c2) else "")
+                continue
+            if c0:
+                if "=" in c0 or c0.startswith(("'", '"')):
+                    continue
+                if c1 and not _is_plausible_sql_type(c1):
+                    continue
+                _record_part_col(section, c0, c1, c2)
         elif section == "detailed":
             k = c0.rstrip(":").strip().lower()
-            if k == "table type":
+            if k in ("table type", "type"):
                 table_type = c1.upper() or table_type
             elif k == "table parameters":
                 if c1:
@@ -141,6 +603,9 @@ def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, 
         "hive_part_cols": hive_part_cols,
         "range_part_cols": range_part_cols,
         "range_part_col_metas": range_part_col_metas,
+        "list_part_cols": list_part_cols,
+        "list_part_col_metas": list_part_col_metas,
+        "has_subpartitions": has_subpartitions,
         "table_type": table_type,
         "table_params": table_params,
         "storage_info": storage_info,
@@ -150,38 +615,218 @@ def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, 
     }
 
 
-def parse_inceptor_create_table_range_partitions(ddl_text: str) -> Tuple[List[str], List[PartitionRangeItem]]:
-    """从 `SHOW CREATE TABLE` 文本中解析 Range 分区键与各分区上界."""
-    keys: List[str] = []
-    m_key = re.search(r"PARTITIONED\s+BY\s+RANGE\s*\(([^)]+)\)", ddl_text, re.IGNORECASE)
-    if m_key:
-        for raw_k in m_key.group(1).split(","):
-            tok = raw_k.strip().split()[0].strip("`\" ")
-            if tok:
-                keys.append(tok)
+def parse_inceptor_create_table_ddl(ddl_text: str) -> Dict[str, Any]:
+    """结构化解析 Inceptor / Hive / ArgoDB `SHOW CREATE TABLE` DDL（全括号配平，全面兼容 VARCHAR(n)/TO_DATE/RANGE/LIST/SUBPARTITION）."""
+    text = str(ddl_text or "").strip()
+    out: Dict[str, Any] = {
+        "is_view": False,
+        "is_external": False,
+        "is_holodesk": False,
+        "is_orc_acid": False,
+        "regular_cols": [],
+        "partition_kind": "none",  # none | hive | range | list
+        "partition_cols": [],
+        "range_items": [],
+        "list_items": [],
+        "has_subpartitions": False,
+    }
+    if not text:
+        return out
 
-    items: List[PartitionRangeItem] = []
-    for m in _RANGE_PART_DEF_RE.finditer(ddl_text):
-        pname = m.group(1).strip()
-        braw = m.group(2).strip()
-        is_max = braw.upper() == "MAXVALUE"
-        bdate = None if is_max else try_parse_boundary_date(braw)
-        items.append(
-            PartitionRangeItem(
-                name=pname,
-                upper_bound_raw=braw,
-                upper_bound_date=bdate,
-                is_maxvalue=is_max,
-            )
-        )
-    if items:
-        items.sort(key=lambda x: (1 if x.is_maxvalue else 0, x.upper_bound_date or datetime.date.max, x.name))
-        prev_u: Optional[datetime.date] = None
-        for it in items:
-            it.lower_bound_date = prev_u
-            if not it.is_maxvalue and it.upper_bound_date is not None:
-                prev_u = it.upper_bound_date
-    return keys, items
+    low_ddl = text.lower()
+    if re.match(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW\b", text, re.IGNORECASE):
+        out["is_view"] = True
+    if re.match(r"^\s*CREATE\s+EXTERNAL\s+TABLE\b", text, re.IGNORECASE):
+        out["is_external"] = True
+    if any(tok in low_ddl for tok in _HOLODESK_STORAGE_TOKENS):
+        out["is_holodesk"] = True
+    if re.search(r"['\"]transactional['\"]\s*=\s*['\"]true['\"]", text, re.IGNORECASE):
+        out["is_orc_acid"] = True
+    if re.search(r"\bSUBPARTITIONED\s+BY\b|\bSUBPARTITION\s+", text, re.IGNORECASE):
+        out["has_subpartitions"] = True
+
+    # 1) 提取主列定义块 CREATE ... TABLE [IF NOT EXISTS] tbl ( ... )
+    m_tbl = re.search(
+        r"\bCREATE\s+(?:(?:EXTERNAL|TEMPORARY|TEMP|TRANSACTIONAL|HOLODESK)\s+)*TABLE\s+"
+        r"(?:IF\s+NOT\s+EXISTS\s+)?(?:`[^`]+`|\"[^\"]+\"|[A-Za-z0-9_$.]+)(?:\s*\.\s*(?:`[^`]+`|\"[^\"]+\"|[A-Za-z0-9_$]+))?\s*\(",
+        text,
+        re.IGNORECASE,
+    )
+    tail_start = 0
+    if m_tbl:
+        open_idx = m_tbl.end() - 1
+        close_idx = _find_matching_paren(text, open_idx)
+        if close_idx != -1:
+            col_block = text[open_idx + 1 : close_idx]
+            seen_reg: set[str] = set()
+            reg_cols: List[ColumnMeta] = []
+            for seg in _split_top_level_csv(col_block):
+                extracted = _extract_col_name_and_type(seg)
+                if not extracted:
+                    continue
+                cname, ctype = extracted
+                if cname.lower() not in seen_reg:
+                    seen_reg.add(cname.lower())
+                    reg_cols.append(ColumnMeta(name=cname, raw_type=ctype, ordinal=len(reg_cols) + 1))
+            out["regular_cols"] = reg_cols
+            tail_start = close_idx + 1
+
+    # 2) 提取 PARTITIONED BY [RANGE|LIST|SINGLE VALUE]? (...) 及后续分区定义块
+    tail = text[tail_start:]
+    m_part = re.search(r"\bPARTITIONED\s+BY\s+(?:(RANGE|LIST|SINGLE\s+VALUE|VALUE)\s*)?\(", tail, re.IGNORECASE)
+    if m_part:
+        explicit_kind = re.sub(r"\s+", " ", (m_part.group(1) or "").strip().lower())
+        p_kind = explicit_kind if explicit_kind in ("range", "list") else "hive"
+        out["partition_kind"] = p_kind
+
+        p_open = m_part.end() - 1
+        p_close = _find_matching_paren(tail, p_open)
+        if p_close != -1:
+            p_block = tail[p_open + 1 : p_close]
+            p_cols: List[ColumnMeta] = []
+            seen_p: set[str] = set()
+            for seg in _split_top_level_csv(p_block):
+                extracted = _extract_col_name_and_type(seg)
+                if not extracted:
+                    continue
+                pk_name, pk_type = extracted
+                if pk_name.lower() not in seen_p:
+                    seen_p.add(pk_name.lower())
+                    p_cols.append(
+                        ColumnMeta(
+                            name=pk_name,
+                            raw_type=pk_type,
+                            ordinal=len(out["regular_cols"]) + len(p_cols) + 1,
+                            is_partition_key=True,
+                        )
+                    )
+            out["partition_cols"] = p_cols
+
+            # 解析紧随其后的 RANGE / LIST 分区边界块: (PARTITION p1 VALUES LESS THAN (...), ...)
+            after_keys = tail[p_close + 1 :]
+            if p_kind in ("range", "list"):
+                m_defs_open = re.match(r"\s*\(", after_keys)
+                if m_defs_open:
+                    d_open = m_defs_open.end() - 1
+                    d_close = _find_matching_paren(after_keys, d_open)
+                    defs_block = after_keys[d_open + 1 : d_close] if d_close != -1 else after_keys[d_open + 1 :]
+                else:
+                    defs_block = after_keys
+
+                if p_kind == "range":
+                    items: List[PartitionRangeItem] = []
+                    for pm in re.finditer(
+                        r"\bPARTITION\s+(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z0-9_$]+))\s+VALUES\s+LESS\s+THAN\s*\(",
+                        defs_block,
+                        re.IGNORECASE,
+                    ):
+                        pname = clean_column_name_input(pm.group(1) or pm.group(2) or pm.group(3) or "")
+                        v_open = pm.end() - 1
+                        v_close = _find_matching_paren(defs_block, v_open)
+                        if not pname or v_close == -1:
+                            continue
+                        braw = defs_block[v_open + 1 : v_close].strip()
+                        is_max = braw.upper() == "MAXVALUE"
+                        bdate = None if is_max else try_parse_boundary_date(braw)
+                        items.append(
+                            PartitionRangeItem(
+                                name=pname,
+                                upper_bound_raw=braw,
+                                upper_bound_date=bdate,
+                                is_maxvalue=is_max,
+                            )
+                        )
+                    if items:
+                        items.sort(key=lambda x: (1 if x.is_maxvalue else 0, x.upper_bound_date or datetime.date.max, x.name))
+                        prev_u: Optional[datetime.date] = None
+                        for it in items:
+                            it.lower_bound_date = prev_u
+                            if not it.is_maxvalue and it.upper_bound_date is not None:
+                                prev_u = it.upper_bound_date
+                    out["range_items"] = items
+                elif p_kind == "list":
+                    l_items: List[PartitionRangeItem] = []
+                    for pm in re.finditer(
+                        r"\bPARTITION\s+(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z0-9_$]+))\s+VALUES\s+(?:IN\s*)?\(",
+                        defs_block,
+                        re.IGNORECASE,
+                    ):
+                        pname = clean_column_name_input(pm.group(1) or pm.group(2) or pm.group(3) or "")
+                        v_open = pm.end() - 1
+                        v_close = _find_matching_paren(defs_block, v_open)
+                        if not pname or v_close == -1:
+                            continue
+                        raw_vals = defs_block[v_open + 1 : v_close].strip()
+                        val_tokens = [v.strip() for v in _split_top_level_csv(raw_vals) if v.strip()]
+                        is_def = any(v.upper() == "DEFAULT" for v in val_tokens)
+                        l_items.append(
+                            PartitionRangeItem(
+                                name=pname,
+                                upper_bound_raw=raw_vals,
+                                is_default=is_def,
+                                list_values=val_tokens,
+                            )
+                        )
+                    out["list_items"] = l_items
+
+    return out
+
+
+def parse_inceptor_create_table_range_partitions(ddl_text: str) -> Tuple[List[str], List[PartitionRangeItem]]:
+    """从 `SHOW CREATE TABLE` 文本中解析 Range 分区键与各分区上界（兼容带括号类型如 VARCHAR(8) 与 TO_DATE 边界）."""
+    parsed = parse_inceptor_create_table_ddl(ddl_text)
+    if parsed["partition_kind"] != "range":
+        return ([], [])
+    keys = [c.name for c in parsed["partition_cols"]]
+    return (keys, list(parsed["range_items"]))
+
+
+def parse_inceptor_create_table_list_partitions(ddl_text: str) -> Tuple[List[str], List[PartitionRangeItem]]:
+    """从 `SHOW CREATE TABLE` 文本中解析 List 分区键与各分区枚举值."""
+    parsed = parse_inceptor_create_table_ddl(ddl_text)
+    if parsed["partition_kind"] != "list":
+        return ([], [])
+    keys = [c.name for c in parsed["partition_cols"]]
+    return (keys, list(parsed["list_items"]))
+
+
+def parse_show_partitions_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, Any]:
+    """解析 `SHOW PARTITIONS db.tbl` 输出中的 Hive 单/多级分区键名顺序及各键样本值（自动 URL 解码并过滤默认分区）."""
+    inferred_keys: List[str] = []
+    values_by_key: Dict[str, List[str]] = {}
+    seen_vals_by_key: Dict[str, set[str]] = {}
+
+    for row in rows or ():
+        if not row or row[0] is None:
+            continue
+        spec = str(row[0]).strip()
+        if not spec or "=" not in spec:
+            continue
+        segs = [s.strip() for s in spec.split("/") if s.strip() and "=" in s]
+        if not segs:
+            continue
+        row_keys: List[str] = []
+        for seg in segs:
+            k_raw, v_raw = seg.split("=", 1)
+            k = clean_column_name_input(k_raw)
+            v = _url_unquote(v_raw.strip()).strip().strip("'\"")
+            if not _is_plausible_col_ident(k):
+                continue
+            row_keys.append(k)
+            if not v or v == _HIVE_DEFAULT_PARTITION or v.lower() in ("null", "none"):
+                continue
+            kl = k.lower()
+            seen = seen_vals_by_key.setdefault(kl, set())
+            if v not in seen:
+                seen.add(v)
+                values_by_key.setdefault(kl, []).append(v)
+        if row_keys and not inferred_keys:
+            inferred_keys = row_keys
+
+    return {
+        "keys": inferred_keys,
+        "values_by_key": values_by_key,
+    }
 
 
 class InceptorDialectAdapter(DialectAdapter):
@@ -334,6 +979,19 @@ class InceptorDialectAdapter(DialectAdapter):
                 names.append(tname)
         return names
 
+    def _candidate_table_refs(self, db: str, tbl: str) -> List[str]:
+        clean_db = str(db or "").strip().strip("`").strip('"')
+        clean_tbl = str(tbl or "").strip().strip("`").strip('"')
+        if not clean_tbl:
+            return []
+        plain_fq = (
+            f"{self._safe_plain_or_quoted(clean_db)}.{self._safe_plain_or_quoted(clean_tbl)}"
+            if clean_db
+            else self._safe_plain_or_quoted(clean_tbl)
+        )
+        quoted_fq = self.format_fq_table(clean_db, clean_tbl)
+        return [plain_fq] if plain_fq == quoted_fq else [plain_fq, quoted_fq]
+
     def _describe_formatted_rows(
         self,
         session: ManagedDbSession,
@@ -341,14 +999,7 @@ class InceptorDialectAdapter(DialectAdapter):
         tbl: str,
     ) -> Optional[List[Tuple[Any, ...]]]:
         """探测单表 DESCRIBE FORMATTED（自然标识符优先，失败回退反引号；表不存在返回 None，连接/驱动异常直抛）."""
-        clean_db = str(db or "").strip().strip("`").strip('"')
-        clean_tbl = str(tbl or "").strip().strip("`").strip('"')
-        if not clean_tbl:
-            return None
-        plain_fq = f"{self._safe_plain_or_quoted(clean_db)}.{self._safe_plain_or_quoted(clean_tbl)}" if clean_db else self._safe_plain_or_quoted(clean_tbl)
-        quoted_fq = self.format_fq_table(clean_db, clean_tbl)
-        candidates = [plain_fq] if plain_fq == quoted_fq else [plain_fq, quoted_fq]
-        for fq in candidates:
+        for fq in self._candidate_table_refs(db, tbl):
             try:
                 rows = session.query_all(f"DESCRIBE FORMATTED {fq}")
                 if rows:
@@ -359,23 +1010,70 @@ class InceptorDialectAdapter(DialectAdapter):
                 continue
         return None
 
+    def _describe_table_rows(
+        self,
+        session: ManagedDbSession,
+        db: str,
+        tbl: str,
+    ) -> Tuple[Optional[List[Tuple[Any, ...]]], bool, str]:
+        """探测单表结构：优先 DESCRIBE FORMATTED（自然标识符 -> 反引号），失败自动降级 DESCRIBE。
+
+        返回 (rows, used_plain_describe_fallback, last_error_msg)。
+        """
+        candidates = self._candidate_table_refs(db, tbl)
+        if not candidates:
+            return (None, False, "表名为空")
+
+        last_err = ""
+        for fq in candidates:
+            try:
+                rows = session.query_all(f"DESCRIBE FORMATTED {fq}")
+                if rows:
+                    return (rows, False, "")
+            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
+            except Exception as exc:
+                last_err = str(exc)
+                continue
+
+        for fq in candidates:
+            try:
+                rows = session.query_all(f"DESCRIBE {fq}")
+                if rows:
+                    return (rows, True, "")
+            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
+            except Exception as exc:
+                if not last_err:
+                    last_err = str(exc)
+                continue
+
+        return (None, False, last_err)
+
     def _show_create_table_text(
         self,
         session: ManagedDbSession,
         db: str,
         tbl: str,
+        *,
+        prefer_probe: bool = False,
     ) -> str:
-        """执行 SHOW CREATE TABLE 并拼接完整建表 DDL."""
-        clean_db = str(db or "").strip().strip("`").strip('"')
-        clean_tbl = str(tbl or "").strip().strip("`").strip('"')
-        if not clean_tbl:
-            return ""
-        plain_fq = f"{self._safe_plain_or_quoted(clean_db)}.{self._safe_plain_or_quoted(clean_tbl)}" if clean_db else self._safe_plain_or_quoted(clean_tbl)
-        quoted_fq = self.format_fq_table(clean_db, clean_tbl)
-        candidates = [plain_fq] if plain_fq == quoted_fq else [plain_fq, quoted_fq]
+        """执行 SHOW CREATE TABLE 并拼接完整建表 DDL（自然标识符优先，失败回退反引号）."""
+        candidates = self._candidate_table_refs(db, tbl)
         for fq in candidates:
+            sql = f"SHOW CREATE TABLE {fq}"
+            if prefer_probe:
+                try:
+                    rows = session.probe_all(sql)
+                    text = "\n".join(str(r[0]) for r in (rows or ()) if r and r[0] is not None).strip()
+                    if text:
+                        return text
+                except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                    raise
+                except Exception:
+                    pass
             try:
-                rows = session.query_all(f"SHOW CREATE TABLE {fq}")
+                rows = session.query_all(sql)
                 text = "\n".join(str(r[0]) for r in (rows or ()) if r and r[0] is not None).strip()
                 if text:
                     return text
@@ -384,6 +1082,58 @@ class InceptorDialectAdapter(DialectAdapter):
             except Exception:
                 continue
         return ""
+
+    def _show_partitions_rows(
+        self,
+        session: ManagedDbSession,
+        db: str,
+        tbl: str,
+    ) -> List[Tuple[Any, ...]]:
+        """轻量探测 SHOW PARTITIONS（纯 MetaStore 元数据查询，零全表扫描，兼容 strict 模式）."""
+        for fq in self._candidate_table_refs(db, tbl):
+            rows = session.probe_all(f"SHOW PARTITIONS {fq}")
+            if rows:
+                return rows
+        return []
+
+    def _probe_select_star_columns(
+        self,
+        session: ManagedDbSession,
+        db: str,
+        tbl: str,
+    ) -> Optional[List[Tuple[str, str]]]:
+        """零行编译期列结构探测 `SELECT * FROM db.tbl WHERE 1=0`（覆盖普通列与全部单值/范围/列表分区列）."""
+        probe_fn = getattr(session, "probe_query_columns", None)
+        if not callable(probe_fn):
+            return None
+        for fq in self._candidate_table_refs(db, tbl):
+            cols = probe_fn(f"SELECT * FROM {fq} WHERE 1=0")
+            if cols is not None and len(cols) > 0:
+                return cols
+        return None
+
+    def _probe_single_column_exists(
+        self,
+        session: ManagedDbSession,
+        db: str,
+        tbl: str,
+        col_name: str,
+    ) -> Optional[Tuple[str, str]]:
+        """兜底单列存在性探测 `SELECT `col` FROM db.tbl WHERE 1=0`（防止极端驱动裁剪元数据导致误报缺失字段）."""
+        clean_col = clean_column_name_input(col_name)
+        if not clean_col:
+            return None
+        probe_fn = getattr(session, "probe_query_columns", None)
+        if not callable(probe_fn):
+            return None
+        qcol = self.quote_ident(clean_col)
+        for fq in self._candidate_table_refs(db, tbl):
+            cols = probe_fn(f"SELECT {qcol} FROM {fq} WHERE 1=0")
+            if cols is not None:
+                if cols:
+                    return (cols[0][0] or clean_col, cols[0][1] or "")
+                return (clean_col, "")
+        return None
 
     def resolve_tables(
         self,
@@ -467,8 +1217,12 @@ class InceptorDialectAdapter(DialectAdapter):
                 continue
             if (sp.lower(), tp.lower()) in matched_low:
                 continue
-            desc = self._describe_formatted_rows(session, sp, tp)
-            if desc or self._show_create_table_text(session, sp, tp):
+            desc, _, _ = self._describe_table_rows(session, sp, tp)
+            if (
+                desc
+                or self._show_create_table_text(session, sp, tp, prefer_probe=True)
+                or self._probe_select_star_columns(session, sp, tp)
+            ):
                 key = (sp, tp)
                 if key not in seen:
                     seen.add(key)
@@ -477,6 +1231,21 @@ class InceptorDialectAdapter(DialectAdapter):
 
         matched.sort(key=lambda x: (x[0].lower(), x[1].lower()))
         return matched
+
+    @staticmethod
+    def _pick_better_type(cur_type: str, new_type: str) -> str:
+        c = str(cur_type or "").strip()
+        n = str(new_type or "").strip()
+        if not n or n.lower() == "unknown":
+            return c
+        if not c or c.lower() == "unknown":
+            return n
+        # 优先保留带精度/长度声明的精确类型（如 varchar(8) 优于裸 varchar/string）
+        if "(" in n and "(" not in c:
+            return n
+        if c.lower() == "string" and n.lower() != "string":
+            return n
+        return c
 
     def inspect_table(
         self,
@@ -492,27 +1261,66 @@ class InceptorDialectAdapter(DialectAdapter):
             table_name=table_name,
             sql_compatibility=self.sql_compatibility or ("ARGODB" if self.db_type == "ARGODB" else "INCEPTOR"),
         )
-        fq = self.format_fq_table(schema_name, table_name)
+        target_col_clean = clean_column_name_input(date_column)
+        target_col_low = target_col_clean.lower()
+
+        # Layer 1：DESCRIBE FORMATTED（自然标识符优先 -> 反引号），受限时自动降级 DESCRIBE
         try:
-            desc_rows = session.query_all(f"DESCRIBE FORMATTED {fq}")
+            desc_rows, used_plain_desc, desc_err = self._describe_table_rows(session, schema_name, table_name)
         except Exception as exc:
             meta.blockers.append(f"无法探测表结构 (DESCRIBE FORMATTED 失败): {exc}")
             return meta
 
-        parsed = parse_describe_formatted_rows(desc_rows)
-        table_type = parsed["table_type"]
-        params = parsed["table_params"]
-        sinfo = parsed["storage_info"]
+        parsed = (
+            parse_describe_formatted_rows(desc_rows)
+            if desc_rows
+            else {
+                "regular_cols": [],
+                "hive_part_cols": [],
+                "range_part_cols": [],
+                "range_part_col_metas": [],
+                "list_part_cols": [],
+                "list_part_col_metas": [],
+                "has_subpartitions": False,
+                "table_type": "MANAGED_TABLE",
+                "table_params": {},
+                "storage_info": {},
+                "col_comments": {},
+                "bucket_cols": [],
+                "num_buckets": 0,
+            }
+        )
 
-        if "VIEW" in table_type:
+        # Layer 2：始终在字段校验之前轻探 SHOW CREATE TABLE，同步提取完整普通列、单值/Range/List 分区键及存储引擎
+        ddl_text = ""
+        try:
+            ddl_text = self._show_create_table_text(session, schema_name, table_name, prefer_probe=True)
+        except Exception:
+            ddl_text = ""
+        ddl_parsed = parse_inceptor_create_table_ddl(ddl_text)
+
+        # 若 Layer 1 与 Layer 2 均为空，尝试 Layer 3 零行编译期探测后再决定是否报错
+        runtime_cols: Optional[List[Tuple[str, str]]] = None
+        if not desc_rows and not ddl_text:
+            runtime_cols = self._probe_select_star_columns(session, schema_name, table_name)
+            if not runtime_cols:
+                err_msg = desc_err or "表不存在或无访问权限"
+                meta.blockers.append(f"无法探测表结构 (DESCRIBE FORMATTED 失败): {err_msg}")
+                return meta
+
+        table_type = str(parsed.get("table_type") or "MANAGED_TABLE").upper()
+        params = dict(parsed.get("table_params") or {})
+        sinfo = dict(parsed.get("storage_info") or {})
+
+        if "VIEW" in table_type or ddl_parsed["is_view"]:
             meta.object_type = "VIEW"
             meta.blockers.append("目标对象为虚拟视图 (VIRTUAL_VIEW)，无法执行写入复制")
             return meta
-        if "EXTERNAL" in table_type:
+        if "EXTERNAL" in table_type or ddl_parsed["is_external"]:
             meta.object_type = "EXTERNAL_TABLE"
             meta.warnings.append("目标表为外部表 (EXTERNAL_TABLE)，请确认存储目录写权限与下游共享影响")
 
-        # 识别存储引擎：ArgoDB Holodesk / ORC ACID / 普通非 ACID Hive
+        # 统一识别存储引擎：ArgoDB Holodesk / Stargate / ORC ACID / 普通非 ACID Hive
         joined_storage = " ".join(
             [
                 str(params.get("storage_handler") or ""),
@@ -521,10 +1329,12 @@ class InceptorDialectAdapter(DialectAdapter):
                 str(sinfo.get("inputformat") or ""),
                 str(sinfo.get("outputformat") or ""),
                 str(sinfo.get("serde library") or ""),
+                " ".join(str(k) for k in params.keys()),
+                " ".join(str(v) for v in params.values()),
             ]
         ).lower()
-        is_holodesk = any(k in joined_storage for k in ("holodesk", "argodb", "inceptor.crud"))
-        is_orc_acid = str(params.get("transactional") or "").strip().lower() == "true"
+        is_holodesk = ddl_parsed["is_holodesk"] or any(tok in joined_storage for tok in _HOLODESK_STORAGE_TOKENS)
+        is_orc_acid = ddl_parsed["is_orc_acid"] or str(params.get("transactional") or "").strip().lower() == "true"
 
         if is_holodesk:
             meta.storage_engine = "HOLODESK"
@@ -539,94 +1349,260 @@ class InceptorDialectAdapter(DialectAdapter):
             meta.storage_engine = "HIVE_NON_ACID"
             meta.is_transactional = False
 
-        # 合并普通列、Hive 分区列与可能仅出现在 # Range Partition Information 中的列
-        regular_cols: List[ColumnMeta] = parsed["regular_cols"]
-        hive_part_cols: List[ColumnMeta] = parsed["hive_part_cols"]
-        range_part_col_metas: List[ColumnMeta] = parsed.get("range_part_col_metas") or []
-        all_cols: List[ColumnMeta] = list(regular_cols) + list(hive_part_cols)
-        known_names_low = {c.name.lower() for c in all_cols}
-        for rc in range_part_col_metas:
-            if rc.name.lower() not in known_names_low:
-                all_cols.append(rc)
-                known_names_low.add(rc.name.lower())
+        # 汇聚所有来源的列类型字典（优先保留精确类型如 varchar(8)）
+        type_by_low: Dict[str, str] = {}
+        for cm in (
+            list(parsed["regular_cols"])
+            + list(parsed["hive_part_cols"])
+            + list(parsed["range_part_col_metas"])
+            + list(parsed["list_part_col_metas"])
+            + list(ddl_parsed["regular_cols"])
+            + list(ddl_parsed["partition_cols"])
+        ):
+            kl = cm.name.lower()
+            type_by_low[kl] = self._pick_better_type(type_by_low.get(kl, ""), cm.raw_type)
 
+        # 判定权威分区形态（SHOW CREATE TABLE 优先于 DESCRIBE FORMATTED，防 TDH 把 Range/List 键放入 # Partition Information）
+        ddl_pkind = str(ddl_parsed["partition_kind"] or "none")
+        if ddl_pkind in ("range", "list", "hive"):
+            part_kind = ddl_pkind
+        elif parsed["range_part_cols"]:
+            part_kind = "range"
+        elif parsed["list_part_cols"]:
+            part_kind = "list"
+        elif parsed["hive_part_cols"]:
+            part_kind = "hive"
+        else:
+            part_kind = "none"
+
+        has_subparts = bool(ddl_parsed["has_subpartitions"] or parsed.get("has_subpartitions"))
+
+        # 合并普通列与分区列（严格去重，并补齐缺失的列类型）
+        reg_merged: List[ColumnMeta] = []
+        reg_seen: set[str] = set()
+        for cm in list(parsed["regular_cols"]) + list(ddl_parsed["regular_cols"]):
+            kl = cm.name.lower()
+            if kl not in reg_seen:
+                reg_seen.add(kl)
+                reg_merged.append(
+                    ColumnMeta(
+                        name=cm.name,
+                        raw_type=type_by_low.get(kl, cm.raw_type),
+                        ordinal=len(reg_merged) + 1,
+                    )
+                )
+
+        # 按权威顺序合并分区键
+        raw_part_sources: List[ColumnMeta] = []
+        if ddl_parsed["partition_cols"]:
+            raw_part_sources.extend(ddl_parsed["partition_cols"])
+        if part_kind == "range":
+            raw_part_sources.extend(parsed["range_part_col_metas"])
+            raw_part_sources.extend(parsed["hive_part_cols"])
+        elif part_kind == "list":
+            raw_part_sources.extend(parsed["list_part_col_metas"])
+            raw_part_sources.extend(parsed["hive_part_cols"])
+        elif part_kind == "hive":
+            raw_part_sources.extend(parsed["hive_part_cols"])
+
+        part_merged: List[ColumnMeta] = []
+        part_seen: set[str] = set()
+        for pm in raw_part_sources:
+            kl = pm.name.lower()
+            if kl not in part_seen:
+                part_seen.add(kl)
+                part_merged.append(
+                    ColumnMeta(
+                        name=pm.name,
+                        raw_type=type_by_low.get(kl, pm.raw_type),
+                        ordinal=len(reg_merged) + len(part_merged) + 1,
+                        is_partition_key=True,
+                    )
+                )
+
+        # 构造去重后的 all_cols、regular_cols_final、hive_part_cols_final
+        if part_kind == "hive":
+            hive_part_cols_final = list(part_merged)
+            hive_low = {c.name.lower() for c in hive_part_cols_final}
+            regular_cols_final = [c for c in reg_merged if c.name.lower() not in hive_low]
+            all_cols: List[ColumnMeta] = list(regular_cols_final) + list(hive_part_cols_final)
+        elif part_kind in ("range", "list"):
+            hive_part_cols_final = []
+            part_low = {c.name.lower() for c in part_merged}
+            all_cols = []
+            seen_all: set[str] = set()
+            for c in reg_merged:
+                kl = c.name.lower()
+                if kl not in seen_all:
+                    seen_all.add(kl)
+                    c.is_partition_key = kl in part_low
+                    all_cols.append(c)
+            for pm in part_merged:
+                kl = pm.name.lower()
+                if kl not in seen_all:
+                    seen_all.add(kl)
+                    all_cols.append(pm)
+            regular_cols_final = list(all_cols)
+        else:
+            hive_part_cols_final = []
+            regular_cols_final = list(reg_merged)
+            all_cols = list(reg_merged)
+
+        # Layer 3：若列清单为空、尚未匹配到目标日期列、或日期列缺少类型，使用零行 SELECT * WHERE 1=0 探针补全
+        found_col = next((c for c in all_cols if c.name.lower() == target_col_low), None)
+        discovered_via_runtime = False
+        if not all_cols or found_col is None or not str(found_col.raw_type or "").strip() or found_col.raw_type.lower() == "unknown":
+            if runtime_cols is None:
+                runtime_cols = self._probe_select_star_columns(session, schema_name, table_name)
+            if runtime_cols:
+                existing_map = {c.name.lower(): c for c in all_cols}
+                for r_name, r_type in runtime_cols:
+                    rl = r_name.lower()
+                    if rl in existing_map:
+                        existing_map[rl].raw_type = self._pick_better_type(existing_map[rl].raw_type, r_type)
+                    else:
+                        new_cm = ColumnMeta(name=r_name, raw_type=r_type, ordinal=len(all_cols) + 1)
+                        all_cols.append(new_cm)
+                        regular_cols_final.append(new_cm)
+                        existing_map[rl] = new_cm
+                        discovered_via_runtime = True
+                found_col = existing_map.get(target_col_low)
+
+        # Layer 4：终极兜底单列存在性探针 SELECT `date_column` FROM db.tbl WHERE 1=0（杜绝任何驱动/格式差异误报缺失）
+        if found_col is None and target_col_clean:
+            probed_one = self._probe_single_column_exists(session, schema_name, table_name, target_col_clean)
+            if probed_one is not None:
+                p_name, p_type = probed_one
+                new_cm = ColumnMeta(name=p_name or target_col_clean, raw_type=p_type, ordinal=len(all_cols) + 1)
+                all_cols.append(new_cm)
+                regular_cols_final.append(new_cm)
+                found_col = new_cm
+                discovered_via_runtime = True
+
+        # 当 DESCRIBE/SHOW CREATE 缺失分区段落时，借助 SHOW PARTITIONS 零扫描还原 Hive 分区键（如权限受限降级 DESCRIBE 场景）
+        cached_sp_parsed: Optional[Dict[str, Any]] = None
+        if part_kind == "none" and (used_plain_desc or not ddl_text or discovered_via_runtime):
+            sp_rows = self._show_partitions_rows(session, schema_name, table_name)
+            if sp_rows:
+                cached_sp_parsed = parse_show_partitions_rows(sp_rows)
+                inferred_keys = list(cached_sp_parsed.get("keys") or [])
+                if inferred_keys:
+                    part_kind = "hive"
+                    by_low = {c.name.lower(): c for c in all_cols}
+                    hive_part_cols_final = []
+                    for pk in inferred_keys:
+                        pkl = pk.lower()
+                        cm_hit = by_low.get(pkl)
+                        if cm_hit is not None:
+                            cm_hit.is_partition_key = True
+                            hive_part_cols_final.append(cm_hit)
+                        else:
+                            cm_new = ColumnMeta(
+                                name=pk,
+                                raw_type=type_by_low.get(pkl, ""),
+                                ordinal=len(all_cols) + 1,
+                                is_partition_key=True,
+                            )
+                            all_cols.append(cm_new)
+                            by_low[pkl] = cm_new
+                            hive_part_cols_final.append(cm_new)
+                    hive_low = {c.name.lower() for c in hive_part_cols_final}
+                    regular_cols_final = [c for c in all_cols if c.name.lower() not in hive_low]
+                    all_cols = list(regular_cols_final) + list(hive_part_cols_final)
+                    found_col = next((c for c in all_cols if c.name.lower() == target_col_low), None)
+
+        # 归并序号并挂载至 meta
+        for idx_c, cm in enumerate(all_cols, start=1):
+            cm.ordinal = idx_c
         meta.columns = all_cols
-        meta.extra["regular_columns"] = [c.name for c in regular_cols]
-        meta.extra["hive_part_columns"] = [c.name for c in hive_part_cols]
+        meta.extra["regular_columns"] = [c.name for c in regular_cols_final]
+        meta.extra["hive_part_columns"] = [c.name for c in hive_part_cols_final]
+        if cached_sp_parsed is not None:
+            meta.extra["_show_partitions_parsed"] = cached_sp_parsed
 
-        target_col_low = str(date_column or "").strip().lower()
-        for cm in all_cols:
-            if cm.name.lower() == target_col_low:
-                meta.date_column = cm
-                break
+        meta.date_column = found_col
         if meta.date_column is None:
-            meta.blockers.append(f"缺失日期字段 [{date_column}]")
+            if all_cols:
+                preview = ", ".join(c.name for c in all_cols[:12])
+                more = f" 等共 {len(all_cols)} 列" if len(all_cols) > 12 else ""
+                meta.blockers.append(f"缺失日期字段 [{date_column}]（已识别列: {preview}{more}）")
+            else:
+                meta.blockers.append(f"缺失日期字段 [{date_column}]（未能识别到该表任何列，请核查表名或权限）")
             return meta
 
-        # 始终轻探 SHOW CREATE TABLE（用于兜底识别 STORED AS HOLODESK / transactional=true 与 PARTITIONED BY RANGE，
-        # 避免不同 TDH 版本 DESCRIBE FORMATTED 将 Range 分区列放在 # Partition Information 下导致误判）
-        ddl_rows = session.probe_all(f"SHOW CREATE TABLE {fq}") or []
-        ddl_text = "\n".join(str(r[0]) for r in ddl_rows if r and r[0])
-
-        if ddl_text:
-            low_ddl = ddl_text.lower()
-            if "stored as holodesk" in low_ddl:
-                meta.storage_engine = "HOLODESK"
-                meta.is_transactional = True
-            elif (
-                '"transactional"="true"' in low_ddl
-                or "'transactional'='true'" in low_ddl
-                or '"transactional" = "true"' in low_ddl
-                or "'transactional' = 'true'" in low_ddl
-            ):
-                if meta.storage_engine != "HOLODESK":
-                    meta.storage_engine = "ORC_ACID"
-                meta.is_transactional = True
-
-        # 探测分区形态：优先识别 PARTITIONED BY RANGE，其次为 Hive 单键/多键分区
-        pinfo = PartitionInfo()
-        is_range_ddl = bool(ddl_text and re.search(r"PARTITIONED\s+BY\s+RANGE", ddl_text, re.IGNORECASE))
-        if is_range_ddl:
-            rkeys, ritems = parse_inceptor_create_table_range_partitions(ddl_text)
-            if not rkeys and parsed["range_part_cols"]:
-                rkeys = list(parsed["range_part_cols"])
-            elif not rkeys and hive_part_cols:
-                rkeys = [c.name for c in hive_part_cols]
+        # 构建精确 PartitionInfo（全覆盖 hive_single / hive_multi / range / list / subpartition）
+        pinfo = PartitionInfo(has_subpartitions=has_subparts)
+        if part_kind == "range":
+            rkeys = [c.name for c in part_merged] or list(parsed["range_part_cols"])
+            ritems = list(ddl_parsed["range_items"])
             pinfo.is_partitioned = True
             pinfo.strategy = "range"
             pinfo.partition_keys = rkeys
             pinfo.date_col_is_partition_key = len(rkeys) == 1 and rkeys[0].lower() == target_col_low
             pinfo.has_maxvalue_partition = any(it.is_maxvalue for it in ritems)
             pinfo.partitions = ritems
+            rkey_lows = {k.lower() for k in rkeys}
             for cm in meta.columns:
-                if cm.name.lower() in {k.lower() for k in rkeys}:
+                if cm.name.lower() in rkey_lows:
                     cm.is_partition_key = True
-            # 若 TDH 将 Range 键归入 hive_part_cols，清空 hive_part_columns 避免误按 Hive 动态分区语法拼接
             meta.extra["hive_part_columns"] = []
-        elif hive_part_cols:
+        elif part_kind == "list":
+            lkeys = [c.name for c in part_merged] or list(parsed["list_part_cols"])
+            litems = list(ddl_parsed["list_items"])
             pinfo.is_partitioned = True
-            pinfo.partition_keys = [c.name for c in hive_part_cols]
-            pinfo.strategy = "hive_single" if len(hive_part_cols) == 1 else "hive_multi"
-            pinfo.date_col_is_partition_key = any(c.name.lower() == target_col_low for c in hive_part_cols)
-            meta.extra["date_col_is_first_part_key"] = hive_part_cols[0].name.lower() == target_col_low
-        elif parsed["range_part_cols"]:
+            pinfo.strategy = "list"
+            pinfo.partition_keys = lkeys
+            pinfo.date_col_is_partition_key = len(lkeys) == 1 and lkeys[0].lower() == target_col_low
+            pinfo.has_default_partition = any(it.is_default for it in litems)
+            pinfo.partitions = litems
+            lkey_lows = {k.lower() for k in lkeys}
+            for cm in meta.columns:
+                if cm.name.lower() in lkey_lows:
+                    cm.is_partition_key = True
+            meta.extra["hive_part_columns"] = []
+        elif part_kind == "hive" and hive_part_cols_final:
             pinfo.is_partitioned = True
-            pinfo.strategy = "range"
-            pinfo.partition_keys = list(parsed["range_part_cols"])
-            pinfo.date_col_is_partition_key = (
-                len(pinfo.partition_keys) == 1 and pinfo.partition_keys[0].lower() == target_col_low
-            )
+            pinfo.partition_keys = [c.name for c in hive_part_cols_final]
+            pinfo.strategy = "hive_single" if len(hive_part_cols_final) == 1 else "hive_multi"
+            pinfo.date_col_is_partition_key = any(c.name.lower() == target_col_low for c in hive_part_cols_final)
+            meta.extra["date_col_is_first_part_key"] = hive_part_cols_final[0].name.lower() == target_col_low
+            hkey_lows = {c.name.lower() for c in hive_part_cols_final}
+            for cm in meta.columns:
+                if cm.name.lower() in hkey_lows:
+                    cm.is_partition_key = True
 
         meta.partition_info = pinfo
 
-        # 探测日期格式
+        # 探测日期格式（分区元数据零扫描优先 + VARCHAR/STRING/CHAR 精确探针）
         override = str((options or {}).get("date_format_override") or "auto")
-        fmt, src_desc, has_time = self.probe_date_format(
-            session, schema_name, table_name, meta.date_column, source_date, override=override
+        fmt, src_desc, has_time = self._probe_inceptor_date_format(
+            session, meta, source_date, override=override
         )
         meta.detected_date_format = fmt
         meta.format_detection_source = src_desc
         meta.has_non_midnight_time = has_time
+
+        # 若日期列类型未知但探测出字符日期格式，补齐为 string 确保下游生成字符串字面量而非 CAST(... AS DATE/TIMESTAMP)
+        if not str(meta.date_column.raw_type or "").strip() and fmt in (
+            DateFormatKind.YYYYMMDD,
+            DateFormatKind.YYYY_MM_DD,
+            DateFormatKind.YYYY_SLASH_MM_DD,
+            DateFormatKind.TIMESTAMP_RANGE,
+        ):
+            meta.date_column.raw_type = "string"
+
+        # 字符列声明长度与日期格式兼容性校验（如 VARCHAR(8) 强选 YYYY-MM-DD 提示风险）
+        decl_len = extract_string_type_length(meta.date_column.raw_type)
+        if decl_len is not None:
+            needed_len = (
+                8
+                if fmt == DateFormatKind.YYYYMMDD
+                else (10 if fmt in (DateFormatKind.YYYY_MM_DD, DateFormatKind.YYYY_SLASH_MM_DD) else (19 if fmt == DateFormatKind.TIMESTAMP_RANGE else 0))
+            )
+            if needed_len > 0 and decl_len < needed_len:
+                meta.warnings.append(
+                    f"日期字段类型 {meta.date_column.raw_type} 长度 ({decl_len}) 小于格式 {fmt.value} 所需长度 ({needed_len})，请核对日期格式策略"
+                )
 
         # 非 ACID 可写性检查（提前阻断无法安全清理目标日的非 ACID 非分区/非日期分区表）
         if not meta.is_transactional:
@@ -638,18 +1614,139 @@ class InceptorDialectAdapter(DialectAdapter):
                 meta.blockers.append(
                     "非 ACID Range 分区表未能解析到精确单日分区边界，无法安全执行截断或 DELETE"
                 )
+            elif pinfo.strategy == "list" and not pinfo.partitions:
+                meta.blockers.append(
+                    "非 ACID List 分区表未能解析到精确单日分区定义，无法安全执行截断或 DELETE"
+                )
         else:
             if meta.storage_engine == "ORC_ACID":
                 meta.warnings.append("ORC ACID 事务表：支持 ACID DELETE/INSERT 与分区覆写（注意集群需启用事务模式）")
             elif meta.storage_engine == "HOLODESK":
                 meta.warnings.append("ArgoDB Holodesk 表：原生支持 CRUD DELETE/INSERT 与多形态分区")
 
+        if pinfo.has_subpartitions:
+            meta.warnings.append("复合/二级子分区表：将避免直接截断或盲目新增父分区，优先采用安全 DML 路径")
         if pinfo.is_partitioned and pinfo.strategy == "hive_multi" and pinfo.date_col_is_partition_key:
             meta.warnings.append(
                 f"多键分区表 ({','.join(pinfo.partition_keys)})：执行时将自动启用动态分区 (hive.exec.dynamic.partition.mode=nonstrict)"
             )
 
         return meta
+
+    def _probe_inceptor_date_format(
+        self,
+        session: ManagedDbSession,
+        meta: TableInspectMeta,
+        source_date: datetime.date,
+        *,
+        override: str = "auto",
+    ) -> Tuple[DateFormatKind, str, bool]:
+        """星环 Inceptor 分区感知 & VARCHAR 优先日期格式探测器.
+
+        1. 优先尊重手工 override；
+        2. 无歧义字段类型（如 VARCHAR(8)/CHAR(8)/INT/DATE/TIMESTAMP）直接返回；
+        3. 若日期列为 Hive 单/多键分区键，优先通过 SHOW PARTITIONS（纯 MetaStore 零扫描，兼容 strict 模式）识别实际格式；
+        4. 否则按源日精确裁剪探针 (YYYYMMDD -> YYYY-MM-DD -> YYYY/MM/DD -> TIMESTAMP_RANGE) 检测；
+        5. 源日无数据时，若为 Range/List 分区键则优先从分区边界/枚举值推断格式（零扫描），最后回退跳过空串的样本行探针。
+        """
+        assert meta.date_column is not None
+        col = meta.date_column
+        ov = str(override or "auto").strip()
+        if ov and ov.lower() != "auto":
+            for k in DateFormatKind:
+                if k.value.lower() == ov.lower():
+                    return (k, "manual_override", k == DateFormatKind.TIMESTAMP_RANGE)
+
+        inferred, ambiguous = self.infer_date_format_from_type(col.raw_type, sql_compatibility=self.sql_compatibility)
+        if not ambiguous:
+            return (inferred, "column_type", inferred == DateFormatKind.TIMESTAMP_RANGE)
+
+        pinfo = meta.partition_info
+        col_low = col.name.lower()
+
+        # 1) Hive 单键/多键分区键：优先读取 SHOW PARTITIONS（零全表扫描，且规避 hive.mapred.mode=strict 报错）
+        if pinfo.is_partitioned and pinfo.strategy in ("hive_single", "hive_multi") and pinfo.date_col_is_partition_key:
+            sp_parsed = meta.extra.get("_show_partitions_parsed")
+            if not isinstance(sp_parsed, dict):
+                sp_rows = self._show_partitions_rows(session, meta.schema_name, meta.table_name)
+                sp_parsed = parse_show_partitions_rows(sp_rows) if sp_rows else {"keys": [], "values_by_key": {}}
+                meta.extra["_show_partitions_parsed"] = sp_parsed
+            part_vals: List[str] = list((sp_parsed.get("values_by_key") or {}).get(col_low) or [])
+            if part_vals:
+                src_ymd = source_date.strftime("%Y%m%d")
+                src_dash = source_date.strftime("%Y-%m-%d")
+                src_slash = source_date.strftime("%Y/%m/%d")
+                val_set = set(part_vals)
+                if src_ymd in val_set:
+                    return (DateFormatKind.YYYYMMDD, "show_partitions_source_probe", False)
+                if src_dash in val_set:
+                    return (DateFormatKind.YYYY_MM_DD, "show_partitions_source_probe", False)
+                if src_slash in val_set:
+                    return (DateFormatKind.YYYY_SLASH_MM_DD, "show_partitions_source_probe", False)
+                for pv in part_vals:
+                    if pv.startswith(f"{src_dash} ") or pv.startswith(f"{src_dash}T"):
+                        return (DateFormatKind.TIMESTAMP_RANGE, "show_partitions_source_probe", True)
+                # 源日分区尚不存在时，从最新已有分区值推断格式
+                for pv in reversed(part_vals):
+                    hit_cls = classify_date_string_sample(pv)
+                    if hit_cls is not None:
+                        return (hit_cls[0], "show_partitions_probe", hit_cls[1])
+
+        # 2) 按源日做精确分区裁剪探针（先试源日等值与字符串时间戳区间）
+        fq = self.format_fq_table(meta.schema_name, meta.table_name)
+        qcol = self.quote_ident(col.name)
+        for cand in (DateFormatKind.YYYYMMDD, DateFormatKind.YYYY_MM_DD, DateFormatKind.YYYY_SLASH_MM_DD):
+            lit = self.format_date_literal(source_date, cand, col.raw_type)
+            hit = session.probe_one(self.format_limit_one_query(f"SELECT 1 FROM {fq} WHERE {qcol} = {lit}"))
+            if hit:
+                return (cand, "source_date_probe", False)
+
+        if is_string_column_type(col.raw_type) or not str(col.raw_type or "").strip():
+            nxt = source_date + datetime.timedelta(days=1)
+            lo_s = f"'{source_date.strftime('%Y-%m-%d')} 00:00:00'"
+            hi_s = f"'{nxt.strftime('%Y-%m-%d')} 00:00:00'"
+            hit_ts = session.probe_one(
+                self.format_limit_one_query(f"SELECT 1 FROM {fq} WHERE {qcol} >= {lo_s} AND {qcol} < {hi_s}")
+            )
+            if hit_ts:
+                return (DateFormatKind.TIMESTAMP_RANGE, "source_date_ts_probe", True)
+
+        # 3) 若为 Range / List 分区键且源日无命中，从 DDL 分区边界或枚举值推断格式（零扫描）
+        if pinfo.is_partitioned and pinfo.date_col_is_partition_key and pinfo.partitions:
+            raw_tokens: List[str] = []
+            if pinfo.strategy == "range":
+                for pit in reversed(pinfo.partitions):
+                    if not pit.is_maxvalue and pit.upper_bound_raw:
+                        m_q = re.search(r"['\"]([^'\"]+)['\"]", pit.upper_bound_raw)
+                        raw_tokens.append(m_q.group(1) if m_q else pit.upper_bound_raw.strip())
+            elif pinfo.strategy == "list":
+                for pit in reversed(pinfo.partitions):
+                    for lv in pit.list_values:
+                        if lv.upper() == "DEFAULT":
+                            continue
+                        m_q = re.search(r"['\"]([^'\"]+)['\"]", lv)
+                        raw_tokens.append(m_q.group(1) if m_q else lv.strip())
+            for tok in raw_tokens:
+                hit_cls = classify_date_string_sample(tok)
+                if hit_cls is not None:
+                    return (hit_cls[0], "partition_bound_probe", hit_cls[1])
+
+        # 4) 跳过空串抽样非空样本行推断格式
+        sample_rows: Optional[List[Tuple[Any, ...]]] = None
+        if is_string_column_type(col.raw_type) or not str(col.raw_type or "").strip():
+            sample_rows = session.probe_all(
+                f"SELECT {qcol} FROM {fq} WHERE {qcol} IS NOT NULL AND TRIM({qcol}) <> '' LIMIT 5"
+            )
+        if not sample_rows:
+            sample_rows = session.probe_all(f"SELECT {qcol} FROM {fq} WHERE {qcol} IS NOT NULL LIMIT 5")
+        for srow in sample_rows or ():
+            if not srow:
+                continue
+            hit_cls = classify_date_string_sample(srow[0])
+            if hit_cls is not None:
+                return (hit_cls[0], "sample_row_probe", hit_cls[1])
+
+        return (inferred, "type_fallback", False)
 
     def _build_session_prep_steps(self, options: Dict[str, Any], *, need_dynamic_partition: bool = False) -> List[DayStepAction]:
         steps: List[DayStepAction] = []
@@ -697,13 +1794,18 @@ class InceptorDialectAdapter(DialectAdapter):
         del_sql = f"DELETE FROM {fq} WHERE {pred}"
 
         allow_part = bool(options.get("allow_partition_ops", True))
-        if not allow_part or not live_part.date_col_is_partition_key or any(
-            (not p.is_maxvalue and p.upper_bound_date is None) for p in live_part.partitions
+        if (
+            not allow_part
+            or live_part.has_subpartitions
+            or not live_part.date_col_is_partition_key
+            or any((not p.is_maxvalue and p.upper_bound_date is None) for p in live_part.partitions)
         ):
-            return (
-                "DELETE",
-                [DayStepAction(phase="CLEANUP", action_type="DELETE", sql=del_sql, description="按日 DELETE")],
-            )
+            if meta.is_transactional:
+                return (
+                    "DELETE",
+                    [DayStepAction(phase="CLEANUP", action_type="DELETE", sql=del_sql, description="按日 DELETE")],
+                )
+            raise RuntimeError(f"非 ACID Range 分区表 [{fq}] 无法执行安全单日分区截断，已阻断")
 
         nxt = target_date + datetime.timedelta(days=1)
         found: Optional[PartitionRangeItem] = None
@@ -777,6 +1879,109 @@ class InceptorDialectAdapter(DialectAdapter):
             )
         raise RuntimeError(f"非 ACID Range 分区表命中非单日分区 [{found.name}]，拒绝执行以避免误清空多日数据")
 
+    def _plan_list_cleanup(
+        self,
+        meta: TableInspectMeta,
+        live_part: PartitionInfo,
+        target_date: datetime.date,
+        options: Dict[str, Any],
+    ) -> Tuple[str, List[DayStepAction]]:
+        assert meta.date_column is not None
+        fq = self.format_fq_table(meta.schema_name, meta.table_name)
+        dcol = meta.date_column
+        fmt = meta.detected_date_format
+        pred = self.format_date_predicate(dcol.name, target_date, fmt, dcol.raw_type)
+        del_sql = f"DELETE FROM {fq} WHERE {pred}"
+
+        allow_part = bool(options.get("allow_partition_ops", True))
+        if not allow_part or live_part.has_subpartitions or not live_part.date_col_is_partition_key:
+            if meta.is_transactional:
+                return (
+                    "DELETE",
+                    [DayStepAction(phase="CLEANUP", action_type="DELETE", sql=del_sql, description="按日 DELETE")],
+                )
+            raise RuntimeError(f"非 ACID List 分区表 [{fq}] 无法执行安全单日分区截断，已阻断")
+
+        found: Optional[PartitionRangeItem] = None
+        for p in live_part.partitions:
+            if p.is_default:
+                continue
+            for lv in p.list_values:
+                d_val = try_parse_boundary_date(lv)
+                if d_val is not None and d_val == target_date:
+                    found = p
+                    break
+            if found is not None:
+                break
+
+        if found is None:
+            if live_part.has_default_partition:
+                if meta.is_transactional:
+                    return (
+                        "DELETE (DEFAULT List 分区)",
+                        [DayStepAction(phase="CLEANUP", action_type="DELETE", sql=del_sql, description="存在 DEFAULT List 分区，安全降级 ACID DELETE")],
+                    )
+                raise RuntimeError(f"非 ACID List 分区表 [{fq}] 存在 DEFAULT 分区，无法安全清理目标日数据")
+
+            existing_low = {p.name.lower() for p in live_part.partitions}
+            base_name = f"p_{target_date.strftime('%Y%m%d')}"
+            p_name = base_name
+            if p_name.lower() in existing_low:
+                for idx in range(1, 1000):
+                    cand = f"{base_name}_{idx}"
+                    if cand.lower() not in existing_low:
+                        p_name = cand
+                        break
+            val_lit = self.format_partition_bound_literal(target_date, fmt, dcol.raw_type)
+            live_part.partitions.append(
+                PartitionRangeItem(
+                    name=p_name,
+                    upper_bound_raw=val_lit,
+                    list_values=[val_lit],
+                )
+            )
+            return (
+                "ADD_PARTITION",
+                [
+                    DayStepAction(
+                        phase="CLEANUP",
+                        action_type="ADD_PARTITION",
+                        sql=f"ALTER TABLE {fq} ADD PARTITION {self.quote_ident(p_name)} VALUES IN ({val_lit})",
+                        description=f"新增 List 分区 {p_name}",
+                    )
+                ],
+            )
+
+        if (not found.is_default) and len(found.list_values) == 1:
+            if meta.object_type == "EXTERNAL_TABLE":
+                if meta.is_transactional:
+                    return (
+                        "DELETE (外部表安全降级)",
+                        [DayStepAction(phase="CLEANUP", action_type="DELETE", sql=del_sql, description="外部表不支持 TRUNCATE，安全降级 ACID DELETE")],
+                    )
+                raise RuntimeError(f"非 ACID 外部 List 分区表 [{fq}] 不支持 TRUNCATE 也不支持 DELETE，已阻断")
+            return (
+                "TRUNCATE_PARTITION",
+                [
+                    DayStepAction(
+                        phase="CLEANUP",
+                        action_type="TRUNCATE_PARTITION",
+                        sql=f"TRUNCATE TABLE {fq} PARTITION ({self.quote_ident(found.name)})",
+                        description=f"精确单日 List 分区 {found.name} 安全截断（若版本语法差异自动降级 ACID DELETE）",
+                        use_savepoint=False,
+                        fallback_sql=del_sql if meta.is_transactional else "",
+                        fallback_action_type="DELETE" if meta.is_transactional else "",
+                    )
+                ],
+            )
+
+        if meta.is_transactional:
+            return (
+                "DELETE (多值 List 分区)",
+                [DayStepAction(phase="CLEANUP", action_type="DELETE", sql=del_sql, description="多值 List 分区安全降级 ACID DELETE")],
+            )
+        raise RuntimeError(f"非 ACID List 分区表命中多值分区 [{found.name}]，拒绝执行以避免误清空多日数据")
+
     def describe_table_strategy(
         self,
         meta: TableInspectMeta,
@@ -815,9 +2020,58 @@ class InceptorDialectAdapter(DialectAdapter):
                 if t not in tags:
                     tags.append(t)
             return f"{eng} Range 分区 ({' / '.join(tags[:3])})"
+        if p.strategy == "list" and p.date_col_is_partition_key:
+            sim = p.clone()
+            tags = []
+            for d in target_dates[:31]:
+                try:
+                    t, _ = self._plan_list_cleanup(meta, sim, d, options)
+                except Exception:
+                    t = "BLOCKED"
+                if t not in tags:
+                    tags.append(t)
+            return f"{eng} List 分区 ({' / '.join(tags[:3])})"
         if meta.is_transactional:
-            return f"{eng} 分区表(非日期键 · ACID DELETE + 动态分区 INSERT)"
+            if meta.extra.get("hive_part_columns"):
+                return f"{eng} 分区表(非日期键 · ACID DELETE + 动态分区 INSERT)"
+            return f"{eng} {p.strategy.upper()} 分区表(非日期单键 · ACID DELETE + INSERT)"
         return "阻断（无法执行）"
+
+    def _build_table_insert_action(
+        self,
+        meta: TableInspectMeta,
+        source_date: datetime.date,
+        target_date: datetime.date,
+        *,
+        description: str,
+    ) -> DayStepAction:
+        """构造 Range/List/非分区表的 INSERT 步骤（非 ACID 直出位置对齐 INSERT INTO TABLE，事务表挂接位置对齐兜底）."""
+        assert meta.date_column is not None
+        fq = self.format_fq_table(meta.schema_name, meta.table_name)
+        dcol = meta.date_column
+        fmt = meta.detected_date_format
+        src_pred = self.format_date_predicate(dcol.name, source_date, fmt, dcol.raw_type)
+
+        cols = self.get_insertable_columns(meta)
+        col_names_sql = ", ".join(self.quote_ident(c.name) for c in cols)
+        select_sql = ", ".join(
+            self.format_target_date_select_expr(c.name, source_date, target_date, fmt, c.raw_type)
+            if c.name.lower() == dcol.name.lower()
+            else self.quote_ident(c.name)
+            for c in cols
+        )
+        pos_sql = f"INSERT INTO TABLE {fq} SELECT {select_sql} FROM {fq} WHERE {src_pred}"
+        col_list_sql = f"INSERT INTO {fq} ({col_names_sql}) SELECT {select_sql} FROM {fq} WHERE {src_pred}"
+        if not meta.is_transactional:
+            return DayStepAction(phase="INSERT", action_type="INSERT", sql=pos_sql, description=description)
+        return DayStepAction(
+            phase="INSERT",
+            action_type="INSERT",
+            sql=col_list_sql,
+            description=description,
+            fallback_sql=pos_sql if len(cols) == len(meta.columns) else "",
+            fallback_action_type="INSERT" if len(cols) == len(meta.columns) else "",
+        )
 
     def build_day_steps(
         self,
@@ -837,8 +2091,10 @@ class InceptorDialectAdapter(DialectAdapter):
         tgt_pred = self.format_date_predicate(dcol.name, target_date, fmt, dcol.raw_type)
         tgt_part_lit = self.format_partition_bound_literal(target_date, fmt, dcol.raw_type)
 
-        reg_col_names: List[str] = list(meta.extra.get("regular_columns") or [c.name for c in meta.columns if not c.is_partition_key])
         hive_part_names: List[str] = list(meta.extra.get("hive_part_columns") or [])
+        hive_part_low = {c.lower() for c in hive_part_names}
+        raw_reg: List[str] = list(meta.extra.get("regular_columns") or [c.name for c in meta.columns if not c.is_partition_key])
+        reg_col_names: List[str] = [c for c in raw_reg if c.lower() not in hive_part_low] if hive_part_low else raw_reg
 
         # 场景 1：单键 Hive / 单值分区表且分区键即为日期列
         if live_part_info.strategy == "hive_single" and live_part_info.date_col_is_partition_key:
@@ -961,28 +2217,25 @@ class InceptorDialectAdapter(DialectAdapter):
                 ),
             ]
 
-        # 场景 3：Range 分区表（ORC ACID 或 ArgoDB Holodesk）
+        # 场景 3：Range 分区表（ORC ACID / ArgoDB Holodesk / 非 ACID 单日 Range）
         if live_part_info.strategy == "range" and live_part_info.date_col_is_partition_key:
             prep = self._build_session_prep_steps(options, need_dynamic_partition=False)
             _, cleanup_steps = self._plan_range_cleanup(meta, live_part_info, target_date, options)
-            cols = self.get_insertable_columns(meta)
-            col_names_sql = ", ".join(self.quote_ident(c.name) for c in cols)
-            select_sql = ", ".join(
-                self.format_target_date_select_expr(c.name, source_date, target_date, fmt, c.raw_type)
-                if c.name == dcol.name
-                else self.quote_ident(c.name)
-                for c in cols
+            ins_action = self._build_table_insert_action(
+                meta, source_date, target_date, description=f"写入 Range 分区表目标日 {target_date.isoformat()}"
             )
-            return prep + cleanup_steps + [
-                DayStepAction(
-                    phase="INSERT",
-                    action_type="INSERT",
-                    sql=f"INSERT INTO {fq} ({col_names_sql}) SELECT {select_sql} FROM {fq} WHERE {src_pred}",
-                    description=f"写入 Range 分区表目标日 {target_date.isoformat()}",
-                )
-            ]
+            return prep + cleanup_steps + [ins_action]
 
-        # 场景 4：ORC ACID / ArgoDB Holodesk 非分区表，或按非日期列 Hive 分区的事务表
+        # 场景 3b：List 分区表（ORC ACID / ArgoDB Holodesk / 非 ACID 单日 List）
+        if live_part_info.strategy == "list" and live_part_info.date_col_is_partition_key:
+            prep = self._build_session_prep_steps(options, need_dynamic_partition=False)
+            _, cleanup_steps = self._plan_list_cleanup(meta, live_part_info, target_date, options)
+            ins_action = self._build_table_insert_action(
+                meta, source_date, target_date, description=f"写入 List 分区表目标日 {target_date.isoformat()}"
+            )
+            return prep + cleanup_steps + [ins_action]
+
+        # 场景 4：ORC ACID / ArgoDB Holodesk 非分区表，或按非日期列分区（Hive/Range/List）的事务表
         if not meta.is_transactional:
             raise RuntimeError("非 ACID 非日期分区 Inceptor 表不支持 DELETE，已阻断")
 
@@ -1012,9 +2265,146 @@ class InceptorDialectAdapter(DialectAdapter):
                 ),
             ]
 
-        # 纯非分区 ORC ACID / ArgoDB Holodesk 表
+        # 纯非分区或非日期 Range/List 分区 ORC ACID / ArgoDB Holodesk 表
         prep = self._build_session_prep_steps(options, need_dynamic_partition=False)
-        return prep + self.build_standard_delete_insert_steps(meta, source_date, target_date)
+        del_action = DayStepAction(
+            phase="CLEANUP",
+            action_type="DELETE",
+            sql=f"DELETE FROM {fq} WHERE {tgt_pred}",
+            description=f"按日期条件安全删除目标日 {target_date.isoformat()} 数据",
+        )
+        ins_action = self._build_table_insert_action(
+            meta, source_date, target_date, description=f"从基准日 {source_date.isoformat()} 复制写入 {target_date.isoformat()}"
+        )
+        return prep + [del_action, ins_action]
+
+    def try_recover_step_error(
+        self,
+        session: ManagedDbSession,
+        meta: TableInspectMeta,
+        step: DayStepAction,
+        source_date: datetime.date,
+        target_date: datetime.date,
+        exc: Exception,
+        options: Dict[str, Any],
+    ) -> Optional[Tuple[List[DayStepAction], str]]:
+        """星环 Inceptor / Stargate / Holodesk 写入异常自愈：
+        1. Code=20014 静态分区不存在 -> 自动 ALTER TABLE ... ADD IF NOT EXISTS PARTITION (...) 后重放；
+        2. Code=20015 / stargate.dynamic.partition 未开启 -> 自动 SET stargate.dynamic.partition.enabled=true 后重放；
+        3. hive.crud.dynamic.partition / Code=11335..11397 -> 自动开启并按需切换纯动态分区语句重放；
+        4. Holodesk / ACID 单键分区拒绝 INSERT OVERWRITE -> 自动降级为 ACID DELETE + 预建分区 + INSERT INTO。
+        """
+        _ = (session, options)
+        low = str(exc or "").lower()
+        if not low or meta.date_column is None:
+            return None
+
+        fq = self.format_fq_table(meta.schema_name, meta.table_name)
+        dcol = meta.date_column
+        fmt = meta.detected_date_format
+
+        # 1) Stargate / Holodesk Code=20014 静态分区不存在（兼容官方拼写 partiton）
+        is_nonexist_part = (
+            "20014" in low
+            or "stargate_nonexist_static_partition" in low
+            or "nonexist_static_partition" in low
+            or "non-existence partit" in low
+            or "non-existent partit" in low
+            or "partition does not exist" in low
+            or "partition not found" in low
+            or "no such partition" in low
+        )
+        if is_nonexist_part and step.action_type in ("INSERT", "INSERT_OVERWRITE"):
+            m_part = re.search(r"\bPARTITION\s*\(", step.sql, re.IGNORECASE)
+            if m_part:
+                p_open = m_part.end() - 1
+                p_close = _find_matching_paren(step.sql, p_open)
+                if p_close != -1:
+                    spec = step.sql[p_open + 1 : p_close].strip()
+                    parts = [s.strip() for s in _split_top_level_csv(spec) if s.strip()]
+                    if parts and all("=" in seg for seg in parts):
+                        add_step = DayStepAction(
+                            phase="PREPARE",
+                            action_type="ADD_PARTITION",
+                            sql=f"ALTER TABLE {fq} ADD IF NOT EXISTS PARTITION ({spec})",
+                            description=f"Stargate/Holodesk 静态分区不存在，自动预建分区 ({spec})",
+                            fallback_sql=f"ALTER TABLE {fq} ADD PARTITION ({spec})",
+                            fallback_action_type="ADD_PARTITION",
+                        )
+                        return ([add_step], step.sql)
+
+        # 2) Stargate 动态分区开关未启用 (Code=20015 / stargate.dynamic.partition)
+        if ("stargate.dynamic.partition" in low or "20015" in low) and step.action_type in ("INSERT", "INSERT_OVERWRITE"):
+            return (
+                [
+                    DayStepAction(
+                        phase="PREPARE",
+                        action_type="SET_SESSION",
+                        sql="SET stargate.dynamic.partition.enabled=true",
+                        description="自动启用星环 Stargate 动态分区开关",
+                    )
+                ],
+                step.sql,
+            )
+
+        # 3) 星环 CRUD 动态分区开关未启用 (hive.crud.dynamic.partition / Code 11335..11397)
+        if (
+            "hive.crud.dynamic.partition" in low
+            or "crud.dynamic.partition" in low
+            or "crud dynamic partition" in low
+            or (_CRUD_DYN_CODE_RE.search(low) and ("partition" in low or "crud" in low))
+        ) and step.action_type in ("INSERT", "INSERT_OVERWRITE"):
+            retry_sql = step.sql
+            hive_part_names: List[str] = list(meta.extra.get("hive_part_columns") or [])
+            if meta.partition_info.strategy == "hive_multi" and hive_part_names:
+                hive_part_low = {c.lower() for c in hive_part_names}
+                raw_reg = list(meta.extra.get("regular_columns") or [])
+                reg_cols = [c for c in raw_reg if c.lower() not in hive_part_low]
+                if reg_cols:
+                    src_pred = self.format_date_predicate(dcol.name, source_date, fmt, dcol.raw_type)
+                    part_spec = ", ".join(self.quote_ident(c) for c in hive_part_names)
+                    part_selects = [
+                        self.format_target_date_select_expr(c, source_date, target_date, fmt, dcol.raw_type)
+                        if c.lower() == dcol.name.lower()
+                        else self.quote_ident(c)
+                        for c in hive_part_names
+                    ]
+                    select_all = ", ".join([self.quote_ident(c) for c in reg_cols] + part_selects)
+                    ins_verb = "INSERT OVERWRITE TABLE" if step.action_type == "INSERT_OVERWRITE" else "INSERT INTO TABLE"
+                    retry_sql = f"{ins_verb} {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} WHERE {src_pred}"
+            return (
+                [
+                    DayStepAction(
+                        phase="PREPARE",
+                        action_type="SET_SESSION",
+                        sql="SET hive.crud.dynamic.partition=true",
+                        description="自动启用星环 CRUD 动态分区写入开关",
+                    )
+                ],
+                retry_sql,
+            )
+
+        # 4) 事务单键分区表不支持 INSERT OVERWRITE 时，自动平滑降级为 ACID DELETE + INSERT INTO
+        if (
+            step.action_type == "INSERT_OVERWRITE"
+            and meta.is_transactional
+            and meta.partition_info.strategy == "hive_single"
+            and meta.partition_info.date_col_is_partition_key
+            and "overwrite" in low
+            and any(tok in low for tok in ("not support", "unsupported", "cannot", "invalid", "crud", "holodesk", "transactional"))
+        ):
+            tgt_pred = self.format_date_predicate(dcol.name, target_date, fmt, dcol.raw_type)
+            retry_ins = re.sub(r"^\s*INSERT\s+OVERWRITE\b", "INSERT INTO", step.sql, count=1, flags=re.IGNORECASE)
+            if retry_ins != step.sql:
+                del_step = DayStepAction(
+                    phase="CLEANUP",
+                    action_type="DELETE",
+                    sql=f"DELETE FROM {fq} WHERE {tgt_pred}",
+                    description=f"表引擎不支持单分区 OVERWRITE，自动切换 ACID DELETE 清理 {target_date.isoformat()}",
+                )
+                return ([del_step], retry_ins)
+
+        return None
 
     # ------------------------------------------------------------------
     # 星环 Inceptor / ArgoDB DDL 结构化提取、目标探查、安全备份与数据回插
@@ -1121,6 +2511,8 @@ class InceptorDialectAdapter(DialectAdapter):
             "hive_part_cols": [],
             "range_part_cols": [],
             "range_part_col_metas": [],
+            "list_part_cols": [],
+            "list_part_col_metas": [],
             "table_type": "MANAGED_TABLE",
             "table_params": {},
             "storage_info": {},
@@ -1138,16 +2530,26 @@ class InceptorDialectAdapter(DialectAdapter):
                 raise ValueError(f"物理表 [{act_schema}.{act_table}] 不存在或无访问权限")
             ddl_text = self._synthesize_create_table_ddl(act_schema, act_table, parsed)
 
+        ddl_parsed = parse_inceptor_create_table_ddl(ddl_text)
         reg_cols: List[ColumnMeta] = list(parsed.get("regular_cols") or [])
         hive_part_cols: List[ColumnMeta] = list(parsed.get("hive_part_cols") or [])
         range_part_cols: List[str] = list(parsed.get("range_part_cols") or [])
         range_part_metas: List[ColumnMeta] = list(parsed.get("range_part_col_metas") or [])
+        list_part_cols: List[str] = list(parsed.get("list_part_cols") or [])
+        list_part_metas: List[ColumnMeta] = list(parsed.get("list_part_col_metas") or [])
         params: Dict[str, str] = dict(parsed.get("table_params") or {})
         sinfo: Dict[str, str] = dict(parsed.get("storage_info") or {})
 
         all_col_names: List[str] = []
         seen_cols: set[str] = set()
-        for c in reg_cols + hive_part_cols + range_part_metas:
+        for c in (
+            reg_cols
+            + hive_part_cols
+            + range_part_metas
+            + list_part_metas
+            + list(ddl_parsed.get("regular_cols") or [])
+            + list(ddl_parsed.get("partition_cols") or [])
+        ):
             if c.name and c.name.lower() not in seen_cols:
                 seen_cols.add(c.name.lower())
                 all_col_names.append(c.name)
@@ -1180,8 +2582,14 @@ class InceptorDialectAdapter(DialectAdapter):
         else:
             storage_type = "INCEPTOR"
 
-        has_range_part = bool(range_part_cols) or bool(re.search(r"\bPARTITIONED\s+BY\s+RANGE\b", ddl_text, re.IGNORECASE))
-        has_list_part = (not has_range_part) and bool(re.search(r"\bPARTITIONED\s+BY\s+LIST\b", ddl_text, re.IGNORECASE))
+        has_range_part = bool(range_part_cols) or ddl_parsed.get("partition_kind") == "range" or bool(
+            re.search(r"\bPARTITIONED\s+BY\s+RANGE\b", ddl_text, re.IGNORECASE)
+        )
+        has_list_part = (not has_range_part) and (
+            bool(list_part_cols)
+            or ddl_parsed.get("partition_kind") == "list"
+            or bool(re.search(r"\bPARTITIONED\s+BY\s+LIST\b", ddl_text, re.IGNORECASE))
+        )
         has_hive_part = (not has_range_part) and (not has_list_part) and (
             bool(hive_part_cols) or bool(re.search(r"\bPARTITIONED\s+BY\s*\(", ddl_text, re.IGNORECASE))
         )
@@ -1258,6 +2666,7 @@ class InceptorDialectAdapter(DialectAdapter):
             list(parsed.get("regular_cols") or [])
             + list(parsed.get("hive_part_cols") or [])
             + list(parsed.get("range_part_col_metas") or [])
+            + list(parsed.get("list_part_col_metas") or [])
         ):
             if c.name and c.name.lower() not in seen_c:
                 seen_c.add(c.name.lower())
@@ -1366,13 +2775,16 @@ class InceptorDialectAdapter(DialectAdapter):
             list(bak_parsed.get("regular_cols") or [])
             + list(bak_parsed.get("hive_part_cols") or [])
             + list(bak_parsed.get("range_part_col_metas") or [])
+            + list(bak_parsed.get("list_part_col_metas") or [])
         ):
             if c.name and c.name.lower() not in bak_map:
                 bak_map[c.name.lower()] = (c.name, c.raw_type)
 
         new_reg: List[ColumnMeta] = list(new_parsed.get("regular_cols") or [])
         new_hive_part: List[ColumnMeta] = list(new_parsed.get("hive_part_cols") or [])
-        new_range_part: List[ColumnMeta] = list(new_parsed.get("range_part_col_metas") or [])
+        new_range_part: List[ColumnMeta] = list(new_parsed.get("range_part_col_metas") or []) + list(
+            new_parsed.get("list_part_col_metas") or []
+        )
 
         # 关键防坑：部分 TDH 版本会将 Range / List 分区键放在 `# Partition Information` 下，
         # 通过 SHOW CREATE TABLE 核实后，若是 RANGE/LIST 分区则绝不可误拼 Hive 动态 PARTITION(...) 语法

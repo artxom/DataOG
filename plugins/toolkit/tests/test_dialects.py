@@ -37,7 +37,10 @@ from backend.dialects.generic import MysqlStyleDialectAdapter, OracleStyleDialec
 from backend.dialects.inceptor import (
     InceptorDialectAdapter,
     parse_describe_formatted_rows,
+    parse_inceptor_create_table_ddl,
+    parse_inceptor_create_table_list_partitions,
     parse_inceptor_create_table_range_partitions,
+    parse_show_partitions_rows,
 )
 from backend.dialects.postgresql import PostgresDialectAdapter
 
@@ -723,6 +726,515 @@ class TestRegressionFixes(unittest.TestCase):
         self.assertEqual(steps[0].action_type, "TRUNCATE_PARTITION")
         self.assertIn("TRUNCATE TABLE `dw`.`argo_hybrid` PARTITION (`p_20260302`)", steps[0].sql)
         self.assertIn("DELETE FROM `dw`.`argo_hybrid`", steps[0].fallback_sql)
+
+
+class TestInceptorDatePartitionAndVarcharHardening(unittest.TestCase):
+    """全面覆盖星环 Inceptor / ArgoDB 日期字段识别、各类分区键（单值/多键/Range/List/子分区）与 VARCHAR 格式探测."""
+
+    def test_parse_describe_formatted_tdh_variants_and_noise_guards(self) -> None:
+        # 1) # Single Value Partition Information + Tab 单列行 + "NULL" 字符串哨兵 + # Not a partitioned table 拦截
+        rows_sv = [
+            ("#col_name\tdata_type\tcomment",),
+            ("id\tint\tNULL",),
+            ("amt\tdecimal(18,2)\tNone",),
+            ("# Single Value Partition Information", "", ""),
+            ("# col_name", "data_type", "comment"),
+            ("biz_dt", "varchar(10)", "业务日期"),
+            ("# Partition Parameters:", "", ""),
+            ("numPartitions", "12", ""),
+            ("# Detailed Table Information", "", ""),
+            ("Type:", "MANAGED_TABLE", ""),
+            ("Table Parameters:", "", ""),
+            ("", "shiva.table.name", "dw.t_sv"),
+        ]
+        p_sv = parse_describe_formatted_rows(rows_sv)
+        self.assertEqual([c.name for c in p_sv["regular_cols"]], ["id", "amt"])
+        self.assertEqual([c.name for c in p_sv["hive_part_cols"]], ["biz_dt"])
+        self.assertEqual(p_sv["hive_part_cols"][0].raw_type, "varchar(10)")
+        self.assertEqual(p_sv["table_params"].get("shiva.table.name"), "dw.t_sv")
+
+        # 2) # Range Partition Information (Sorted)：含缺类型列、键值标签行、缩进移位行与分区实例噪声行
+        rows_rg = [
+            ("# Table Columns", "", ""),
+            ("id", "bigint", ""),
+            ("biz_dt", "varchar(8)", ""),
+            ("# Range Partition Information (Sorted)", "", ""),
+            ("Range Partition Key:", "biz_dt", ""),
+            ("", "org_cd", "varchar(16)"),
+            ("p_20260301", "VALUES LESS THAN ('20260302')", ""),
+            ("p_20260302", "'20260303'", ""),
+            ("# Partition Definition", "", ""),
+            ("p_20260303", "varchar(8)", ""),
+            ("# Not a partitioned table", "", ""),
+            ("fake_col", "string", ""),
+        ]
+        p_rg = parse_describe_formatted_rows(rows_rg)
+        self.assertEqual(p_rg["range_part_cols"], ["biz_dt", "org_cd"])
+        self.assertEqual(p_rg["range_part_col_metas"][1].raw_type, "varchar(16)")
+        self.assertNotIn("p_20260301", p_rg["range_part_cols"])
+        self.assertNotIn("p_20260302", p_rg["range_part_cols"])
+        self.assertNotIn("p_20260303", p_rg["range_part_cols"])
+        self.assertNotIn("fake_col", [c.name for c in p_rg["regular_cols"]])
+
+        # 3) # List Partition Information + 空类型行 ("sjrq", "", "")
+        rows_ls = [
+            ("col_name", "data_type", "comment"),
+            ("id", "int", ""),
+            ("sjrq", "varchar(8)", ""),
+            ("# List Partition Information", "", ""),
+            ("sjrq", "", ""),
+        ]
+        p_ls = parse_describe_formatted_rows(rows_ls)
+        self.assertEqual(p_ls["list_part_cols"], ["sjrq"])
+        self.assertEqual(p_ls["list_part_col_metas"][0].name, "sjrq")
+
+    def test_parse_create_table_ddl_balanced_parens_range_list_single_value_and_subpartition(self) -> None:
+        # 1) 带括号类型的 Range 分区键 + TO_DATE / CAST 嵌套括号边界 + MAXVALUE
+        ddl_range = """
+        CREATE TABLE `dw`.`fact_range` (
+          `id` BIGINT,
+          `amt` DECIMAL(18, 2),
+          `biz_dt` VARCHAR(10) COMMENT '业务日期'
+        )
+        PARTITIONED BY RANGE (`biz_dt` VARCHAR(10), `org_cd` VARCHAR(16)) (
+          PARTITION p_20260301 VALUES LESS THAN (TO_DATE('2026-03-02', 'yyyy-MM-dd')),
+          PARTITION p_20260302 VALUES LESS THAN (CAST('20260303' AS VARCHAR(8))),
+          PARTITION p_max VALUES LESS THAN (MAXVALUE)
+        )
+        STORED AS HOLODESK
+        """
+        rkeys, ritems = parse_inceptor_create_table_range_partitions(ddl_range)
+        self.assertEqual(rkeys, ["biz_dt", "org_cd"])
+        self.assertEqual(len(ritems), 3)
+        self.assertEqual(ritems[0].upper_bound_date, datetime.date(2026, 3, 2))
+        self.assertEqual(ritems[1].lower_bound_date, datetime.date(2026, 3, 2))
+        self.assertEqual(ritems[1].upper_bound_date, datetime.date(2026, 3, 3))
+        self.assertTrue(ritems[2].is_maxvalue)
+
+        # 2) List 分区（同时覆盖 VALUES IN 与 Oracle 风格 VALUES (...) 与 DEFAULT）
+        ddl_list = """
+        CREATE TABLE `dw`.`fact_list` (
+          `id` INT,
+          `biz_dt` VARCHAR(8)
+        )
+        PARTITIONED BY LIST (`biz_dt` VARCHAR(8)) (
+          PARTITION p_20260301 VALUES IN ('20260301'),
+          PARTITION p_multi VALUES ('20260302', '20260303'),
+          PARTITION p_def VALUES IN (DEFAULT)
+        )
+        STORED AS HOLODESK
+        """
+        lkeys, litems = parse_inceptor_create_table_list_partitions(ddl_list)
+        self.assertEqual(lkeys, ["biz_dt"])
+        self.assertEqual(len(litems), 3)
+        self.assertEqual(litems[0].list_values, ["'20260301'"])
+        self.assertEqual(litems[1].list_values, ["'20260302'", "'20260303'"])
+        self.assertTrue(litems[2].is_default)
+
+        # 3) SINGLE VALUE 显式单值分区 & SUBPARTITIONED BY 二级子分区
+        ddl_sv = "CREATE TABLE dw.t_sv (id INT) PARTITIONED BY SINGLE VALUE (biz_dt VARCHAR(10)) STORED AS ORC"
+        parsed_sv = parse_inceptor_create_table_ddl(ddl_sv)
+        self.assertEqual(parsed_sv["partition_kind"], "hive")
+        self.assertEqual(parsed_sv["partition_cols"][0].name, "biz_dt")
+        self.assertEqual(parsed_sv["partition_cols"][0].raw_type, "VARCHAR(10)")
+
+        ddl_sub = (
+            "CREATE TABLE dw.t_sub (id INT, biz_dt VARCHAR(8), org_cd VARCHAR(8)) "
+            "PARTITIONED BY RANGE (biz_dt) SUBPARTITIONED BY LIST (org_cd) "
+            "(PARTITION p1 VALUES LESS THAN ('20260302')) STORED AS HOLODESK"
+        )
+        parsed_sub = parse_inceptor_create_table_ddl(ddl_sub)
+        self.assertTrue(parsed_sub["has_subpartitions"])
+        self.assertEqual(parsed_sub["partition_kind"], "range")
+
+        # 4) SHOW PARTITIONS URL 解码与 __HIVE_DEFAULT_PARTITION__ 过滤
+        sp = parse_show_partitions_rows([
+            ("biz_dt=2026%2F03%2F01/org_cd=A",),
+            ("biz_dt=__HIVE_DEFAULT_PARTITION__/org_cd=B",),
+            ("biz_dt=2026%2F03%2F02/org_cd=A",),
+        ])
+        self.assertEqual(sp["keys"], ["biz_dt", "org_cd"])
+        self.assertEqual(sp["values_by_key"]["biz_dt"], ["2026/03/01", "2026/03/02"])
+
+    def test_inspect_table_four_layer_discovery_dedup_and_clean_input(self) -> None:
+        adapter = InceptorDialectAdapter(db_type="INCEPTOR", default_schema="dw")
+
+        # 场景 A：DESCRIBE FORMATTED 受限，降级 DESCRIBE 仅返回普通列，靠 SHOW CREATE TABLE 找回 VARCHAR(8) 分区键
+        class DescRestrictedSession:
+            def query_all(self, sql: str, params=None):
+                _ = params
+                if sql.startswith("DESCRIBE FORMATTED"):
+                    raise RuntimeError("No privilege for DESCRIBE FORMATTED")
+                if sql.startswith("DESCRIBE "):
+                    return [("id", "int", ""), ("amt", "decimal(18,2)", "")]
+                return []
+
+            def probe_all(self, sql: str, params=None):
+                _ = params
+                if sql.startswith("SHOW CREATE TABLE"):
+                    return [("CREATE TABLE dw.t_a (id int, amt decimal(18,2)) PARTITIONED BY (biz_dt varchar(8)) STORED AS ORC",)]
+                return []
+
+            def probe_one(self, sql: str, params=None):
+                return None
+
+            def probe_scalar(self, sql: str, params=None, default=None):
+                return default
+
+        meta_a = adapter.inspect_table(
+            DescRestrictedSession(),  # type: ignore[arg-type]
+            "dw",
+            "t_a",
+            " `BIZ_DT`\u00a0",
+            datetime.date(2026, 3, 1),
+            {},
+        )
+        self.assertEqual(meta_a.blockers, [])
+        self.assertIsNotNone(meta_a.date_column)
+        assert meta_a.date_column is not None
+        self.assertEqual(meta_a.date_column.name, "biz_dt")
+        self.assertEqual(meta_a.date_column.raw_type, "varchar(8)")
+        self.assertTrue(meta_a.date_column.is_partition_key)
+        self.assertEqual(meta_a.partition_info.strategy, "hive_single")
+        self.assertEqual(meta_a.extra["regular_columns"], ["id", "amt"])
+        self.assertEqual(meta_a.extra["hive_part_columns"], ["biz_dt"])
+        self.assertEqual(meta_a.detected_date_format, DateFormatKind.YYYYMMDD)
+
+        # 场景 B：DESCRIBE FORMATTED 与 SHOW CREATE TABLE 全受限，通过真实 ManagedDbSession + Thrift probe_query_schema
+        # (SELECT * WHERE 1=0 返回带表前缀的 t_b.biz_dt VARCHAR(10)) + SHOW PARTITIONS 零扫描还原分区键与 YYYYMMDD 格式
+        class FakeThriftCol:
+            def __init__(self, column_name: str, data_type: str) -> None:
+                self.column_name = column_name
+                self.data_type = data_type
+
+        class FakeThriftRestrictedConn:
+            def execute_query(self, sql: str, max_rows: int = 500):
+                _ = max_rows
+                up = sql.strip().upper()
+                if up.startswith("DESCRIBE FORMATTED") or up.startswith("SHOW CREATE TABLE"):
+                    raise RuntimeError("Permission denied")
+                if up.startswith("DESCRIBE "):
+                    return [("id", "int", ""), ("amt", "double", "")]
+                if up.startswith("SHOW PARTITIONS"):
+                    return [("biz_dt=20260301",), ("biz_dt=20260302",)]
+                raise RuntimeError("strict mode: unfiltered query forbidden")
+
+            def probe_query_schema(self, sql: str):
+                if "SELECT *" in sql.upper() and "1=0" in sql:
+                    return [
+                        FakeThriftCol("t_b.id", "INT"),
+                        FakeThriftCol("t_b.amt", "DOUBLE"),
+                        FakeThriftCol("t_b.biz_dt", "VARCHAR(10)"),
+                    ]
+                raise RuntimeError("unexpected probe")
+
+            def close(self) -> None:
+                pass
+
+        sess_b = ManagedDbSession(FakeThriftRestrictedConn(), db_type="INCEPTOR", writable=False)
+        meta_b = adapter.inspect_table(sess_b, "dw", "t_b", "biz_dt", datetime.date(2026, 3, 1), {})
+        self.assertEqual(meta_b.blockers, [])
+        assert meta_b.date_column is not None
+        self.assertEqual(meta_b.date_column.name, "biz_dt")
+        self.assertEqual(meta_b.date_column.raw_type, "VARCHAR(10)")
+        self.assertTrue(meta_b.date_column.is_partition_key)
+        self.assertEqual(meta_b.partition_info.strategy, "hive_single")
+        self.assertEqual(meta_b.detected_date_format, DateFormatKind.YYYYMMDD)
+        self.assertEqual(meta_b.format_detection_source, "show_partitions_source_probe")
+        self.assertEqual(meta_b.extra["regular_columns"], ["id", "amt"])
+
+        # 场景 C：Range 分区键同时出现在普通列段与分区段时严格去重（防 INSERT INTO 重复列报错）
+        class DupRangeSession:
+            def query_all(self, sql: str, params=None):
+                _ = params
+                if sql.startswith("DESCRIBE FORMATTED"):
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "int", ""),
+                        ("biz_dt", "varchar(8)", ""),
+                        ("# Range Partition Information", "", ""),
+                        ("biz_dt", "varchar(8)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("Table Parameters:", "", ""),
+                        ("", "stargate.enabled", "true"),
+                    ]
+                return []
+
+            def probe_all(self, sql: str, params=None):
+                if sql.startswith("SHOW CREATE TABLE"):
+                    return [
+                        (
+                            "CREATE TABLE dw.t_dup (id int, biz_dt varchar(8)) "
+                            "PARTITIONED BY RANGE (biz_dt) ("
+                            "PARTITION p_20260301 VALUES LESS THAN ('20260302'),"
+                            "PARTITION p_20260302 VALUES LESS THAN ('20260303')"
+                            ") STORED AS HOLODESK",
+                        )
+                    ]
+                return []
+
+            def probe_one(self, sql: str, params=None):
+                return None
+
+            def probe_scalar(self, sql: str, params=None, default=None):
+                return default
+
+        meta_c = adapter.inspect_table(DupRangeSession(), "dw", "t_dup", "biz_dt", datetime.date(2026, 3, 1), {})  # type: ignore[arg-type]
+        self.assertEqual(meta_c.storage_engine, "HOLODESK")
+        self.assertEqual([c.name for c in meta_c.columns], ["id", "biz_dt"])
+        steps_c = adapter.build_day_steps(meta_c, meta_c.partition_info.clone(), datetime.date(2026, 3, 1), datetime.date(2026, 3, 2), {})
+        self.assertEqual(steps_c[1].sql.count("`biz_dt`"), 2)  # 仅在目标列清单与 WHERE 各出现一次
+
+        # 场景 D：真实缺失字段时给出已识别列诊断清单；Layer 4 单列探针可在其他探测均遗漏时精确兜底存在列
+        meta_missing = adapter.inspect_table(DupRangeSession(), "dw", "t_dup", "nonexist_dt", datetime.date(2026, 3, 1), {})  # type: ignore[arg-type]
+        self.assertTrue(meta_missing.blockers)
+        self.assertIn("已识别列: id, biz_dt", meta_missing.blockers[0])
+
+        class Layer4ThriftConn:
+            def execute_query(self, sql: str, max_rows: int = 500):
+                _ = max_rows
+                up = sql.strip().upper()
+                if up.startswith("DESCRIBE FORMATTED"):
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "bigint", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("Table Parameters:", "", ""),
+                        ("", "transactional", "true"),
+                    ]
+                if up.startswith("SHOW CREATE TABLE"):
+                    return []
+                return []
+
+            def probe_query_schema(self, sql: str):
+                if "SELECT *" in sql.upper():
+                    return [FakeThriftCol("t_l4.id", "BIGINT")]
+                if "`secret_dt`" in sql:
+                    return [FakeThriftCol("t_l4.secret_dt", "VARCHAR(8)")]
+                raise RuntimeError("SemanticException: Invalid column reference")
+
+            def close(self) -> None:
+                pass
+
+        sess_l4 = ManagedDbSession(Layer4ThriftConn(), db_type="INCEPTOR", writable=False)
+        meta_l4_hit = adapter.inspect_table(sess_l4, "dw", "t_l4", "secret_dt", datetime.date(2026, 3, 1), {})
+        self.assertEqual(meta_l4_hit.blockers, [])
+        assert meta_l4_hit.date_column is not None
+        self.assertEqual(meta_l4_hit.date_column.name, "secret_dt")
+        self.assertEqual(meta_l4_hit.detected_date_format, DateFormatKind.YYYYMMDD)
+
+        meta_l4_miss = adapter.inspect_table(sess_l4, "dw", "t_l4", "truly_missing", datetime.date(2026, 3, 1), {})
+        self.assertTrue(meta_l4_miss.blockers)
+        self.assertIn("缺失日期字段 [truly_missing]", meta_l4_miss.blockers[0])
+
+    def test_varchar_date_formats_and_length_warning(self) -> None:
+        adapter = InceptorDialectAdapter(db_type="INCEPTOR", default_schema="dw")
+
+        # 1) VARCHAR(20) 存时间戳字符串 '2026-03-01 14:25:30'（含首行空串干扰）
+        class VarcharTsSession:
+            def query_all(self, sql: str, params=None):
+                if sql.startswith("DESCRIBE FORMATTED"):
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "int", ""),
+                        ("biz_ts", "varchar(20)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("Table Parameters:", "", ""),
+                        ("", "transactional", "true"),
+                    ]
+                return []
+
+            def probe_all(self, sql: str, params=None):
+                if "TRIM(" in sql:
+                    return [("2026-03-01 14:25:30",)]
+                if "IS NOT NULL LIMIT 5" in sql:
+                    return [("",), ("2026-03-01 14:25:30",)]
+                return []
+
+            def probe_one(self, sql: str, params=None):
+                if "2026-03-01 00:00:00" in sql:
+                    return (1,)
+                return None
+
+            def probe_scalar(self, sql: str, params=None, default=None):
+                return default
+
+        meta_ts = adapter.inspect_table(VarcharTsSession(), "dw", "t_vts", "biz_ts", datetime.date(2026, 3, 1), {})  # type: ignore[arg-type]
+        self.assertEqual(meta_ts.detected_date_format, DateFormatKind.TIMESTAMP_RANGE)
+        self.assertTrue(meta_ts.has_non_midnight_time)
+        steps_ts = adapter.build_day_steps(meta_ts, meta_ts.partition_info.clone(), datetime.date(2026, 3, 1), datetime.date(2026, 3, 5), {})
+        self.assertIn("CONCAT('2026-03-05', SUBSTR(`biz_ts`, 11))", steps_ts[1].sql)
+        self.assertNotIn("AS TIMESTAMP", steps_ts[0].sql)
+
+        # 2) VARCHAR(20) 首行为空串且源日无数据，跳过空串抽样识别 YYYYMMDD
+        class VarcharEmptyFirstRowSession(VarcharTsSession):
+            def probe_one(self, sql: str, params=None):
+                return None
+
+            def probe_all(self, sql: str, params=None):
+                if "TRIM(" in sql:
+                    return [("20260228",)]
+                return []
+
+        meta_ef = adapter.inspect_table(VarcharEmptyFirstRowSession(), "dw", "t_vef", "biz_ts", datetime.date(2026, 3, 1), {})  # type: ignore[arg-type]
+        self.assertEqual(meta_ef.detected_date_format, DateFormatKind.YYYYMMDD)
+        self.assertEqual(meta_ef.format_detection_source, "sample_row_probe")
+
+        # 3) VARCHAR(10) Range 分区表且源日无数据时，从 DDL 边界零扫描推断 YYYYMMDD
+        class VarcharRangeBoundSession:
+            def query_all(self, sql: str, params=None):
+                if sql.startswith("DESCRIBE FORMATTED"):
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "int", ""),
+                        ("biz_dt", "varchar(10)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                    ]
+                return []
+
+            def probe_all(self, sql: str, params=None):
+                if sql.startswith("SHOW CREATE TABLE"):
+                    return [
+                        (
+                            "CREATE TABLE dw.t_rb (id int, biz_dt varchar(10)) "
+                            "PARTITIONED BY RANGE (biz_dt) ("
+                            "PARTITION p_20260228 VALUES LESS THAN ('20260301')"
+                            ") STORED AS HOLODESK",
+                        )
+                    ]
+                return []
+
+            def probe_one(self, sql: str, params=None):
+                return None
+
+            def probe_scalar(self, sql: str, params=None, default=None):
+                return default
+
+        meta_rb = adapter.inspect_table(VarcharRangeBoundSession(), "dw", "t_rb", "biz_dt", datetime.date(2026, 3, 1), {})  # type: ignore[arg-type]
+        self.assertEqual(meta_rb.detected_date_format, DateFormatKind.YYYYMMDD)
+        self.assertEqual(meta_rb.format_detection_source, "partition_bound_probe")
+
+        # 4) VARCHAR(8) 手动强制 YYYY-MM-DD 时触发声明长度不足告警
+        class Varchar8Session(VarcharTsSession):
+            def query_all(self, sql: str, params=None):
+                if sql.startswith("DESCRIBE FORMATTED"):
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "int", ""),
+                        ("biz_dt", "varchar(8)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("Table Parameters:", "", ""),
+                        ("", "transactional", "true"),
+                    ]
+                return []
+
+        meta_len = adapter.inspect_table(
+            Varchar8Session(),  # type: ignore[arg-type]
+            "dw",
+            "t_v8",
+            "biz_dt",
+            datetime.date(2026, 3, 1),
+            {"date_format_override": "YYYY-MM-DD"},
+        )
+        self.assertTrue(any("长度 (8) 小于格式 YYYY-MM-DD 所需长度 (10)" in w for w in meta_len.warnings))
+
+    def test_list_partition_subpartition_and_non_acid_range_steps(self) -> None:
+        adapter = InceptorDialectAdapter(db_type="ARGODB", default_schema="dw")
+
+        # 1) Holodesk List 分区：精确单值 TRUNCATE+fallback、缺失日 ADD PARTITION VALUES IN、多值降级 ACID DELETE
+        p_list = PartitionInfo(
+            is_partitioned=True,
+            strategy="list",
+            partition_keys=["biz_dt"],
+            date_col_is_partition_key=True,
+            partitions=[
+                PartitionRangeItem(name="p_20260301", upper_bound_raw="'20260301'", list_values=["'20260301'"]),
+                PartitionRangeItem(name="p_multi", upper_bound_raw="'20260302', '20260303'", list_values=["'20260302'", "'20260303'"]),
+            ],
+        )
+        meta_list = TableInspectMeta(
+            schema_name="dw",
+            table_name="fact_list",
+            storage_engine="HOLODESK",
+            is_transactional=True,
+            columns=[
+                ColumnMeta(name="id", raw_type="int", ordinal=1),
+                ColumnMeta(name="biz_dt", raw_type="varchar(8)", ordinal=2, is_partition_key=True),
+            ],
+            date_column=ColumnMeta(name="biz_dt", raw_type="varchar(8)", ordinal=2, is_partition_key=True),
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=p_list,
+        )
+        live = p_list.clone()
+        s_trunc = adapter.build_day_steps(meta_list, live, datetime.date(2026, 3, 1), datetime.date(2026, 3, 1), {})
+        self.assertEqual(s_trunc[0].action_type, "TRUNCATE_PARTITION")
+        self.assertIn("DELETE FROM `dw`.`fact_list`", s_trunc[0].fallback_sql)
+
+        s_multi = adapter.build_day_steps(meta_list, live, datetime.date(2026, 3, 1), datetime.date(2026, 3, 2), {})
+        self.assertEqual(s_multi[0].action_type, "DELETE")
+
+        s_add = adapter.build_day_steps(meta_list, live, datetime.date(2026, 3, 1), datetime.date(2026, 3, 5), {})
+        self.assertEqual(s_add[0].action_type, "ADD_PARTITION")
+        self.assertIn("VALUES IN ('20260305')", s_add[0].sql)
+
+        # 2) 二级子分区 Range 表安全降级 ACID DELETE，不盲目 TRUNCATE/ADD
+        p_sub = PartitionInfo(
+            is_partitioned=True,
+            strategy="range",
+            partition_keys=["biz_dt"],
+            date_col_is_partition_key=True,
+            has_subpartitions=True,
+            partitions=[
+                PartitionRangeItem(
+                    name="p_20260302",
+                    upper_bound_raw="'20260303'",
+                    lower_bound_date=datetime.date(2026, 3, 2),
+                    upper_bound_date=datetime.date(2026, 3, 3),
+                )
+            ],
+        )
+        meta_sub = TableInspectMeta(
+            schema_name="dw",
+            table_name="fact_sub",
+            storage_engine="HOLODESK",
+            is_transactional=True,
+            columns=meta_list.columns,
+            date_column=meta_list.date_column,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=p_sub,
+        )
+        s_sub = adapter.build_day_steps(meta_sub, p_sub.clone(), datetime.date(2026, 3, 1), datetime.date(2026, 3, 2), {})
+        self.assertEqual(s_sub[0].action_type, "DELETE")
+
+        # 3) 非 ACID 单日 Range 表使用位置对齐 INSERT INTO TABLE（不带显式列清单）
+        p_na = PartitionInfo(
+            is_partitioned=True,
+            strategy="range",
+            partition_keys=["biz_dt"],
+            date_col_is_partition_key=True,
+            partitions=[
+                PartitionRangeItem(name="p_20260301", upper_bound_raw="'20260302'", lower_bound_date=None, upper_bound_date=datetime.date(2026, 3, 2)),
+                PartitionRangeItem(name="p_20260302", upper_bound_raw="'20260303'", lower_bound_date=datetime.date(2026, 3, 2), upper_bound_date=datetime.date(2026, 3, 3)),
+            ],
+        )
+        meta_na = TableInspectMeta(
+            schema_name="dw",
+            table_name="fact_na_range",
+            storage_engine="HIVE_NON_ACID",
+            is_transactional=False,
+            columns=meta_list.columns,
+            date_column=meta_list.date_column,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=p_na,
+        )
+        s_na = adapter.build_day_steps(meta_na, p_na.clone(), datetime.date(2026, 3, 1), datetime.date(2026, 3, 2), {})
+        self.assertEqual(s_na[0].action_type, "TRUNCATE_PARTITION")
+        self.assertTrue(s_na[1].sql.startswith("INSERT INTO TABLE `dw`.`fact_na_range` SELECT "))
 
 
 if __name__ == "__main__":

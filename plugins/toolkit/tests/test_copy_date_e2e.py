@@ -677,6 +677,254 @@ class TestCopyDateEndToEnd(unittest.TestCase):
         self.assertEqual(prog["tables"][0]["status"], "SUCCESS")
         self.assertEqual(prog["tables"][0]["days_done"], 2)
 
+    def test_inceptor_e2e_stargate_holodesk_auto_recovery_and_audit(self) -> None:
+        """端到端模拟真实星环 Inceptor/Holodesk/Stargate 集群：
+        1. # Single Value Partition Information + VARCHAR(10) 分区键通过 SHOW PARTITIONS 识别为 YYYYMMDD；
+        2. 单键分区遭遇 INSERT OVERWRITE 不支持 -> 自动降级 ACID DELETE + INSERT INTO；
+        3. 紧接着遭遇 Stargate Code=20014 静态分区不存在 -> 自动 ADD PARTITION（含 IF NOT EXISTS 降级）后重放成功；
+        4. 多键 CRUD 分区表遭遇 Code=11340 -> 自动 SET hive.crud.dynamic.partition=true 并切纯动态分区重放成功。
+        """
+        from backend.audit import AuditService
+        from backend.service import ToolkitService
+
+        state = {
+            "t_sv_partitions": {"20260301"},
+            "t_sv_rows": {"20260301": 5},
+            "crud_dyn_enabled": False,
+            "t_multi_rows": {"20260301": 4},
+            "executed": [],
+        }
+
+        class FakeInceptorConn:
+            def execute_query(self, sql: str, max_rows: int = 500):
+                _ = max_rows
+                s = sql.strip()
+                up = s.upper()
+                state["executed"].append(s)
+
+                if up == "SELECT CURRENT_DATABASE()":
+                    return [("dw",)]
+                if up.startswith("SELECT VERSION()"):
+                    return [("Inceptor 9.3.1",)]
+                if up.startswith("SHOW TABLES IN "):
+                    return [("t_sv",), ("t_multi",)]
+                if up.startswith("DESCRIBE FORMATTED ") and "T_SV" in up:
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "bigint", ""),
+                        ("amt", "decimal(18,2)", ""),
+                        ("# Single Value Partition Information", "", ""),
+                        ("# col_name", "data_type", "comment"),
+                        ("biz_dt", "varchar(10)", "业务日期"),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("Table Parameters:", "", ""),
+                        ("", "shiva.table.name", "dw.t_sv"),
+                    ]
+                if up.startswith("DESCRIBE FORMATTED ") and "T_MULTI" in up:
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "bigint", ""),
+                        ("# Partition Information", "", ""),
+                        ("# col_name", "data_type", "comment"),
+                        ("biz_dt", "varchar(8)", ""),
+                        ("org_cd", "varchar(8)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("Table Parameters:", "", ""),
+                        ("", "transactional", "true"),
+                    ]
+                if up.startswith("SHOW CREATE TABLE "):
+                    return []
+                if up.startswith("SHOW PARTITIONS ") and "T_SV" in up:
+                    return [(f"biz_dt={p}",) for p in sorted(state["t_sv_partitions"])]
+                if up.startswith("SHOW PARTITIONS ") and "T_MULTI" in up:
+                    return [("biz_dt=20260301/org_cd=01",)]
+                if up.startswith("SELECT COUNT(1) FROM ") and "T_SV" in up:
+                    if "'20260301'" in s:
+                        return [(state["t_sv_rows"].get("20260301", 0),)]
+                    if "'20260302'" in s:
+                        return [(state["t_sv_rows"].get("20260302", 0),)]
+                    return [(0,)]
+                if up.startswith("SELECT COUNT(1) FROM ") and "T_MULTI" in up:
+                    if "'20260301'" in s:
+                        return [(state["t_multi_rows"].get("20260301", 0),)]
+                    if "'20260302'" in s:
+                        return [(state["t_multi_rows"].get("20260302", 0),)]
+                    return [(0,)]
+                if up.startswith("SET HIVE.CRUD.DYNAMIC.PARTITION=TRUE"):
+                    state["crud_dyn_enabled"] = True
+                    return []
+                if up.startswith("SET "):
+                    return []
+                if up.startswith("DELETE FROM ") and "T_SV" in up:
+                    if "'20260302'" in s:
+                        state["t_sv_rows"]["20260302"] = 0
+                    return []
+                if up.startswith("DELETE FROM ") and "T_MULTI" in up:
+                    if "'20260302'" in s:
+                        state["t_multi_rows"]["20260302"] = 0
+                    return []
+                if up.startswith("ALTER TABLE ") and "ADD IF NOT EXISTS PARTITION" in up:
+                    raise RuntimeError("ParseException: IF NOT EXISTS not supported in this dialect")
+                if up.startswith("ALTER TABLE ") and "ADD PARTITION" in up and "'20260302'" in s:
+                    state["t_sv_partitions"].add("20260302")
+                    return []
+                if up.startswith("INSERT OVERWRITE TABLE ") and "T_SV" in up:
+                    raise RuntimeError("INSERT OVERWRITE is not supported on Holodesk transactional table")
+                if up.startswith("INSERT INTO TABLE ") and "T_SV" in up:
+                    if "20260302" not in state["t_sv_partitions"]:
+                        raise RuntimeError("Code=20014 STARGATE_NONEXIST_STATIC_PARTITION: non-existence partiton")
+                    state["t_sv_rows"]["20260302"] = state["t_sv_rows"]["20260301"]
+                    return []
+                if up.startswith("INSERT INTO TABLE ") and "T_MULTI" in up:
+                    if not state["crud_dyn_enabled"] or "`biz_dt`='20260302'" in s:
+                        raise RuntimeError("Code=11340 hive.crud.dynamic.partition must be true for CRUD dynamic partition")
+                    state["t_multi_rows"]["20260302"] = state["t_multi_rows"]["20260301"]
+                    return []
+                return []
+
+            def close(self) -> None:
+                pass
+
+        fake_prof = type(
+            "FakeInceptorProf",
+            (),
+            {
+                "id": "conn_inceptor_fake",
+                "name": "星环测试库",
+                "db_type": "INCEPTOR",
+                "host": "10.0.0.88",
+                "port": 10000,
+                "dbname": "dw",
+                "username": "etl",
+                "default_schema": "dw",
+            },
+        )()
+
+        import contextlib
+
+        orig_require = self.ctx.connection_hub.require_profile
+        orig_ro_session = self.ctx.connection_hub.readonly_session
+        orig_rw_session = getattr(self.ctx.connection_hub, "session", None)
+
+        def patched_require(cid: str):
+            if cid == "conn_inceptor_fake":
+                return fake_prof
+            return orig_require(cid)
+
+        @contextlib.contextmanager
+        def patched_ro_session(cid: str, timeout_sec: int = 30):
+            if cid == "conn_inceptor_fake":
+                yield FakeInceptorConn()
+                return
+            with orig_ro_session(cid, timeout_sec=timeout_sec) as raw:
+                yield raw
+
+        @contextlib.contextmanager
+        def patched_rw_session(cid: str, timeout_sec: int = 120):
+            if cid == "conn_inceptor_fake":
+                yield FakeInceptorConn()
+                return
+            if orig_rw_session is not None:
+                with orig_rw_session(cid, timeout_sec=timeout_sec) as raw:
+                    yield raw
+                return
+            raise RuntimeError("No writable session for non-fake connection")
+
+        self.ctx.connection_hub.require_profile = patched_require
+        self.ctx.connection_hub.readonly_session = patched_ro_session
+        self.ctx.connection_hub.session = patched_rw_session
+        try:
+            svc = ToolkitService(self.ctx)
+            plan = svc.plan_copy_date(
+                {
+                    "connection_id": "conn_inceptor_fake",
+                    "selected_tables": ["dw.t_sv", "dw.t_multi"],
+                    "date_column": " `biz_dt` ",
+                    "source_date": "2026-03-01",
+                    "target_date": "2026-03-02",
+                }
+            )
+            self.assertEqual(plan["summary"]["blocked"], 0)
+            self.assertEqual(plan["summary"]["executable"], 2)
+            by_fq = {t["fq_name"]: t for t in plan["tables"]}
+            self.assertEqual(by_fq["dw.t_sv"]["detected_date_format"], "YYYYMMDD")
+            self.assertTrue(by_fq["dw.t_sv"]["is_date_column_partition_key"])
+            self.assertEqual(by_fq["dw.t_sv"]["storage_engine"], "HOLODESK")
+            self.assertTrue(by_fq["dw.t_multi"]["is_date_column_partition_key"])
+
+            ex = svc.execute_copy_date(
+                {
+                    "connection_id": "conn_inceptor_fake",
+                    "selected_tables": ["dw.t_sv", "dw.t_multi"],
+                    "date_column": "biz_dt",
+                    "source_date": "2026-03-01",
+                    "target_date": "2026-03-02",
+                }
+            )
+        finally:
+            self.ctx.connection_hub.require_profile = orig_require
+            self.ctx.connection_hub.readonly_session = orig_ro_session
+            if orig_rw_session is None:
+                delattr(self.ctx.connection_hub, "session")
+            else:
+                self.ctx.connection_hub.session = orig_rw_session
+
+        self.assertEqual(ex["status"], "SUCCESS")
+        self.assertEqual(ex["summary"]["succeeded_tables"], 2)
+        self.assertEqual(ex["summary"]["total_added_partitions"], 1)
+        self.assertEqual(ex["summary"]["total_inserted_rows"], 9)
+
+        audit = AuditService(self.ctx.store)
+        detail = audit.get_run_detail(ex["run_id"])
+        self.assertTrue(detail["digest_valid"])
+        act_types = [it["action_type"] for it in detail["items"]]
+        self.assertIn("INSERT_OVERWRITE_RECOVER", act_types)
+        self.assertIn("INSERT_RECOVER", act_types)
+        self.assertIn("ADD_PARTITION_FALLBACK", act_types)
+        self.assertIn("ADD_PARTITION", act_types)
+        self.assertIn("VERIFY_COUNT", act_types)
+
+    def test_suggest_date_columns_boosts_partition_keys_and_varchar_names(self) -> None:
+        from backend.service import ToolkitService
+
+        orig_get_meta = self.ctx.metadata_hub.get_table_metadata
+
+        def fake_get_meta(cid: str, sch: str, tbl: str):
+            if tbl == "fact_inceptor_part":
+                return {
+                    "columns": [
+                        {"column_name": "acct_no", "data_type": "varchar(32)"},
+                        {"column_name": "create_time", "data_type": "timestamp"},
+                        {"column_name": "sjrq", "data_type": "varchar(20)"},
+                    ],
+                    "partition_keys": ["sjrq"],
+                    "raw_ddl": (
+                        "CREATE TABLE dw.fact_inceptor_part (acct_no varchar(32), create_time timestamp) "
+                        "PARTITIONED BY (sjrq varchar(20), dw_snsh_dt varchar(8)) STORED AS HOLODESK"
+                    ),
+                }
+            return orig_get_meta(cid, sch, tbl)
+
+        self.ctx.metadata_hub.get_table_metadata = fake_get_meta
+        try:
+            svc = ToolkitService(self.ctx)
+            res = svc.suggest_date_columns("conn_demo_sqlite", ["dw.fact_inceptor_part"])
+        finally:
+            self.ctx.metadata_hub.get_table_metadata = orig_get_meta
+
+        self.assertTrue(res["ok"])
+        sugs = res["suggestions"]
+        by_name = {s["column_name"]: s for s in sugs}
+        # 分区键 sjrq 与仅出现在 raw_ddl 中的分区键 dw_snsh_dt 均被召回并标记 is_partition_key=True，且排在普通时间列之前
+        self.assertIn("sjrq", by_name)
+        self.assertTrue(by_name["sjrq"]["is_partition_key"])
+        self.assertIn("dw_snsh_dt", by_name)
+        self.assertTrue(by_name["dw_snsh_dt"]["is_partition_key"])
+        self.assertEqual(by_name["dw_snsh_dt"]["data_type"], "varchar(8)")
+        self.assertTrue(sugs[0]["is_partition_key"])
+
 
 if __name__ == "__main__":
     unittest.main()

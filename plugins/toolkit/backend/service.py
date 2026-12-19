@@ -12,6 +12,8 @@ from .audit import AUDIT_ITEMS_TABLE, AUDIT_RUNS_TABLE, AuditService
 from .db_session import TABLE_LOCK_REGISTRY
 from .ddl_snapshots import DDL_SNAPSHOTS_TABLE, DdlSnapshotService, parse_imported_bundle
 from .dialects import describe_connection_dialect
+from .dialects.base import clean_column_name_input, extract_string_type_length
+from .dialects.inceptor import parse_inceptor_create_table_ddl
 from .presets import PRESETS_TABLE, PresetService
 from .tools import get_tool_registry
 from .tools.copy_date import LIVE_PROGRESS_STORE
@@ -22,7 +24,12 @@ META_KEY_LAST_TOOL = "toolkit_last_tool_id"
 META_KEY_LAST_CONN = "toolkit_last_connection_id"
 
 _DATE_COL_NAME_HINT_RE = re.compile(
-    r"(?:^|_)(?:dt|date|day|ymd|rq|biz_dt|etl_dt|stat_dt|data_dt|tx_time|open_date|create_time|update_time|busi_date|acct_date|ods_date|part_dt)(?:$|_)",
+    r"(?:^|_)(?:dt|date|day|ymd|rq|pt|p_dt|pt_dt|part_dt|partdate|biz_dt|bizdate|etl_dt|etldate|"
+    r"stat_dt|statdate|data_dt|datadate|tx_dt|txdate|tx_time|tr_dt|trdate|trade_dt|settle_dt|"
+    r"load_dt|loaddate|batch_dt|work_dt|proc_dt|rpt_dt|snap_dt|snsh_dt|dw_snsh_dt|asof_dt|"
+    r"open_date|create_time|create_dt|update_time|update_dt|modify_dt|busi_date|busidate|"
+    r"acct_date|acctdate|ods_date|odsdate|occur_dt|post_dt|trans_dt|eff_dt|exp_dt|"
+    r"sjrq|jyrq|tjrq|cjrq|khrq|ywrq|qsrq|gzrq|jzrq)(?:$|_)",
     re.IGNORECASE,
 )
 
@@ -90,7 +97,7 @@ class ToolkitService:
         return self.registry.list_descriptors(include_planned=True)
 
     def suggest_date_columns(self, connection_id: str, tables: List[str]) -> Dict[str, Any]:
-        """根据已勾选表的元数据自动联想候选日期列（按命中表数和字段名/类型置信度排序）."""
+        """根据已勾选表的元数据自动联想候选日期列（优先识别分区键及 DATE/VARCHAR/INT 日期列，按命中表数和置信度排序）."""
         scored: Dict[str, Dict[str, Any]] = {}
         prof = self.ctx.connection_hub.require_profile(connection_id)
         def_schema = str(getattr(prof, "default_schema", "") or "")
@@ -107,27 +114,95 @@ class ToolkitService:
                 tmeta = self.ctx.metadata_hub.get_table_metadata(connection_id, sch, tbl)
             except Exception:
                 continue
+            if not tmeta:
+                continue
+
             cols = tmeta.get("columns", []) if isinstance(tmeta, dict) else (getattr(tmeta, "columns", None) or [])
+            raw_pkeys = (
+                tmeta.get("partition_keys", [])
+                if isinstance(tmeta, dict)
+                else (getattr(tmeta, "partition_keys", None) or [])
+            )
+            raw_ddl = str(
+                (tmeta.get("raw_ddl") if isinstance(tmeta, dict) else getattr(tmeta, "raw_ddl", "")) or ""
+            ).strip()
+
+            part_key_set: set[str] = set()
+            part_key_names: List[str] = []
+            part_type_hints: Dict[str, str] = {}
+            for pk in raw_pkeys or ():
+                pkn = clean_column_name_input(pk)
+                if pkn and pkn.lower() not in part_key_set:
+                    part_key_set.add(pkn.lower())
+                    part_key_names.append(pkn)
+
+            if raw_ddl:
+                ddl_parsed = parse_inceptor_create_table_ddl(raw_ddl)
+                for pm in ddl_parsed.get("partition_cols") or ():
+                    pkn = clean_column_name_input(pm.name)
+                    if not pkn:
+                        continue
+                    if pkn.lower() not in part_key_set:
+                        part_key_set.add(pkn.lower())
+                        part_key_names.append(pkn)
+                    if pm.raw_type:
+                        part_type_hints.setdefault(pkn.lower(), pm.raw_type)
+
+            # 合并普通列与分区键（兼容 metadata_hub 仅缓存普通列而分区键挂在 partition_keys/raw_ddl 的场景）
+            cand_cols: Dict[str, Tuple[str, str, bool]] = {}
             for c in cols:
-                cname = str(c.get("column_name") if isinstance(c, dict) else getattr(c, "column_name", "") or "").strip()
+                cname = clean_column_name_input(
+                    c.get("column_name") if isinstance(c, dict) else getattr(c, "column_name", "") or ""
+                )
                 ctype = str(c.get("data_type") if isinstance(c, dict) else getattr(c, "data_type", "") or "").strip()
                 if not cname:
                     continue
+                kl = cname.lower()
+                is_pk = kl in part_key_set or bool(
+                    c.get("is_partition_key") if isinstance(c, dict) else getattr(c, "is_partition_key", False)
+                )
+                if is_pk:
+                    part_key_set.add(kl)
+                cand_cols[kl] = (cname, ctype or part_type_hints.get(kl, ""), is_pk)
+
+            for pkn in part_key_names:
+                kl = pkn.lower()
+                if kl not in cand_cols:
+                    cand_cols[kl] = (pkn, part_type_hints.get(kl, ""), True)
+
+            for kl, (cname, ctype, is_pk) in cand_cols.items():
                 low_t = ctype.lower()
                 score = 0
+                if is_pk:
+                    score += 6
                 if "date" in low_t or "time" in low_t:
                     score += 4
                 if _DATE_COL_NAME_HINT_RE.search(cname):
                     score += 5
-                if "char(8)" in low_t or "varchar(8)" in low_t or "char(10)" in low_t:
+                str_len = extract_string_type_length(ctype)
+                if str_len in (8, 10):
+                    score += 2
+                if is_pk and (
+                    not low_t
+                    or any(tok in low_t for tok in ("varchar", "char", "string", "int", "date", "time"))
+                ):
                     score += 2
                 if score <= 0:
                     continue
-                key = cname.lower()
-                cur = scored.get(key) or {"column_name": cname, "data_type": ctype, "table_hits": 0, "score": 0}
+                cur = scored.get(kl) or {
+                    "column_name": cname,
+                    "data_type": ctype,
+                    "table_hits": 0,
+                    "score": 0,
+                    "is_partition_key": False,
+                }
                 cur["table_hits"] += 1
                 cur["score"] += score
-                scored[key] = cur
+                if is_pk:
+                    cur["is_partition_key"] = True
+                if not cur["data_type"] and ctype:
+                    cur["data_type"] = ctype
+                scored[kl] = cur
 
         ranked = sorted(scored.values(), key=lambda x: (-x["table_hits"], -x["score"], x["column_name"].lower()))
         return {"ok": True, "suggestions": ranked[:12]}
