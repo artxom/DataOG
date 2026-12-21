@@ -534,6 +534,7 @@ def run_decoupled_db2db_table(
     on_read_progress: Optional[Callable[[int, int, int], None]] = None,
     on_spill_progress: Optional[Callable[[int], None]] = None,
     on_log_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    diag_tracer: Any = None,
     secrets: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """读写解耦有界背压管道：支持 R 路并发读 + 单流扇出 W 路并发写 + 满内存自动硬盘中转 + 临时表高速 STAGE_UPSERT."""
@@ -558,6 +559,46 @@ def run_decoupled_db2db_table(
     use_staging = mode == "upsert"
     write_table = f"_dog_stg_{uuid.uuid4().hex[:8]}" if use_staging else tgt_table
     pending_shards = [s for s in shards if s.get("status") != "done"]
+    diag_on = bool(diag_tracer is not None and getattr(diag_tracer, "enabled", False))
+
+    def _trace(
+        level: str,
+        stage: str,
+        op: str,
+        message: str,
+        *,
+        shard_label: str = "",
+        duration_ms: int = 0,
+        rows: int = 0,
+        bytes_count: int = 0,
+        sql: str = "",
+        detail: str = "",
+        sqlstate: str = "",
+        meta: Optional[Dict[str, Any]] = None,
+        sample_fast: bool = False,
+    ) -> None:
+        if not diag_on:
+            return
+        try:
+            diag_tracer.record_op(
+                level,
+                stage,
+                op,
+                message,
+                source="python",
+                table_key=table_key,
+                shard_label=shard_label,
+                duration_ms=duration_ms,
+                rows=rows,
+                bytes_count=bytes_count,
+                sql=sql,
+                detail=detail,
+                sqlstate=sqlstate,
+                meta=meta,
+                sample_fast=sample_fast,
+            )
+        except Exception:
+            pass
 
     def _emit_log(level: str, stage: str, message: str, *, shard_label: str = "", sql: str = "", detail: str = "", sqlstate: str = "", hint: str = "") -> None:
         if on_log_event is None:
@@ -618,6 +659,15 @@ def run_decoupled_db2db_table(
             sql_proofs.extend(prep_sqls)
             if prep_sqls:
                 _emit_log("INFO", "prepare", f"目标表准备完成（已执行 {len(prep_sqls)} 条准备语句）", sql=prep_sqls[-1])
+            _trace(
+                "INFO",
+                "prepare",
+                "prepare_target",
+                f"目标表准备完成 ({len(prep_sqls)} 条语句, staging={use_staging}, mode={mode}, {int((time.perf_counter() - prep_t0) * 1000)} ms)",
+                duration_ms=int((time.perf_counter() - prep_t0) * 1000),
+                sql=prep_sqls[-1] if prep_sqls else "",
+                meta={"stmt_count": len(prep_sqls), "use_staging": use_staging, "write_mode": mode},
+            )
             if use_staging:
                 stg_fallback_type = "STRING" if is_inceptor_target else "TEXT"
                 stg_ddl = build_create_table_ddl(
@@ -744,6 +794,32 @@ def run_decoupled_db2db_table(
             sql_proofs.append(push_sql)
             total_rows += rc
             done_shards += 1
+            push_ms = int((time.perf_counter() - t0) * 1000)
+            _trace("INFO", "write", "in_db_pushdown", f"同实例服务端库内直传完成: {rc:,} 行 ({push_ms} ms)", shard_label=str(sh.get("label") or ""), duration_ms=push_ms, rows=rc, bytes_count=rc * 64, sql=push_sql)
+            if diag_on:
+                diag_tracer.record_shard_profile(
+                    {
+                        "source": "python",
+                        "table_key": table_key,
+                        "shard_id": str(sh.get("shard_id") or ""),
+                        "shard_idx": int(sh.get("shard_idx") or 0),
+                        "label": str(sh.get("label") or "库内直传"),
+                        "partition_name": str(sh.get("partition_name") or ""),
+                        "predicate_sql": str(sh.get("predicate_sql") or ""),
+                        "status": "done",
+                        "elapsed_ms": push_ms,
+                        "write_ms": push_ms,
+                        "rows_read": rc,
+                        "rows_done": rc,
+                        "bytes_read": rc * 64,
+                        "bytes_done": rc * 64,
+                        "mb_per_sec": round(((rc * 64) / (1024 * 1024)) / max(0.001, push_ms / 1000.0), 2),
+                        "rows_per_sec": int(round(rc / max(0.001, push_ms / 1000.0))),
+                        "sql": push_sql,
+                        "notes": ["Tier 0 同实例服务端内推"],
+                        "error_msg": "",
+                    }
+                )
             if on_progress:
                 on_progress(rc, rc * 64, 0)
             if on_shard_update:
@@ -753,7 +829,7 @@ def run_decoupled_db2db_table(
                         "status": "done",
                         "rows_done": rc,
                         "bytes_done": rc * 64,
-                        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                        "elapsed_ms": push_ms,
                     }
                 )
         except Exception as exc:
@@ -877,6 +953,41 @@ def run_decoupled_db2db_table(
                         on_read_progress=on_read_progress,
                     )
                     elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                    _trace(
+                        "INFO",
+                        "copy_pipe",
+                        "py_copy_pipe_shard",
+                        f"内置 COPY 流直通分片完成: {sh_rows:,} 行 / {sh_bytes / (1024 * 1024):.2f} MB ({elapsed_ms} ms)",
+                        shard_label=str(sh.get("label") or ""),
+                        duration_ms=elapsed_ms,
+                        rows=sh_rows,
+                        bytes_count=sh_bytes,
+                        sql=sel_sql,
+                    )
+                    if diag_on:
+                        diag_tracer.record_shard_profile(
+                            {
+                                "source": "python",
+                                "table_key": table_key,
+                                "shard_id": str(sh.get("shard_id") or ""),
+                                "shard_idx": int(sh.get("shard_idx") or 0),
+                                "label": str(sh.get("label") or ""),
+                                "partition_name": part_name or (",".join(part_names[:3]) if part_names else ""),
+                                "predicate_sql": pred,
+                                "status": "done",
+                                "elapsed_ms": elapsed_ms,
+                                "write_ms": elapsed_ms,
+                                "rows_read": sh_rows,
+                                "rows_done": sh_rows,
+                                "bytes_read": sh_bytes,
+                                "bytes_done": sh_bytes,
+                                "mb_per_sec": round((sh_bytes / (1024 * 1024)) / max(0.001, elapsed_ms / 1000.0), 2),
+                                "rows_per_sec": int(round(sh_rows / max(0.001, elapsed_ms / 1000.0))),
+                                "sql": sel_sql,
+                                "notes": ["内置 psycopg2 COPY 直通"],
+                                "error_msg": "",
+                            }
+                        )
                     with stats_lock:
                         total_rows += sh_rows
                         total_bytes += sh_bytes
@@ -912,6 +1023,14 @@ def run_decoupled_db2db_table(
                 except Exception as pipe_exc:
                     if getattr(pipe_exc, "_fallback_to_cursor", False):
                         # 仅在尚未写出任何行且源端 COPY TO STDOUT 不支持时安全降级至游标读取
+                        _trace(
+                            "WARN",
+                            "fallback",
+                            "py_copy_pipe_fallback",
+                            f"内置 COPY TO STDOUT 不可用，降级为流式游标读取: {pipe_exc}",
+                            shard_label=str(sh.get("label") or ""),
+                            sql=sel_sql,
+                        )
                         _emit_log(
                             "WARN",
                             "copy_pipe",
@@ -969,7 +1088,63 @@ def run_decoupled_db2db_table(
             shard_rows = [0]
             shard_bytes = [0]
             shard_read_rows = [0]
+            shard_read_bytes = [0]
             active_read_sql = [sel_sql]
+            sh_lbl = str(sh.get("label") or "")
+            sh_metrics = {
+                "connect_ms": 0,
+                "query_exec_ms": 0,
+                "read_ms": 0,
+                "transform_ms": 0,
+                "write_ms": 0,
+                "backpressure_wait_ms": 0,
+                "backpressure_count": 0,
+                "lock_wait_ms": 0,
+                "spill_write_ms": 0,
+                "spill_read_ms": 0,
+                "spill_chunks": 0,
+                "spill_bytes": 0,
+                "retries": 0,
+                "batches_read": 0,
+                "batches_written": 0,
+                "notes": [],
+            }
+            sh_m_lock = threading.Lock()
+
+            def _add_sh_metric(key: str, delta: int) -> None:
+                if not diag_on or delta <= 0:
+                    return
+                with sh_m_lock:
+                    sh_metrics[key] = int(sh_metrics[key]) + int(delta)
+
+            def _on_inceptor_diag(ev: Dict[str, Any]) -> None:
+                if not diag_on:
+                    return
+                op_n = str(ev.get("op") or "")
+                dur_v = int(ev.get("duration_ms") or 0)
+                if op_n in ("inceptor_lock_retry", "inceptor_part_lock_wait"):
+                    _add_sh_metric("lock_wait_ms", dur_v)
+                if op_n == "inceptor_lock_retry":
+                    _add_sh_metric("retries", 1)
+                if op_n in ("inceptor_explode_downgrade", "inceptor_batch_bisect", "inceptor_stargate_20014"):
+                    with sh_m_lock:
+                        if len(sh_metrics["notes"]) < 12:
+                            sh_metrics["notes"].append(op_n)
+                _trace(
+                    str(ev.get("level") or "DEBUG"),
+                    str(ev.get("stage") or "write"),
+                    op_n or "inceptor_op",
+                    str(ev.get("message") or ""),
+                    shard_label=sh_lbl,
+                    duration_ms=dur_v,
+                    rows=int(ev.get("rows") or 0),
+                    bytes_count=int(ev.get("bytes") or 0),
+                    sql=str(ev.get("sql") or ""),
+                    meta=ev.get("meta"),
+                    sample_fast=bool(ev.get("sample_fast", False)),
+                )
+
+            _trace("DEBUG", "extract", "shard_start", f"开始执行分片 {sh_lbl} (内置通道, 写扇出 {fanout_writers} 路)", shard_label=sh_lbl, sql=sel_sql, meta={"shard_idx": sh.get("shard_idx"), "fanout_writers": fanout_writers}, sample_fast=True)
 
             def _cancel_shard_source() -> None:
                 with src_conn_lock:
@@ -982,7 +1157,17 @@ def run_decoupled_db2db_table(
             def _writer_worker() -> None:
                 last_lag_ts = time.monotonic()
                 try:
+                    w_conn_t0 = time.perf_counter()
                     with open_writable_conn(ctx, tgt_conn_id, timeout_sec=300) as wconn:
+                        if diag_on:
+                            wc_ms = int((time.perf_counter() - w_conn_t0) * 1000)
+                            _add_sh_metric("connect_ms", wc_ms)
+                            _trace("DEBUG", "connect", "py_tgt_connect", f"内置目标连接就绪 ({tgt_adapter.dialect_name}, {wc_ms} ms)", shard_label=sh_lbl, duration_ms=wc_ms, sample_fast=True)
+                            if is_inceptor_target:
+                                try:
+                                    setattr(wconn, "_dm_diag_cb", _on_inceptor_diag)
+                                except Exception:
+                                    pass
                         whkey = cancel_token.register_handle(wconn, tgt_adapter.dialect_name)
                         try:
                             while True:
@@ -1014,7 +1199,11 @@ def run_decoupled_db2db_table(
                                     if writer_err or read_failed_evt.is_set():
                                         return
                                     if spill_path:
+                                        sr_t0 = time.perf_counter()
                                         batch_rows = _PythonSpillArena.load_and_unlink(spill_path)
+                                        sr_ms = int((time.perf_counter() - sr_t0) * 1000)
+                                        _add_sh_metric("spill_read_ms", sr_ms)
+                                        _trace("DEBUG", "spill", "disk_spill_read", f"内置盘中转回读 {len(batch_rows)} 行 ({b_size / (1024 * 1024):.2f} MB, {sr_ms} ms)", shard_label=sh_lbl, duration_ms=sr_ms, rows=len(batch_rows), bytes_count=b_size, sample_fast=True)
                                         pending_spill_path = None
                                         with stats_lock:
                                             spilled_bytes[0] = max(0, spilled_bytes[0] - pending_spill_size)
@@ -1033,7 +1222,10 @@ def run_decoupled_db2db_table(
                                         if lag is None:
                                             lag_probe_enabled[0] = False
                                         elif lag > lag_limit_ms:
-                                            time.sleep(min(2.0, lag / 1000.0))
+                                            sl_ms = int(min(2.0, lag / 1000.0) * 1000)
+                                            _trace("WARN", "write", "py_lag_throttle", f"主备复制延迟 {lag} ms 超限 ({lag_limit_ms} ms)，休眠 {sl_ms} ms", shard_label=sh_lbl, duration_ms=sl_ms, meta={"lag_ms": lag, "limit_ms": lag_limit_ms})
+                                            time.sleep(sl_ms / 1000.0)
+                                    wb_t0 = time.perf_counter()
                                     if is_inceptor_target:
                                         total_batch_rows = max(1, len(batch_rows))
                                         inc_rows_accounted = [0]
@@ -1068,6 +1260,9 @@ def run_decoupled_db2db_table(
                                             cancel_token=cancel_token,
                                             on_batch_progress=_on_inc_subbatch,
                                         )
+                                        wb_ms = int((time.perf_counter() - wb_t0) * 1000)
+                                        _add_sh_metric("write_ms", wb_ms)
+                                        _add_sh_metric("batches_written", 1)
                                         with stats_lock:
                                             rem_rows = max(0, written - inc_rows_accounted[0])
                                             rem_b = ram_owed[0]
@@ -1087,6 +1282,10 @@ def run_decoupled_db2db_table(
                                             batch_rows,
                                             profile=tgt_prof,
                                         )
+                                        wb_ms = int((time.perf_counter() - wb_t0) * 1000)
+                                        _add_sh_metric("write_ms", wb_ms)
+                                        _add_sh_metric("batches_written", 1)
+                                        _trace("DEBUG", "write", "py_write_batch", f"内置批量写入 {written:,} 行 ({tgt_adapter.dialect_name}, {wb_ms} ms)", shard_label=sh_lbl, duration_ms=wb_ms, rows=written, bytes_count=b_size, sample_fast=True)
                                         with stats_lock:
                                             rem_b = ram_owed[0]
                                             ram_owed[0] = 0
@@ -1127,7 +1326,12 @@ def run_decoupled_db2db_table(
 
             read_exc: Optional[BaseException] = None
             try:
+                r_conn_t0 = time.perf_counter()
                 with open_readonly_conn(ctx, src_conn_id, timeout_sec=300) as rconn:
+                    if diag_on:
+                        rc_ms = int((time.perf_counter() - r_conn_t0) * 1000)
+                        _add_sh_metric("connect_ms", rc_ms)
+                        _trace("DEBUG", "connect", "py_src_connect", f"内置源连接就绪 ({src_adapter.dialect_name}, {rc_ms} ms)", shard_label=sh_lbl, duration_ms=rc_ms, sample_fast=True)
                     rhkey = cancel_token.register_handle(rconn, src_adapter.dialect_name)
                     src_pg_cancel = snapshot_pg_cancel_handle(rconn, src_adapter.dialect_name)
                     with src_conn_lock:
@@ -1135,22 +1339,44 @@ def run_decoupled_db2db_table(
                     try:
                         for cur_sel_sql in sel_sqls:
                             active_read_sql[0] = cur_sel_sql
-                            for raw_batch in src_adapter.iter_read_batches(rconn, cur_sel_sql, batch_size, cancel_token):
+                            batch_iter = iter(src_adapter.iter_read_batches(rconn, cur_sel_sql, batch_size, cancel_token))
+                            first_batch_for_sql = True
+                            while True:
+                                fetch_t0 = time.perf_counter()
+                                try:
+                                    raw_batch = next(batch_iter)
+                                except StopIteration:
+                                    break
+                                fetch_ms = int((time.perf_counter() - fetch_t0) * 1000)
+                                if diag_on:
+                                    _add_sh_metric("read_ms", fetch_ms)
+                                    _add_sh_metric("batches_read", 1)
+                                    if first_batch_for_sql:
+                                        first_batch_for_sql = False
+                                        _add_sh_metric("query_exec_ms", fetch_ms)
+                                        _trace("DEBUG", "extract", "py_query_first_batch", f"源端首批返回 {len(raw_batch):,} 行 ({fetch_ms} ms)", shard_label=sh_lbl, duration_ms=fetch_ms, rows=len(raw_batch), sql=cur_sel_sql, sample_fast=True)
+                                    else:
+                                        _trace("DEBUG", "extract", "py_fetch_batch", f"源端分批拉取 {len(raw_batch):,} 行 ({fetch_ms} ms)", shard_label=sh_lbl, duration_ms=fetch_ms, rows=len(raw_batch), sample_fast=True)
                                 if writer_err:
                                     raise writer_err[0]
                                 if cancel_token.abort_requested:
                                     raise JobAbortedError("任务已强行中止")
                                 if row_transformer is not None:
+                                    tf_t0 = time.perf_counter()
                                     try:
                                         out_batch = [row_transformer(r) for r in raw_batch]
                                     except Exception as tf_exc:
                                         _tag_exc(tf_exc, stage="transform", sql=cur_sel_sql)
                                         raise
+                                    if diag_on:
+                                        _add_sh_metric("transform_ms", int((time.perf_counter() - tf_t0) * 1000))
                                 else:
                                     out_batch = raw_batch
                                 b_size = estimate_batch_bytes(out_batch)
                                 batch_len = len(out_batch)
+                                shard_read_bytes[0] += b_size
                                 # 字节配额背压 + 极速模式满内存自动溢出本机硬盘中转（严格同时守护内存上限与硬盘中转空间上限）
+                                bp_t0: Optional[float] = None
                                 while not cancel_token.abort_requested and not writer_err:
                                     cur_ram_b = in_flight_bytes[0]
                                     cur_sp_b = spilled_bytes[0]
@@ -1161,7 +1387,16 @@ def run_decoupled_db2db_table(
                                         or (cur_sp_b + b_size <= disk_spill_limit_bytes)
                                     ):
                                         break
+                                    if bp_t0 is None:
+                                        bp_t0 = time.perf_counter()
                                     time.sleep(0.02)
+                                if bp_t0 is not None and diag_on:
+                                    bp_ms = int((time.perf_counter() - bp_t0) * 1000)
+                                    if bp_ms >= 5:
+                                        _add_sh_metric("backpressure_wait_ms", bp_ms)
+                                        _add_sh_metric("backpressure_count", 1)
+                                        if bp_ms >= 50:
+                                            _trace("DEBUG", "backpressure", "backpressure_wait", f"下游写入反压，源端等待 {bp_ms} ms (队列 {chunk_q.qsize()})", shard_label=sh_lbl, duration_ms=bp_ms, bytes_count=b_size, meta={"queue_depth": chunk_q.qsize()}, sample_fast=True)
                                 if writer_err:
                                     raise writer_err[0]
                                 if cancel_token.abort_requested:
@@ -1179,9 +1414,15 @@ def run_decoupled_db2db_table(
                                     and ((cur_ram_now == 0 and cur_sp_now == 0) or (cur_sp_now + b_size <= disk_spill_limit_bytes))
                                 )
                                 if should_spill and spill_arena is not None:
+                                    sw_t0 = time.perf_counter()
                                     sp_path = spill_arena.spill_batch(out_batch)
+                                    sw_ms = int((time.perf_counter() - sw_t0) * 1000)
                                     del out_batch
                                     is_spilled = True
+                                    _add_sh_metric("spill_write_ms", sw_ms)
+                                    _add_sh_metric("spill_chunks", 1)
+                                    _add_sh_metric("spill_bytes", b_size)
+                                    _trace("DEBUG", "spill", "disk_spill_write", f"内置盘中转溢出 {batch_len:,} 行 ({b_size / (1024 * 1024):.2f} MB, {sw_ms} ms)", shard_label=sh_lbl, duration_ms=sw_ms, rows=batch_len, bytes_count=b_size, sample_fast=True)
                                     with stats_lock:
                                         spilled_bytes[0] += b_size
                                         shard_read_rows[0] += batch_len
@@ -1343,6 +1584,45 @@ def run_decoupled_db2db_table(
                         sqlstate=ed_err["sqlstate"],
                         hint=ed_err["hint"],
                     )
+                    _trace(
+                        "ERROR",
+                        ed_err["stage"],
+                        "shard_failed",
+                        f"分片执行失败 ({elapsed_ms} ms, {ed_err['stage_label']}): {ed_err['message']}",
+                        shard_label=sh_lbl,
+                        duration_ms=elapsed_ms,
+                        rows=shard_rows[0],
+                        bytes_count=shard_bytes[0],
+                        sql=ed_err["sql"],
+                        detail=ed_err["db_detail"] or ed_err["cause"],
+                        sqlstate=ed_err["sqlstate"],
+                    )
+                if diag_on:
+                    with sh_m_lock:
+                        m_copy = dict(sh_metrics)
+                    eff_b_f = shard_bytes[0] if shard_bytes[0] > 0 else shard_read_bytes[0]
+                    diag_tracer.record_shard_profile(
+                        {
+                            "source": "python",
+                            "table_key": table_key,
+                            "shard_id": str(sh.get("shard_id") or ""),
+                            "shard_idx": int(sh.get("shard_idx") or 0),
+                            "label": sh_lbl,
+                            "partition_name": part_name or (",".join(part_names[:3]) if part_names else ""),
+                            "predicate_sql": pred,
+                            "status": "pending" if is_abort else "failed",
+                            "elapsed_ms": elapsed_ms,
+                            **m_copy,
+                            "rows_read": shard_read_rows[0],
+                            "rows_done": 0 if is_abort else shard_rows[0],
+                            "bytes_read": shard_read_bytes[0],
+                            "bytes_done": 0 if is_abort else shard_bytes[0],
+                            "mb_per_sec": round((eff_b_f / (1024 * 1024)) / max(0.001, elapsed_ms / 1000.0), 2),
+                            "rows_per_sec": int(round(shard_rows[0] / max(0.001, elapsed_ms / 1000.0))),
+                            "sql": active_read_sql[0],
+                            "error_msg": "" if is_abort else (ed_err["message"] if ed_err else str(final_err)),
+                        }
+                    )
                 if on_shard_update:
                     on_shard_update(
                         {
@@ -1360,6 +1640,41 @@ def run_decoupled_db2db_table(
                 total_rows += shard_rows[0]
                 total_bytes += shard_bytes[0]
                 done_shards += 1
+            if diag_on:
+                with sh_m_lock:
+                    m_copy = dict(sh_metrics)
+                _trace(
+                    "INFO",
+                    "finish",
+                    "shard_done",
+                    f"分片完成: {shard_rows[0]:,} 行 / {shard_bytes[0] / (1024 * 1024):.2f} MB, 总耗时 {elapsed_ms} ms (读 {m_copy['read_ms']} ms / 写 {m_copy['write_ms']} ms / 反压 {m_copy['backpressure_wait_ms']} ms / 连接 {m_copy['connect_ms']} ms)",
+                    shard_label=sh_lbl,
+                    duration_ms=elapsed_ms,
+                    rows=shard_rows[0],
+                    bytes_count=shard_bytes[0],
+                )
+                diag_tracer.record_shard_profile(
+                    {
+                        "source": "python",
+                        "table_key": table_key,
+                        "shard_id": str(sh.get("shard_id") or ""),
+                        "shard_idx": int(sh.get("shard_idx") or 0),
+                        "label": sh_lbl,
+                        "partition_name": part_name or (",".join(part_names[:3]) if part_names else ""),
+                        "predicate_sql": pred,
+                        "status": "done",
+                        "elapsed_ms": elapsed_ms,
+                        **m_copy,
+                        "rows_read": max(shard_read_rows[0], shard_rows[0]),
+                        "rows_done": shard_rows[0],
+                        "bytes_read": max(shard_read_bytes[0], shard_bytes[0]),
+                        "bytes_done": shard_bytes[0],
+                        "mb_per_sec": round((shard_bytes[0] / (1024 * 1024)) / max(0.001, elapsed_ms / 1000.0), 2),
+                        "rows_per_sec": int(round(shard_rows[0] / max(0.001, elapsed_ms / 1000.0))),
+                        "sql": sel_sql,
+                        "error_msg": "",
+                    }
+                )
             if on_shard_update:
                 on_shard_update(
                     {
@@ -1413,7 +1728,9 @@ def run_decoupled_db2db_table(
                                 key_cols=key_cols,
                             )
                         sql_proofs.append(merge_sql)
+                        merge_ms = int((time.perf_counter() - merge_t0) * 1000)
                         _emit_log("INFO", "merge", f"临时表 {write_table} 主键合并至 {tgt_key} 完成", sql=merge_sql)
+                        _trace("INFO", "merge", "staging_merge", f"临时表 {write_table} 主键合并至 {tgt_key} 完成 ({merge_ms} ms)", duration_ms=merge_ms, rows=total_rows, sql=merge_sql)
                     finally:
                         cancel_token.unregister_handle(mhkey)
         except Exception as merge_exc:

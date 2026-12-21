@@ -19,6 +19,7 @@ PRIVATE_TABLES = (
     "plg_data_migrator_index_backups",
     "plg_data_migrator_audit_receipts",
     "plg_data_migrator_settings",
+    "plg_data_migrator_diag_traces",
 )
 
 WORKSPACE_META_KEYS = (
@@ -424,6 +425,44 @@ def _register_all_migrator_schemas(store: Any) -> None:
         [
             ("setting_val", "TEXT NOT NULL DEFAULT ''"),
             ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ],
+        scope="private",
+    )
+
+    store.register_table_schema(
+        "plg_data_migrator_diag_traces",
+        """
+        CREATE TABLE IF NOT EXISTS plg_data_migrator_diag_traces (
+            job_id TEXT PRIMARY KEY,
+            receipt_id TEXT NOT NULL DEFAULT '',
+            diagnostic_mode INTEGER NOT NULL DEFAULT 1,
+            slow_threshold_ms INTEGER NOT NULL DEFAULT 1000,
+            event_count INTEGER NOT NULL DEFAULT 0,
+            slow_count INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            fallback_count INTEGER NOT NULL DEFAULT 0,
+            raw_bytes INTEGER NOT NULL DEFAULT 0,
+            compressed_bytes INTEGER NOT NULL DEFAULT 0,
+            trace_summary_json TEXT NOT NULL DEFAULT '{}',
+            trace_gzip BLOB,
+            created_at TEXT NOT NULL
+        );
+        """,
+        [
+            ("receipt_id", "TEXT NOT NULL DEFAULT ''"),
+            ("diagnostic_mode", "INTEGER NOT NULL DEFAULT 1"),
+            ("slow_threshold_ms", "INTEGER NOT NULL DEFAULT 1000"),
+            ("event_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("slow_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("error_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("fallback_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("raw_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("compressed_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("trace_summary_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("trace_gzip", "BLOB"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
         ],
         scope="private",
     )

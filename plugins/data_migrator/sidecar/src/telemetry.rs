@@ -23,6 +23,9 @@ pub struct Telemetry {
     queue_depth: Arc<AtomicUsize>,
     phase: Arc<Mutex<String>>,
     phase_detail: Arc<Mutex<String>>,
+    peak_rss_x10: Arc<AtomicU64>,
+    peak_buffer_x10: Arc<AtomicU64>,
+    peak_spill_x10: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -41,7 +44,33 @@ impl Telemetry {
             queue_depth: Arc::new(AtomicUsize::new(0)),
             phase: Arc::new(Mutex::new("preparing".to_string())),
             phase_detail: Arc::new(Mutex::new("正在初始化 Rust 极速引擎...".to_string())),
+            peak_rss_x10: Arc::new(AtomicU64::new(0)),
+            peak_buffer_x10: Arc::new(AtomicU64::new(0)),
+            peak_spill_x10: Arc::new(AtomicU64::new(0)),
             stopped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn peak_rss_mb(&self) -> f64 {
+        self.peak_rss_x10.load(Ordering::Relaxed) as f64 / 10.0
+    }
+
+    pub fn peak_buffer_mb(&self) -> f64 {
+        self.peak_buffer_x10.load(Ordering::Relaxed) as f64 / 10.0
+    }
+
+    pub fn peak_spill_mb(&self) -> f64 {
+        self.peak_spill_x10.load(Ordering::Relaxed) as f64 / 10.0
+    }
+
+    fn update_peak(slot: &AtomicU64, mb: f64) {
+        let val = (mb.max(0.0) * 10.0).round() as u64;
+        let mut cur = slot.load(Ordering::Relaxed);
+        while val > cur {
+            match slot.compare_exchange_weak(cur, val, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
         }
     }
 
@@ -194,12 +223,27 @@ impl Telemetry {
     }
 
     /// Spawn a dedicated 200ms telemetry emitter thread that NEVER stalls even during commits/waits.
+    #[allow(dead_code)]
     pub fn spawn_emitter(&self, emitter: Emitter) -> thread::JoinHandle<()> {
+        self.spawn_emitter_with_diag(emitter, false, 1000, "")
+    }
+
+    /// Spawn 200ms progress emitter with optional periodic `diag_telemetry` time-series sampling.
+    pub fn spawn_emitter_with_diag(
+        &self,
+        emitter: Emitter,
+        diag_enabled: bool,
+        diag_sample_interval_ms: u64,
+        table_key: &str,
+    ) -> thread::JoinHandle<()> {
         let t = self.clone();
+        let table_key_owned = table_key.to_string();
+        let sample_every = Duration::from_millis(diag_sample_interval_ms.clamp(250, 10_000));
         thread::spawn(move || {
             let mut write_window: VecDeque<(Instant, u64, u64)> = VecDeque::with_capacity(32);
             let mut read_window: VecDeque<(Instant, u64, u64)> = VecDeque::with_capacity(32);
             let t0 = Instant::now();
+            let mut last_diag_sample = t0.checked_sub(sample_every).unwrap_or(t0);
             write_window.push_back((t0, 0, 0));
             read_window.push_back((t0, 0, 0));
 
@@ -267,10 +311,21 @@ impl Telemetry {
                 let rss_mb = current_process_rss_mb();
                 let buf_mb = in_flight as f64 / (1024.0 * 1024.0);
                 let spill_mb = t.spilled() as f64 / (1024.0 * 1024.0);
+                Self::update_peak(&t.peak_rss_x10, rss_mb);
+                Self::update_peak(&t.peak_buffer_x10, buf_mb);
+                Self::update_peak(&t.peak_spill_x10, spill_mb);
                 let mem_mb = rss_mb.max(buf_mb);
 
                 let phase = t.phase.lock().map(|g| g.clone()).unwrap_or_default();
                 let phase_detail = t.phase_detail.lock().map(|g| g.clone()).unwrap_or_default();
+                let q_depth = t.queue_depth.load(Ordering::Relaxed);
+                let mb_s_r = (mb_per_sec * 10000.0).round() / 10000.0;
+                let rps_u = rows_per_sec.round() as u64;
+                let avg_mb_r = (avg_mb_s * 10000.0).round() / 10000.0;
+                let mem_r = (mem_mb * 10.0).round() / 10.0;
+                let buf_r = (buf_mb * 10.0).round() / 10.0;
+                let spill_r = (spill_mb * 10.0).round() / 10.0;
+                let rss_r = (rss_mb * 10.0).round() / 10.0;
 
                 emitter.emit(&json!({
                     "event": "progress",
@@ -278,20 +333,43 @@ impl Telemetry {
                     "rows_read": r_read,
                     "bytes_done": b_written,
                     "bytes_read": b_read,
-                    "mb_per_sec": (mb_per_sec * 10000.0).round() / 10000.0,
-                    "rows_per_sec": rows_per_sec.round() as u64,
-                    "avg_mb_per_sec": (avg_mb_s * 10000.0).round() / 10000.0,
-                    "mem_mb": (mem_mb * 10.0).round() / 10.0,
-                    "buffer_mb": (buf_mb * 10.0).round() / 10.0,
-                    "spill_mb": (spill_mb * 10.0).round() / 10.0,
-                    "rss_mb": (rss_mb * 10.0).round() / 10.0,
+                    "mb_per_sec": mb_s_r,
+                    "rows_per_sec": rps_u,
+                    "avg_mb_per_sec": avg_mb_r,
+                    "mem_mb": mem_r,
+                    "buffer_mb": buf_r,
+                    "spill_mb": spill_r,
+                    "rss_mb": rss_r,
                     "active_readers": act_readers,
                     "active_writers": act_writers,
-                    "queue_depth": t.queue_depth.load(Ordering::Relaxed),
+                    "queue_depth": q_depth,
                     "elapsed_ms": elapsed_ms,
                     "phase": phase,
                     "phase_detail": phase_detail,
                 }));
+
+                if diag_enabled && now.duration_since(last_diag_sample) >= sample_every {
+                    last_diag_sample = now;
+                    emitter.emit(&json!({
+                        "event": "diag_telemetry",
+                        "t_ms": elapsed_ms,
+                        "source": "rust",
+                        "table_key": table_key_owned,
+                        "phase": phase,
+                        "rows_read": r_read,
+                        "rows_done": r_written,
+                        "bytes_read": b_read,
+                        "bytes_done": b_written,
+                        "mb_per_sec": mb_s_r,
+                        "rows_per_sec": rps_u,
+                        "active_readers": act_readers,
+                        "active_writers": act_writers,
+                        "queue_depth": q_depth,
+                        "buffer_mb": buf_r,
+                        "rss_mb": rss_r,
+                        "spill_mb": spill_r,
+                    }));
+                }
             }
         })
     }

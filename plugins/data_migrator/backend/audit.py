@@ -193,14 +193,15 @@ def attach_reconcile_to_receipt(store: Any, job_id: str, reconcile_result: Dict[
         )
 
 
-def render_receipt_log(receipt: Dict[str, Any], fmt: str = "log") -> str:
+def render_receipt_log(receipt: Dict[str, Any], fmt: str = "log", *, scope: str = "all") -> str:
     """生成可供查看与离线归档的详细 `.log` 文本或 `.md` Markdown 诊断摘要."""
-    return format_diagnostic_report_text(receipt, format_kind=fmt)
+    return format_diagnostic_report_text(receipt, format_kind=fmt, scope=scope)
 
 
-def render_receipt_html(receipt: Dict[str, Any]) -> str:
+def render_receipt_html(receipt: Dict[str, Any], *, scope: str = "all") -> str:
     """生成独立可归档打印的 Apple Pay 风格离线验收与失败诊断 HTML 凭证."""
     esc = html.escape
+    only_slow_err = str(scope or "all").strip().lower() in ("slow_errors", "slow_and_errors", "issues")
     summary = receipt.get("summary") or {}
     reconcile = receipt.get("reconcile") or {}
     job_meta = summary.get("job_meta") if isinstance(summary.get("job_meta"), dict) else {}
@@ -210,6 +211,12 @@ def render_receipt_html(receipt: Dict[str, Any]) -> str:
     sidecar_stderr = summary.get("sidecar_stderr") or []
     logs = summary.get("logs") or []
     err_details = collect_unified_error_details(summary, fallback_error_msg=str(receipt.get("error_msg") or ""))
+
+    diag_trace = receipt.get("diagnostic_trace") if isinstance(receipt.get("diagnostic_trace"), dict) else None
+    diag_summary = summary.get("diagnostic_summary") if isinstance(summary.get("diagnostic_summary"), dict) else None
+    diag_data = diag_trace if (diag_trace and diag_trace.get("enabled")) else (
+        diag_summary if (diag_summary and diag_summary.get("enabled")) else None
+    )
 
     rows_html: List[str] = []
     for t in tables:
@@ -296,6 +303,8 @@ def render_receipt_html(receipt: Dict[str, Any]) -> str:
         if not isinstance(entry, dict):
             continue
         lv = str(entry.get("level") or "INFO").upper()
+        if only_slow_err and lv not in ("ERROR", "WARN"):
+            continue
         lv_cls = "st-err" if lv == "ERROR" else ("st-warn" if lv == "WARN" else "st-muted")
         scope = " / ".join(x for x in (str(entry.get("table_key") or ""), str(entry.get("shard_label") or "")) if x)
         msg_html = esc(str(entry.get("message") or ""))
@@ -338,6 +347,89 @@ def render_receipt_html(receipt: Dict[str, Any]) -> str:
         se_items = "".join(f"<li><b>[Sidecar stderr]</b> <code>{esc(str(x))}</code></li>" for x in sidecar_stderr)
         fallback_block = f"<h3>引擎降级与 Sidecar 诊断</h3><ul class='fb-list'>{fb_items}{se_items}</ul>"
 
+    diag_html_block = ""
+    if diag_data:
+        diag_parts: List[str] = []
+        findings = diag_data.get("findings") or []
+        if findings:
+            f_cards = []
+            for fd in findings:
+                sev = str(fd.get("severity") or "info").lower()
+                s_cls = "st-err" if sev == "high" else ("st-warn" if sev == "medium" else "st-muted")
+                f_cards.append(
+                    f"<div class='diag-card'>"
+                    f"<div class='err-hd'><span class='pill {s_cls}'>{esc(sev.upper())}</span>"
+                    f"<b>{esc(str(fd.get('title') or ''))}</b>"
+                    f"<span class='pill st-muted'><code>{esc(str(fd.get('code') or ''))}</code></span></div>"
+                    f"<div class='kv'>{esc(str(fd.get('evidence') or ''))}</div>"
+                    f"<div class='hint'><b>建议：</b>{esc(str(fd.get('suggestion') or ''))}</div>"
+                    f"</div>"
+                )
+            diag_parts.append("<h3>底层诊断性能剖析 · 瓶颈结论</h3>" + "".join(f_cards))
+
+        phase_rows = diag_data.get("phase_breakdown") or []
+        if phase_rows:
+            p_trs = []
+            for pr in phase_rows:
+                pct = max(0.0, min(100.0, float(pr.get("pct_share") or 0.0)))
+                p_trs.append(
+                    f"<tr><td>{esc(str(pr.get('stage_label') or stage_label(pr.get('stage') or '')))}</td>"
+                    f"<td class='num'>{int(pr.get('count') or 0):,}</td>"
+                    f"<td class='num'>{int(pr.get('total_ms') or 0):,} ms</td>"
+                    f"<td><div class='bar-wrap'><div class='bar-fill' style='width:{pct:.1f}%'></div></div> {pct:.1f}%</td>"
+                    f"<td class='num'>{int(pr.get('max_ms') or 0):,} ms</td>"
+                    f"<td class='num'>{int(pr.get('slow_count') or 0)} / {int(pr.get('error_count') or 0)}</td></tr>"
+                )
+            diag_parts.append(
+                "<h3>阶段耗时分布 (多线程累计)</h3>"
+                "<table><thead><tr><th>阶段</th><th>次数</th><th>累计耗时</th><th>占比</th><th>最大单次</th><th>慢/错</th></tr></thead>"
+                f"<tbody>{''.join(p_trs)}</tbody></table>"
+            )
+
+        slow_shards = (diag_data.get("top_slow_shards") or diag_data.get("shard_profiles") or [])[:15]
+        if slow_shards:
+            sp_trs = []
+            for sp in slow_shards:
+                t_lbl = f"{sp.get('table_key') or '-'} / {sp.get('label') or ('#' + str(sp.get('shard_idx', '')))}"
+                conn_ms = int(sp.get("connect_ms") or 0) + int(sp.get("pool_wait_ms") or 0)
+                spill_ms = int(sp.get("spill_write_ms") or 0) + int(sp.get("spill_read_ms") or 0)
+                sp_trs.append(
+                    f"<tr><td><code>{esc(t_lbl)}</code></td>"
+                    f"<td><span class='pill {'st-ok' if sp.get('status') == 'done' else 'st-err'}'>{esc(str(sp.get('status') or '-'))}</span></td>"
+                    f"<td class='num'><b>{int(sp.get('elapsed_ms') or 0):,} ms</b></td>"
+                    f"<td class='num'>{conn_ms:,} / {int(sp.get('read_ms') or 0):,} / {int(sp.get('write_ms') or 0):,} / {int(sp.get('commit_ms') or 0):,}</td>"
+                    f"<td class='num'>{int(sp.get('backpressure_wait_ms') or 0):,} / {int(sp.get('lock_wait_ms') or 0):,} / {spill_ms:,}</td>"
+                    f"<td class='num'>{int(sp.get('rows_done') or 0):,}</td></tr>"
+                )
+            diag_parts.append(
+                "<h3>最慢分片耗时拆解 (ms)</h3>"
+                "<table><thead><tr><th>表 / 分片</th><th>状态</th><th>总耗时</th><th>连/读/写/提交</th><th>反压/锁/中转</th><th>行数</th></tr></thead>"
+                f"<tbody>{''.join(sp_trs)}</tbody></table>"
+            )
+
+        slow_ops = (diag_data.get("top_slow_ops") or [])[:20]
+        if slow_ops:
+            so_trs = []
+            for op_ev in slow_ops:
+                scope_lbl = " / ".join(x for x in (str(op_ev.get("table_key") or ""), str(op_ev.get("shard_label") or "")) if x)
+                sql_det = (
+                    f"<details class='sql-det'><summary>SQL</summary><pre>{esc(str(op_ev['sql']))}</pre></details>"
+                    if op_ev.get("sql")
+                    else ""
+                )
+                so_trs.append(
+                    f"<tr><td class='num nowrap'><b>{int(op_ev.get('duration_ms') or 0):,} ms</b></td>"
+                    f"<td class='nowrap'><span class='pill st-muted'>{esc(str(op_ev.get('source') or '').upper())}</span> <code>{esc(str(op_ev.get('op') or ''))}</code></td>"
+                    f"<td><code>{esc(scope_lbl or '-')}</code></td>"
+                    f"<td>{esc(str(op_ev.get('message') or ''))}{sql_det}</td></tr>"
+                )
+            diag_parts.append(
+                "<h3>最慢底层动作 Top 20</h3>"
+                "<table><thead><tr><th>耗时</th><th>通道 / 动作</th><th>对象</th><th>说明与 SQL</th></tr></thead>"
+                f"<tbody>{''.join(so_trs)}</tbody></table>"
+            )
+        diag_html_block = "".join(diag_parts)
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"/>
 <title>Data.O.G 数据迁移诊断与验收凭证 · {esc(str(receipt.get('receipt_id') or receipt.get('job_id') or ''))}</title>
@@ -366,6 +458,9 @@ th{{color:#6e6e73;font-weight:600;background:#fafafa}} code{{font-family:ui-mono
 .sql-det{{margin-top:6px}} .sql-det summary{{cursor:pointer;font-size:12px;color:#0071e3}}
 .sql-det pre{{margin:6px 0 0;padding:8px 10px;background:#f5f5f7;border-radius:8px;white-space:pre-wrap;word-break:break-word;font-size:11.5px;max-height:260px;overflow:auto}}
 .fb-list{{font-size:12.5px;padding-left:18px;color:#48484a}}
+.diag-card{{border:1px solid #d1d1d6;background:#fbfbfd;border-radius:12px;padding:12px 14px;margin:8px 0}}
+.bar-wrap{{display:inline-block;width:90px;height:6px;background:#e5e5ea;border-radius:999px;vertical-align:middle;overflow:hidden;margin-right:6px}}
+.bar-fill{{height:100%;background:#0071e3;border-radius:999px}}
 .sha{{margin-top:24px;padding-top:14px;border-top:1px solid #e5e5ea;font-size:12px;color:#6e6e73;word-break:break-all}}
 </style></head><body><div class="card">
 <h1>Data.O.G 数据迁移诊断与验收凭证</h1>
@@ -377,6 +472,7 @@ th{{color:#6e6e73;font-weight:600;background:#fafafa}} code{{font-family:ui-mono
 <div class="kpi"><b>{esc(str(receipt.get('engine_used') or '-'))}</b><span>执行引擎</span></div>
 <div class="kpi"><b>{int(receipt.get('elapsed_ms') or 0):,} ms</b><span>总耗时</span></div>
 </div>
+{diag_html_block}
 {('<h3>异常诊断明细 (' + str(len(err_cards_html)) + ' 项)</h3>' + ''.join(err_cards_html)) if err_cards_html else ''}
 {('<h3>失败分片清单 (' + str(len(shard_rows_html)) + ' 片)</h3><table><thead><tr><th>表对象</th><th>分片</th><th>分区 / 条件</th><th>进度 / 耗时</th><th>错误摘要</th></tr></thead><tbody>' + ''.join(shard_rows_html) + '</tbody></table>') if shard_rows_html else ''}
 {fallback_block}

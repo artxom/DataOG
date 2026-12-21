@@ -9,11 +9,13 @@
 //! - Multi-host failover + TCP Keepalive + instant `CancelOperation` / socket shutdown on `force_abort`
 //! - Batched `INSERT INTO ... VALUES` writer with byte-bounded SQL packet sizing & `MERGE INTO` staging upsert
 
+use crate::diag::{DiagTracer, ShardMetrics};
 use crate::masking::{for_each_pg_csv_row, write_pg_csv_cell_bytes, write_pg_csv_row};
 use crate::pg_wire::parse_host_port_candidates;
 use crate::protocol::{CancelCoordinator, EndpointConfig, TargetColumnSpec};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use serde_json::{json, Value};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -354,6 +356,7 @@ pub struct InceptorConn {
     pub slot_hint: usize,
     failed_set_notes: Vec<String>,
     local_table_state: Arc<InceptorTableWriteState>,
+    diag: Option<(DiagTracer, Arc<ShardMetrics>)>,
 }
 
 struct PoolInner {
@@ -400,10 +403,15 @@ impl<'a> Drop for PooledInceptorConn<'a> {
         let taken = self.conn.take();
         let recycle = match taken {
             Some(mut c) if self.poisoned || c.transport_broken => {
+                c.clear_diag();
                 c.session_guid.clear();
                 None
             }
-            other => other,
+            Some(mut c) => {
+                c.clear_diag();
+                Some(c)
+            }
+            None => None,
         };
         if let Ok(mut g) = self.pool.inner.lock() {
             g.active_checked_out = g.active_checked_out.saturating_sub(1);
@@ -457,7 +465,17 @@ impl InceptorConnPool {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     pub fn checkout<'a>(&'a self, cancel: &CancelCoordinator) -> Result<PooledInceptorConn<'a>, String> {
+        self.checkout_with_stats(cancel).map(|(c, _, _, _)| c)
+    }
+
+    /// Checkout a pooled connection returning `(conn, wait_ms, warm_hit, connect_ms)` for diagnostic profiling.
+    pub fn checkout_with_stats<'a>(
+        &'a self,
+        cancel: &CancelCoordinator,
+    ) -> Result<(PooledInceptorConn<'a>, u64, bool, u64), String> {
+        let wait_t0 = Instant::now();
         let (warm_opt, slot) = {
             let mut g = self
                 .inner
@@ -492,28 +510,41 @@ impl InceptorConnPool {
                 (None, s)
             }
         };
+        let wait_ms = wait_t0.elapsed().as_millis() as u64;
 
         if let Some(conn) = warm_opt {
-            return Ok(PooledInceptorConn {
-                pool: self,
-                conn: Some(conn),
-                poisoned: false,
-            });
+            return Ok((
+                PooledInceptorConn {
+                    pool: self,
+                    conn: Some(conn),
+                    poisoned: false,
+                },
+                wait_ms,
+                true,
+                0,
+            ));
         }
 
+        let conn_t0 = Instant::now();
         let hint = self.negotiated_hint.lock().ok().and_then(|g| *g);
         match InceptorConn::connect_with_slot_and_hint(&self.ep, self.timeout_sec, slot, hint) {
             Ok(conn) => {
+                let conn_ms = conn_t0.elapsed().as_millis() as u64;
                 if let Ok(mut hg) = self.negotiated_hint.lock() {
                     if hg.is_none() {
                         *hg = Some((conn.framing, conn.protocol_version));
                     }
                 }
-                Ok(PooledInceptorConn {
-                    pool: self,
-                    conn: Some(conn),
-                    poisoned: false,
-                })
+                Ok((
+                    PooledInceptorConn {
+                        pool: self,
+                        conn: Some(conn),
+                        poisoned: false,
+                    },
+                    wait_ms,
+                    false,
+                    conn_ms,
+                ))
             }
             Err(e) => {
                 if let Ok(mut g) = self.inner.lock() {
@@ -693,6 +724,7 @@ impl InceptorConn {
                         slot_hint: slot_idx,
                         failed_set_notes: Vec::new(),
                         local_table_state: Arc::new(InceptorTableWriteState::new()),
+                        diag: None,
                     };
 
                     if framing == FramingMode::Sasl {
@@ -998,7 +1030,36 @@ impl InceptorConn {
         Ok(())
     }
 
+    pub fn set_diag(&mut self, diag: DiagTracer, sm: Arc<ShardMetrics>) {
+        if diag.is_enabled() {
+            self.diag = Some((diag, sm));
+        } else {
+            self.diag = None;
+        }
+    }
+
+    pub fn clear_diag(&mut self) {
+        self.diag = None;
+    }
+
     fn record_failed_set(&mut self, stmt: &str, err: &str) {
+        if let Some((ref d, ref sm)) = self.diag {
+            let first_line: String = err.trim().lines().next().unwrap_or("").chars().take(240).collect();
+            sm.add_note(format!("SET被拒: {}", stmt));
+            d.trace_op(
+                "WARN",
+                "write",
+                "inceptor_set_rejected",
+                &sm.label,
+                0,
+                0,
+                0,
+                stmt,
+                &format!("会话参数设置被服务端拒绝: {} ({})", stmt, first_line),
+                json!({"stmt": stmt}),
+                false,
+            );
+        }
         if self.failed_set_notes.len() >= 6 {
             return;
         }
@@ -1129,7 +1190,49 @@ impl InceptorConn {
             return Err("任务已强行中止".to_string());
         }
         let clean_sql = select_sql.trim().trim_end_matches(';').trim();
-        let (op_bytes, has_rs) = self.execute_statement_raw(clean_sql)?;
+        let exec_t0 = Instant::now();
+        let (op_bytes, has_rs) = match self.execute_statement_raw(clean_sql) {
+            Ok(v) => {
+                let exec_ms = exec_t0.elapsed().as_millis() as u64;
+                if let Some((ref d, ref sm)) = self.diag {
+                    sm.query_exec_ms.fetch_add(exec_ms, Ordering::Relaxed);
+                    d.trace_op(
+                        "INFO",
+                        "extract",
+                        "inceptor_query_exec",
+                        &sm.label,
+                        exec_ms,
+                        0,
+                        0,
+                        clean_sql,
+                        &format!("Inceptor ExecuteStatement 响应完成 ({} ms, has_result_set={})", exec_ms, v.1),
+                        json!({"has_result_set": v.1}),
+                        false,
+                    );
+                }
+                v
+            }
+            Err(e) => {
+                let exec_ms = exec_t0.elapsed().as_millis() as u64;
+                if let Some((ref d, ref sm)) = self.diag {
+                    sm.query_exec_ms.fetch_add(exec_ms, Ordering::Relaxed);
+                    d.trace_op(
+                        "ERROR",
+                        "extract",
+                        "inceptor_query_exec",
+                        &sm.label,
+                        exec_ms,
+                        0,
+                        0,
+                        clean_sql,
+                        &format!("Inceptor ExecuteStatement 失败 ({} ms): {}", exec_ms, e),
+                        Value::Null,
+                        false,
+                    );
+                }
+                return Err(e);
+            }
+        };
         if !has_rs {
             self.close_operation(&op_bytes);
             return Ok(());
@@ -1169,9 +1272,30 @@ impl InceptorConn {
                 req.extend_from_slice(&req_rows.max(1).to_be_bytes());
                 req.push(T_STOP);
 
+                let fetch_t0 = Instant::now();
                 let resp = self
                     .send_rpc("FetchResults", &req)
-                    .map_err(|e| format!("Inceptor FetchResults 流读取中断: {}", e))?;
+                    .map_err(|e| {
+                        let f_ms = fetch_t0.elapsed().as_millis() as u64;
+                        if let Some((ref d, ref sm)) = self.diag {
+                            d.trace_op(
+                                "ERROR",
+                                "extract",
+                                "inceptor_fetch_page",
+                                &sm.label,
+                                f_ms,
+                                0,
+                                0,
+                                "",
+                                &format!("FetchResults 第 {} 页读取中断 ({} ms): {}", page_idx, f_ms, e),
+                                json!({"page": page_idx, "req_rows": req_rows}),
+                                false,
+                            );
+                        }
+                        format!("Inceptor FetchResults 流读取中断: {}", e)
+                    })?;
+                let rpc_ms = fetch_t0.elapsed().as_millis() as u64;
+                let resp_bytes = resp.len() as u64;
 
                 let page_rows = decode_fetch_results_direct_to_csv(
                     &resp,
@@ -1182,6 +1306,33 @@ impl InceptorConn {
                     target_bytes,
                     &mut on_chunk,
                 )?;
+                if let Some((ref d, ref sm)) = self.diag {
+                    let total_page_ms = fetch_t0.elapsed().as_millis() as u64;
+                    sm.read_ms.fetch_add(rpc_ms, Ordering::Relaxed);
+                    sm.batches_read.fetch_add(1, Ordering::Relaxed);
+                    sm.rows_read.fetch_add(page_rows, Ordering::Relaxed);
+                    sm.bytes_read.fetch_add(resp_bytes, Ordering::Relaxed);
+                    d.trace_op(
+                        "DEBUG",
+                        "extract",
+                        "inceptor_fetch_page",
+                        &sm.label,
+                        rpc_ms,
+                        page_rows,
+                        resp_bytes,
+                        "",
+                        &format!(
+                            "FetchResults 第 {} 页返回 {} 行 ({:.2} MB, RPC {} ms / 含下推 {} ms)",
+                            page_idx,
+                            page_rows,
+                            resp_bytes as f64 / (1024.0 * 1024.0),
+                            rpc_ms,
+                            total_page_ms
+                        ),
+                        json!({"page": page_idx, "req_rows": req_rows, "total_page_ms": total_page_ms}),
+                        true,
+                    );
+                }
                 if page_rows == 0 {
                     break;
                 }
@@ -2391,6 +2542,23 @@ fn exec_with_lock_retry(
                     let jitter_ms = ((conn.slot_hint.wrapping_mul(73).wrapping_add(attempt * 41)) % 220) as u64;
                     let wait_ms = LOCK_RETRY_BACKOFFS_MS[attempt] + jitter_ms;
                     attempt += 1;
+                    if let Some((ref d, ref sm)) = conn.diag {
+                        sm.retries.fetch_add(1, Ordering::Relaxed);
+                        sm.lock_wait_ms.fetch_add(wait_ms, Ordering::Relaxed);
+                        d.trace_op(
+                            "WARN",
+                            "write",
+                            "inceptor_lock_retry",
+                            &sm.label,
+                            wait_ms,
+                            0,
+                            sql.len() as u64,
+                            sql,
+                            &format!("星环锁争用/瞬时冲突，第 {} 次退避重试 ({} ms): {}", attempt, wait_ms, err),
+                            json!({"attempt": attempt, "backoff_ms": wait_ms}),
+                            false,
+                        );
+                    }
                     let deadline = Instant::now() + Duration::from_millis(wait_ms);
                     while Instant::now() < deadline {
                         if let Some(c) = cancel {
@@ -2488,7 +2656,8 @@ fn ensure_static_partition(
         return (true, String::new());
     }
     let add_sql = format!("ALTER TABLE {} ADD IF NOT EXISTS PARTITION ({})", fq, part_pairs);
-    match exec_with_lock_retry(conn, &add_sql, cancel) {
+    let add_t0 = Instant::now();
+    let res_pair = match exec_with_lock_retry(conn, &add_sql, cancel) {
         Ok(()) => {
             guard.insert(cache_key);
             (true, String::new())
@@ -2496,33 +2665,55 @@ fn ensure_static_partition(
         Err(err) => {
             if is_already_exists_error(&err) {
                 guard.insert(cache_key);
-                return (true, String::new());
-            }
-            if is_if_not_exists_syntax_error(&err) {
+                (true, String::new())
+            } else if is_if_not_exists_syntax_error(&err) {
                 let plain_sql = format!("ALTER TABLE {} ADD PARTITION ({})", fq, part_pairs);
                 match exec_with_lock_retry(conn, &plain_sql, cancel) {
                     Ok(()) => {
                         guard.insert(cache_key);
-                        return (true, String::new());
+                        (true, String::new())
                     }
                     Err(err2) => {
                         if is_already_exists_error(&err2) {
                             guard.insert(cache_key);
-                            return (true, String::new());
+                            (true, String::new())
+                        } else {
+                            if is_alter_partition_denied_error(&err2) {
+                                state.mark_alter_partition_denied(&err2);
+                            }
+                            (false, err2)
                         }
-                        if is_alter_partition_denied_error(&err2) {
-                            state.mark_alter_partition_denied(&err2);
-                        }
-                        return (false, err2);
                     }
                 }
+            } else {
+                if is_alter_partition_denied_error(&err) {
+                    state.mark_alter_partition_denied(&err);
+                }
+                (false, err)
             }
-            if is_alter_partition_denied_error(&err) {
-                state.mark_alter_partition_denied(&err);
-            }
-            (false, err)
         }
+    };
+    if let Some((ref d, ref sm)) = conn.diag {
+        let add_ms = add_t0.elapsed().as_millis() as u64;
+        d.trace_op(
+            if res_pair.0 { "INFO" } else { "WARN" },
+            "write",
+            "inceptor_add_partition",
+            &sm.label,
+            add_ms,
+            0,
+            0,
+            &add_sql,
+            &if res_pair.0 {
+                format!("前置创建静态分区完成 ({}) ({} ms)", part_pairs, add_ms)
+            } else {
+                format!("前置创建静态分区失败 ({}) ({} ms): {}", part_pairs, add_ms, res_pair.1)
+            },
+            json!({"partition": part_pairs, "ok": res_pair.0}),
+            false,
+        );
     }
+    res_pair
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3182,8 +3373,37 @@ fn exec_inceptor_select_batch(
     }
     let sql = build_inceptor_select_insert_sql(fq, part_clause, select_rows, conn.use_system_dual);
     conn.disable_var_substitute_if_needed(&sql);
+    let union_t0 = Instant::now();
     match exec_with_lock_retry(conn, &sql, cancel) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some((ref d, ref sm)) = conn.diag {
+                let dur = union_t0.elapsed().as_millis() as u64;
+                let rcnt = select_rows.len() as u64;
+                let slen = sql.len() as u64;
+                sm.write_ms.fetch_add(dur, Ordering::Relaxed);
+                sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                d.trace_op(
+                    "DEBUG",
+                    "write",
+                    "inceptor_union_batch",
+                    &sm.label,
+                    dur,
+                    rcnt,
+                    slen,
+                    &sql,
+                    &format!(
+                        "Inceptor UNION ALL 批量写入 {} 行 ({:.1} KB, {} ms, {:.0} 行/s)",
+                        rcnt,
+                        slen as f64 / 1024.0,
+                        dur,
+                        rcnt as f64 / (dur.max(1) as f64 / 1000.0)
+                    ),
+                    json!({"mode": "union_all", "dynamic_partition": is_dynamic, "partition_clause": part_clause.trim()}),
+                    true,
+                );
+            }
+            Ok(())
+        }
         Err(err) => {
             if let Some(c) = cancel {
                 if c.is_aborted() {
@@ -3277,6 +3497,22 @@ fn exec_inceptor_select_batch(
             if select_rows.len() > 1 && is_batch_too_large_error(&err) {
                 let mid = select_rows.len() / 2;
                 state.shrink_max_rows(mid);
+                if let Some((ref d, ref sm)) = conn.diag {
+                    sm.add_note(format!("UNION ALL 批折半 -> {} 行", mid));
+                    d.trace_op(
+                        "WARN",
+                        "write",
+                        "inceptor_batch_bisect",
+                        &sm.label,
+                        union_t0.elapsed().as_millis() as u64,
+                        select_rows.len() as u64,
+                        sql.len() as u64,
+                        &sql,
+                        &format!("UNION ALL 触发载荷/AST 上限，自动折半 {} -> {} 行: {}", select_rows.len(), mid, err),
+                        json!({"mode": "union_all", "from_rows": select_rows.len(), "to_rows": mid}),
+                        false,
+                    );
+                }
                 exec_inceptor_select_batch(
                     conn,
                     fq,
@@ -3376,8 +3612,37 @@ fn exec_inceptor_rows_batch(
                 );
             }
             conn.disable_var_substitute_if_needed(&vec_sql);
+            let vec_t0 = Instant::now();
             match exec_with_lock_retry(conn, &vec_sql, cancel) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some((ref d, ref sm)) = conn.diag {
+                        let dur = vec_t0.elapsed().as_millis() as u64;
+                        let rcnt = rows.len() as u64;
+                        let slen = vec_sql.len() as u64;
+                        sm.write_ms.fetch_add(dur, Ordering::Relaxed);
+                        sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                        d.trace_op(
+                            "DEBUG",
+                            "write",
+                            "inceptor_explode_batch",
+                            &sm.label,
+                            dur,
+                            rcnt,
+                            slen,
+                            &vec_sql,
+                            &format!(
+                                "Inceptor 超向量 explode 写入 {} 行 ({:.2} MB SQL, {} ms, {:.0} 行/s)",
+                                rcnt,
+                                slen as f64 / (1024.0 * 1024.0),
+                                dur,
+                                rcnt as f64 / (dur.max(1) as f64 / 1000.0)
+                            ),
+                            json!({"mode": "vector_explode", "dynamic_partition": is_dynamic, "partition_clause": part_clause.trim()}),
+                            true,
+                        );
+                    }
+                    return Ok(());
+                }
                 Err(err) => {
                     if let Some(c) = cancel {
                         if c.is_aborted() {
@@ -3485,7 +3750,24 @@ fn exec_inceptor_rows_batch(
                     // If oversized payload hit driver/thrift/Janino limit on large batch, bisect & persist shrunk Gear 1 ceiling!
                     if rows.len() >= VECTOR_EXPLODE_MIN_ROWS * 2 && is_batch_too_large_error(&err) {
                         let mid = rows.len() / 2;
-                        state.shrink_vector_limits(mid, (vec_sql.len() / 2).max(256 * 1024));
+                        let next_bytes = (vec_sql.len() / 2).max(256 * 1024);
+                        state.shrink_vector_limits(mid, next_bytes);
+                        if let Some((ref d, ref sm)) = conn.diag {
+                            sm.add_note(format!("explode 批折半 -> {} 行 / {} KB", mid, next_bytes / 1024));
+                            d.trace_op(
+                                "WARN",
+                                "write",
+                                "inceptor_batch_bisect",
+                                &sm.label,
+                                vec_t0.elapsed().as_millis() as u64,
+                                rows.len() as u64,
+                                vec_sql.len() as u64,
+                                &vec_sql,
+                                &format!("explode 批载荷超限，自动折半 {} -> {} 行 ({:.2} MB): {}", rows.len(), mid, next_bytes as f64 / (1024.0 * 1024.0), err),
+                                json!({"mode": "vector_explode", "from_rows": rows.len(), "to_rows": mid, "to_bytes": next_bytes}),
+                                false,
+                            );
+                        }
                         exec_inceptor_rows_batch(
                             conn,
                             fq,
@@ -3513,6 +3795,22 @@ fn exec_inceptor_rows_batch(
                         return Ok(());
                     }
                     // Dialect / UDTF compatibility fallback -> remember & replay seamlessly via Gear 2 UNION ALL
+                    if let Some((ref d, ref sm)) = conn.diag {
+                        sm.add_note("explode 降级 UNION ALL");
+                        d.trace_op(
+                            "WARN",
+                            "fallback",
+                            "inceptor_explode_downgrade",
+                            &sm.label,
+                            vec_t0.elapsed().as_millis() as u64,
+                            rows.len() as u64,
+                            vec_sql.len() as u64,
+                            &vec_sql,
+                            &format!("超向量 LATERAL VIEW explode 降级为 UNION ALL，触发原因: {}", err),
+                            json!({"rows": rows.len(), "sql_bytes": vec_sql.len()}),
+                            false,
+                        );
+                    }
                     state.disable_vector_explode();
                 }
             }
@@ -3727,11 +4025,31 @@ impl InceptorBufferedWriter {
         let cache_key = format!("{}|{}", self.fq.to_lowercase(), part_pairs);
         // Serialize concurrent commits targeting the EXACT same static partition while keeping
         // distinct partitions 100% parallel across all 12 connections (zero ZK/Shiva lock clashes).
+        let lock_t0 = Instant::now();
         let part_mtx = self.state.partition_write_lock(&cache_key);
         let _part_guard = match part_mtx.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        let lock_wait_ms = lock_t0.elapsed().as_millis() as u64;
+        if lock_wait_ms >= 10 {
+            if let Some((ref d, ref sm)) = conn.diag {
+                sm.lock_wait_ms.fetch_add(lock_wait_ms, Ordering::Relaxed);
+                d.trace_op(
+                    if lock_wait_ms >= d.slow_threshold_ms() { "WARN" } else { "DEBUG" },
+                    "write",
+                    "inceptor_part_lock_wait",
+                    &sm.label,
+                    lock_wait_ms,
+                    rows.len() as u64,
+                    0,
+                    "",
+                    &format!("同分区互斥锁等待 {} ms ({}, 批 {} 行)", lock_wait_ms, part_pairs, rows.len()),
+                    json!({"partition": part_pairs}),
+                    true,
+                );
+            }
+        }
 
         let mut add_part_err = String::new();
         let mut tried_add_before = false;
@@ -3759,6 +4077,22 @@ impl InceptorBufferedWriter {
             Ok(()) => Ok(()),
             Err((failed_sql, err_msg)) => {
                 if is_crud_dynamic_partition_error(&err_msg) {
+                    if let Some((ref d, ref sm)) = conn.diag {
+                        sm.add_note("静态分区切换动态分区");
+                        d.trace_op(
+                            "WARN",
+                            "fallback",
+                            "inceptor_partition_fallback",
+                            &sm.label,
+                            0,
+                            rows.len() as u64,
+                            0,
+                            &failed_sql,
+                            &format!("触发 CRUD 动态分区回退 ({}): {}", part_pairs, err_msg),
+                            json!({"partition": part_pairs, "target_mode": "crud_dynamic"}),
+                            false,
+                        );
+                    }
                     conn.ensure_dynamic_partition_enabled();
                     conn.ensure_crud_dynamic_partition_enabled();
                     exec_inceptor_rows_batch(
@@ -3782,6 +4116,22 @@ impl InceptorBufferedWriter {
                 }
 
                 self.state.set_stargate_precreate();
+                if let Some((ref d, ref sm)) = conn.diag {
+                    sm.add_note("触发 Stargate 20014 自动补分区");
+                    d.trace_op(
+                        "WARN",
+                        "fallback",
+                        "inceptor_stargate_20014",
+                        &sm.label,
+                        0,
+                        rows.len() as u64,
+                        0,
+                        &failed_sql,
+                        &format!("静态分区不存在 (20014)，自动补分区或切动态分区 ({}): {}", part_pairs, err_msg),
+                        json!({"partition": part_pairs}),
+                        false,
+                    );
+                }
                 let ensured_ok = if self.state.is_alter_partition_denied() {
                     if add_part_err.is_empty() {
                         add_part_err = self.state.alter_denied_reason_str();

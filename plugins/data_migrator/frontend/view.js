@@ -16,7 +16,7 @@ import { Toast } from "/js/ui/toast.js";
 import { migratorApi } from "./api.js";
 import { HistoryView } from "./views/history_view.js";
 import { PlansView } from "./views/plans_view.js";
-import { openGuardSheet, openSidecarSheet } from "./views/sheets.js";
+import { openDiagnosticSettingsSheet, openGuardSheet, openSidecarSheet } from "./views/sheets.js";
 import { WizardView } from "./views/wizard_view.js";
 
 export class PluginView {
@@ -28,6 +28,14 @@ export class PluginView {
 
     this.connections = [];
     this.sidecar = null;
+    this.diagnostic = {
+      enabled: false,
+      slow_threshold_ms: 1000,
+      sample_interval_ms: 1000,
+      capture_sql_preview: true,
+      trace_count: 0,
+      total_compressed_bytes: 0,
+    };
     this.presets = [];
     this.maskRules = [];
     this.writeModes = [];
@@ -80,6 +88,8 @@ export class PluginView {
       getPresets: () => this.presets,
       getMaskRules: () => this.maskRules,
       getWriteModes: () => this.writeModes,
+      getDiagnostic: () => this.diagnostic,
+      onOpenDiagnosticSettings: () => this._openDiagnosticSettings(),
       onStepChanged: (step) => {
         // 渐进聚焦：第 1 步展示对象树，第 2-4 步安静收起让居中卡片独享呼吸感
         this.sidebarVisible = step === 1;
@@ -214,6 +224,17 @@ export class PluginView {
     });
   }
 
+  _openDiagnosticSettings() {
+    openDiagnosticSettingsSheet({
+      diagnostic: this.diagnostic,
+      onUpdated: (nextDiag) => {
+        this.diagnostic = nextDiag || this.diagnostic;
+        if (this.wizardView.step !== 3) this.wizardView.render();
+        this.refreshHeader?.();
+      },
+    });
+  }
+
   getHeaderParts() {
     const engineLabel = this.sidecar?.available ? "Rust 极速" : "内置通道";
     store.setAppSummary("data_migrator", `${engineLabel} · 方案 ${this.planCount} · 回执 ${this.receiptCount}`);
@@ -247,14 +268,15 @@ export class PluginView {
     );
 
     const lockedCount = (this.connections || []).filter((c) => c.write_locked).length;
+    const diagOn = Boolean(this.diagnostic?.enabled);
     const right = el(
       "div",
       { className: "dm-header-right" },
       el("button", {
         type: "button",
-        className: "dm-pill-btn",
-        title: "展开或收起来源对象树",
-        text: this.activeTab === "wizard" && this.sidebarVisible ? "收起对象树" : "对象树",
+        className: `dm-pill-btn ${this.activeTab === "wizard" && this.sidebarVisible ? "is-active-soft" : ""}`.trim(),
+        title: this.activeTab === "wizard" && this.sidebarVisible ? "收起来源对象树" : "展开来源对象树",
+        text: "◧ 侧栏",
         onClick: () => {
           if (this.activeTab !== "wizard") {
             this.activeTab = "wizard";
@@ -267,6 +289,19 @@ export class PluginView {
           this.refreshHeader?.();
         },
       }),
+      el(
+        "button",
+        {
+          type: "button",
+          className: `dm-pill-btn ${diagOn ? "is-diag-on" : ""}`.trim(),
+          title: diagOn
+            ? `底层诊断模式已开启（慢动作阈值 ≥ ${this.diagnostic?.slow_threshold_ms || 1000} ms），点击配置`
+            : "开启底层诊断模式以记录 Rust/Python 慢动作与报错明细",
+          onClick: () => this._openDiagnosticSettings(),
+        },
+        el("span", { className: `dm-dot ${diagOn ? "dm-dot-warn dm-pulse" : "dm-dot-muted"}` }),
+        el("span", { text: diagOn ? "诊断中" : "诊断" })
+      ),
       el(
         "button",
         {
@@ -289,7 +324,7 @@ export class PluginView {
         el("span", {
           className: `dm-dot ${this.pendingIndexCount > 0 ? "dm-dot-warn" : lockedCount > 0 ? "dm-dot-danger" : "dm-dot-ok"}`,
         }),
-        el("span", { text: `环境写锁 (${lockedCount})` })
+        el("span", { text: lockedCount > 0 ? `写锁 (${lockedCount})` : "写锁" })
       )
     );
 
@@ -319,6 +354,9 @@ export class PluginView {
       const res = await migratorApi.overview();
       this.connections = res.connections || [];
       this.sidecar = res.sidecar || null;
+      if (res.diagnostic) {
+        this.diagnostic = res.diagnostic;
+      }
       this.presets = res.presets || [];
       this.maskRules = res.mask_rules || [];
       this.writeModes = res.write_modes || [];

@@ -486,6 +486,243 @@ export function openSidecarSheet({ sidecar, connections = [], onUpdated }) {
   });
 }
 
+function fmtBytesCompact(nbytes) {
+  const b = Number(nbytes || 0);
+  if (!Number.isFinite(b) || b <= 0) return "0 B";
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${Math.round(b)} B`;
+}
+
+export function openDiagnosticSettingsSheet({ diagnostic, onUpdated }) {
+  const cur = {
+    enabled: Boolean(diagnostic?.enabled),
+    slow_threshold_ms: Number(diagnostic?.slow_threshold_ms || 1000),
+    sample_interval_ms: Number(diagnostic?.sample_interval_ms || 1000),
+    capture_sql_preview: diagnostic?.capture_sql_preview !== false,
+    trace_count: Number(diagnostic?.trace_count || 0),
+    total_compressed_bytes: Number(diagnostic?.total_compressed_bytes || 0),
+  };
+
+  let busy = false;
+
+  const enableSw = el("button", {
+    type: "button",
+    className: `dm-switch ${cur.enabled ? "is-on" : ""}`,
+    "aria-label": "开启底层诊断模式",
+    onClick: () => {
+      cur.enabled = !cur.enabled;
+      enableSw.classList.toggle("is-on", cur.enabled);
+    },
+  });
+
+  const slowSeg = el("div", { className: "dm-seg" });
+  const renderSlowSeg = () => {
+    clearEl(
+      slowSeg,
+      ...[
+        [200, "200ms"],
+        [500, "500ms"],
+        [1000, "1s"],
+        [3000, "3s"],
+        [5000, "5s"],
+      ].map(([ms, lbl]) =>
+        el("button", {
+          type: "button",
+          className: `dm-seg-btn tnum ${cur.slow_threshold_ms === ms ? "is-active" : ""}`.trim(),
+          text: lbl,
+          onClick: () => {
+            cur.slow_threshold_ms = ms;
+            renderSlowSeg();
+          },
+        })
+      )
+    );
+  };
+  renderSlowSeg();
+
+  const sampleSeg = el("div", { className: "dm-seg" });
+  const renderSampleSeg = () => {
+    clearEl(
+      sampleSeg,
+      ...[
+        [500, "500ms"],
+        [1000, "1s"],
+        [2000, "2s"],
+      ].map(([ms, lbl]) =>
+        el("button", {
+          type: "button",
+          className: `dm-seg-btn tnum ${cur.sample_interval_ms === ms ? "is-active" : ""}`.trim(),
+          text: lbl,
+          onClick: () => {
+            cur.sample_interval_ms = ms;
+            renderSampleSeg();
+          },
+        })
+      )
+    );
+  };
+  renderSampleSeg();
+
+  const sqlSw = el("button", {
+    type: "button",
+    className: `dm-switch ${cur.capture_sql_preview ? "is-on" : ""}`,
+    "aria-label": "记录脱敏 SQL 预览",
+    onClick: () => {
+      cur.capture_sql_preview = !cur.capture_sql_preview;
+      sqlSw.classList.toggle("is-on", cur.capture_sql_preview);
+    },
+  });
+
+  const storageLabel = el("span", {
+    className: "dm-muted tnum",
+    text: `${cur.trace_count} 份轨迹 · ${fmtBytesCompact(cur.total_compressed_bytes)}`,
+  });
+
+  const purgeBtn = el("button", {
+    type: "button",
+    className: "mac-btn",
+    disabled: cur.trace_count <= 0,
+    style: { padding: "3px 10px", fontSize: "12px" },
+    text: "清空缓存",
+    onClick: async () => {
+      if (busy || cur.trace_count <= 0) return;
+      busy = true;
+      purgeBtn.disabled = true;
+      purgeBtn.textContent = "清理中...";
+      try {
+        const res = await migratorApi.purgeDiagnosticTraces(0);
+        cur.trace_count = Number(res.trace_count || 0);
+        cur.total_compressed_bytes = Number(res.total_compressed_bytes || 0);
+        storageLabel.textContent = `${cur.trace_count} 份轨迹 · ${fmtBytesCompact(cur.total_compressed_bytes)}`;
+        onUpdated?.({ ...cur });
+        Toast.success(`已清理 ${res.deleted || 0} 份本地诊断轨迹`);
+      } catch (err) {
+        Toast.error(err.message || "清理诊断轨迹失败");
+      } finally {
+        busy = false;
+        purgeBtn.textContent = "清空缓存";
+        purgeBtn.disabled = cur.trace_count <= 0;
+      }
+    },
+  });
+
+  // 刷新最新统计（含真实压缩占用）
+  migratorApi
+    .getDiagnosticSettings()
+    .then((res) => {
+      if (!res?.diagnostic) return;
+      const d = res.diagnostic;
+      cur.trace_count = Number(d.trace_count || 0);
+      cur.total_compressed_bytes = Number(d.total_compressed_bytes || 0);
+      storageLabel.textContent = `${cur.trace_count} 份轨迹 · ${fmtBytesCompact(cur.total_compressed_bytes)}`;
+      purgeBtn.disabled = cur.trace_count <= 0;
+    })
+    .catch(() => {});
+
+  const card = el(
+    "div",
+    { className: "dm-card dm-list" },
+    el(
+      "div",
+      { className: "dm-row" },
+      el(
+        "div",
+        {},
+        el("div", { className: "dm-title-sm", text: "开启底层诊断模式" }),
+        el("div", {
+          className: "dm-muted",
+          text: "采集 Rust / Python 建连、分片、写入、锁等待、重试与慢动作明细；关闭时零开销",
+        })
+      ),
+      enableSw
+    ),
+    el(
+      "div",
+      { className: "dm-row" },
+      el(
+        "div",
+        {},
+        el("div", { className: "dm-title-sm", text: "慢动作阈值" }),
+        el("div", { className: "dm-muted", text: "单次底层动作超过该耗时将标黄并强制保留" })
+      ),
+      slowSeg
+    ),
+    el(
+      "div",
+      { className: "dm-row" },
+      el(
+        "div",
+        {},
+        el("div", { className: "dm-title-sm", text: "遥测采样间隔" }),
+        el("div", { className: "dm-muted", text: "记录吞吐、并发、队列与内存/硬盘中转曲线" })
+      ),
+      sampleSeg
+    ),
+    el(
+      "div",
+      { className: "dm-row" },
+      el(
+        "div",
+        {},
+        el("div", { className: "dm-title-sm", text: "采集脱敏 SQL 预览" }),
+        el("div", { className: "dm-muted", text: "自动剔除连接密码与本机私有路径，仅保留脱敏片段" })
+      ),
+      sqlSw
+    ),
+    el(
+      "div",
+      { className: "dm-row" },
+      el(
+        "div",
+        {},
+        el("div", { className: "dm-title-sm", text: "本地轨迹缓存" }),
+        storageLabel
+      ),
+      purgeBtn
+    )
+  );
+
+  const saveBtn = el("button", {
+    type: "button",
+    className: "mac-btn mac-btn-primary",
+    text: "保存配置",
+    onClick: async () => {
+      if (busy) return;
+      busy = true;
+      saveBtn.disabled = true;
+      saveBtn.textContent = "保存中...";
+      try {
+        const res = await migratorApi.updateDiagnosticSettings({
+          enabled: cur.enabled,
+          slow_threshold_ms: cur.slow_threshold_ms,
+          sample_interval_ms: cur.sample_interval_ms,
+          capture_sql_preview: cur.capture_sql_preview,
+        });
+        onUpdated?.(res.diagnostic || cur);
+        Toast.success(cur.enabled ? "已开启底层诊断模式（后续迁移与续跑自动采集）" : "已关闭底层诊断模式");
+        Modal.close("saved");
+      } catch (err) {
+        Toast.error(err.message || "保存诊断模式配置失败");
+      } finally {
+        busy = false;
+        saveBtn.disabled = false;
+        saveBtn.textContent = "保存配置";
+      }
+    },
+  });
+
+  Modal.open({
+    title: "底层诊断模式",
+    width: "min(560px, 92vw)",
+    body: card,
+    footer: [
+      el("button", { type: "button", className: "mac-btn", text: "取消", onClick: () => Modal.close("cancel") }),
+      saveBtn,
+    ],
+  });
+}
+
 const SHARD_STRATEGY_OPTIONS = [
   { id: "auto", label: "自动择优" },
   { id: "partition", label: "原生分区" },
@@ -1957,15 +2194,22 @@ export function openSqlProofSheet({ title, sqls }) {
   });
 }
 
-function buildLocalDiagnosticPlainText(report) {
+function buildLocalDiagnosticPlainText(report, scope = "all") {
   const r = report || {};
   const summary = r.summary || {};
   const meta = summary.job_meta || {};
+  const onlyIssues = scope === "slow_errors";
+  const diag =
+    r.diagnostic_trace && r.diagnostic_trace.enabled
+      ? r.diagnostic_trace
+      : summary.diagnostic_summary && summary.diagnostic_summary.enabled
+      ? summary.diagnostic_summary
+      : null;
   const errs = Array.isArray(summary.error_details) ? summary.error_details : [];
   const shards = Array.isArray(summary.failed_shards_detail) ? summary.failed_shards_detail : [];
   const logs = Array.isArray(summary.logs) ? summary.logs : [];
   const lines = [
-    `Data.O.G 数据迁移详细诊断摘要`,
+    `Data.O.G 数据迁移详细诊断摘要 (${onlyIssues ? "仅慢动作与报错" : "全量明细"})`,
     `回执/作业: ${r.receipt_id || "-"} / ${r.job_id || "-"}`,
     `状态: ${r.status || "-"} · 引擎: ${r.engine_used || "-"} · 耗时: ${Number(r.elapsed_ms || 0).toLocaleString()} ms`,
     `链路: ${r.source_label || "-"} -> ${r.target_label || "-"}`,
@@ -1974,6 +2218,29 @@ function buildLocalDiagnosticPlainText(report) {
     lines.push(
       `配置: ${meta.src_db_type || "-"} -> ${meta.tgt_db_type || "-"} · 策略=${meta.write_mode || "-"} · 并发=读${meta.reader_concurrency || "-"}/写${meta.writer_concurrency || "-"}/表${meta.table_concurrency || "-"}`
     );
+  }
+  if (diag) {
+    const findings = Array.isArray(diag.findings) ? diag.findings : [];
+    if (findings.length) {
+      lines.push("");
+      lines.push(`=== 性能瓶颈剖析 (${findings.length} 项) ===`);
+      findings.forEach((f, i) => {
+        lines.push(`#${i + 1} [${String(f.severity || "info").toUpperCase()}] ${f.title || ""}`);
+        if (f.evidence) lines.push(`  依据: ${f.evidence}`);
+        if (f.suggestion) lines.push(`  建议: ${f.suggestion}`);
+      });
+    }
+    const slowOps = Array.isArray(diag.top_slow_ops) ? diag.top_slow_ops.slice(0, 15) : [];
+    if (slowOps.length) {
+      lines.push("");
+      lines.push(`=== 最慢底层动作 Top ${slowOps.length} ===`);
+      slowOps.forEach((op, i) => {
+        lines.push(
+          `#${i + 1} ${Number(op.duration_ms || 0).toLocaleString()}ms [${String(op.source || "").toUpperCase()}/${op.op || ""}] ${op.table_key || ""} ${op.shard_label || ""} - ${op.message || ""}`
+        );
+        if (op.sql) lines.push(`  SQL: ${op.sql}`);
+      });
+    }
   }
   lines.push("");
   lines.push(`=== 异常诊断 (${errs.length} 项) ===`);
@@ -2006,14 +2273,17 @@ function buildLocalDiagnosticPlainText(report) {
       );
     }
   }
-  if (logs.length) {
+  const filteredLogs = onlyIssues
+    ? logs.filter((e) => ["ERROR", "WARN"].includes(String(e?.level || "INFO").toUpperCase()))
+    : logs;
+  if (filteredLogs.length) {
     lines.push("");
-    lines.push(`=== 执行时间线 (${logs.length} 条) ===`);
-    for (const entry of logs) {
-      const scope = [entry.table_key, entry.shard_label].filter(Boolean).join(" / ");
+    lines.push(`=== 执行时间线 (${filteredLogs.length} 条) ===`);
+    for (const entry of filteredLogs) {
+      const scopeStr = [entry.table_key, entry.shard_label].filter(Boolean).join(" / ");
       lines.push(
         `[${entry.ts || ""}] [${entry.level || "INFO"}] [${entry.stage_label || entry.stage || ""}]` +
-          (scope ? ` [${scope}]` : "") +
+          (scopeStr ? ` [${scopeStr}]` : "") +
           ` ${entry.message || ""}`
       );
       if (entry.detail) lines.push(`    详情: ${entry.detail}`);
@@ -2063,11 +2333,15 @@ function normalizeReportPayload(raw) {
     target_label: raw.tgt_label || raw.target_label || "",
     elapsed_ms: Number(raw.elapsed_ms || 0),
     created_at: raw.finished_at || raw.started_at || "",
+    diagnostic_trace: raw.diagnostic_trace || null,
     summary: {
+      diagnostic_mode: Boolean(raw.diagnostic_mode || raw.receipt?.summary?.diagnostic_mode),
+      diagnostic_summary: raw.diagnostic_summary || raw.receipt?.summary?.diagnostic_summary || null,
       job_meta: raw.job_meta || {
         job_mode: raw.job_mode || "",
         write_mode: raw.write_mode || "",
         perf_preset: raw.perf_preset || "",
+        diagnostic_mode: Boolean(raw.diagnostic_mode),
         started_at: raw.started_at || "",
         finished_at: raw.finished_at || "",
       },
@@ -2093,13 +2367,24 @@ export function openDiagnosticLogSheet({
   receiptId = "",
   initialReport = null,
   focusTable = "",
+  initialTab = "",
 } = {}) {
   let report = normalizeReportPayload(initialReport);
   let activeTableFilter = String(focusTable || "").trim();
-  let logLevelFilter = "ALL"; // ALL | ERROR | WARN_ERR
+  let logLevelFilter = "ALL"; // ALL | SLOW | WARN_ERR | ERROR
+  let timelineMode = "trace"; // trace | logs
   let logSearch = "";
+  let traceLimit = 250;
+  let exportScope = "all"; // all | slow_errors
   let loadingRemote = Boolean(jobId || receiptId);
   let closed = false;
+
+  const getDiagData = () => {
+    if (report.diagnostic_trace && report.diagnostic_trace.enabled) return report.diagnostic_trace;
+    const ds = report.summary?.diagnostic_summary;
+    if (ds && ds.enabled) return ds;
+    return null;
+  };
 
   const getErrDetails = () => {
     const summary = report.summary || {};
@@ -2129,23 +2414,37 @@ export function openDiagnosticLogSheet({
     return list;
   };
 
-  let activeTab = getErrDetails().length > 0 ? "errors" : "timeline"; // errors | timeline | artifacts
+  const hasInitialDiag = Boolean(getDiagData() || report.summary?.diagnostic_mode);
+  let activeTab =
+    initialTab ||
+    (getErrDetails().length > 0 ? "errors" : hasInitialDiag ? "perf" : "timeline"); // perf | errors | timeline | artifacts
 
   const tabBar = el("div", { className: "dm-seg" });
   const metaLine = el("div", { className: "dm-muted tnum", style: { fontSize: "12px" } });
   const contentHost = el("div", { className: "dm-diag-scroll" });
 
   const renderTabs = () => {
+    const diag = getDiagData();
     const errCnt = getErrDetails().length;
+    const traceCnt = Array.isArray(diag?.trace_events) ? diag.trace_events.length : Number(diag?.counts?.trace_events || 0);
     const logCnt = (report.summary?.logs || []).length;
     const failedShCnt = (report.summary?.failed_shards_detail || []).length;
+    const items = [];
+    if (diag || report.summary?.diagnostic_mode) {
+      items.push(["perf", "性能剖析"]);
+    }
+    items.push(["errors", errCnt ? `异常诊断 (${errCnt})` : "异常诊断"]);
+    items.push([
+      "timeline",
+      traceCnt ? `底层轨迹 (${traceCnt})` : logCnt ? `执行时间线 (${logCnt})` : "执行时间线",
+    ]);
+    items.push(["artifacts", failedShCnt ? `分片与 SQL (${failedShCnt})` : "分片与 SQL"]);
+    if (!items.some(([id]) => id === activeTab)) {
+      activeTab = items[0][0];
+    }
     clearEl(
       tabBar,
-      ...[
-        ["errors", errCnt ? `异常诊断 (${errCnt})` : "异常诊断"],
-        ["timeline", logCnt ? `执行时间线 (${logCnt})` : "执行时间线"],
-        ["artifacts", failedShCnt ? `失败分片与 SQL (${failedShCnt})` : "失败分片与 SQL"],
-      ].map(([id, label]) =>
+      ...items.map(([id, label]) =>
         el("button", {
           type: "button",
           className: `dm-seg-btn ${activeTab === id ? "is-active" : ""}`.trim(),
@@ -2162,17 +2461,238 @@ export function openDiagnosticLogSheet({
 
   const renderMetaLine = () => {
     const meta = report.summary?.job_meta || {};
+    const diag = getDiagData();
     const parts = [
       report.receipt_id || report.job_id || "-",
       `${report.source_label || "-"} → ${report.target_label || "-"}`,
       report.engine_used || "-",
     ];
+    if (diag) parts.push(`诊断阈值 ≥${diag.slow_threshold_ms || 1000}ms`);
     if (meta.write_mode) parts.push(`策略 ${meta.write_mode}`);
     if (meta.reader_concurrency || meta.writer_concurrency) {
-      parts.push(`并发 读${meta.reader_concurrency || "-"}/写${meta.writer_concurrency || "-"}/表${meta.table_concurrency || "-"}`);
+      parts.push(`并发 R${meta.reader_concurrency || "-"}/W${meta.writer_concurrency || "-"}/T${meta.table_concurrency || "-"}`);
     }
-    if (loadingRemote) parts.push("正在同步完整分片诊断...");
+    if (loadingRemote) parts.push("正在加载完整轨迹...");
     metaLine.textContent = parts.join(" · ");
+  };
+
+  const renderPerfTab = () => {
+    const diag = getDiagData();
+    if (!diag) {
+      contentHost.appendChild(
+        el(
+          "div",
+          { className: "dm-card dm-card-pad", style: { textAlign: "center", padding: "28px 16px" } },
+          el("div", { className: "dm-title-sm", text: loadingRemote ? "正在读取底层诊断轨迹..." : "本次任务未开启底层诊断模式" }),
+          el("div", {
+            className: "dm-muted",
+            style: { marginTop: "6px" },
+            text: "点击顶栏「诊断模式」开启后，新迁移与续跑任务将自动记录全链路耗时剖析。",
+          })
+        )
+      );
+      return;
+    }
+
+    const counts = diag.counts || {};
+    const peaks = diag.peaks || {};
+    const env = diag.environment || {};
+
+    // 1. 核心诊断 KPI
+    contentHost.appendChild(
+      el(
+        "div",
+        { className: "dm-kpi-grid" },
+        [
+          ["采集事件", `${Number(counts.trace_events || 0).toLocaleString()} 条`],
+          ["慢动作", `${Number(counts.slow_events || 0)} 项`],
+          ["重试 / 降级", `${Number(counts.retries || 0)} / ${Number(counts.fallbacks || 0)}`],
+          [
+            "峰值 RSS / 缓冲",
+            `${Number(peaks.rss_mb || 0).toFixed(0)} / ${Number(peaks.buffer_mb || 0).toFixed(0)} MB`,
+          ],
+        ].map(([lbl, val]) =>
+          el(
+            "div",
+            { className: "dm-kpi-tile" },
+            el("div", { className: "dm-kpi-val tnum", style: { fontSize: "14px" }, text: val }),
+            el("div", { className: "dm-kpi-lbl", text: lbl })
+          )
+        )
+      )
+    );
+
+    if (env.os || env.cpu_count) {
+      contentHost.appendChild(
+        el("div", {
+          className: "dm-muted mono tnum",
+          style: { fontSize: "11.5px", padding: "0 2px" },
+          text: `环境：${env.os || "-"} ${env.arch || ""} · ${env.cpu_count || "-"} CPU · ${env.host_ram_mb || "-"} MB RAM · Sidecar ${env.sidecar_version || "内置"}${Number(peaks.total_spill_chunks || 0) > 0 ? ` · 盘中转 ${peaks.total_spill_chunks} 块 (${fmtBytesCompact(peaks.total_spilled_bytes)})` : ""}`,
+        })
+      );
+    }
+
+    // 2. 自动瓶颈结论
+    const findings = Array.isArray(diag.findings) ? diag.findings : [];
+    if (findings.length) {
+      for (const fd of findings) {
+        const sev = String(fd.severity || "info").toLowerCase();
+        const tagCls = sev === "high" ? "dm-tag-prod" : sev === "medium" ? "dm-tag-uat" : "dm-tag-info";
+        contentHost.appendChild(
+          el(
+            "div",
+            { className: `dm-perf-finding is-${sev}` },
+            el(
+              "div",
+              { className: "dm-flex-row" },
+              el("span", { className: `dm-tag ${tagCls}`, text: sev === "high" ? "高优瓶颈" : sev === "medium" ? "瓶颈提醒" : "运行结论" }),
+              el("span", { className: "dm-title-sm", text: fd.title || "" }),
+              fd.code ? el("span", { className: "dm-tag dm-tag-muted mono", text: fd.code }) : null
+            ),
+            fd.evidence ? el("div", { className: "dm-muted", text: fd.evidence }) : null,
+            fd.suggestion ? el("div", { className: "dm-diag-hint", text: `建议：${fd.suggestion}` }) : null
+          )
+        );
+      }
+    }
+
+    // 3. 阶段耗时分布
+    const phases = Array.isArray(diag.phase_breakdown) ? diag.phase_breakdown : [];
+    if (phases.length) {
+      const pCard = el("div", { className: "dm-card dm-list" });
+      pCard.appendChild(
+        el("div", { className: "dm-compare-group-hd" }, el("span", { className: "dm-title-sm", text: "阶段耗时分布（多线程累计）" }))
+      );
+      const tbl = el(
+        "table",
+        { className: "dm-diag-table" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            el("th", { text: "阶段" }),
+            el("th", { className: "num", text: "次数" }),
+            el("th", { className: "num", text: "累计耗时" }),
+            el("th", { text: "占比" }),
+            el("th", { className: "num", text: "最大单次" }),
+            el("th", { className: "num", text: "慢/错" })
+          )
+        ),
+        el(
+          "tbody",
+          {},
+          ...phases.map((pr) => {
+            const pct = Math.max(0, Math.min(100, Number(pr.pct_share || 0)));
+            return el(
+              "tr",
+              {},
+              el("td", { text: pr.stage_label || pr.stage || "-" }),
+              el("td", { className: "num", text: Number(pr.count || 0).toLocaleString() }),
+              el("td", { className: "num", text: `${Number(pr.total_ms || 0).toLocaleString()} ms` }),
+              el(
+                "td",
+                {},
+                el(
+                  "div",
+                  { className: "dm-perf-bar-wrap tnum" },
+                  el("div", { className: "dm-perf-bar-track" }, el("div", { className: "dm-perf-bar-fill", style: { width: `${pct.toFixed(1)}%` } })),
+                  el("span", { className: "dm-muted", text: `${pct.toFixed(1)}%` })
+                )
+              ),
+              el("td", { className: "num", text: `${Number(pr.max_ms || 0).toLocaleString()} ms` }),
+              el("td", { className: "num", text: `${Number(pr.slow_count || 0)} / ${Number(pr.error_count || 0)}` })
+            );
+          })
+        )
+      );
+      pCard.appendChild(el("div", { className: "dm-diag-table-wrap" }, tbl));
+      contentHost.appendChild(pCard);
+    }
+
+    // 4. 最慢分片 Top 排行
+    const slowShards = (Array.isArray(diag.top_slow_shards) ? diag.top_slow_shards : diag.shard_profiles || []).slice(0, 15);
+    if (slowShards.length) {
+      const shCard = el("div", { className: "dm-card dm-list" });
+      shCard.appendChild(
+        el("div", { className: "dm-compare-group-hd" }, el("span", { className: "dm-title-sm", text: `最慢分片拆解 (Top ${slowShards.length})` }))
+      );
+      const tbl = el(
+        "table",
+        { className: "dm-diag-table" },
+        el(
+          "thead",
+          {},
+          el(
+            "tr",
+            {},
+            el("th", { text: "表 / 分片" }),
+            el("th", { text: "状态" }),
+            el("th", { className: "num", text: "总耗时" }),
+            el("th", { className: "num", text: "连/读/写/提交 (ms)" }),
+            el("th", { className: "num", text: "反压/锁/中转 (ms)" }),
+            el("th", { className: "num", text: "重试" }),
+            el("th", { className: "num", text: "行数" })
+          )
+        ),
+        el(
+          "tbody",
+          {},
+          ...slowShards.map((sp) => {
+            const connMs = Number(sp.connect_ms || 0) + Number(sp.pool_wait_ms || 0);
+            const spillMs = Number(sp.spill_write_ms || 0) + Number(sp.spill_read_ms || 0);
+            const stOk = sp.status === "done";
+            return el(
+              "tr",
+              {},
+              el("td", { className: "mono", text: `${sp.table_key || "-"} / ${sp.label || `#${sp.shard_idx ?? ""}`}` }),
+              el("td", {}, el("span", { className: `dm-tag ${stOk ? "dm-tag-ok" : "dm-tag-prod"}`, text: sp.status || "-" })),
+              el("td", { className: "num", style: { fontWeight: "600" }, text: `${Number(sp.elapsed_ms || 0).toLocaleString()} ms` }),
+              el("td", { className: "num mono", text: `${connMs} / ${Number(sp.read_ms || 0)} / ${Number(sp.write_ms || 0)} / ${Number(sp.commit_ms || 0)}` }),
+              el("td", { className: "num mono", text: `${Number(sp.backpressure_wait_ms || 0)} / ${Number(sp.lock_wait_ms || 0)} / ${spillMs}` }),
+              el("td", { className: "num", text: String(Number(sp.retries || 0)) }),
+              el("td", { className: "num", text: Number(sp.rows_done || 0).toLocaleString() })
+            );
+          })
+        )
+      );
+      shCard.appendChild(el("div", { className: "dm-diag-table-wrap" }, tbl));
+      contentHost.appendChild(shCard);
+    }
+
+    // 5. 最慢底层动作 Top 排行
+    const slowOps = (Array.isArray(diag.top_slow_ops) ? diag.top_slow_ops : []).slice(0, 20);
+    if (slowOps.length) {
+      const opCard = el("div", { className: "dm-card dm-list" });
+      opCard.appendChild(
+        el("div", { className: "dm-compare-group-hd" }, el("span", { className: "dm-title-sm", text: `最慢底层动作 (Top ${slowOps.length})` }))
+      );
+      for (const opEv of slowOps) {
+        const durMs = Number(opEv.duration_ms || 0);
+        const scopeStr = [opEv.table_key, opEv.shard_label].filter(Boolean).join(" / ");
+        opCard.appendChild(
+          el(
+            "div",
+            { className: `dm-log-item ${opEv.level === "ERROR" ? "is-err" : opEv.slow ? "is-warn" : ""}`.trim() },
+            el(
+              "div",
+              { className: "dm-flex-row", style: { gap: "6px" } },
+              el("span", { className: `dm-tag tnum ${opEv.slow ? "dm-tag-uat" : "dm-tag-info"}`, text: `${durMs.toLocaleString()} ms` }),
+              el("span", { className: "dm-tag dm-tag-muted mono", text: `${String(opEv.source || "py").toUpperCase()}/${opEv.op || ""}` }),
+              scopeStr ? el("span", { className: "mono dm-muted", style: { fontSize: "11.5px" }, text: scopeStr }) : null,
+              Number(opEv.rows || 0) > 0 ? el("span", { className: "dm-muted tnum", style: { fontSize: "11px" }, text: `${Number(opEv.rows).toLocaleString()} 行` }) : null,
+              Number(opEv.bytes || 0) > 0 ? el("span", { className: "dm-muted tnum", style: { fontSize: "11px" }, text: fmtBytesCompact(opEv.bytes) }) : null
+            ),
+            el("div", { className: "dm-log-msg", text: opEv.message || "" }),
+            opEv.sql
+              ? el("details", { className: "dm-details" }, el("summary", { text: "查看 SQL 预览" }), el("pre", { className: "dm-code-block", text: opEv.sql }))
+              : null
+          )
+        );
+      }
+      contentHost.appendChild(opCard);
+    }
   };
 
   const renderErrorsTab = () => {
@@ -2210,7 +2730,7 @@ export function openDiagnosticLogSheet({
           "div",
           { className: "dm-card dm-card-pad", style: { textAlign: "center", padding: "28px 16px" } },
           el("div", { className: "dm-title-sm", text: "本次作业无执行异常" }),
-          el("div", { className: "dm-muted", style: { marginTop: "4px" }, text: "可切换至「执行时间线」或「失败分片与 SQL」查看完整运行过程。" })
+          el("div", { className: "dm-muted", style: { marginTop: "4px" }, text: "可切换至「性能剖析」或「底层轨迹」查看详细耗时分布。" })
         )
       );
       return;
@@ -2279,50 +2799,90 @@ export function openDiagnosticLogSheet({
   };
 
   const renderTimelineTab = () => {
+    const diag = getDiagData();
+    const traceEvents = Array.isArray(diag?.trace_events) ? diag.trace_events : [];
     const rawLogs = Array.isArray(report.summary?.logs) ? report.summary.logs : [];
+    const hasTraces = traceEvents.length > 0;
+    if (!hasTraces && timelineMode === "trace") {
+      timelineMode = "logs";
+    }
+
+    const modeSwitch = hasTraces
+      ? el(
+          "div",
+          { className: "dm-seg" },
+          [
+            ["trace", `底层轨迹 (${traceEvents.length})`],
+            ["logs", `作业日志 (${rawLogs.length})`],
+          ].map(([md, lbl]) =>
+            el("button", {
+              type: "button",
+              className: `dm-seg-btn ${timelineMode === md ? "is-active" : ""}`.trim(),
+              text: lbl,
+              onClick: () => {
+                timelineMode = md;
+                traceLimit = 250;
+                renderContent();
+              },
+            })
+          )
+        )
+      : null;
+
+    const filterBtns = [
+      ["ALL", "全部"],
+      ...(timelineMode === "trace" ? [["SLOW", "仅慢动作"]] : []),
+      ["WARN_ERR", "告警+错误"],
+      ["ERROR", "仅错误"],
+    ];
+
     const toolbar = el(
       "div",
       { className: "dm-flex-between", style: { marginBottom: "8px" } },
       el(
         "div",
-        { className: "dm-seg" },
-        [
-          ["ALL", "全部"],
-          ["ERROR", "仅错误"],
-          ["WARN_ERR", "告警+错误"],
-        ].map(([lv, lbl]) =>
-          el("button", {
-            type: "button",
-            className: `dm-seg-btn ${logLevelFilter === lv ? "is-active" : ""}`.trim(),
-            text: lbl,
-            onClick: () => {
-              logLevelFilter = lv;
-              renderContent();
-            },
-          })
+        { className: "dm-flex-row" },
+        modeSwitch,
+        el(
+          "div",
+          { className: "dm-seg" },
+          filterBtns.map(([lv, lbl]) =>
+            el("button", {
+              type: "button",
+              className: `dm-seg-btn ${logLevelFilter === lv ? "is-active" : ""}`.trim(),
+              text: lbl,
+              onClick: () => {
+                logLevelFilter = lv;
+                renderContent();
+              },
+            })
+          )
         )
       ),
       el("input", {
         type: "search",
         className: "mac-input",
-        placeholder: "过滤日志关键字...",
+        placeholder: "过滤动作/表名/关键字...",
         value: logSearch,
-        style: { width: "210px", padding: "4px 9px", fontSize: "12px" },
+        style: { width: "200px", padding: "4px 9px", fontSize: "12px" },
         onInput: (e) => {
           logSearch = e.target.value.trim().toLowerCase();
-          renderLogRowsOnly();
+          renderRowsOnly();
         },
       })
     );
+
     const listWrap = el("div", { className: "dm-card dm-list dm-log-list" });
-    const renderLogRowsOnly = () => {
+    const renderRowsOnly = () => {
       clearEl(listWrap);
-      const visible = rawLogs.filter((entry) => {
+      const sourceList = timelineMode === "trace" && hasTraces ? traceEvents : rawLogs;
+      const visible = sourceList.filter((entry) => {
         const lv = String(entry?.level || "INFO").toUpperCase();
+        if (logLevelFilter === "SLOW" && !entry?.slow) return false;
         if (logLevelFilter === "ERROR" && lv !== "ERROR") return false;
         if (logLevelFilter === "WARN_ERR" && lv !== "ERROR" && lv !== "WARN") return false;
         if (logSearch) {
-          const hay = `${entry.ts || ""} ${lv} ${entry.stage_label || ""} ${entry.table_key || ""} ${entry.shard_label || ""} ${entry.message || ""} ${entry.detail || ""} ${entry.sql || ""}`.toLowerCase();
+          const hay = `${entry.ts || ""} ${lv} ${entry.source || ""} ${entry.op || ""} ${entry.stage_label || ""} ${entry.table_key || ""} ${entry.shard_label || ""} ${entry.message || ""} ${entry.detail || ""} ${entry.sql || ""}`.toLowerCase();
           if (!hay.includes(logSearch)) return false;
         }
         return true;
@@ -2332,38 +2892,71 @@ export function openDiagnosticLogSheet({
           el("div", {
             className: "dm-card-pad dm-muted",
             style: { textAlign: "center" },
-            text: rawLogs.length ? "当前筛选条件下无匹配日志" : "暂无时间线日志（旧版历史回执未记录细粒度时间线）",
+            text: sourceList.length ? "当前筛选条件下无匹配记录" : "暂无时间线记录",
           })
         );
         return;
       }
-      for (const entry of visible) {
+      const slice = visible.slice(0, traceLimit);
+      for (const entry of slice) {
         const lv = String(entry.level || "INFO").toUpperCase();
         const lvCls = lv === "ERROR" ? "dm-tag-prod" : lv === "WARN" ? "dm-tag-uat" : "dm-tag-muted";
-        const scope = [entry.table_key, entry.shard_label].filter(Boolean).join(" / ");
+        const scopeStr = [entry.table_key, entry.shard_label].filter(Boolean).join(" / ");
+        const durMs = Number(entry.duration_ms || 0);
         const item = el(
           "div",
-          { className: `dm-log-item ${lv === "ERROR" ? "is-err" : lv === "WARN" ? "is-warn" : ""}`.trim() },
+          { className: `dm-log-item ${lv === "ERROR" ? "is-err" : lv === "WARN" || entry.slow ? "is-warn" : ""}`.trim() },
           el(
             "div",
             { className: "dm-flex-row", style: { gap: "6px" } },
             el("span", { className: "mono dm-muted tnum", style: { fontSize: "11px" }, text: entry.ts || "" }),
             el("span", { className: `dm-tag ${lvCls}`, text: lv }),
-            el("span", { className: "dm-tag dm-tag-muted", text: entry.stage_label || entry.stage || "" }),
-            scope ? el("span", { className: "mono dm-muted", style: { fontSize: "11.5px" }, text: scope }) : null,
+            entry.source
+              ? el("span", {
+                  className: `dm-tag mono ${entry.source === "rust" ? "dm-tag-ok" : "dm-tag-info"}`,
+                  text: String(entry.source).toUpperCase(),
+                })
+              : null,
+            entry.op
+              ? el("span", { className: "dm-tag dm-tag-muted mono", text: entry.op })
+              : el("span", { className: "dm-tag dm-tag-muted", text: entry.stage_label || entry.stage || "" }),
+            durMs > 0
+              ? el("span", {
+                  className: `dm-tag tnum ${entry.slow ? "dm-tag-uat" : "dm-tag-muted"}`,
+                  text: `${durMs.toLocaleString()} ms${entry.slow ? " 慢" : ""}`,
+                })
+              : null,
+            scopeStr ? el("span", { className: "mono dm-muted", style: { fontSize: "11.5px" }, text: scopeStr }) : null,
             entry.sqlstate ? el("span", { className: "dm-tag dm-tag-uat mono", text: entry.sqlstate }) : null
           ),
           el("div", { className: "dm-log-msg", text: entry.message || "" }),
           entry.detail ? el("div", { className: "dm-muted mono", style: { fontSize: "11.5px" }, text: entry.detail }) : null,
           entry.hint ? el("div", { className: "dm-diag-hint", text: `建议：${entry.hint}` }) : null,
           entry.sql
-            ? el("details", { className: "dm-details" }, el("summary", { text: "查看关联 SQL" }), el("pre", { className: "dm-code-block", text: entry.sql }))
+            ? el("details", { className: "dm-details" }, el("summary", { text: "查看 SQL 预览" }), el("pre", { className: "dm-code-block", text: entry.sql }))
             : null
         );
         listWrap.appendChild(item);
       }
+      if (visible.length > slice.length) {
+        listWrap.appendChild(
+          el(
+            "div",
+            { className: "dm-card-pad", style: { textAlign: "center" } },
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              text: `加载更多 (已显 ${slice.length} / ${visible.length})`,
+              onClick: () => {
+                traceLimit += 300;
+                renderRowsOnly();
+              },
+            })
+          )
+        );
+      }
     };
-    renderLogRowsOnly();
+    renderRowsOnly();
     contentHost.append(toolbar, listWrap);
   };
 
@@ -2438,7 +3031,8 @@ export function openDiagnosticLogSheet({
 
   const renderContent = () => {
     clearEl(contentHost);
-    if (activeTab === "errors") renderErrorsTab();
+    if (activeTab === "perf") renderPerfTab();
+    else if (activeTab === "errors") renderErrorsTab();
     else if (activeTab === "timeline") renderTimelineTab();
     else renderArtifactsTab();
   };
@@ -2451,11 +3045,11 @@ export function openDiagnosticLogSheet({
       const rid = receiptId || report.receipt_id;
       const jid = jobId || report.job_id;
       if (rid) {
-        await migratorApi.downloadReceipt(rid, fmt);
+        await migratorApi.downloadReceipt(rid, fmt, exportScope);
       } else if (jid) {
-        await migratorApi.downloadJobDiagnosticLog(jid, fmt);
+        await migratorApi.downloadJobDiagnosticLog(jid, fmt, exportScope);
       } else {
-        copyText(buildLocalDiagnosticPlainText(report));
+        copyText(buildLocalDiagnosticPlainText(report, exportScope));
         Toast.success("已复制详细诊断文本至剪贴板");
       }
     } catch (err) {
@@ -2466,6 +3060,28 @@ export function openDiagnosticLogSheet({
     }
   };
 
+  const scopeSeg = el("div", { className: "dm-seg" });
+  const renderScopeSeg = () => {
+    clearEl(
+      scopeSeg,
+      ...[
+        ["all", "导出全量"],
+        ["slow_errors", "仅慢动作与报错"],
+      ].map(([sc, lbl]) =>
+        el("button", {
+          type: "button",
+          className: `dm-seg-btn ${exportScope === sc ? "is-active" : ""}`.trim(),
+          text: lbl,
+          onClick: () => {
+            exportScope = sc;
+            renderScopeSeg();
+          },
+        })
+      )
+    );
+  };
+  renderScopeSeg();
+
   renderTabs();
   renderMetaLine();
   renderContent();
@@ -2473,13 +3089,17 @@ export function openDiagnosticLogSheet({
   const remoteKey = jobId || receiptId;
   if (remoteKey) {
     migratorApi
-      .getJobDiagnosticLog(remoteKey)
+      .getJobDiagnosticLog(remoteKey, { includeTrace: true, maxEvents: 4000 })
       .then((res) => {
         if (closed || !res?.report) return;
         report = normalizeReportPayload(res.report);
         loadingRemote = false;
-        if (activeTab === "timeline" && getErrDetails().length > 0 && focusTable) {
-          activeTab = "errors";
+        if (!initialTab) {
+          if (focusTable && getErrDetails().length > 0) {
+            activeTab = "errors";
+          } else if (getErrDetails().length === 0 && getDiagData()) {
+            activeTab = "perf";
+          }
         }
         renderTabs();
         renderMetaLine();
@@ -2493,8 +3113,8 @@ export function openDiagnosticLogSheet({
   }
 
   Modal.open({
-    title: `详细执行日志与故障诊断 · ${report.receipt_id || report.job_id || ""}`,
-    width: "min(860px, 95vw)",
+    title: `详细执行日志与性能诊断 · ${report.receipt_id || report.job_id || ""}`,
+    width: "min(920px, 96vw)",
     onClose: () => {
       closed = true;
     },
@@ -2505,42 +3125,59 @@ export function openDiagnosticLogSheet({
       contentHost
     ),
     footer: [
-      el("button", {
-        type: "button",
-        className: "mac-btn",
-        text: "复制摘要",
-        onClick: () => {
-          copyText(buildLocalDiagnosticPlainText(report));
-          Toast.success("已复制详细诊断日志");
-        },
-      }),
-      el("button", {
-        type: "button",
-        className: "mac-btn",
-        text: "导出 .log",
-        onClick: (e) => doExport("log", e.currentTarget, "导出 .log"),
-      }),
-      el("button", {
-        type: "button",
-        className: "mac-btn",
-        text: "导出 .md",
-        onClick: (e) => doExport("md", e.currentTarget, "导出 .md"),
-      }),
-      el("button", {
-        type: "button",
-        className: "mac-btn",
-        text: "导出 HTML",
-        onClick: (e) => doExport("html", e.currentTarget, "导出 HTML"),
-      }),
-      el("button", {
-        type: "button",
-        className: "mac-btn mac-btn-primary",
-        text: "关闭",
-        onClick: () => {
-          closed = true;
-          Modal.close("done");
-        },
-      }),
+      el(
+        "div",
+        { className: "dm-diag-footer-bar" },
+        scopeSeg,
+        el(
+          "div",
+          { className: "dm-flex-row" },
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: "复制摘要",
+            onClick: () => {
+              copyText(buildLocalDiagnosticPlainText(report, exportScope));
+              Toast.success("已复制诊断摘要");
+            },
+          }),
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: "导出 .md",
+            title: "Markdown 深度分析报告（推荐发给 AI 分析改良）",
+            onClick: (e) => doExport("md", e.currentTarget, "导出 .md"),
+          }),
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: "导出 .jsonl",
+            title: "原始无截断 JSONL 底层执行事件流",
+            onClick: (e) => doExport("jsonl", e.currentTarget, "导出 .jsonl"),
+          }),
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: "导出 .log",
+            onClick: (e) => doExport("log", e.currentTarget, "导出 .log"),
+          }),
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: "导出 HTML",
+            onClick: (e) => doExport("html", e.currentTarget, "导出 HTML"),
+          }),
+          el("button", {
+            type: "button",
+            className: "mac-btn mac-btn-primary",
+            text: "关闭",
+            onClick: () => {
+              closed = true;
+              Modal.close("done");
+            },
+          })
+        )
+      ),
     ],
   });
 }
