@@ -1353,7 +1353,7 @@ export class WizardView {
           el("div", {
             className: "tnum",
             style: { fontSize: "12px", fontWeight: "600" },
-            text: `读 ${p.reader_concurrency} · 写 ${p.writer_concurrency} · ${p.table_concurrency || 1} 表并行 · ${p.memory_budget_mb} MB`,
+            text: `读 ${p.reader_concurrency} · 写 ${p.writer_concurrency} · ${p.table_concurrency || 1} 表并行 · ${p.memory_budget_mb} MB${p.disk_spill_enabled ? " + 盘中转" : ""}`,
           }),
           el("div", { className: "dm-muted", text: p.desc })
         );
@@ -1714,9 +1714,14 @@ export class WizardView {
     const rowsDone = Number(snap.rows_done || 0);
     const rowsRead = Number(snap.rows_read || 0);
     const estRows = Number(snap.total_estimated_rows || 0);
+    const spillMb = Number(snap.spill_mb || 0);
     r.rowsVal.textContent = `${fmtRows(rowsDone)} 行`;
     if (rowsDone === 0 && rowsRead > 0) {
       r.rowsSub.textContent = `已读 ${fmtRows(rowsRead)} 行 · 写入中`;
+    } else if (spillMb >= 1 && rowsRead > rowsDone + 1000) {
+      r.rowsSub.textContent = `已读 ${fmtRows(rowsRead)} · 盘中转排空中`;
+    } else if (rowsRead > rowsDone + 2000) {
+      r.rowsSub.textContent = `已读 ${fmtRows(rowsRead)} · 缓存排空中`;
     } else {
       r.rowsSub.textContent = estRows > 0 ? `预估 ${fmtRows(estRows)} 行` : "已写入行数";
     }
@@ -1732,7 +1737,12 @@ export class WizardView {
     const budgetMb = Number(snap.mem_budget_mb || 1024);
     r.memVal.textContent = `${memMb.toFixed(1)} MB`;
     const bufMb = Number(snap.buffer_mb || 0);
-    r.memSub.textContent = bufMb > 0.5 ? `缓冲 ${bufMb.toFixed(0)} / ${budgetMb} MB` : `上限 ${budgetMb} MB`;
+    if (spillMb >= 1) {
+      const spillTxt = spillMb >= 1024 ? `${(spillMb / 1024).toFixed(1)} GB` : `${spillMb.toFixed(0)} MB`;
+      r.memSub.textContent = `缓冲 ${bufMb.toFixed(0)}/${budgetMb} MB · 盘中转 ${spillTxt}`;
+    } else {
+      r.memSub.textContent = bufMb > 0.5 ? `缓冲 ${bufMb.toFixed(0)} / ${budgetMb} MB` : `上限 ${budgetMb} MB`;
+    }
 
     const liveElapsed = Math.max(Number(snap.elapsed_ms || 0), performance.now() - this._elapsedAnchor);
     r.elapsedVal.textContent = fmtDuration(liveElapsed);

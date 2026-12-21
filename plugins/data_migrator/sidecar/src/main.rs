@@ -79,7 +79,13 @@ fn main() {
                     "pg_dws_out_of_band_cancel_request",
                     "pg_dws_multi_cn_round_robin_and_partition_groups",
                     "inceptor_thrift_paginated_streaming",
+                    "inceptor_zero_ast_columnar_fetch",
+                    "inceptor_vector_explode_bulk",
+                    "inceptor_hyper_vector_sparse_8mb",
+                    "inceptor_v12_staggered_partition_guard",
+                    "inceptor_warm_session_pool",
                     "inceptor_tablesample_bucket_parallel",
+                    "hybrid_ram_disk_spill",
                     "zero_duplicate_transient_shard_retry",
                     "multicore_streaming_masking",
                     "doris_http_stream_load",
@@ -491,6 +497,8 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             memory_budget_mb: 256,
             chunk_bytes_mb: 4,
             commit_bytes_mb: 32,
+            disk_spill_enabled: false,
+            disk_spill_limit_gb: 32,
             lag_limit_ms: 2000,
             shard_sleep_ms: 50,
         },
@@ -498,9 +506,11 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             reader_concurrency: 8,
             writer_concurrency: 16,
             batch_size: 50_000,
-            memory_budget_mb: 3072,
+            memory_budget_mb: 4096,
             chunk_bytes_mb: 16,
             commit_bytes_mb: 128,
+            disk_spill_enabled: true,
+            disk_spill_limit_gb: 64,
             lag_limit_ms: 0,
             shard_sleep_ms: 0,
         },
@@ -513,14 +523,23 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
         if let Some(v) = adv.get("writer_concurrency").and_then(|x| x.as_u64()) {
             perf_cfg.writer_concurrency = (v as usize).clamp(1, 32);
         }
+        if let Some(v) = adv.get("batch_size").and_then(|x| x.as_u64()) {
+            perf_cfg.batch_size = (v as usize).clamp(500, 100_000);
+        }
         if let Some(v) = adv.get("memory_budget_mb").and_then(|x| x.as_u64()) {
-            perf_cfg.memory_budget_mb = (v as usize).clamp(64, 8192);
+            perf_cfg.memory_budget_mb = (v as usize).clamp(64, 16384);
         }
         if let Some(v) = adv.get("chunk_bytes_mb").and_then(|x| x.as_u64()) {
             perf_cfg.chunk_bytes_mb = (v as usize).clamp(1, 64);
         }
         if let Some(v) = adv.get("commit_bytes_mb").and_then(|x| x.as_u64()) {
             perf_cfg.commit_bytes_mb = (v as usize).clamp(8, 256);
+        }
+        if let Some(v) = adv.get("disk_spill_enabled").and_then(|x| x.as_bool()) {
+            perf_cfg.disk_spill_enabled = v;
+        }
+        if let Some(v) = adv.get("disk_spill_limit_gb").and_then(|x| x.as_u64()) {
+            perf_cfg.disk_spill_limit_gb = (v as usize).clamp(1, 512);
         }
         if let Some(v) = adv.get("lag_limit_ms").and_then(|x| x.as_u64()) {
             perf_cfg.lag_limit_ms = v;

@@ -1779,6 +1779,46 @@ ENABLE ROW MOVEMENT;"""
             finally:
                 ctx.close()
 
+    def test_inceptor_client_null_bitmask_tbinary_and_execute_statement(self) -> None:
+        """验证 InceptorThriftClient 列存/行存 TColumn.nulls 位图、TBinaryColumn (field 8) 原生字节解码与 execute_statement 免 FetchResults 执行."""
+        from core.platform.inceptor_client import InceptorThriftClient
+
+        # 1) 列存 TRowSet (field 3): STRING (field 7) + INT (field 4) + BINARY (field 8) + nulls bitmask
+        col_rowset = {
+            3: [
+                {7: {1: [b"alpha", b"ignored_null", b""], 2: bytes([0b00000010])}},
+                {4: {1: [10, 0, -5], 2: bytes([0b00000010])}},
+                {8: {1: [b"\xde\xad\x00\xbe\xef", b"\xff", b""], 2: bytes([0b00000010])}},
+            ]
+        }
+        rows_col = InceptorThriftClient._extract_rows_from_rowset(col_rowset)
+        self.assertEqual(
+            rows_col,
+            [
+                ["alpha", 10, b"\xde\xad\x00\xbe\xef"],
+                [None, None, None],
+                ["", -5, b""],
+            ],
+        )
+
+        # 2) 行存 TRowSet (field 2): TBinaryValue (field 8) 保留 bytes，字符串解码为 str
+        row_rowset = {
+            2: [
+                {1: [{7: {1: b"row_txt"}}, {8: {1: b"\x00\x01\x02"}}]},
+            ]
+        }
+        rows_legacy = InceptorThriftClient._extract_rows_from_rowset(row_rowset)
+        self.assertEqual(rows_legacy, [["row_txt", b"\x00\x01\x02"]])
+
+        # 3) execute_statement 执行无结果集 DML/SET 时直接 CloseOperation，绝不触发多余 FetchResults RPC
+        client = InceptorThriftClient("127.0.0.1", 10000)
+        called_ops = []
+        client._execute_statement_raw = lambda sql: (b"op_hdl", False)  # type: ignore[method-assign]
+        client._close_operation = lambda hdl: called_ops.append(("close", hdl))  # type: ignore[method-assign]
+        client._send_framed_rpc = lambda method, body: called_ops.append(("rpc", method)) or b""  # type: ignore[method-assign]
+        client.execute_statement("INSERT INTO TABLE `ods`.`t` SELECT 1 FROM system.dual")
+        self.assertEqual(called_ops, [("close", b"op_hdl")])
+
 
 if __name__ == "__main__":
     unittest.main()

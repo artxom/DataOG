@@ -70,8 +70,16 @@ class DorisStarRocksAdapter(MysqlFamilyAdapter):
     ) -> int:
         buf = io.StringIO()
         writer = csv.writer(buf, delimiter="\x1f", lineterminator="\n")
+        def _fmt_doris_cell(v: Any) -> str:
+            if v is None:
+                return r"\N"
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                raw_b = bytes(v)
+                return ("\\x" + raw_b.hex()) if raw_b else ""
+            return str(v)
+
         for r in rows:
-            writer.writerow([r"\N" if v is None else str(v) for v in r])
+            writer.writerow([_fmt_doris_cell(v) for v in r])
         payload = buf.getvalue().encode("utf-8")
 
         auth = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")

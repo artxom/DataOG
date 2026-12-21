@@ -71,6 +71,9 @@ def _format_pg_csv_cell(v: Any) -> str:
     """将单格编码为 PostgreSQL COPY (FORMAT csv, NULL '\\N')，精确区分 SQL NULL 与字面字符串 '\\N'."""
     if v is None:
         return r"\N"
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        raw_b = bytes(v)
+        return ("\\x" + raw_b.hex()) if raw_b else ""
     s = str(v)
     if s == r"\N" or "," in s or '"' in s or "\n" in s or "\r" in s:
         return '"' + s.replace('"', '""') + '"'

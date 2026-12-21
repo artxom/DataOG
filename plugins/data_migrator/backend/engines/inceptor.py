@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import decimal
 import math
@@ -9,16 +10,21 @@ import re
 import struct
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ..type_mapper import qualify_table, quote_ident
 from .base import BaseProtocolAdapter, CancelToken, JobAbortedError, _tag_exc, resolve_target_key_cols
 
-MAX_INCEPTOR_UNION_ROWS = 100
-MAX_INCEPTOR_SQL_BYTES = 384 * 1024
-MAX_INCEPTOR_EXPR_BUDGET = 3000
-MAX_OPEN_PART_BUFFERS = 64
-_LOCK_RETRY_BACKOFFS = (0.3, 0.8, 1.5)
+MAX_INCEPTOR_UNION_ROWS = 250
+MAX_INCEPTOR_SQL_BYTES = 512 * 1024
+MAX_INCEPTOR_EXPR_BUDGET = 6000
+VECTOR_EXPLODE_MIN_ROWS = 32
+MAX_INCEPTOR_VECTOR_ROWS = 30000
+MAX_INCEPTOR_VECTOR_SQL_BYTES = 8 * 1024 * 1024
+MAX_INCEPTOR_VECTOR_BLOCK_BYTES = 32 * 1024
+MAX_SINGLE_VECTOR_ROW_BYTES = 64 * 1024
+MAX_OPEN_PART_BUFFERS = 96
+_LOCK_RETRY_BACKOFFS = (0.25, 0.6, 1.2, 2.2, 3.5)
 
 _INT_LITERAL_RE = re.compile(r"^-?\d+$")
 _WHOLE_DEC_RE = re.compile(r"^(-?\d+)\.0+$")
@@ -48,6 +54,34 @@ class InceptorTableWriteState:
         self.alter_partition_denied: bool = False
         self.alter_denied_reason: str = ""
         self.adaptive_max_rows: Optional[int] = None
+        self.adaptive_vector_max_rows: int = MAX_INCEPTOR_VECTOR_ROWS
+        self.adaptive_vector_max_bytes: int = MAX_INCEPTOR_VECTOR_SQL_BYTES
+        self.vector_explode_disabled: bool = False
+        self._part_locks_guard = threading.Lock()
+        self._part_locks: Dict[str, threading.Lock] = {}
+
+    def get_partition_lock(self, part_key: str) -> threading.Lock:
+        with self._part_locks_guard:
+            lk = self._part_locks.get(part_key)
+            if lk is None:
+                lk = threading.Lock()
+                if len(self._part_locks) > 4096:
+                    self._part_locks.clear()
+                self._part_locks[part_key] = lk
+            return lk
+
+    def effective_vector_limits(self) -> Tuple[int, int]:
+        with self.lock:
+            return (
+                max(256, min(MAX_INCEPTOR_VECTOR_ROWS, int(self.adaptive_vector_max_rows))),
+                max(512 * 1024, min(MAX_INCEPTOR_VECTOR_SQL_BYTES, int(self.adaptive_vector_max_bytes))),
+            )
+
+    def shrink_vector_limits(self, tried_rows: int) -> None:
+        with self.lock:
+            next_rows = max(256, min(self.adaptive_vector_max_rows, max(256, int(tried_rows) // 2)))
+            self.adaptive_vector_max_rows = next_rows
+            self.adaptive_vector_max_bytes = max(512 * 1024, self.adaptive_vector_max_bytes // 2)
 
     def effective_max_rows(self, base_cap: int) -> int:
         cap = max(1, int(base_cap or 1))
@@ -468,13 +502,24 @@ def _is_batch_too_large_error(err: BaseException) -> bool:
     )
 
 
+def _is_broken_transport_exc(err: BaseException) -> bool:
+    low = str(err).lower()
+    return (
+        "读取断开" in low
+        or "broken pipe" in low
+        or "connection reset" in low
+        or "unexpected eof" in low
+        or "connection aborted" in low
+    )
+
+
 def _exec_with_lock_retry(
     raw_conn: Any,
     sql: str,
     *,
     cancel_token: Optional[CancelToken] = None,
 ) -> None:
-    """对瞬态锁冲突（Shiva/Holodesk bulk_transaction / ZooKeeper LockManager）执行有界指数退避重试."""
+    """对瞬态锁冲突（Shiva/Holodesk bulk_transaction / ZooKeeper LockManager）执行带线程抖动的指数退避重试."""
     attempt = 0
     while True:
         try:
@@ -484,7 +529,8 @@ def _exec_with_lock_retry(
             if attempt < len(_LOCK_RETRY_BACKOFFS) and _is_transient_lock_error(exc):
                 if cancel_token is not None and cancel_token.abort_requested:
                     raise JobAbortedError("任务已强行中止") from exc
-                wait_s = _LOCK_RETRY_BACKOFFS[attempt]
+                jitter_s = ((threading.get_ident() * 73 + attempt * 41) % 220) / 1000.0
+                wait_s = _LOCK_RETRY_BACKOFFS[attempt] + jitter_s
                 attempt += 1
                 deadline = time.monotonic() + wait_s
                 while time.monotonic() < deadline:
@@ -1108,6 +1154,240 @@ def _build_inceptor_write_plan(
     return non_part_slots, part_slots
 
 
+_UNSAFE_VECTOR_BYTE_SET = frozenset(b"`~'\\$\x7f")
+
+
+def _is_safe_vector_plain_token(s: str) -> bool:
+    if s.startswith("@"):
+        return False
+    raw = s.encode("utf-8", errors="replace")
+    return all(b >= 0x20 and b not in _UNSAFE_VECTOR_BYTE_SET for b in raw)
+
+
+def _encode_inceptor_vector_cell(val: Any, kind: str) -> Tuple[str, bool, bool]:
+    """编码单个向量化单元格，返回 (token, is_null, is_b64).
+    采用 OpenJDK String.split 单字符零正则快路径分隔符：` (列) 与 ~ (行)；
+    单字符 '@' 表示 NULL，'@<base64>' 表示含保留字符的字符串，使常规 JSON/逗号/分号/中文 100% 免 Base64 直通。
+    """
+    if val is None:
+        return "@", True, False
+    if kind == "string":
+        s = str(val)
+        if not s:
+            return "", False, False
+        if _is_safe_vector_plain_token(s):
+            return s, False, False
+        return "@" + base64.b64encode(s.encode("utf-8", errors="replace")).decode("ascii"), False, True
+    if kind == "boolean":
+        if isinstance(val, bool):
+            return ("true" if val else "false"), False, False
+        low = str(val).strip().lower()
+        if not low:
+            return "@", True, False
+        if low in ("true", "t", "1", "yes", "y"):
+            return "true", False, False
+        if low in ("false", "f", "0", "no", "n"):
+            return "false", False, False
+        raw_t = str(val).strip()
+        return (raw_t, False, False) if _is_safe_vector_plain_token(raw_t) else ("@", True, False)
+    if kind in ("tinyint", "smallint", "int", "bigint"):
+        if isinstance(val, bool):
+            return ("1" if val else "0"), False, False
+        if isinstance(val, int):
+            return str(val), False, False
+        s = _expand_decimal_str(val)
+        if not s:
+            return "@", True, False
+        mw = _WHOLE_DEC_RE.match(s)
+        if mw:
+            s = mw.group(1)
+        return (s, False, False) if (_NUM_LITERAL_RE.match(s) or _is_safe_vector_plain_token(s)) else ("@", True, False)
+    if kind in ("float", "double"):
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return "@", True, False
+        s = str(val).strip()
+        if not s or s.lower() in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+            return "@", True, False
+        s = _normalize_plain_num_str(s)
+        return (s, False, False) if (_FLOAT_LITERAL_RE.match(s) or _is_safe_vector_plain_token(s)) else ("@", True, False)
+    if kind == "decimal":
+        s = _expand_decimal_str(val)
+        if not s:
+            return "@", True, False
+        return (s, False, False) if _is_safe_vector_plain_token(s) else ("@", True, False)
+    if kind == "date":
+        s = _normalize_inceptor_date_str(val)
+        if not s:
+            return "@", True, False
+        return (s, False, False) if _is_safe_vector_plain_token(s) else ("@", True, False)
+    if kind == "timestamp":
+        s = _normalize_inceptor_timestamp_str(val)
+        if not s:
+            return "@", True, False
+        return (s, False, False) if _is_safe_vector_plain_token(s) else ("@", True, False)
+    if kind == "binary":
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            raw_b = bytes(val)
+            return (base64.b64encode(raw_b).decode("ascii"), False, True) if raw_b else ("", False, False)
+        s = str(val)
+        mh = _PG_HEX_BYTEA_RE.match(s)
+        if mh:
+            hx = mh.group(1)
+            if not hx:
+                return "", False, False
+            if (len(hx) & 1) == 0:
+                return base64.b64encode(bytes.fromhex(hx)).decode("ascii"), False, True
+        return (base64.b64encode(s.encode("utf-8", errors="replace")).decode("ascii"), False, True) if s else ("", False, False)
+    s = str(val)
+    if not s:
+        return "", False, False
+    if _is_safe_vector_plain_token(s):
+        return s, False, False
+    return "@" + base64.b64encode(s.encode("utf-8", errors="replace")).decode("ascii"), False, True
+
+
+def _encode_inceptor_vector_token(val: Any, kind: str) -> str:
+    return _encode_inceptor_vector_cell(val, kind)[0]
+
+
+def _build_vector_col_proj(
+    col_idx: int,
+    kind: str,
+    cast_type: str,
+    *,
+    has_null: bool = True,
+    has_b64: bool = True,
+) -> str:
+    """按本批每列真实出现的 NULL / Base64 特征生成极简稀疏投影，大幅降低宽表 Catalyst/Janino 编译开销."""
+    if kind == "string":
+        if not has_null and not has_b64:
+            return f"`_c`[{col_idx}] AS `c{col_idx}`"
+        if not has_b64:
+            return f"CASE WHEN `_c`[{col_idx}] = '@' THEN CAST(NULL AS STRING) ELSE `_c`[{col_idx}] END AS `c{col_idx}`"
+        if not has_null:
+            return (
+                f"CASE WHEN substr(`_c`[{col_idx}], 1, 1) = '@' "
+                f"THEN CAST(unbase64(substr(`_c`[{col_idx}], 2)) AS STRING) "
+                f"ELSE `_c`[{col_idx}] END AS `c{col_idx}`"
+            )
+        return (
+            f"CASE WHEN `_c`[{col_idx}] = '@' THEN CAST(NULL AS STRING) "
+            f"WHEN substr(`_c`[{col_idx}], 1, 1) = '@' THEN CAST(unbase64(substr(`_c`[{col_idx}], 2)) AS STRING) "
+            f"ELSE `_c`[{col_idx}] END AS `c{col_idx}`"
+        )
+    if kind == "binary":
+        if not has_null and not has_b64:
+            return f"CAST('' AS BINARY) AS `c{col_idx}`"
+        if not has_null:
+            return (
+                f"CASE WHEN `_c`[{col_idx}] = '' THEN CAST('' AS BINARY) "
+                f"ELSE unbase64(`_c`[{col_idx}]) END AS `c{col_idx}`"
+            )
+        return (
+            f"CASE WHEN `_c`[{col_idx}] = '@' THEN CAST(NULL AS BINARY) "
+            f"WHEN `_c`[{col_idx}] = '' THEN CAST('' AS BINARY) "
+            f"ELSE unbase64(`_c`[{col_idx}]) END AS `c{col_idx}`"
+        )
+    if not has_null:
+        return f"CAST(`_c`[{col_idx}] AS {cast_type}) AS `c{col_idx}`"
+    return f"CAST(CASE WHEN `_c`[{col_idx}] = '@' THEN NULL ELSE `_c`[{col_idx}] END AS {cast_type}) AS `c{col_idx}`"
+
+
+def _build_vector_explode_sql(
+    fq_table: str,
+    part_clause: str,
+    raw_rows: Sequence[Sequence[Any]],
+    non_part_slots: Sequence[Tuple[Optional[int], str, str]],
+    part_slots: Sequence[Tuple[str, int, str, str]],
+    *,
+    include_part_cols: bool,
+    use_dual: bool,
+) -> Optional[str]:
+    if not raw_rows:
+        return None
+    col_specs: List[Tuple[Optional[int], str, str]] = list(non_part_slots)
+    if include_part_cols:
+        for _pk, src_idx, kind, cast_type in part_slots:
+            col_specs.append((src_idx, kind, cast_type))
+
+    num_cols = len(col_specs)
+    col_has_null = [False] * num_cols
+    col_has_b64 = [False] * num_cols
+    blocks: List[str] = []
+    cur_lines: List[str] = []
+    cur_bytes = 0
+    for row in raw_rows:
+        row_len = len(row)
+        toks: List[str] = []
+        for c_i, (src_idx, kind, _cast_t) in enumerate(col_specs):
+            tok, is_n, is_b = _encode_inceptor_vector_cell(
+                row[src_idx] if (src_idx is not None and src_idx < row_len) else None,
+                kind,
+            )
+            if is_n:
+                col_has_null[c_i] = True
+            if is_b:
+                col_has_b64[c_i] = True
+            toks.append(tok)
+        toks.append("1")
+        line = "`".join(toks)
+        line_b = len(line.encode("utf-8", errors="replace"))
+        if line_b > MAX_SINGLE_VECTOR_ROW_BYTES:
+            return None
+        if cur_lines and (cur_bytes + 1 + line_b > MAX_INCEPTOR_VECTOR_BLOCK_BYTES):
+            blocks.append("~".join(cur_lines))
+            cur_lines = []
+            cur_bytes = 0
+        cur_lines.append(line)
+        cur_bytes += line_b + (1 if len(cur_lines) > 1 else 0)
+    if cur_lines:
+        blocks.append("~".join(cur_lines))
+    if not blocks:
+        return None
+
+    projs = [
+        _build_vector_col_proj(
+            idx,
+            kind,
+            cast_t,
+            has_null=col_has_null[idx],
+            has_b64=col_has_b64[idx],
+        )
+        for idx, (_si, kind, cast_t) in enumerate(col_specs)
+    ]
+    from_src = "system.dual" if use_dual else "(SELECT 1 AS `_one`) `_dog_d`"
+    arr_args = ", ".join(f"'{blk}'" for blk in blocks)
+    return (
+        f"INSERT INTO TABLE {fq_table}{part_clause} "
+        f"SELECT {', '.join(projs)} "
+        f"FROM (SELECT split(`_line`, '`') AS `_c` FROM {from_src} "
+        f"LATERAL VIEW explode(array({arr_args})) `_b` AS `_blk` "
+        f"LATERAL VIEW explode(split(`_blk`, '~')) `_l` AS `_line`) `_dog_v`"
+    )
+
+
+def _format_row_for_union_select(
+    row: Sequence[Any],
+    non_part_slots: Sequence[Tuple[Optional[int], str, str]],
+    part_slots: Sequence[Tuple[str, int, str, str]],
+    *,
+    include_part_cols: bool,
+) -> str:
+    exprs: List[str] = []
+    col_out_idx = 0
+    row_len = len(row)
+    for src_idx, kind, cast_type in non_part_slots:
+        raw_v = row[src_idx] if (src_idx is not None and src_idx < row_len) else None
+        exprs.append(f"{format_inceptor_typed_expr(raw_v, kind, cast_type)} AS `c{col_out_idx}`")
+        col_out_idx += 1
+    if include_part_cols:
+        for _pk, src_idx, kind, cast_type in part_slots:
+            raw_pv = row[src_idx] if src_idx < row_len else None
+            exprs.append(f"{format_inceptor_typed_expr(raw_pv, kind, cast_type)} AS `c{col_out_idx}`")
+            col_out_idx += 1
+    return ", ".join(exprs)
+
+
 def _build_select_insert_sql(
     fq_table: str,
     part_clause: str,
@@ -1146,6 +1426,8 @@ def _extract_rows_with_null_mask(rowset: Dict[int, Any]) -> List[List[Any]]:
                         is_null = byte_idx < len(nulls) and bool(nulls[byte_idx] & (1 << (r_idx & 7)))
                         if is_null:
                             vals.append(None)
+                        elif field_id == 8 and isinstance(item, (bytes, bytearray, memoryview)):
+                            vals.append(bytes(item))
                         elif isinstance(item, bytes):
                             vals.append(item.decode("utf-8", errors="replace"))
                         else:
@@ -1181,7 +1463,7 @@ def _extract_rows_with_null_mask(rowset: Dict[int, Any]) -> List[List[Any]]:
 
 class InceptorAdapter(BaseProtocolAdapter):
     dialect_name = "INCEPTOR"
-    max_writer_concurrency = 4
+    max_writer_concurrency = 12
 
     def build_select_sql(
         self,
@@ -1207,8 +1489,9 @@ class InceptorAdapter(BaseProtocolAdapter):
         batch_size: int,
         cancel_token: CancelToken,
     ) -> Iterator[List[List[Any]]]:
-        fetch_sz = max(2000, min(50000, int(batch_size or 10000)))
-        # 优先使用真实分页 FetchResults 循环（彻底解决单次 RPC 截断与 OOM，并精确解码 nulls 位图）
+        steady_sz = max(2000, min(25000, int(batch_size or 10000)))
+        first_sz = min(steady_sz, 2500)
+        # 优先使用真实分页 FetchResults 循环（首包 2500 行快速点火 + 稳态 25000 行防 Thrift 巨帧溢出与 OOM，并精确解码 nulls 位图）
         if all(
             hasattr(raw_conn, attr)
             for attr in ("_execute_statement_raw", "_send_framed_rpc", "_parse_thrift_message", "_check_status", "_close_operation")
@@ -1217,10 +1500,13 @@ class InceptorAdapter(BaseProtocolAdapter):
             if not has_result_set:
                 raw_conn._close_operation(op_handle_bytes)
                 return
+            page_idx = 0
             try:
                 while True:
                     if cancel_token.abort_requested:
                         raise JobAbortedError("任务已强行中止")
+                    cur_sz = first_sz if page_idx == 0 else steady_sz
+                    page_idx += 1
                     fetch_req = (
                         struct.pack(">Bh", raw_conn.T_STRUCT, 1)
                         + struct.pack(">Bh", raw_conn.T_STRUCT, 1)
@@ -1228,7 +1514,7 @@ class InceptorAdapter(BaseProtocolAdapter):
                         + struct.pack(">Bh", raw_conn.T_I32, 2)
                         + struct.pack(">i", 0)
                         + struct.pack(">Bh", raw_conn.T_I64, 3)
-                        + struct.pack(">q", fetch_sz)
+                        + struct.pack(">q", cur_sz)
                         + b"\x00"
                     )
                     fetch_resp = raw_conn._send_framed_rpc("FetchResults", fetch_req)
@@ -1246,12 +1532,12 @@ class InceptorAdapter(BaseProtocolAdapter):
 
         if hasattr(raw_conn, "execute_query_with_meta"):
             _cols, raw_rows, _trunc = raw_conn.execute_query_with_meta(select_sql, max_rows=5_000_000)
-            for i in range(0, len(raw_rows), fetch_sz):
+            for i in range(0, len(raw_rows), steady_sz):
                 if cancel_token.abort_requested:
                     raise JobAbortedError("任务已强行中止")
-                yield [list(r) for r in raw_rows[i : i + fetch_sz]]
+                yield [list(r) for r in raw_rows[i : i + steady_sz]]
             return
-        yield from super().iter_read_batches(raw_conn, select_sql, fetch_sz, cancel_token)
+        yield from super().iter_read_batches(raw_conn, select_sql, steady_sz, cancel_token)
 
     def prepare_target_table(
         self,
@@ -1496,6 +1782,7 @@ class InceptorAdapter(BaseProtocolAdapter):
         target_table_columns: Sequence[Dict[str, Any]] = (),
         table_state: Optional[InceptorTableWriteState] = None,
         cancel_token: Optional[CancelToken] = None,
+        on_batch_progress: Optional[Callable[[int], None]] = None,
     ) -> int:
         if not rows or not target_cols:
             return 0
@@ -1585,29 +1872,129 @@ class InceptorAdapter(BaseProtocolAdapter):
                 _tag_exc(exc, stage="write", sql=sql[:3500])
                 raise
 
-        def _flush_dynamic_rows(dyn_rows: Sequence[str]) -> None:
+        def _exec_rows_batch(part_clause: str, raw_rows: Sequence[Sequence[Any]], *, is_dynamic: bool) -> None:
+            if not raw_rows:
+                return
+            if len(raw_rows) >= VECTOR_EXPLODE_MIN_ROWS and not state.vector_explode_disabled:
+                eff_v_rows, eff_v_bytes = state.effective_vector_limits()
+                if len(raw_rows) > eff_v_rows:
+                    for v_off in range(0, len(raw_rows), eff_v_rows):
+                        _exec_rows_batch(part_clause, raw_rows[v_off : v_off + eff_v_rows], is_dynamic=is_dynamic)
+                    return
+                vec_sql = _build_vector_explode_sql(
+                    fq,
+                    part_clause,
+                    raw_rows,
+                    non_part_slots,
+                    part_slots,
+                    include_part_cols=is_dynamic,
+                    use_dual=use_dual_ref[0],
+                )
+                if vec_sql is not None:
+                    if len(vec_sql.encode("utf-8", errors="replace")) > eff_v_bytes and len(raw_rows) >= VECTOR_EXPLODE_MIN_ROWS * 2:
+                        mid = len(raw_rows) // 2
+                        _exec_rows_batch(part_clause, raw_rows[:mid], is_dynamic=is_dynamic)
+                        _exec_rows_batch(part_clause, raw_rows[mid:], is_dynamic=is_dynamic)
+                        return
+                    _disable_var_substitute_if_needed(raw_conn, vec_sql)
+                    try:
+                        _exec_with_lock_retry(raw_conn, vec_sql, cancel_token=cancel_token)
+                        return
+                    except JobAbortedError:
+                        raise
+                    except BaseException as exc:
+                        if use_dual_ref[0] and _is_system_dual_missing_error(exc):
+                            use_dual_ref[0] = False
+                            try:
+                                setattr(raw_conn, "_dm_no_system_dual", True)
+                            except Exception:
+                                pass
+                            _exec_rows_batch(part_clause, raw_rows, is_dynamic=is_dynamic)
+                            return
+                        if _is_transaction_type_error(exc) and not getattr(raw_conn, "_dm_txn_type_set", False):
+                            try:
+                                _exec_inceptor_sql(raw_conn, "SET transaction.type=inceptor")
+                            except Exception as s_exc:
+                                _record_failed_set(raw_conn, "SET transaction.type=inceptor", s_exc)
+                            try:
+                                setattr(raw_conn, "_dm_txn_type_set", True)
+                            except Exception:
+                                pass
+                            _exec_rows_batch(part_clause, raw_rows, is_dynamic=is_dynamic)
+                            return
+                        if _is_bucketing_enforce_error(exc) and not getattr(raw_conn, "_dm_bucket_enforced", False):
+                            for s_stmt in ("SET hive.enforce.bucketing=true", "SET hive.enforce.sorting=true"):
+                                try:
+                                    _exec_inceptor_sql(raw_conn, s_stmt)
+                                except Exception as s_exc:
+                                    _record_failed_set(raw_conn, s_stmt, s_exc)
+                            try:
+                                setattr(raw_conn, "_dm_bucket_enforced", True)
+                            except Exception:
+                                pass
+                            _exec_rows_batch(part_clause, raw_rows, is_dynamic=is_dynamic)
+                            return
+                        if _is_dynamic_partition_config_error(exc) and not getattr(raw_conn, "_dm_dyn_part_enabled", False):
+                            _enable_dynamic_partition(raw_conn)
+                            _exec_rows_batch(part_clause, raw_rows, is_dynamic=is_dynamic)
+                            return
+                        if (is_dynamic or not part_slots) and _is_crud_dynamic_partition_error(exc) and not getattr(raw_conn, "_dm_crud_dyn_enabled", False):
+                            _enable_dynamic_partition(raw_conn)
+                            _enable_crud_dynamic_partition(raw_conn)
+                            _exec_rows_batch(part_clause, raw_rows, is_dynamic=is_dynamic)
+                            return
+                        # 静态分区 20014 / 11340 上抛由外层 _flush_group 执行 ADD PARTITION 或动态切换，严禁误关 Gear 1 向量化！
+                        if (not is_dynamic) and part_slots and (_is_nonexist_static_partition_error(exc) or _is_crud_dynamic_partition_error(exc)):
+                            _tag_exc(exc, stage="write", sql=vec_sql[:3500])
+                            raise
+                        if _is_broken_transport_exc(exc):
+                            _tag_exc(exc, stage="write", sql=vec_sql[:3500])
+                            raise
+                        if len(raw_rows) >= VECTOR_EXPLODE_MIN_ROWS * 2 and _is_batch_too_large_error(exc):
+                            state.shrink_vector_limits(len(raw_rows))
+                            mid = len(raw_rows) // 2
+                            _exec_rows_batch(part_clause, raw_rows[:mid], is_dynamic=is_dynamic)
+                            _exec_rows_batch(part_clause, raw_rows[mid:], is_dynamic=is_dynamic)
+                            return
+                        state.vector_explode_disabled = True
+
+            union_cap = max(1, state.effective_max_rows(base_max_rows))
+            for off in range(0, len(raw_rows), union_cap):
+                slice_rows = raw_rows[off : off + union_cap]
+                sel_rows = [
+                    _format_row_for_union_select(r, non_part_slots, part_slots, include_part_cols=is_dynamic)
+                    for r in slice_rows
+                ]
+                _exec_select_batch(part_clause, sel_rows, is_dynamic=is_dynamic)
+
+        def _flush_dynamic_raw_rows(dyn_raw_rows: Sequence[Sequence[Any]]) -> None:
             _enable_dynamic_partition(raw_conn)
-            _exec_select_batch(f" PARTITION ({dyn_part_cols_sql})", dyn_rows, is_dynamic=True)
+            _exec_rows_batch(f" PARTITION ({dyn_part_cols_sql})", dyn_raw_rows, is_dynamic=True)
 
         # key = None 表示非分区表或动态分区行；key = tuple(part_lit_sql...) 表示静态分区组
-        # value = (select_rows, byte_count, part_typed_suffix)
-        buffers: Dict[Optional[Tuple[str, ...]], Tuple[List[str], int, str]] = {}
+        # value = (raw_rows_list, approx_byte_count)
+        buffers: Dict[Optional[Tuple[str, ...]], Tuple[List[Sequence[Any]], int]] = {}
 
-        def _flush_group(group_key: Optional[Tuple[str, ...]], select_rows: List[str], part_typed_suffix: str) -> None:
-            if not select_rows:
+        def _flush_group(group_key: Optional[Tuple[str, ...]], group_rows: List[Sequence[Any]]) -> None:
+            if not group_rows:
                 return
             if not part_slots:
-                _exec_select_batch("", select_rows, is_dynamic=False)
+                _exec_rows_batch("", group_rows, is_dynamic=False)
+                if on_batch_progress is not None:
+                    on_batch_progress(len(group_rows))
                 return
 
             if group_key is None:
-                _flush_dynamic_rows(select_rows)
+                _flush_dynamic_raw_rows(group_rows)
+                if on_batch_progress is not None:
+                    on_batch_progress(len(group_rows))
                 return
 
             # 若本连接已开启 hive.crud.dynamic.partition 或本表已切为动态分区模式，严禁混发静态分区语句
             if getattr(raw_conn, "_dm_force_dyn_part", False) or state.prefer_dynamic_partition:
-                dyn_rows = [f"{r}{part_typed_suffix}" for r in select_rows]
-                _flush_dynamic_rows(dyn_rows)
+                _flush_dynamic_raw_rows(group_rows)
+                if on_batch_progress is not None:
+                    on_batch_progress(len(group_rows))
                 return
 
             part_pairs = ", ".join(
@@ -1617,95 +2004,103 @@ class InceptorAdapter(BaseProtocolAdapter):
             part_clause = f" PARTITION ({part_pairs})"
             cache_key = f"{fq.lower()}|{part_pairs}"
 
-            # 若本表此前已识别为 Stargate/Holodesk 严格预建模式，对新分区主动幂等预建一次，避免重复触发 20014
-            add_part_err = ""
-            tried_add_before_insert = False
-            add_ok_before_insert = False
-            if state.stargate_precreate and not state.alter_partition_denied:
-                tried_add_before_insert = True
-                add_ok_before_insert, add_part_err = _ensure_static_partition(
-                    raw_conn, fq, part_pairs, state, force=False, cancel_token=cancel_token
-                )
-
-            with state.lock:
-                was_ensured_before = cache_key in state.ensured_partitions
-
-            try:
-                _exec_select_batch(part_clause, select_rows, is_dynamic=False)
-                return
-            except JobAbortedError:
-                raise
-            except BaseException as exc:
-                # 集群全局默认启用了 hive.crud.dynamic.partition=true 时，静态分区语句直接被 11335..11397 拦截 -> 立即切换纯动态分区
-                if _is_crud_dynamic_partition_error(exc):
-                    dyn_rows = [f"{r}{part_typed_suffix}" for r in select_rows]
-                    _flush_dynamic_rows(dyn_rows)
-                    state.prefer_dynamic_partition = True
+            # 同分区并发写互斥（消除同分区 ZooKeeper/Shiva 锁冲突自旋，不同分区 100% 无锁并行）
+            with state.get_partition_lock(cache_key):
+                if getattr(raw_conn, "_dm_force_dyn_part", False) or state.prefer_dynamic_partition:
+                    _flush_dynamic_raw_rows(group_rows)
+                    if on_batch_progress is not None:
+                        on_batch_progress(len(group_rows))
                     return
 
-                if not _is_nonexist_static_partition_error(exc):
-                    raise
-
-                # 命中星环 Stargate Code=20014 (STARGATE_NONEXIST_STATIC_PARTITION)：
-                # 阶段 1：串行幂等执行 ALTER TABLE ... ADD IF NOT EXISTS PARTITION (...) 后重放静态 INSERT
-                state.stargate_precreate = True
-                if state.alter_partition_denied:
-                    ensured_ok = False
-                    if not add_part_err:
-                        add_part_err = state.alter_denied_reason
-                elif tried_add_before_insert and not add_ok_before_insert:
-                    ensured_ok = False
-                else:
-                    ensured_ok, add_err2 = _ensure_static_partition(
-                        raw_conn,
-                        fq,
-                        part_pairs,
-                        state,
-                        force=was_ensured_before,
-                        cancel_token=cancel_token,
+                add_part_err = ""
+                tried_add_before_insert = False
+                add_ok_before_insert = False
+                if state.stargate_precreate and not state.alter_partition_denied:
+                    tried_add_before_insert = True
+                    add_ok_before_insert, add_part_err = _ensure_static_partition(
+                        raw_conn, fq, part_pairs, state, force=False, cancel_token=cancel_token
                     )
-                    if add_err2:
-                        add_part_err = add_err2
-                if ensured_ok:
-                    try:
-                        _exec_select_batch(part_clause, select_rows, is_dynamic=False)
-                        return
-                    except JobAbortedError:
-                        raise
-                    except BaseException as retry_exc:
-                        if not _is_nonexist_static_partition_error(retry_exc) and not _is_crud_dynamic_partition_error(retry_exc):
-                            raise
 
-                # 阶段 2：若账号无 ALTER 权限或存储引擎拒绝 ADD PARTITION，无缝切换 Stargate 动态分区写入
-                dyn_rows = [f"{r}{part_typed_suffix}" for r in select_rows]
+                with state.lock:
+                    was_ensured_before = cache_key in state.ensured_partitions
+
                 try:
-                    _flush_dynamic_rows(dyn_rows)
-                    state.prefer_dynamic_partition = True
+                    _exec_rows_batch(part_clause, group_rows, is_dynamic=False)
+                    if on_batch_progress is not None:
+                        on_batch_progress(len(group_rows))
                     return
                 except JobAbortedError:
                     raise
-                except BaseException as dyn_exc:
-                    extra_parts: List[str] = []
-                    dyn_str = str(dyn_exc)
-                    if add_part_err and add_part_err not in dyn_str:
-                        extra_parts.append(f"前置自动创建分区失败: {add_part_err}")
-                    set_summary = _get_failed_set_summary(raw_conn)
-                    if set_summary and set_summary not in dyn_str:
-                        extra_parts.append(f"会话参数设置被拒: {set_summary}")
-                    if extra_parts:
-                        combined = RuntimeError(f"{dyn_exc} | {' | '.join(extra_parts)}")
-                        _tag_exc(
-                            combined,
-                            stage="write",
-                            sql=str(getattr(dyn_exc, "_dm_failed_sql", "") or ""),
+                except BaseException as exc:
+                    if _is_crud_dynamic_partition_error(exc):
+                        _flush_dynamic_raw_rows(group_rows)
+                        state.prefer_dynamic_partition = True
+                        if on_batch_progress is not None:
+                            on_batch_progress(len(group_rows))
+                        return
+
+                    if not _is_nonexist_static_partition_error(exc):
+                        raise
+
+                    state.stargate_precreate = True
+                    if state.alter_partition_denied:
+                        ensured_ok = False
+                        if not add_part_err:
+                            add_part_err = state.alter_denied_reason
+                    elif tried_add_before_insert and not add_ok_before_insert:
+                        ensured_ok = False
+                    else:
+                        ensured_ok, add_err2 = _ensure_static_partition(
+                            raw_conn,
+                            fq,
+                            part_pairs,
+                            state,
+                            force=was_ensured_before,
+                            cancel_token=cancel_token,
                         )
-                        raise combined from dyn_exc
-                    raise
+                        if add_err2:
+                            add_part_err = add_err2
+                    if ensured_ok:
+                        try:
+                            _exec_rows_batch(part_clause, group_rows, is_dynamic=False)
+                            if on_batch_progress is not None:
+                                on_batch_progress(len(group_rows))
+                            return
+                        except JobAbortedError:
+                            raise
+                        except BaseException as retry_exc:
+                            if not _is_nonexist_static_partition_error(retry_exc) and not _is_crud_dynamic_partition_error(retry_exc):
+                                raise
+
+                    try:
+                        _flush_dynamic_raw_rows(group_rows)
+                        state.prefer_dynamic_partition = True
+                        if on_batch_progress is not None:
+                            on_batch_progress(len(group_rows))
+                        return
+                    except JobAbortedError:
+                        raise
+                    except BaseException as dyn_exc:
+                        extra_parts: List[str] = []
+                        dyn_str = str(dyn_exc)
+                        if add_part_err and add_part_err not in dyn_str:
+                            extra_parts.append(f"前置自动创建分区失败: {add_part_err}")
+                        set_summary = _get_failed_set_summary(raw_conn)
+                        if set_summary and set_summary not in dyn_str:
+                            extra_parts.append(f"会话参数设置被拒: {set_summary}")
+                        if extra_parts:
+                            combined = RuntimeError(f"{dyn_exc} | {' | '.join(extra_parts)}")
+                            _tag_exc(
+                                combined,
+                                stage="write",
+                                sql=str(getattr(dyn_exc, "_dm_failed_sql", "") or ""),
+                            )
+                            raise combined from dyn_exc
+                        raise
 
         force_dyn_conn = bool(getattr(raw_conn, "_dm_force_dyn_part", False) or state.prefer_dynamic_partition)
         for row in rows:
             part_key_tuple: Optional[Tuple[str, ...]] = None
-            part_typed_suffix = ""
             is_dynamic_row = force_dyn_conn and bool(part_slots)
             if part_slots and not is_dynamic_row:
                 lits: List[str] = []
@@ -1719,53 +2114,40 @@ class InceptorAdapter(BaseProtocolAdapter):
                 if not is_dynamic_row:
                     part_key_tuple = tuple(lits)
 
-            exprs: List[str] = []
-            col_out_idx = 0
-            for src_idx, kind, cast_type in non_part_slots:
-                raw_v = row[src_idx] if (src_idx is not None and src_idx < len(row)) else None
-                exprs.append(f"{format_inceptor_typed_expr(raw_v, kind, cast_type)} AS `c{col_out_idx}`")
-                col_out_idx += 1
-
-            if part_slots:
-                if is_dynamic_row:
-                    for _pk, src_idx, kind, cast_type in part_slots:
-                        raw_pv = row[src_idx] if src_idx < len(row) else None
-                        exprs.append(f"{format_inceptor_typed_expr(raw_pv, kind, cast_type)} AS `c{col_out_idx}`")
-                        col_out_idx += 1
-                elif part_key_tuple not in buffers:
-                    # 仅对每个静态分组首行构造一次强类型分区后缀，供无 ALTER 权限时 0 失真切换动态分区
-                    p_exprs: List[str] = []
-                    p_idx = col_out_idx
-                    for _pk, src_idx, kind, cast_type in part_slots:
-                        raw_pv = row[src_idx] if src_idx < len(row) else None
-                        p_exprs.append(f"{format_inceptor_typed_expr(raw_pv, kind, cast_type)} AS `c{p_idx}`")
-                        p_idx += 1
-                    part_typed_suffix = ", " + ", ".join(p_exprs)
-
-            row_sql = ", ".join(exprs)
+            est_row_bytes = (
+                sum(
+                    (2 if c is None else (len(c) * 2 if isinstance(c, (bytes, bytearray, memoryview)) else len(str(c)))) + 2
+                    for c in row
+                )
+                + 12
+            )
             if part_key_tuple not in buffers and len(buffers) >= MAX_OPEN_PART_BUFFERS:
                 largest_k = max(buffers.keys(), key=lambda k: buffers[k][1])
-                old_rows, _, old_suffix = buffers.pop(largest_k)
-                _flush_group(largest_k, old_rows, old_suffix)
+                old_rows, _ = buffers.pop(largest_k)
+                _flush_group(largest_k, old_rows)
                 if getattr(raw_conn, "_dm_force_dyn_part", False) or state.prefer_dynamic_partition:
                     force_dyn_conn = True
 
             if part_key_tuple in buffers:
-                buf_rows, buf_bytes, saved_suffix = buffers[part_key_tuple]
+                buf_rows, buf_bytes = buffers[part_key_tuple]
             else:
-                buf_rows, buf_bytes, saved_suffix = [], 0, part_typed_suffix
-            buf_rows.append(row_sql)
-            buf_bytes += len(row_sql) + 32
-            cur_max_rows = state.effective_max_rows(base_max_rows)
-            if len(buf_rows) >= cur_max_rows or buf_bytes >= MAX_INCEPTOR_SQL_BYTES:
+                buf_rows, buf_bytes = [], 0
+            buf_rows.append(row)
+            buf_bytes += est_row_bytes
+            if not state.vector_explode_disabled:
+                cur_max_rows, cur_max_bytes = state.effective_vector_limits()
+            else:
+                cur_max_rows = state.effective_max_rows(base_max_rows)
+                cur_max_bytes = MAX_INCEPTOR_SQL_BYTES
+            if len(buf_rows) >= cur_max_rows or buf_bytes >= cur_max_bytes:
                 buffers.pop(part_key_tuple, None)
-                _flush_group(part_key_tuple, buf_rows, saved_suffix)
+                _flush_group(part_key_tuple, buf_rows)
                 if getattr(raw_conn, "_dm_force_dyn_part", False) or state.prefer_dynamic_partition:
                     force_dyn_conn = True
             else:
-                buffers[part_key_tuple] = (buf_rows, buf_bytes, saved_suffix)
+                buffers[part_key_tuple] = (buf_rows, buf_bytes)
 
-        for gk, (buf_rows, _, saved_suffix) in list(buffers.items()):
-            _flush_group(gk, buf_rows, saved_suffix)
+        for gk, (buf_rows, _) in list(buffers.items()):
+            _flush_group(gk, buf_rows)
 
         return len(rows)

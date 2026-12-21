@@ -365,13 +365,22 @@ class TestInceptorAndArgoDbDialect(unittest.TestCase):
             ),
             extra={"regular_columns": ["id", "amt"], "hive_part_columns": ["biz_dt"], "date_col_is_first_part_key": True},
         )
-        # 默认单键分区走原子 INSERT OVERWRITE（SELECT 不含分区列）
-        s_ow = adapter.build_day_steps(
+        # ORC_ACID 默认 (auto) 直走 ACID DELETE + INSERT INTO，从源头规避 Error 10221 (AcidOutputFormat 禁止 INSERT OVERWRITE)
+        s_auto = adapter.build_day_steps(
             meta_single, meta_single.partition_info.clone(), datetime.date(2026, 3, 1), datetime.date(2026, 3, 2),
             {"inceptor_txn_type": "inceptor"},
         )
+        self.assertEqual([s.action_type for s in s_auto], ["SET_SESSION", "DELETE", "INSERT"])
+        self.assertIn("SET transaction.type=inceptor", s_auto[0].sql)
+        self.assertIn("DELETE FROM `dw`.`orc_part_tbl` WHERE `biz_dt` = '20260302'", s_auto[1].sql)
+        self.assertIn("INSERT INTO TABLE `dw`.`orc_part_tbl` PARTITION (`biz_dt`='20260302') SELECT `id`, `amt`", s_auto[2].sql)
+
+        # 显式强制 insert_overwrite 模式仍可产出 INSERT OVERWRITE；若运行期遭遇 Error 10221 则自愈降级并记忆
+        s_ow = adapter.build_day_steps(
+            meta_single, meta_single.partition_info.clone(), datetime.date(2026, 3, 1), datetime.date(2026, 3, 2),
+            {"inceptor_txn_type": "inceptor", "inceptor_write_mode": "insert_overwrite"},
+        )
         self.assertEqual([s.action_type for s in s_ow], ["SET_SESSION", "INSERT_OVERWRITE"])
-        self.assertIn("SET transaction.type=inceptor", s_ow[0].sql)
         self.assertIn("INSERT OVERWRITE TABLE `dw`.`orc_part_tbl` PARTITION (`biz_dt`='20260302') SELECT `id`, `amt`", s_ow[1].sql)
 
         # 显式切换 ACID DML -> DELETE + INSERT INTO

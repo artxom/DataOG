@@ -49,6 +49,59 @@ _PREFERRED_TIME_COL_HINTS = (
     "trans_time",
 )
 
+def _detect_host_total_ram_mb() -> int:
+    """零第三方依赖探测本机物理总内存 (MB)，兼容 Windows / macOS / Linux，供极速模式自适应吃满内存缓存."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                mb = int(stat.ullTotalPhys // (1024 * 1024))
+                if mb >= 1024:
+                    return mb
+        if hasattr(os, "sysconf"):
+            names = getattr(os, "sysconf_names", {})
+            if "SC_PAGE_SIZE" in names and "SC_PHYS_PAGES" in names:
+                ps = int(os.sysconf("SC_PAGE_SIZE"))
+                pp = int(os.sysconf("SC_PHYS_PAGES"))
+                if ps > 0 and pp > 0:
+                    mb = (ps * pp) // (1024 * 1024)
+                    if mb >= 1024:
+                        return mb
+        if os.uname().sysname == "Darwin":
+            import subprocess
+
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=1.5)
+            mb = int(out.decode("ascii", errors="ignore").strip()) // (1024 * 1024)
+            if mb >= 1024:
+                return mb
+    except Exception:
+        pass
+    return 16384
+
+
+def _default_turbo_memory_budget_mb(total_ram_mb: Optional[int] = None) -> int:
+    """按本机物理内存 45%（512MB 步进对齐，下限 4096MB、上限 16384MB）动态计算极速模式内存缓存配额."""
+    ram = int(total_ram_mb if total_ram_mb is not None else _detect_host_total_ram_mb())
+    target = (int(ram * 0.45) // 512) * 512
+    return max(4096, min(16384, target))
+
+
 PERF_PRESETS: Dict[str, Dict[str, Any]] = {
     "gentle": {
         "id": "gentle",
@@ -61,6 +114,8 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
         "memory_budget_mb": 256,
         "chunk_bytes_mb": 4,
         "commit_bytes_mb": 32,
+        "disk_spill_enabled": False,
+        "disk_spill_limit_gb": 32,
         "drop_indexes": False,
         "lag_limit_ms": 2000,
         "shard_sleep_ms": 50,
@@ -78,6 +133,8 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
         "memory_budget_mb": 1024,
         "chunk_bytes_mb": 8,
         "commit_bytes_mb": 64,
+        "disk_spill_enabled": False,
+        "disk_spill_limit_gb": 32,
         "drop_indexes": True,
         "lag_limit_ms": 5000,
         "shard_sleep_ms": 0,
@@ -86,34 +143,48 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "turbo": {
         "id": "turbo",
-        "name": "本机满血",
-        "tag": "应急大表",
-        "reader_concurrency": 8,
+        "name": "极速满血",
+        "tag": "极速模式",
+        "reader_concurrency": 12,
         "writer_concurrency": 16,
         "table_concurrency": 4,
         "batch_size": 50000,
-        "memory_budget_mb": 3072,
+        "memory_budget_mb": _default_turbo_memory_budget_mb(),
         "chunk_bytes_mb": 16,
         "commit_bytes_mb": 128,
+        "disk_spill_enabled": True,
+        "disk_spill_limit_gb": 128,
         "drop_indexes": True,
         "lag_limit_ms": 0,
         "shard_sleep_ms": 0,
         "null_fallback_shard": True,
-        "desc": "榨干多核 CPU、内存缓冲与网卡 · 128MB 极速搬运",
+        "desc": "自适应吃满本机内存缓存 + 自动硬盘中转抗反压 · 12 路极速搬运",
     },
 }
 
 
 def resolve_perf_config(preset_id: str, advanced: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    base = dict(PERF_PRESETS.get(str(preset_id or "balanced").lower(), PERF_PRESETS["balanced"]))
+    pid = str(preset_id or "balanced").lower()
+    base = dict(PERF_PRESETS.get(pid, PERF_PRESETS["balanced"]))
+    if pid == "turbo":
+        base["memory_budget_mb"] = _default_turbo_memory_budget_mb()
     cpu_cnt = max(2, os.cpu_count() or 4)
     adv = advanced or {}
     if "reader_concurrency" in adv and adv["reader_concurrency"] is not None:
         base["reader_concurrency"] = max(1, min(32, int(adv["reader_concurrency"])))
+    elif pid == "turbo":
+        # 远程数据库/Inceptor Thrift I/O 为网络与远端集群受限，禁止在 4 核办公云桌面上把 12 路并发误砍成 4 路
+        base["reader_concurrency"] = min(base["reader_concurrency"], max(12, cpu_cnt * 3))
+    elif pid == "balanced":
+        base["reader_concurrency"] = min(base["reader_concurrency"], max(4, cpu_cnt * 2))
     else:
         base["reader_concurrency"] = min(base["reader_concurrency"], max(2, cpu_cnt))
     if "writer_concurrency" in adv and adv["writer_concurrency"] is not None:
         base["writer_concurrency"] = max(1, min(32, int(adv["writer_concurrency"])))
+    elif pid == "turbo":
+        base["writer_concurrency"] = min(base["writer_concurrency"], max(16, cpu_cnt * 4))
+    elif pid == "balanced":
+        base["writer_concurrency"] = min(base["writer_concurrency"], max(8, cpu_cnt * 3))
     else:
         base["writer_concurrency"] = min(base["writer_concurrency"], max(4, cpu_cnt * 2))
     if "table_concurrency" in adv and adv["table_concurrency"] is not None:
@@ -123,12 +194,14 @@ def resolve_perf_config(preset_id: str, advanced: Optional[Dict[str, Any]] = Non
     if "batch_size" in adv and adv["batch_size"] is not None:
         base["batch_size"] = max(500, min(100000, int(adv["batch_size"])))
     if "memory_budget_mb" in adv and adv["memory_budget_mb"] is not None:
-        base["memory_budget_mb"] = max(64, min(8192, int(adv["memory_budget_mb"])))
+        base["memory_budget_mb"] = max(64, min(32768, int(adv["memory_budget_mb"])))
     if "chunk_bytes_mb" in adv and adv["chunk_bytes_mb"] is not None:
         base["chunk_bytes_mb"] = max(1, min(64, int(adv["chunk_bytes_mb"])))
     if "commit_bytes_mb" in adv and adv["commit_bytes_mb"] is not None:
         base["commit_bytes_mb"] = max(8, min(256, int(adv["commit_bytes_mb"])))
-    for bkey in ("drop_indexes", "null_fallback_shard"):
+    if "disk_spill_limit_gb" in adv and adv["disk_spill_limit_gb"] is not None:
+        base["disk_spill_limit_gb"] = max(1, min(512, int(adv["disk_spill_limit_gb"])))
+    for bkey in ("drop_indexes", "null_fallback_shard", "disk_spill_enabled"):
         if bkey in adv and adv[bkey] is not None:
             base[bkey] = bool(adv[bkey])
     for ikey in ("lag_limit_ms", "shard_sleep_ms"):
@@ -604,6 +677,62 @@ def _split_top_level_and(sql: str) -> List[str]:
     return parts
 
 
+_INCEPTOR_INT_TYPES = frozenset({"tinyint", "smallint", "int", "integer", "bigint", "int1", "int2", "int4", "int8"})
+_WHERE_VAL_ATOM_RE = re.compile(
+    r"""^(?:
+        '([^']*)'
+        |(-?\d+)
+        |DATE\s*'([^']*)'
+        |TO_DATE\s*\(\s*'([^']*)'\s*\)
+        |CAST\s*\(\s*'([^']*)'\s+AS\s+(?:DATE|TIMESTAMP|STRING|(?:VARCHAR|CHAR)(?:\s*\(\s*\d+\s*\))?)\s*\)
+    )$""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _normalize_ymd_date_str(val: str) -> Optional[str]:
+    s = str(val or "").strip()
+    m1 = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m1:
+        yr, mo, dy = int(m1.group(1)), int(m1.group(2)), int(m1.group(3))
+        if 1 <= mo <= 12 and 1 <= dy <= 31:
+            return f"{yr:04d}-{mo:02d}-{dy:02d}"
+    m2 = re.fullmatch(r"(\d{4})(\d{2})(\d{2})", s)
+    if m2:
+        yr, mo, dy = int(m2.group(1)), int(m2.group(2)), int(m2.group(3))
+        if 1 <= mo <= 12 and 1 <= dy <= 31:
+            return f"{yr:04d}-{mo:02d}-{dy:02d}"
+    return None
+
+
+def _format_inceptor_part_pred_literal(raw_val: str, raw_col_type: str = "") -> str:
+    """按分区键真实类型生成零隐式类型提升的谓词字面量，防止 INT='20251231' 触发 UDFToDouble 全表扫或 DATE 失配."""
+    s = str(raw_val if raw_val is not None else "")
+    base_t = str(raw_col_type or "").strip().lower().split("(", 1)[0].strip()
+    if base_t in _INCEPTOR_INT_TYPES and re.fullmatch(r"-?\d+", s.strip()):
+        return s.strip()
+    if base_t == "date":
+        norm_d = _normalize_ymd_date_str(s)
+        if norm_d:
+            return f"CAST('{norm_d}' AS DATE)"
+    return _sql_escape_literal(s, "INCEPTOR")
+
+
+def _extract_where_atom_val(expr: str) -> Optional[str]:
+    """提取 WHERE 子句中的常量值（兼容 'val'、整数、DATE 'val'、TO_DATE('val')、CAST('val' AS DATE|STRING|VARCHAR)）."""
+    e = str(expr or "").strip()
+    while len(e) >= 2 and e[0] == "(" and e[-1] == ")":
+        e = e[1:-1].strip()
+    m = _WHERE_VAL_ATOM_RE.match(e)
+    if not m:
+        return None
+    for idx in range(1, 6):
+        g = m.group(idx)
+        if g is not None:
+            return g
+    return None
+
+
 def _same_comparable_format(a: str, b: str) -> bool:
     """确认两个分区字符串属于相同可字典序比较的日期/定长编码格式（防止 '9' > '10' 误剪枝）."""
     if len(a) != len(b):
@@ -620,7 +749,7 @@ def _prune_inceptor_partitions_by_where(
     inc_parts: Sequence[Dict[str, Any]],
     rendered_base: str,
 ) -> Optional[List[Dict[str, Any]]]:
-    """当用户 WHERE 已明确限定单分区列（=/IN/BETWEEN/范围）且无顶层 OR 时，精准剪枝无关历史分区."""
+    """当用户 WHERE 已明确限定单分区列（=/IN/BETWEEN/范围，含 CAST/DATE/TO_DATE）且无顶层 OR 时，精准剪枝无关历史分区."""
     base = str(rendered_base or "").strip()
     if not base or not inc_parts or _has_top_level_or(base):
         return None
@@ -639,24 +768,24 @@ def _prune_inceptor_partitions_by_where(
         c = clause.strip()
         if c.startswith("(") and c.endswith(")"):
             c = c[1:-1].strip()
-        # 1) col = 'val' 或 col = 20260731
-        m_eq = re.fullmatch(rf"{col_pat}\s*=\s*(?:'([^']*)'|(\d+))", c, flags=re.IGNORECASE)
+        # 1) col = <atom>
+        m_eq = re.match(rf"^{col_pat}\s*=\s*(.+)$", c, flags=re.IGNORECASE)
         if m_eq:
-            v = m_eq.group(1) if m_eq.group(1) is not None else m_eq.group(2)
-            allowed_eq = {v} if allowed_eq is None else (allowed_eq & {v})
-            matched_any = True
-            continue
-        # 2) col IN ('v1', 'v2', ...)
-        m_in = re.fullmatch(rf"{col_pat}\s+IN\s*\(([^)]+)\)", c, flags=re.IGNORECASE)
+            v = _extract_where_atom_val(m_eq.group(1))
+            if v is not None:
+                allowed_eq = {v} if allowed_eq is None else (allowed_eq & {v})
+                matched_any = True
+                continue
+        # 2) col IN (<atom>, ...)
+        m_in = re.match(rf"^{col_pat}\s+IN\s*\((.+)\)$", c, flags=re.IGNORECASE)
         if m_in:
-            raw_items = [x.strip() for x in m_in.group(1).split(",") if x.strip()]
+            raw_items = [x.strip() for x in _split_top_level_csv_simple(m_in.group(1)) if x.strip()]
             vals: set[str] = set()
             ok_in = bool(raw_items)
             for it in raw_items:
-                if len(it) >= 2 and it[0] == "'" and it[-1] == "'":
-                    vals.add(it[1:-1].replace("''", "'").replace("\\'", "'"))
-                elif re.fullmatch(r"\d+", it):
-                    vals.add(it)
+                av = _extract_where_atom_val(it)
+                if av is not None:
+                    vals.add(av)
                 else:
                     ok_in = False
                     break
@@ -664,30 +793,28 @@ def _prune_inceptor_partitions_by_where(
                 allowed_eq = vals if allowed_eq is None else (allowed_eq & vals)
                 matched_any = True
                 continue
-        # 3) col BETWEEN 'a' AND 'b'
-        m_bt = re.fullmatch(
-            rf"{col_pat}\s+BETWEEN\s+(?:'([^']*)'|(\d+))\s+AND\s+(?:'([^']*)'|(\d+))",
-            c,
-            flags=re.IGNORECASE,
-        )
+        # 3) col BETWEEN <atom1> AND <atom2>
+        m_bt = re.match(rf"^{col_pat}\s+BETWEEN\s+(.+?)\s+AND\s+(.+)$", c, flags=re.IGNORECASE)
         if m_bt:
-            lo = m_bt.group(1) if m_bt.group(1) is not None else m_bt.group(2)
-            hi = m_bt.group(3) if m_bt.group(3) is not None else m_bt.group(4)
-            lower_bounds.append((lo, True))
-            upper_bounds.append((hi, True))
-            matched_any = True
-            continue
-        # 4) col >= / > / <= / < 'val'
-        m_cmp = re.fullmatch(rf"{col_pat}\s*(>=|>|<=|<)\s*(?:'([^']*)'|(\d+))", c, flags=re.IGNORECASE)
+            lo = _extract_where_atom_val(m_bt.group(1))
+            hi = _extract_where_atom_val(m_bt.group(2))
+            if lo is not None and hi is not None:
+                lower_bounds.append((lo, True))
+                upper_bounds.append((hi, True))
+                matched_any = True
+                continue
+        # 4) col >= / > / <= / < <atom>
+        m_cmp = re.match(rf"^{col_pat}\s*(>=|>|<=|<)\s*(.+)$", c, flags=re.IGNORECASE)
         if m_cmp:
             op = m_cmp.group(1)
-            val = m_cmp.group(2) if m_cmp.group(2) is not None else m_cmp.group(3)
-            if op in (">=", ">"):
-                lower_bounds.append((val, op == ">="))
-            else:
-                upper_bounds.append((val, op == "<="))
-            matched_any = True
-            continue
+            val = _extract_where_atom_val(m_cmp.group(2))
+            if val is not None:
+                if op in (">=", ">"):
+                    lower_bounds.append((val, op == ">="))
+                else:
+                    upper_bounds.append((val, op == "<="))
+                matched_any = True
+                continue
 
     if not matched_any:
         return None
@@ -744,17 +871,18 @@ def _pack_inceptor_partition_groups(
         all_same_single_col = len(single_cols) == 1 and all(bool(it.get("single_col")) for it in items)
         if all_same_single_col:
             col_name = next(iter(single_cols))
+            col_type = str(items[0].get("single_col_type") or "")
             normal_items = [it for it in items if it.get("single_val") is not None]
             special_items = [it for it in items if it.get("single_val") is None]
             parts_or: List[str] = []
             if normal_items:
                 if len(normal_items) == 1:
                     parts_or.append(
-                        f"{quote_ident(col_name, 'INCEPTOR')} = {_sql_escape_literal(str(normal_items[0]['single_val']), 'INCEPTOR')}"
+                        f"{quote_ident(col_name, 'INCEPTOR')} = {_format_inceptor_part_pred_literal(str(normal_items[0]['single_val']), col_type)}"
                     )
                 else:
                     vals_sql = ", ".join(
-                        _sql_escape_literal(str(it["single_val"]), "INCEPTOR") for it in normal_items
+                        _format_inceptor_part_pred_literal(str(it["single_val"]), col_type) for it in normal_items
                     )
                     parts_or.append(f"{quote_ident(col_name, 'INCEPTOR')} IN ({vals_sql})")
             for sp in special_items:
@@ -791,18 +919,111 @@ def _choose_bucket_divisor(num_buckets: int, target_n: int) -> int:
     return min(divisors, key=lambda d: (abs(d - goal), -d))
 
 
-def _parse_inceptor_describe_formatted(rows: Sequence[Sequence[Any]]) -> Tuple[int, int]:
-    """从 Inceptor `DESCRIBE FORMATTED` 输出提取 (num_buckets, estimated_rows)."""
+def _split_top_level_csv_simple(text: str) -> List[str]:
+    """按圆括号与单引号外的顶层逗号切分参数列表."""
+    items: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    in_sq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    cur.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            cur.append(ch)
+        elif ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _find_matching_paren_sql(text: str, open_idx: int) -> int:
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return -1
+    depth = 0
+    in_sq = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _parse_inceptor_describe_formatted_with_types(
+    rows: Sequence[Sequence[Any]],
+) -> Tuple[int, int, Dict[str, str]]:
+    """从 Inceptor `DESCRIBE FORMATTED` 输出同时提取 (num_buckets, estimated_rows, col_types_lower)."""
     num_buckets = 0
     est_rows = 0
+    col_types: Dict[str, str] = {}
+    in_detail = False
     for r in rows:
         cells = [str(c).strip() if c is not None else "" for c in r]
         if not any(cells):
             continue
-        k0 = cells[0].lower().rstrip(":")
+        c0 = cells[0]
+        k0 = c0.lower().rstrip(":")
         k1 = cells[1].lower().rstrip(":") if len(cells) > 1 else ""
         v1 = cells[1] if len(cells) > 1 else ""
         v2 = cells[2] if len(cells) > 2 else ""
+        if c0.startswith("#"):
+            low_h = c0.lower()
+            if "detailed table" in low_h or "storage info" in low_h:
+                in_detail = True
+            elif "col_name" in low_h or "partition" in low_h:
+                in_detail = False
+            continue
+        if not in_detail and c0 and v1 and not c0.endswith(":"):
+            clean_c = c0.strip("`\" ")
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", clean_c):
+                col_types.setdefault(clean_c.lower(), v1)
         if k0 == "num buckets" and v1:
             try:
                 val = int(v1)
@@ -827,7 +1048,127 @@ def _parse_inceptor_describe_formatted(rows: Sequence[Sequence[Any]]) -> Tuple[i
                 est_rows = max(est_rows, int(v2))
             except ValueError:
                 pass
-    return num_buckets, est_rows
+    return num_buckets, est_rows, col_types
+
+
+def _parse_inceptor_describe_formatted(rows: Sequence[Sequence[Any]]) -> Tuple[int, int]:
+    """从 Inceptor `DESCRIBE FORMATTED` 输出提取 (num_buckets, estimated_rows)."""
+    nb, est, _ = _parse_inceptor_describe_formatted_with_types(rows)
+    return nb, est
+
+
+def _parse_inceptor_range_or_list_ddl(
+    ddl_text: str,
+    col_types_low: Dict[str, str],
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """零扫表解析星环 Inceptor / ArgoDB `SHOW CREATE TABLE` 中的单键 RANGE / LIST 分区定义."""
+    txt = str(ddl_text or "").strip()
+    if not txt or re.search(r"\bSUBPARTITIONED\s+BY\b|\bSUBPARTITION\s+", txt, re.IGNORECASE):
+        return None, None
+    m_part = re.search(r"\bPARTITIONED\s+BY\s+(RANGE|LIST)\s*\(", txt, re.IGNORECASE)
+    if not m_part:
+        return None, None
+    p_kind = m_part.group(1).upper()
+    k_open = m_part.end() - 1
+    k_close = _find_matching_paren_sql(txt, k_open)
+    if k_close == -1:
+        return None, None
+    key_segs = _split_top_level_csv_simple(txt[k_open + 1 : k_close])
+    if len(key_segs) != 1:
+        return None, None
+    key_tokens = key_segs[0].strip().split(None, 1)
+    if not key_tokens:
+        return None, None
+    pk_name = key_tokens[0].strip("`\" ")
+    if not pk_name or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", pk_name):
+        return None, None
+    inline_type = key_tokens[1].strip().split()[0] if len(key_tokens) > 1 else ""
+    eff_type = inline_type or col_types_low.get(pk_name.lower(), "")
+    base_t = eff_type.lower().split("(", 1)[0].strip()
+
+    after_keys = txt[k_close + 1 :]
+    m_defs = re.match(r"\s*\(", after_keys)
+    if m_defs:
+        d_open = m_defs.end() - 1
+        d_close = _find_matching_paren_sql(after_keys, d_open)
+        defs_block = after_keys[d_open + 1 : d_close] if d_close != -1 else after_keys[d_open + 1 :]
+    else:
+        defs_block = after_keys
+
+    if p_kind == "RANGE":
+        bounds_map: Dict[Any, Tuple[str, str, str]] = {}
+        for pm in re.finditer(
+            r"\bPARTITION\s+(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z0-9_$]+))\s+VALUES\s+LESS\s+THAN\s*\(",
+            defs_block,
+            re.IGNORECASE,
+        ):
+            pname = (pm.group(1) or pm.group(2) or pm.group(3) or "").strip()
+            v_open = pm.end() - 1
+            v_close = _find_matching_paren_sql(defs_block, v_open)
+            if not pname or v_close == -1:
+                continue
+            b_inner = defs_block[v_open + 1 : v_close].strip()
+            if not b_inner or b_inner.upper() == "MAXVALUE":
+                continue
+            b_parts = _split_top_level_csv_simple(b_inner)
+            if len(b_parts) != 1:
+                return None, None
+            atom_v = _extract_where_atom_val(b_parts[0])
+            if atom_v is None:
+                return None, None
+            if base_t in _INCEPTOR_INT_TYPES:
+                if not re.fullmatch(r"-?\d+", atom_v.strip()):
+                    return None, None
+                sort_k: Any = (0, int(atom_v.strip()))
+            elif base_t == "date":
+                nd = _normalize_ymd_date_str(atom_v)
+                if not nd:
+                    return None, None
+                atom_v = nd
+                sort_k = (1, nd)
+            else:
+                sort_k = (2, atom_v)
+            lit_sql = _format_inceptor_part_pred_literal(atom_v, eff_type)
+            bounds_map.setdefault(sort_k, (atom_v, lit_sql, pname))
+        if bounds_map:
+            ordered = [bounds_map[k] for k in sorted(bounds_map.keys())]
+            return {"col": pk_name, "col_type": eff_type, "bounds": ordered}, None
+        return None, None
+
+    # LIST
+    list_items: List[Dict[str, Any]] = []
+    seen_lits: List[str] = []
+    seen_set: set[str] = set()
+    for pm in re.finditer(
+        r"\bPARTITION\s+(?:`([^`]+)`|\"([^\"]+)\"|([A-Za-z0-9_$]+))\s+VALUES\s+(?:IN\s*)?\(",
+        defs_block,
+        re.IGNORECASE,
+    ):
+        pname = (pm.group(1) or pm.group(2) or pm.group(3) or "").strip()
+        v_open = pm.end() - 1
+        v_close = _find_matching_paren_sql(defs_block, v_open)
+        if not pname or v_close == -1:
+            continue
+        raw_tokens = _split_top_level_csv_simple(defs_block[v_open + 1 : v_close])
+        item_lits: List[str] = []
+        is_default = False
+        for rt in raw_tokens:
+            if rt.upper() == "DEFAULT":
+                is_default = True
+                continue
+            av = _extract_where_atom_val(rt)
+            if av is None:
+                return None, None
+            lit = _format_inceptor_part_pred_literal(av, eff_type)
+            if lit not in seen_set:
+                seen_set.add(lit)
+                seen_lits.append(lit)
+                item_lits.append(lit)
+        if item_lits and not is_default:
+            list_items.append({"name": pname, "lits": item_lits})
+    if len(list_items) >= 2 and len(seen_lits) <= 500:
+        return None, {"col": pk_name, "col_type": eff_type, "items": list_items, "all_lits": seen_lits}
+    return None, None
 
 
 def probe_source_table_stats(
@@ -836,8 +1177,9 @@ def probe_source_table_stats(
     schema_name: str,
     table_name: str,
     base_where: str = "",
+    columns: Sequence[Dict[str, Any]] = (),
 ) -> Dict[str, Any]:
-    """轻量探测源表行数估算、DWS 分区/物理 DN 分布、Inceptor 分区/分桶或 PG/SQLite 物理块特征（绝不触发全表扫崩溃）."""
+    """轻量探测源表行数估算、DWS 分区/物理 DN 分布、Inceptor 单值/范围/列表分区或分桶、PG/SQLite 物理块特征（绝不触发全表扫崩溃）."""
     prof = ctx.connection_hub.require_profile(connection_id)
     dt = normalize_dialect(getattr(prof, "db_type", ""))
     fq = qualify_table(schema_name, table_name, dt)
@@ -851,15 +1193,36 @@ def probe_source_table_stats(
         "dws_locator_type": "",
         "dws_dn_node_ids": [],
         "inceptor_partitions": [],
+        "inceptor_range_info": None,
+        "inceptor_list_info": None,
         "inceptor_num_buckets": 0,
         "relpages": 0,
         "relkind": "r",
         "is_cstore": False,
     }
+    col_types_low: Dict[str, str] = {}
+    for cm in columns or ():
+        cn = str(cm.get("column_name") or cm.get("source_column") or "").strip().strip("`\"")
+        ct = str(cm.get("data_type") or cm.get("source_type") or "").strip()
+        if cn and ct:
+            col_types_low.setdefault(cn.lower(), ct)
     try:
         with open_readonly_conn(ctx, connection_id, timeout_sec=12) as conn:
             if dt == "INCEPTOR":
                 if hasattr(conn, "execute_query"):
+                    # 先轻量读取 DESCRIBE FORMATTED 获取分桶数、统计行数与分区键真实数据类型（DATE / INT / STRING）
+                    try:
+                        drows = conn.execute_query(f"DESCRIBE FORMATTED {fq}", max_rows=400) or []
+                        nb, est_r, desc_types = _parse_inceptor_describe_formatted_with_types(drows)
+                        if nb >= 2:
+                            stats["inceptor_num_buckets"] = nb
+                        if est_r > stats["estimated_rows"]:
+                            stats["estimated_rows"] = est_r
+                        for k_low, t_val in desc_types.items():
+                            col_types_low.setdefault(k_low, t_val)
+                    except Exception:
+                        pass
+
                     try:
                         prows = conn.execute_query(f"SHOW PARTITIONS {fq}", max_rows=INCEPTOR_MAX_PARTITIONS + 1) or []
                         if 2 <= len(prows) <= INCEPTOR_MAX_PARTITIONS:
@@ -875,6 +1238,7 @@ def probe_source_table_stats(
                                 clauses: List[str] = []
                                 row_keys: List[str] = []
                                 single_col = ""
+                                single_col_type = ""
                                 single_val: Optional[str] = None
                                 for seg in segs:
                                     if "=" not in seg:
@@ -891,7 +1255,9 @@ def probe_source_table_stats(
                                         pv = pv[1:-1]
                                     if pv != _HIVE_DEFAULT_PARTITION and "%" in pv:
                                         pv = _url_unquote(pv)
-                                    row_keys.append(pk.lower())
+                                    pk_low = pk.lower()
+                                    pk_type = col_types_low.get(pk_low, "")
+                                    row_keys.append(pk_low)
                                     q_pk = quote_ident(pk, "INCEPTOR")
                                     if pv == _HIVE_DEFAULT_PARTITION:
                                         clauses.append(
@@ -899,11 +1265,13 @@ def probe_source_table_stats(
                                         )
                                         if len(segs) == 1:
                                             single_col = pk
+                                            single_col_type = pk_type
                                             single_val = None
                                     else:
-                                        clauses.append(f"{q_pk} = {_sql_escape_literal(pv, 'INCEPTOR')}")
+                                        clauses.append(f"{q_pk} = {_format_inceptor_part_pred_literal(pv, pk_type)}")
                                         if len(segs) == 1:
                                             single_col = pk
+                                            single_col_type = pk_type
                                             single_val = pv
                                 # 真实 Hive/Inceptor 单值分区每行分区键签名完全一致；范围分区若输出 `p_202601 = 2026-02-01` 则键名各异，自动拒绝！
                                 key_sig = tuple(row_keys)
@@ -920,6 +1288,7 @@ def probe_source_table_stats(
                                         "label": spec,
                                         "predicate": " AND ".join(clauses),
                                         "single_col": single_col,
+                                        "single_col_type": single_col_type,
                                         "single_val": single_val,
                                     }
                                 )
@@ -928,16 +1297,19 @@ def probe_source_table_stats(
                     except Exception:
                         pass
 
-                    # 轻量读取 DESCRIBE FORMATTED 获取分桶数 (Num Buckets) 与表统计行数 (numRows)
-                    try:
-                        drows = conn.execute_query(f"DESCRIBE FORMATTED {fq}", max_rows=400) or []
-                        nb, est_r = _parse_inceptor_describe_formatted(drows)
-                        if nb >= 2:
-                            stats["inceptor_num_buckets"] = nb
-                        if est_r > stats["estimated_rows"]:
-                            stats["estimated_rows"] = est_r
-                    except Exception:
-                        pass
+                    # 若非单值分区（如星环 ArgoDB Holodesk / Stargate RANGE 或 LIST 分区表），零扫表读取 SHOW CREATE TABLE 切片
+                    if not stats["inceptor_partitions"]:
+                        try:
+                            crows = conn.execute_query(f"SHOW CREATE TABLE {fq}", max_rows=500) or []
+                            ddl_lines = [str(r[0]) for r in crows if r and r[0] is not None]
+                            if ddl_lines:
+                                rng_info, lst_info = _parse_inceptor_range_or_list_ddl("\n".join(ddl_lines), col_types_low)
+                                if rng_info:
+                                    stats["inceptor_range_info"] = rng_info
+                                elif lst_info:
+                                    stats["inceptor_list_info"] = lst_info
+                        except Exception:
+                            pass
                 return stats
 
             cur = conn.cursor()
@@ -1271,7 +1643,7 @@ def plan_table_shards(
     prof = ctx.connection_hub.require_profile(src_conn_id) if src_conn_id else None
     dt = normalize_dialect(getattr(prof, "db_type", "")) if prof else "SQLITE"
     stats = (
-        probe_source_table_stats(ctx, src_conn_id, schema_name, table_name, rendered_base)
+        probe_source_table_stats(ctx, src_conn_id, schema_name, table_name, rendered_base, columns=columns)
         if src_conn_id
         else {"estimated_rows": 0, "has_rowid": False}
     )
@@ -1385,6 +1757,107 @@ def plan_table_shards(
             "estimated_rows": est_rows,
             "shards": shards,
         }
+
+    # 1.6b 星环 Inceptor / ArgoDB 零扫表 RANGE / LIST 分区 DDL 精确切片（避免退化为单流顺序读）
+    inc_rng = stats.get("inceptor_range_info")
+    if dt == "INCEPTOR" and isinstance(inc_rng, dict) and strategy in ("auto", "partition") and not explicit_col:
+        r_col = str(inc_rng.get("col") or "").strip()
+        r_bounds: List[Tuple[str, str, str]] = list(inc_rng.get("bounds") or [])
+        if r_col and r_bounds:
+            q_rcol = quote_ident(r_col, "INCEPTOR")
+            if len(r_bounds) > INCEPTOR_DIRECT_PARTITIONS_LIMIT:
+                goal_cuts = min(len(r_bounds), max(target_n * 2, 16))
+                sampled = [r_bounds[(i * len(r_bounds)) // goal_cuts] for i in range(goal_cuts)]
+                dedup_b: List[Tuple[str, str, str]] = []
+                for item in sampled:
+                    if not dedup_b or dedup_b[-1][1] != item[1]:
+                        dedup_b.append(item)
+                r_bounds = dedup_b or r_bounds[:1]
+            shards = [
+                {
+                    "shard_idx": 0,
+                    "label": f"Range {r_bounds[0][2]} (< {r_bounds[0][0]})",
+                    "predicate_sql": _combine_predicates(rendered_base, f"{q_rcol} < {r_bounds[0][1]}"),
+                }
+            ]
+            for i in range(1, len(r_bounds)):
+                prev_raw, prev_lit, _ = r_bounds[i - 1]
+                cur_raw, cur_lit, cur_pn = r_bounds[i]
+                shards.append(
+                    {
+                        "shard_idx": len(shards),
+                        "label": f"Range {cur_pn} ([{prev_raw}..{cur_raw}))",
+                        "predicate_sql": _combine_predicates(
+                            rendered_base, f"{q_rcol} >= {prev_lit} AND {q_rcol} < {cur_lit}"
+                        ),
+                    }
+                )
+            last_raw, last_lit, _ = r_bounds[-1]
+            shards.append(
+                {
+                    "shard_idx": len(shards),
+                    "label": f"Range 尾段 (>= {last_raw})",
+                    "predicate_sql": _combine_predicates(rendered_base, f"{q_rcol} >= {last_lit}"),
+                }
+            )
+            if null_fallback:
+                shards.append(
+                    {
+                        "shard_idx": len(shards),
+                        "label": f"{r_col} NULL 兜底",
+                        "predicate_sql": _combine_predicates(rendered_base, f"{q_rcol} IS NULL"),
+                    }
+                )
+            return {
+                "strategy_used": "partition",
+                "strategy_label": f"Inceptor Range 分区并行 ({len(shards)} 片)",
+                "estimated_rows": est_rows,
+                "shards": shards,
+            }
+
+    inc_lst = stats.get("inceptor_list_info")
+    if dt == "INCEPTOR" and isinstance(inc_lst, dict) and strategy in ("auto", "partition") and not explicit_col:
+        l_col = str(inc_lst.get("col") or "").strip()
+        l_items: List[Dict[str, Any]] = list(inc_lst.get("items") or [])
+        all_lits: List[str] = list(inc_lst.get("all_lits") or [])
+        if l_col and len(l_items) >= 2 and all_lits:
+            q_lcol = quote_ident(l_col, "INCEPTOR")
+            group_n = min(len(l_items), INCEPTOR_DIRECT_PARTITIONS_LIMIT)
+            buckets_l: List[List[Dict[str, Any]]] = [[] for _ in range(group_n)]
+            for idx, it in enumerate(l_items):
+                buckets_l[(idx * group_n) // len(l_items)].append(it)
+            shards = []
+            for grp in buckets_l:
+                if not grp:
+                    continue
+                grp_lits = [lit for it in grp for lit in it["lits"]]
+                in_pred = (
+                    f"{q_lcol} = {grp_lits[0]}"
+                    if len(grp_lits) == 1
+                    else f"{q_lcol} IN ({', '.join(grp_lits)})"
+                )
+                lbl = f"List 分区 {grp[0]['name']}" if len(grp) == 1 else f"List 分区组 ({len(grp)} 分区)"
+                shards.append(
+                    {
+                        "shard_idx": len(shards),
+                        "label": lbl,
+                        "predicate_sql": _combine_predicates(rendered_base, in_pred),
+                    }
+                )
+            rem_pred = f"({q_lcol} NOT IN ({', '.join(all_lits)}) OR {q_lcol} IS NULL)"
+            shards.append(
+                {
+                    "shard_idx": len(shards),
+                    "label": f"{l_col} DEFAULT/NULL 兜底",
+                    "predicate_sql": _combine_predicates(rendered_base, rem_pred),
+                }
+            )
+            return {
+                "strategy_used": "partition",
+                "strategy_label": f"Inceptor List 分区并行 ({len(shards)} 片)",
+                "estimated_rows": est_rows,
+                "shards": shards,
+            }
 
     # 1.7 星环 Inceptor 原生分桶表并行（TABLESAMPLE(BUCKET i OUT OF d)，直读物理桶文件零重复扫描）
     inc_buckets = int(stats.get("inceptor_num_buckets") or 0)

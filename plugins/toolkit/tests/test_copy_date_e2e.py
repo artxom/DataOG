@@ -925,6 +925,184 @@ class TestCopyDateEndToEnd(unittest.TestCase):
         self.assertEqual(by_name["dw_snsh_dt"]["data_type"], "varchar(8)")
         self.assertTrue(sugs[0]["is_partition_key"])
 
+    def test_inceptor_error_10221_acidoutputformat_after_20014_add_partition_and_multiday_memory(self) -> None:
+        """精确复现真实星环集群连环异常：
+        未显式标注 transactional=true 的 ORC 表在集群开启 ACID 事务管理器时：
+        Day 1 (2026-08-01):
+          1) INSERT OVERWRITE -> Code=20014 静态分区不存在 -> 自愈 ADD IF NOT EXISTS PARTITION;
+          2) 重放 INSERT OVERWRITE -> [SQLSTATE=42000, Code=10221] INSERT OVERWRITE not allowed on table with OutputFormat that implements AcidOutputFormat while transaction manager that supports ACID is in use -> 自愈 ACID DELETE + INSERT INTO;
+          3) INSERT INTO 遭遇 Code=20132 transaction.type -> 自愈 SET transaction.type=inceptor -> 写入成功；
+        Day 2 (2026-08-02):
+          直接复用记忆的 ACID DELETE + ADD_PARTITION + INSERT INTO，零报错一次通过！
+        """
+        import contextlib
+
+        from backend.audit import AuditService
+        from backend.service import ToolkitService
+
+        state = {
+            "partitions": {"2025-12-31"},
+            "rows": {"2025-12-31": 6},
+            "txn_type_on": False,
+            "overwrite_attempts": 0,
+        }
+
+        class FakeBrskInceptorConn:
+            def execute_query(self, sql: str, max_rows: int = 500):
+                _ = max_rows
+                s = sql.strip()
+                up = s.upper()
+
+                if up == "SELECT CURRENT_DATABASE()":
+                    return [("brsk_data",)]
+                if up.startswith("SELECT VERSION()"):
+                    return [("Inceptor 9.3.1",)]
+                if up.startswith("SHOW TABLES IN "):
+                    return [("brsk_crdt_sngl_cust_indx_info_rd_s",)]
+                if up.startswith("DESCRIBE FORMATTED "):
+                    # 刻意不返回 transactional=true，也不返回 AcidOutputFormat，模拟集群级隐式开启 ACID 事务管理器
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("seq_no", "string", ""),
+                        ("entpr_nm", "string", ""),
+                        ("cust_no", "string", ""),
+                        ("# Partition Information", "", ""),
+                        ("# col_name", "data_type", "comment"),
+                        ("dw_snsh_dt", "date", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("# Storage Information", "", ""),
+                        ("OutputFormat:", "io.transwarp.inceptor.orc.OrcOutputFormat", ""),
+                    ]
+                if up.startswith("SHOW CREATE TABLE "):
+                    return []
+                if up.startswith("SHOW PARTITIONS "):
+                    return [(f"dw_snsh_dt={p}",) for p in sorted(state["partitions"])]
+                if up.startswith("SELECT COUNT(1) FROM "):
+                    for dt_k in ("2025-12-31", "2026-08-01", "2026-08-02"):
+                        if dt_k in s:
+                            return [(state["rows"].get(dt_k, 0),)]
+                    return [(0,)]
+                if up == "SET TRANSACTION.TYPE=INCEPTOR":
+                    state["txn_type_on"] = True
+                    return []
+                if up.startswith("SET "):
+                    return []
+                if up.startswith("ALTER TABLE ") and "ADD IF NOT EXISTS PARTITION" in up:
+                    for dt_k in ("2026-08-01", "2026-08-02"):
+                        if dt_k in s:
+                            state["partitions"].add(dt_k)
+                    return []
+                if up.startswith("INSERT OVERWRITE TABLE "):
+                    state["overwrite_attempts"] += 1
+                    for dt_k in ("2026-08-01", "2026-08-02"):
+                        if dt_k in s and dt_k not in state["partitions"]:
+                            raise RuntimeError("Code=20014: non-existence partiton")
+                    raise RuntimeError(
+                        "星环 Inceptor 执行异常 [SQLSTATE=42000, Code=10221] COMPILE FAILED "
+                        "Semantic error [Error 10221] INSERT OVERWRITE not allowed on table with OutputFormat "
+                        "that implements AcidOutputFormat while transaction manager that supports ACID is in use"
+                    )
+                if up.startswith("DELETE FROM "):
+                    for dt_k in ("2026-08-01", "2026-08-02"):
+                        if dt_k in s:
+                            state["rows"][dt_k] = 0
+                    return []
+                if up.startswith("INSERT INTO TABLE "):
+                    if not state["txn_type_on"]:
+                        raise RuntimeError("Code=20132: Please SET transaction.type=inceptor before CRUD insert")
+                    for dt_k in ("2026-08-01", "2026-08-02"):
+                        if dt_k in s:
+                            if dt_k not in state["partitions"]:
+                                raise RuntimeError("Code=20014: non-existence partiton")
+                            state["rows"][dt_k] = state["rows"]["2025-12-31"]
+                    return []
+                return []
+
+            def close(self) -> None:
+                pass
+
+        fake_prof = type(
+            "FakeBrskProf",
+            (),
+            {
+                "id": "conn_brsk_inc",
+                "name": "星环风险库",
+                "db_type": "INCEPTOR",
+                "host": "10.0.0.99",
+                "port": 10000,
+                "dbname": "brsk_data",
+                "username": "etl",
+                "default_schema": "brsk_data",
+            },
+        )()
+
+        orig_require = self.ctx.connection_hub.require_profile
+        orig_ro = self.ctx.connection_hub.readonly_session
+        orig_rw = getattr(self.ctx.connection_hub, "session", None)
+
+        def patched_require(cid: str):
+            return fake_prof if cid == "conn_brsk_inc" else orig_require(cid)
+
+        @contextlib.contextmanager
+        def patched_ro(cid: str, timeout_sec: int = 30):
+            if cid == "conn_brsk_inc":
+                yield FakeBrskInceptorConn()
+                return
+            with orig_ro(cid, timeout_sec=timeout_sec) as raw:
+                yield raw
+
+        @contextlib.contextmanager
+        def patched_rw(cid: str, timeout_sec: int = 120):
+            if cid == "conn_brsk_inc":
+                yield FakeBrskInceptorConn()
+                return
+            if orig_rw is not None:
+                with orig_rw(cid, timeout_sec=timeout_sec) as raw:
+                    yield raw
+                return
+            raise RuntimeError("No writable session")
+
+        self.ctx.connection_hub.require_profile = patched_require
+        self.ctx.connection_hub.readonly_session = patched_ro
+        self.ctx.connection_hub.session = patched_rw
+        try:
+            svc = ToolkitService(self.ctx)
+            ex = svc.execute_copy_date(
+                {
+                    "connection_id": "conn_brsk_inc",
+                    "selected_tables": ["brsk_data.brsk_crdt_sngl_cust_indx_info_rd_s"],
+                    "date_column": "dw_snsh_dt",
+                    "source_date": "2025-12-31",
+                    "target_date": "2026-08-01..2026-08-02",
+                }
+            )
+        finally:
+            self.ctx.connection_hub.require_profile = orig_require
+            self.ctx.connection_hub.readonly_session = orig_ro
+            if orig_rw is None:
+                delattr(self.ctx.connection_hub, "session")
+            else:
+                self.ctx.connection_hub.session = orig_rw
+
+        self.assertEqual(ex["status"], "SUCCESS", ex)
+        self.assertEqual(ex["summary"]["succeeded_tables"], 1)
+        self.assertEqual(ex["summary"]["total_inserted_rows"], 12)
+        self.assertEqual(state["rows"].get("2026-08-01"), 6)
+        self.assertEqual(state["rows"].get("2026-08-02"), 6)
+        # Day 1 尝试 2 次 OVERWRITE (先 20014 再 10221)，Day 2 记忆后 0 次尝试 OVERWRITE！
+        self.assertEqual(state["overwrite_attempts"], 2)
+
+        audit = AuditService(self.ctx.store)
+        detail = audit.get_run_detail(ex["run_id"])
+        self.assertTrue(detail["digest_valid"])
+        day2_acts = [it["action_type"] for it in detail["items"] if it["target_date"] == "2026-08-02"]
+        self.assertNotIn("INSERT_OVERWRITE", day2_acts)
+        self.assertNotIn("INSERT_OVERWRITE_RECOVER", day2_acts)
+        self.assertIn("DELETE", day2_acts)
+        self.assertIn("ADD_PARTITION", day2_acts)
+        self.assertIn("INSERT", day2_acts)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -280,8 +280,8 @@ export class UpdatesView {
       bootSummary.min_compatible_base ||
       (String(fallbackSeries).includes(".") ? `${fallbackSeries}.0` : `${fallbackSeries}.0.0`);
     const st = this.status || {
-      running_version: store.state.version || bootSummary.running_version || "5.4.0",
-      base_version: bootSummary.base_version || store.state.version || "5.4.0",
+      running_version: store.state.version || bootSummary.running_version || "5.4.1",
+      base_version: bootSummary.base_version || store.state.version || "5.4.1",
       series: fallbackSeries,
       min_compatible_base: fallbackMinBase,
       patch_active: Boolean(bootSummary.patch_active),

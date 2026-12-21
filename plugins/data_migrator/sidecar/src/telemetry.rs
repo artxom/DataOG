@@ -17,6 +17,7 @@ pub struct Telemetry {
     bytes_read: Arc<AtomicU64>,
     bytes_written: Arc<AtomicU64>,
     in_flight_bytes: Arc<AtomicI64>,
+    spilled_bytes: Arc<AtomicI64>,
     active_readers: Arc<AtomicUsize>,
     active_writers: Arc<AtomicUsize>,
     queue_depth: Arc<AtomicUsize>,
@@ -34,6 +35,7 @@ impl Telemetry {
             bytes_read: Arc::new(AtomicU64::new(0)),
             bytes_written: Arc::new(AtomicU64::new(0)),
             in_flight_bytes: Arc::new(AtomicI64::new(0)),
+            spilled_bytes: Arc::new(AtomicI64::new(0)),
             active_readers: Arc::new(AtomicUsize::new(0)),
             active_writers: Arc::new(AtomicUsize::new(0)),
             queue_depth: Arc::new(AtomicUsize::new(0)),
@@ -99,6 +101,23 @@ impl Telemetry {
     #[inline]
     pub fn in_flight(&self) -> u64 {
         self.in_flight_bytes.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    #[inline]
+    pub fn add_spilled(&self, delta: i64) -> i64 {
+        let prev = self.spilled_bytes.fetch_add(delta, Ordering::Relaxed);
+        let next = prev + delta;
+        if next < 0 {
+            self.spilled_bytes.store(0, Ordering::Relaxed);
+            0
+        } else {
+            next
+        }
+    }
+
+    #[inline]
+    pub fn spilled(&self) -> u64 {
+        self.spilled_bytes.load(Ordering::Relaxed).max(0) as u64
     }
 
     #[inline]
@@ -178,17 +197,30 @@ impl Telemetry {
     pub fn spawn_emitter(&self, emitter: Emitter) -> thread::JoinHandle<()> {
         let t = self.clone();
         thread::spawn(move || {
-            let mut write_window: VecDeque<(Instant, u64, u64)> = VecDeque::with_capacity(24);
-            let mut read_window: VecDeque<(Instant, u64, u64)> = VecDeque::with_capacity(24);
+            let mut write_window: VecDeque<(Instant, u64, u64)> = VecDeque::with_capacity(32);
+            let mut read_window: VecDeque<(Instant, u64, u64)> = VecDeque::with_capacity(32);
             let t0 = Instant::now();
             write_window.push_back((t0, 0, 0));
             read_window.push_back((t0, 0, 0));
 
-            let sample_rate = |win: &mut VecDeque<(Instant, u64, u64)>, now: Instant, bytes: u64, rows: u64| -> (f64, f64) {
+            let sample_rate = |win: &mut VecDeque<(Instant, u64, u64)>,
+                               now: Instant,
+                               bytes: u64,
+                               rows: u64,
+                               is_active: bool|
+             -> (f64, f64) {
                 win.push_back((now, bytes, rows));
                 while win.len() > 2 {
                     if let Some((front_ts, _, _)) = win.front() {
-                        if now.duration_since(*front_ts) > Duration::from_millis(2000) {
+                        let age = now.duration_since(*front_ts);
+                        if age > Duration::from_millis(5000) {
+                            // Keep one pre-plateau anchor up to 45s while I/O is actively executing a multi-second
+                            // batch (e.g. Spark/Inceptor 30,000-row / 8MB commit) so throughput decays smoothly instead of
+                            // snapping falsely to 0.0 MB/s between commits; drops honestly to 0.0 after 45s stall.
+                            let next_is_plateau = win.get(1).map(|(_, nb, _)| *nb == bytes).unwrap_or(false);
+                            if is_active && next_is_plateau && age <= Duration::from_secs(45) {
+                                break;
+                            }
                             win.pop_front();
                             continue;
                         }
@@ -217,10 +249,12 @@ impl Telemetry {
                 let r_read = t.rows_read.load(Ordering::Relaxed);
                 let b_read = t.bytes_read.load(Ordering::Relaxed);
                 let in_flight = t.in_flight();
+                let act_readers = t.active_readers.load(Ordering::Relaxed);
+                let act_writers = t.active_writers.load(Ordering::Relaxed);
 
                 // Maintain independent monotonic write & read rolling windows (never drops to 0 on transition!)
-                let (w_mb_s, w_rows_s) = sample_rate(&mut write_window, now, b_written, r_written);
-                let (r_mb_s, r_rows_s) = sample_rate(&mut read_window, now, b_read, r_read);
+                let (w_mb_s, w_rows_s) = sample_rate(&mut write_window, now, b_written, r_written, act_writers > 0);
+                let (r_mb_s, r_rows_s) = sample_rate(&mut read_window, now, b_read, r_read, act_readers > 0);
                 let (mb_per_sec, rows_per_sec) = if b_written > 0 {
                     (w_mb_s, if w_rows_s > 0.0 { w_rows_s } else { r_rows_s })
                 } else {
@@ -232,6 +266,7 @@ impl Telemetry {
                 let avg_mb_s = (eff_bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms.max(50) as f64 / 1000.0);
                 let rss_mb = current_process_rss_mb();
                 let buf_mb = in_flight as f64 / (1024.0 * 1024.0);
+                let spill_mb = t.spilled() as f64 / (1024.0 * 1024.0);
                 let mem_mb = rss_mb.max(buf_mb);
 
                 let phase = t.phase.lock().map(|g| g.clone()).unwrap_or_default();
@@ -248,9 +283,10 @@ impl Telemetry {
                     "avg_mb_per_sec": (avg_mb_s * 10000.0).round() / 10000.0,
                     "mem_mb": (mem_mb * 10.0).round() / 10.0,
                     "buffer_mb": (buf_mb * 10.0).round() / 10.0,
+                    "spill_mb": (spill_mb * 10.0).round() / 10.0,
                     "rss_mb": (rss_mb * 10.0).round() / 10.0,
-                    "active_readers": t.active_readers.load(Ordering::Relaxed),
-                    "active_writers": t.active_writers.load(Ordering::Relaxed),
+                    "active_readers": act_readers,
+                    "active_writers": act_writers,
                     "queue_depth": t.queue_depth.load(Ordering::Relaxed),
                     "elapsed_ms": elapsed_ms,
                     "phase": phase,

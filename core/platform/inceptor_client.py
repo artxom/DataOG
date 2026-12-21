@@ -104,6 +104,18 @@ class InceptorThriftClient:
 
     def _recv_exact(self, n: int) -> bytes:
         assert self._sock is not None
+        if n <= 0:
+            return b""
+        if hasattr(self._sock, "recv_into"):
+            buf = bytearray(n)
+            view = memoryview(buf)
+            pos = 0
+            while pos < n:
+                got = self._sock.recv_into(view[pos:], n - pos)
+                if not got:
+                    raise ConnectionError("星环 Inceptor HiveServer2 连接已断开")
+                pos += got
+            return bytes(buf)
         buf = bytearray()
         while len(buf) < n:
             chunk = self._sock.recv(n - len(buf))
@@ -157,6 +169,15 @@ class InceptorThriftClient:
                     self._sock = socket.create_connection(
                         (self.host, self.port), timeout=self.timeout
                     )
+                    if hasattr(self._sock, "setsockopt"):
+                        try:
+                            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except Exception:
+                            pass
+                        try:
+                            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                        except Exception:
+                            pass
                     self._transport_framing = framing
                     self._protocol_version = proto_ver
                     self._seq_id = 0
@@ -502,6 +523,11 @@ class InceptorThriftClient:
                 )
         return cols
 
+    def execute_statement(self, sql: str) -> None:
+        """执行无结果集 DML / DDL / SET 语句并立即释放 OperationHandle（省去多余 FetchResults 往返）."""
+        op_handle_bytes, _ = self._execute_statement_raw(sql)
+        self._close_operation(op_handle_bytes)
+
     def execute_query(self, sql: str, max_rows: Optional[int] = 5000) -> List[List[Any]]:
         """执行 SQL 并通过真分页 FetchResults 循环读取结果行；max_rows <= 0 或 None 表示不截断全量拉取."""
         op_handle_bytes, has_result_set = self._execute_statement_raw(sql)
@@ -610,29 +636,36 @@ class InceptorThriftClient:
                 if not isinstance(c_struct, dict):
                     continue
                 vals: List[Any] = []
-                for field_id in (7, 4, 5, 3, 6, 1, 2):
+                for field_id in (7, 4, 5, 3, 6, 1, 2, 8):
                     if field_id in c_struct and isinstance(c_struct[field_id], dict):
-                        raw_list = c_struct[field_id].get(1, [])
-                        vals = [
-                            v.decode("utf-8", errors="replace")
-                            if isinstance(v, bytes)
-                            else v
-                            for v in raw_list
-                        ]
+                        typed_col = c_struct[field_id]
+                        raw_list = typed_col.get(1, []) or []
+                        nulls = typed_col.get(2, b"")
+                        if isinstance(nulls, str):
+                            nulls = nulls.encode("latin-1")
+                        if not isinstance(nulls, (bytes, bytearray)):
+                            nulls = b""
+                        vals = []
+                        for r_idx, item in enumerate(raw_list):
+                            byte_idx = r_idx >> 3
+                            is_null = byte_idx < len(nulls) and bool(nulls[byte_idx] & (1 << (r_idx & 7)))
+                            if is_null:
+                                vals.append(None)
+                            elif field_id == 8 and isinstance(item, (bytes, bytearray, memoryview)):
+                                vals.append(bytes(item))
+                            elif isinstance(item, bytes):
+                                vals.append(item.decode("utf-8", errors="replace"))
+                            else:
+                                vals.append(item)
                         break
                 col_arrays.append(vals)
             if not col_arrays:
                 return []
-            num_rows = max(len(arr) for arr in col_arrays)
-            rows: List[List[Any]] = []
-            for r_idx in range(num_rows):
-                rows.append(
-                    [
-                        arr[r_idx] if r_idx < len(arr) else None
-                        for arr in col_arrays
-                    ]
-                )
-            return rows
+            num_rows = max((len(arr) for arr in col_arrays), default=0)
+            return [
+                [arr[r_idx] if r_idx < len(arr) else None for arr in col_arrays]
+                for r_idx in range(num_rows)
+            ]
 
         raw_rows = rowset.get(2)
         if isinstance(raw_rows, list) and raw_rows:
@@ -643,12 +676,15 @@ class InceptorThriftClient:
                 for cv in col_vals:
                     val = None
                     if isinstance(cv, dict):
-                        for fid in (7, 4, 5, 3, 6, 1, 2):
+                        for fid in (7, 4, 5, 3, 6, 1, 2, 8):
                             if fid in cv and isinstance(cv[fid], dict):
                                 v = cv[fid].get(1)
-                                if isinstance(v, bytes):
-                                    v = v.decode("utf-8", errors="replace")
-                                val = v
+                                if fid == 8 and isinstance(v, (bytes, bytearray, memoryview)):
+                                    val = bytes(v)
+                                elif isinstance(v, bytes):
+                                    val = v.decode("utf-8", errors="replace")
+                                else:
+                                    val = v
                                 break
                     row_items.append(val)
                 out.append(row_items)
