@@ -1361,14 +1361,29 @@ export class WizardView {
     );
     this.stage.appendChild(pGrid);
 
+    const diagCfg = this.hooks.getDiagnostic?.();
     this.stage.appendChild(
       el(
         "div",
         { className: "dm-flex-between" },
-        el("span", {
-          className: "dm-muted tnum",
-          text: `共 ${tables.length} 表 · ${pf.total_shards || 0} 分片 · 预估 ${fmtRows(pf.total_estimated_rows)} 行`,
-        }),
+        el(
+          "div",
+          { className: "dm-flex-row" },
+          el("span", {
+            className: "dm-muted tnum",
+            text: `共 ${tables.length} 表 · ${pf.total_shards || 0} 分片 · 预估 ${fmtRows(pf.total_estimated_rows)} 行`,
+          }),
+          diagCfg?.enabled
+            ? el("button", {
+                type: "button",
+                className: "dm-tag dm-tag-uat tnum",
+                style: { border: "none", cursor: "pointer" },
+                title: "底层诊断模式已开启，点击调整阈值",
+                text: `诊断模式已开 · ≥${diagCfg.slow_threshold_ms || 1000}ms`,
+                onClick: () => this.hooks.onOpenDiagnosticSettings?.(),
+              })
+            : null
+        ),
         el("button", {
           type: "button",
           className: "mac-btn mac-btn-primary",
@@ -1505,6 +1520,11 @@ export class WizardView {
 
     const tableEl = el("span", { className: "mono dm-title-sm", text: "准备通道中..." });
     const highwayTagEl = el("span", { className: "dm-tag dm-tag-info", text: "初始化" });
+    const diagTagEl = el("span", {
+      className: "dm-tag dm-tag-uat tnum",
+      style: { display: "none" },
+      text: "诊断采集中",
+    });
     const streamDotEl = el("span", { className: "dm-dot dm-dot-ok dm-pulse" });
     const phaseDetailEl = el("span", { text: "正在建立高速通道..." });
     const phaseBanner = el("div", { className: "dm-phase-banner" }, streamDotEl, phaseDetailEl);
@@ -1607,9 +1627,25 @@ export class WizardView {
       },
     });
 
+    const liveDiagBtn = el("button", {
+      type: "button",
+      className: "mac-btn",
+      style: { display: "none" },
+      text: "实时诊断",
+      onClick: () => {
+        if (!this.activeJobId) return;
+        openDiagnosticLogSheet({
+          jobId: this.activeJobId,
+          initialReport: this.jobSnap,
+          initialTab: "perf",
+        });
+      },
+    });
+
     const stopBar = el(
       "div",
       { className: "dm-flex-row", style: { justifyContent: "center", paddingTop: "6px" } },
+      liveDiagBtn,
       pauseBtn,
       abortBtn
     );
@@ -1626,7 +1662,8 @@ export class WizardView {
             "div",
             { className: "dm-flex-row", style: { justifyContent: "center" } },
             tableEl,
-            highwayTagEl
+            highwayTagEl,
+            diagTagEl
           ),
           phaseBanner
         ),
@@ -1647,6 +1684,8 @@ export class WizardView {
       shardSubEl,
       tableEl,
       highwayTagEl,
+      diagTagEl,
+      liveDiagBtn,
       streamDotEl,
       phaseDetailEl,
       rowsVal,
@@ -1701,6 +1740,15 @@ export class WizardView {
       : hw.includes("Rust")
       ? "dm-tag dm-tag-ok"
       : "dm-tag dm-tag-info";
+
+    const isDiag = Boolean(snap.diagnostic_mode);
+    r.diagTagEl.style.display = isDiag ? "" : "none";
+    r.liveDiagBtn.style.display = isDiag ? "" : "none";
+    if (isDiag) {
+      const evCnt = Number(snap.diag_event_count || 0);
+      const slCnt = Number(snap.diag_slow_count || 0);
+      r.diagTagEl.textContent = slCnt > 0 ? `诊断中 · ${evCnt} 条 (${slCnt} 慢)` : `诊断中 · ${evCnt} 条`;
+    }
 
     this._patchStreamIndicator();
     const detail = snap.phase_detail || (this.streamStatus === "reconnecting" ? "正在自动重连遥测流..." : "高速传输中...");
@@ -1869,13 +1917,74 @@ export class WizardView {
 
     const errDetails = Array.isArray(snap.error_details) ? snap.error_details : [];
     const hasFailure = Boolean(snap.error_msg) || errDetails.length > 0 || Number(snap.failed_shards || 0) > 0;
-    const openLogViewer = (focusTable = "") =>
+    const diagSummary = snap.diagnostic_summary || snap.receipt?.summary?.diagnostic_summary || null;
+    const hasDiag = Boolean(snap.diagnostic_mode || diagSummary?.enabled);
+    const openLogViewer = (focusTable = "", initialTab = "") =>
       openDiagnosticLogSheet({
         jobId: snap.job_id,
         receiptId: snap.receipt?.receipt_id || "",
         initialReport: snap,
         focusTable,
+        initialTab,
       });
+
+    if (hasDiag) {
+      const dCounts = diagSummary?.counts || {};
+      const slowCnt = Number(dCounts.slow_events || 0);
+      const retryFb = Number(dCounts.retries || 0) + Number(dCounts.fallbacks || 0);
+      const verdictTxt = diagSummary?.primary_bottleneck || "底层执行轨迹已采集，可导出供深入分析";
+      card.appendChild(
+        el(
+          "div",
+          { className: "dm-diag-summary-strip" },
+          el(
+            "div",
+            { className: "dm-flex-row", style: { minWidth: "0", flex: "1" } },
+            el("span", { className: "dm-tag dm-tag-uat", text: "诊断模式" }),
+            el("span", { className: "dm-title-sm", text: verdictTxt }),
+            el("span", {
+              className: "dm-muted tnum",
+              text: `${Number(dCounts.trace_events || 0)} 条轨迹 · ${slowCnt} 慢 · ${retryFb} 重试/降级`,
+            })
+          ),
+          el(
+            "div",
+            { className: "dm-flex-row" },
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "3px 10px", fontSize: "12px" },
+              text: "性能剖析",
+              onClick: () => openLogViewer("", "perf"),
+            }),
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "3px 10px", fontSize: "12px" },
+              text: "导出慢/错 (.md)",
+              onClick: async (e) => {
+                const btn = e.currentTarget;
+                if (btn.disabled) return;
+                btn.disabled = true;
+                btn.textContent = "导出中...";
+                try {
+                  if (snap.receipt?.receipt_id) {
+                    await migratorApi.downloadReceipt(snap.receipt.receipt_id, "md", "slow_errors");
+                  } else {
+                    await migratorApi.downloadJobDiagnosticLog(snap.job_id, "md", "slow_errors");
+                  }
+                } catch (err) {
+                  Toast.error(err.message || "导出诊断报告失败");
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = "导出慢/错 (.md)";
+                }
+              },
+            })
+          )
+        )
+      );
+    }
 
     if (hasFailure) {
       const firstEd = errDetails[0] || null;
@@ -2128,8 +2237,8 @@ export class WizardView {
       el("button", {
         type: "button",
         className: "mac-btn",
-        text: "详细日志",
-        onClick: () => openLogViewer(""),
+        text: hasDiag ? "诊断剖析" : "详细日志",
+        onClick: () => openLogViewer("", hasDiag && !hasFailure ? "perf" : ""),
       })
     );
     if (snap.receipt?.receipt_id || snap.job_id) {
@@ -2137,27 +2246,56 @@ export class WizardView {
         el("button", {
           type: "button",
           className: "mac-btn",
-          text: "导出详细日志",
+          text: hasDiag ? "导出 .md" : "导出详细日志",
           onClick: async (e) => {
             const btn = e.currentTarget;
             if (btn.disabled) return;
+            const orig = btn.textContent;
             btn.disabled = true;
             btn.textContent = "导出中...";
             try {
+              const fmt = hasDiag ? "md" : "log";
               if (snap.receipt?.receipt_id) {
-                await migratorApi.downloadReceipt(snap.receipt.receipt_id, "log");
+                await migratorApi.downloadReceipt(snap.receipt.receipt_id, fmt);
               } else {
-                await migratorApi.downloadJobDiagnosticLog(snap.job_id, "log");
+                await migratorApi.downloadJobDiagnosticLog(snap.job_id, fmt);
               }
             } catch (err) {
               Toast.error(err.message || "导出详细日志失败");
             } finally {
               btn.disabled = false;
-              btn.textContent = "导出详细日志";
+              btn.textContent = orig;
             }
           },
         })
       );
+      if (hasDiag) {
+        actions.appendChild(
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: "导出 .jsonl",
+            onClick: async (e) => {
+              const btn = e.currentTarget;
+              if (btn.disabled) return;
+              btn.disabled = true;
+              btn.textContent = "导出中...";
+              try {
+                if (snap.receipt?.receipt_id) {
+                  await migratorApi.downloadReceipt(snap.receipt.receipt_id, "jsonl");
+                } else {
+                  await migratorApi.downloadJobDiagnosticLog(snap.job_id, "jsonl");
+                }
+              } catch (err) {
+                Toast.error(err.message || "导出 JSONL 轨迹失败");
+              } finally {
+                btn.disabled = false;
+                btn.textContent = "导出 .jsonl";
+              }
+            },
+          })
+        );
+      }
     }
     if (snap.receipt?.receipt_id) {
       actions.appendChild(

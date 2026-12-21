@@ -3,6 +3,7 @@
 //! and atomic crash-safe shard checkpoints.
 
 use crate::archive::{stream_archive_shard_to_pg_csv, AtomicArchiveShardWriter};
+use crate::diag::{DiagTracer, ShardMetrics};
 use crate::inceptor_wire::{
     drop_inceptor_table_if_exists, merge_inceptor_staging_to_target, prepare_inceptor_target_table,
     qualify_inceptor_table, quote_inceptor_ident, InceptorBufferedWriter, InceptorConn,
@@ -238,6 +239,7 @@ impl RawChunk {
         }
     }
 
+    #[allow(dead_code)]
     fn new_staged(
         bytes: Vec<u8>,
         rows: u64,
@@ -245,6 +247,18 @@ impl RawChunk {
         spill_arena: Option<&SpillArena>,
         mem_budget_bytes: u64,
         spill_limit_bytes: u64,
+    ) -> Result<Self, String> {
+        Self::new_staged_diag(bytes, rows, telemetry, spill_arena, mem_budget_bytes, spill_limit_bytes, None)
+    }
+
+    fn new_staged_diag(
+        bytes: Vec<u8>,
+        rows: u64,
+        telemetry: &Telemetry,
+        spill_arena: Option<&SpillArena>,
+        mem_budget_bytes: u64,
+        spill_limit_bytes: u64,
+        diag_ctx: Option<(&DiagTracer, &ShardMetrics)>,
     ) -> Result<Self, String> {
         let blen = bytes.len();
         if let Some(arena) = spill_arena {
@@ -254,9 +268,37 @@ impl RawChunk {
             let can_spill = (cur_ram == 0 && cur_spill == 0)
                 || cur_spill.saturating_add(blen as u64) <= spill_limit_bytes;
             if blen > 0 && over_ram && can_spill {
+                let sp_t0 = Instant::now();
                 let path = arena.spill_chunk(&bytes)?;
+                let sp_ms = sp_t0.elapsed().as_millis() as u64;
                 drop(bytes);
                 telemetry.add_spilled(blen as i64);
+                if let Some((d, sm)) = diag_ctx {
+                    if d.is_enabled() {
+                        d.record_spill(blen as u64);
+                        sm.spill_write_ms.fetch_add(sp_ms, Ordering::Relaxed);
+                        sm.spill_chunks.fetch_add(1, Ordering::Relaxed);
+                        sm.spill_bytes.fetch_add(blen as u64, Ordering::Relaxed);
+                        d.trace_op(
+                            "DEBUG",
+                            "spill",
+                            "disk_spill_write",
+                            &sm.label,
+                            sp_ms,
+                            rows,
+                            blen as u64,
+                            "",
+                            &format!(
+                                "内存缓冲已满，溢出分块至本机临时中转 ({:.2} MB, {} 行, {} ms)",
+                                blen as f64 / (1024.0 * 1024.0),
+                                rows,
+                                sp_ms
+                            ),
+                            json!({"ram_mb": (cur_ram as f64 / (1024.0 * 1024.0)).round(), "spill_mb": ((cur_spill + blen as u64) as f64 / (1024.0 * 1024.0)).round()}),
+                            true,
+                        );
+                    }
+                }
                 return Ok(Self {
                     storage: ChunkStorage::Spilled(path),
                     rows,
@@ -270,15 +312,44 @@ impl RawChunk {
     }
 
     fn materialize(&mut self) -> Result<&[u8], String> {
+        self.materialize_diag(None)
+    }
+
+    fn materialize_diag(&mut self, diag_ctx: Option<(&DiagTracer, &ShardMetrics)>) -> Result<&[u8], String> {
         if let ChunkStorage::Spilled(ref path) = self.storage {
+            let sp_t0 = Instant::now();
             let data = fs::read(path).map_err(|_| "读取本机硬盘临时中转块失败".to_string())?;
             let _ = fs::remove_file(path);
+            let sp_ms = sp_t0.elapsed().as_millis() as u64;
             if self.tracked_spill_bytes > 0 {
                 let sb = self.tracked_spill_bytes as i64;
                 self.tracked_spill_bytes = 0;
                 self.telemetry.add_spilled(-sb);
             }
             let rb = data.len();
+            if let Some((d, sm)) = diag_ctx {
+                if d.is_enabled() {
+                    sm.spill_read_ms.fetch_add(sp_ms, Ordering::Relaxed);
+                    d.trace_op(
+                        "DEBUG",
+                        "spill",
+                        "disk_spill_read",
+                        &sm.label,
+                        sp_ms,
+                        self.rows,
+                        rb as u64,
+                        "",
+                        &format!(
+                            "从本机硬盘中转回读分块 ({:.2} MB, {} 行, {} ms)",
+                            rb as f64 / (1024.0 * 1024.0),
+                            self.rows,
+                            sp_ms
+                        ),
+                        Value::Null,
+                        true,
+                    );
+                }
+            }
             self.tracked_ram_bytes = rb;
             self.telemetry.add_in_flight(rb as i64);
             self.storage = ChunkStorage::Memory(data);
@@ -647,42 +718,90 @@ pub fn execute_job_envelope(
     cancel: &CancelCoordinator,
 ) -> Value {
     let telemetry = Telemetry::new();
-    let ticker = telemetry.spawn_emitter(emitter.clone());
+    let diag = DiagTracer::new(
+        env.diagnostic_mode,
+        env.diagnostic_slow_threshold_ms,
+        env.diagnostic_sample_interval_ms,
+        env.diagnostic_capture_sql,
+        &env.table_key,
+        emitter.clone(),
+    );
+    let ticker = telemetry.spawn_emitter_with_diag(
+        emitter.clone(),
+        diag.is_enabled(),
+        diag.sample_interval_ms(),
+        &env.table_key,
+    );
 
     let result = match env.job_mode.trim().to_lowercase().as_str() {
-        "export" => run_export_job(env, emitter, cancel, &telemetry),
-        "restore" => run_restore_job(env, emitter, cancel, &telemetry),
-        _ => run_db2db_job(env, emitter, cancel, &telemetry),
+        "export" => run_export_job(env, emitter, cancel, &telemetry, &diag),
+        "restore" => run_restore_job(env, emitter, cancel, &telemetry, &diag),
+        _ => run_db2db_job(env, emitter, cancel, &telemetry, &diag),
     };
 
     telemetry.stop();
     let _ = ticker.join();
 
+    let diag_summary = diag.build_summary_json(
+        telemetry.peak_rss_mb(),
+        telemetry.peak_buffer_mb(),
+        telemetry.peak_spill_mb(),
+    );
+
     match result {
-        Ok(val) => val,
-        Err(err) => json!({
-            "event": "done",
-            "ok": false,
-            "rows_done": 0,
-            "bytes_done": 0,
-            "rows_read": telemetry.rows_read(),
-            "bytes_read": telemetry.bytes_read(),
-            "done_shards": 0,
-            "failed_shards": 1,
-            "sql_proofs": if err.sql.is_empty() { Vec::<String>::new() } else { vec![err.sql.clone()] },
-            "errors": [err.message.clone()],
-            "failed_stage": err.stage.clone(),
-            "failed_sql": err.sql.clone(),
-            "error_details": [{
-                "stage": err.stage,
-                "sql": err.sql,
-                "message": err.message,
+        Ok(mut val) => {
+            if !diag_summary.is_null() {
+                val["diag_summary"] = diag_summary;
+            }
+            val
+        }
+        Err(err) => {
+            diag.trace_op(
+                "ERROR",
+                &err.stage,
+                "stage_abort",
+                "",
+                telemetry.elapsed_ms(),
+                0,
+                0,
+                &err.sql,
+                &format!("Rust 作业阶段异常中止: {}", err.message),
+                Value::Null,
+                false,
+            );
+            let mut v = json!({
+                "event": "done",
+                "ok": false,
                 "rows_done": 0,
+                "bytes_done": 0,
+                "rows_read": telemetry.rows_read(),
+                "bytes_read": telemetry.bytes_read(),
+                "done_shards": 0,
+                "failed_shards": 1,
+                "sql_proofs": if err.sql.is_empty() { Vec::<String>::new() } else { vec![err.sql.clone()] },
+                "errors": [err.message.clone()],
+                "failed_stage": err.stage.clone(),
+                "failed_sql": err.sql.clone(),
+                "error_details": [{
+                    "stage": err.stage,
+                    "sql": err.sql,
+                    "message": err.message,
+                    "rows_done": 0,
+                    "elapsed_ms": telemetry.elapsed_ms(),
+                }],
+                "archive_shards": [],
                 "elapsed_ms": telemetry.elapsed_ms(),
-            }],
-            "archive_shards": [],
-            "elapsed_ms": telemetry.elapsed_ms(),
-        }),
+            });
+            let refreshed_summary = diag.build_summary_json(
+                telemetry.peak_rss_mb(),
+                telemetry.peak_buffer_mb(),
+                telemetry.peak_spill_mb(),
+            );
+            if !refreshed_summary.is_null() {
+                v["diag_summary"] = refreshed_summary;
+            }
+            v
+        }
     }
 }
 
@@ -693,7 +812,9 @@ fn prepare_target_and_staging(
     use_staging: bool,
     write_table: &str,
     cancel: &CancelCoordinator,
+    diag: &DiagTracer,
 ) -> Result<Vec<String>, StageError> {
+    let prep_t0 = Instant::now();
     if cancel.is_aborted() {
         return Err(StageError::new("prepare", "", "任务已强行中止"));
     }
@@ -864,6 +985,28 @@ fn prepare_target_and_staging(
             prep_res?;
         }
     }
+    if diag.is_enabled() {
+        let p_ms = prep_t0.elapsed().as_millis() as u64;
+        diag.trace_op(
+            "INFO",
+            "prepare",
+            "prepare_target",
+            "",
+            p_ms,
+            0,
+            0,
+            proofs.last().map(|s| s.as_str()).unwrap_or(&prep_hint_sql),
+            &format!(
+                "目标表准备完成 ({} 条语句, staging={}, write_mode={}, {} ms)",
+                proofs.len(),
+                use_staging,
+                env.write_mode,
+                p_ms
+            ),
+            json!({"stmt_count": proofs.len(), "use_staging": use_staging, "write_mode": env.write_mode}),
+            false,
+        );
+    }
     Ok(proofs)
 }
 
@@ -874,7 +1017,9 @@ fn finalize_staging_merge(
     write_table: &str,
     do_merge: bool,
     cancel: &CancelCoordinator,
+    diag: &DiagTracer,
 ) -> Result<Option<String>, String> {
+    let merge_t0 = Instant::now();
     let mut merge_sql = None;
     let merge_res: Result<(), String> = if do_merge {
         match tgt_fam {
@@ -974,6 +1119,42 @@ fn finalize_staging_merge(
         }
     }
 
+    if diag.is_enabled() && do_merge {
+        let m_ms = merge_t0.elapsed().as_millis() as u64;
+        match &merge_res {
+            Ok(()) => {
+                diag.trace_op(
+                    "INFO",
+                    "merge",
+                    "staging_merge",
+                    "",
+                    m_ms,
+                    0,
+                    0,
+                    merge_sql.as_deref().unwrap_or(""),
+                    &format!("临时表 {} 合并并清理完成 ({} ms)", write_table, m_ms),
+                    json!({"staging_table": write_table}),
+                    false,
+                );
+            }
+            Err(e) => {
+                diag.trace_op(
+                    "ERROR",
+                    "merge",
+                    "staging_merge",
+                    "",
+                    m_ms,
+                    0,
+                    0,
+                    merge_sql.as_deref().unwrap_or(""),
+                    &format!("临时表 {} 合并失败 ({} ms): {}", write_table, m_ms, e),
+                    json!({"staging_table": write_table}),
+                    false,
+                );
+            }
+        }
+    }
+
     merge_res?;
     Ok(merge_sql)
 }
@@ -991,6 +1172,7 @@ struct ShardDrainHandle {
     peer_aborted: Arc<AtomicBool>,
     fallback_write_sql: String,
     read_stage: String,
+    shard_metrics: Arc<ShardMetrics>,
 }
 
 impl ShardDrainHandle {
@@ -1147,6 +1329,8 @@ fn start_and_read_shard_fanout<R>(
     read_stage: &str,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
+    shard_metrics: &Arc<ShardMetrics>,
     produce_chunks: R,
 ) -> (bool, ShardDrainHandle)
 where
@@ -1198,6 +1382,8 @@ where
                 let tf_clone = table_fatal_abort.cloned();
                 let pa_clone = peer_aborted.clone();
                 let spill_m = spill_arena.cloned();
+                let diag_m = diag.clone();
+                let sm_m = shard_metrics.clone();
                 handles.push(thread::spawn(move || -> Result<(), String> {
                     while let Ok(mut chunk) = rx.recv() {
                         if c_clone.is_aborted() {
@@ -1211,7 +1397,7 @@ where
                             sc_clone.request_abort();
                             return Ok(());
                         }
-                        let raw_slice = match chunk.materialize() {
+                        let raw_slice = match chunk.materialize_diag(Some((&diag_m, &sm_m))) {
                             Ok(s) => s,
                             Err(e) => {
                                 wf_clone.store(true, Ordering::SeqCst);
@@ -1219,6 +1405,7 @@ where
                                 return Err(e);
                             }
                         };
+                        let tf_t0 = Instant::now();
                         let (new_bytes, rows) = match m_clone.transform_pg_csv_chunk(raw_slice) {
                             Ok(v) => v,
                             Err(e) => {
@@ -1227,15 +1414,33 @@ where
                                 return Err(e);
                             }
                         };
+                        if diag_m.is_enabled() {
+                            let tf_ms = tf_t0.elapsed().as_millis() as u64;
+                            sm_m.transform_ms.fetch_add(tf_ms, Ordering::Relaxed);
+                            diag_m.trace_op(
+                                "DEBUG",
+                                "transform",
+                                "mask_chunk",
+                                &sm_m.label,
+                                tf_ms,
+                                rows,
+                                new_bytes.len() as u64,
+                                "",
+                                &format!("流式脱敏转换 {} 行 ({} ms)", rows, tf_ms),
+                                Value::Null,
+                                true,
+                            );
+                        }
                         chunk.release_in_flight();
                         drop(chunk);
-                        let out_chunk = match RawChunk::new_staged(
+                        let out_chunk = match RawChunk::new_staged_diag(
                             new_bytes,
                             rows,
                             &t_clone,
                             spill_m.as_deref(),
                             mem_budget_u64,
                             spill_limit_bytes,
+                            Some((&diag_m, &sm_m)),
                         ) {
                             Ok(c) => c,
                             Err(e) => {
@@ -1283,6 +1488,8 @@ where
         let t_fatal_w = table_fatal_abort.cloned();
         let fw_err = first_writer_err.clone();
         let lag_ok = lag_probe_supported.clone();
+        let diag_w = diag.clone();
+        let sm_w = shard_metrics.clone();
         let w_slot = writer_slot_base.saturating_add(w_idx);
 
         writer_handles.push(thread::spawn(move || -> Result<(), (Option<String>, String)> {
@@ -1307,6 +1514,8 @@ where
                     &rx,
                     &cancel_w,
                     &tele_w,
+                    &diag_w,
+                    &sm_w,
                     &s_rows,
                     &s_bytes,
                 )
@@ -1322,6 +1531,8 @@ where
                     &rx,
                     &cancel_w,
                     &tele_w,
+                    &diag_w,
+                    &sm_w,
                     &s_rows,
                     &s_bytes,
                 )
@@ -1337,6 +1548,8 @@ where
                     &rx,
                     &cancel_w,
                     &tele_w,
+                    &diag_w,
+                    &sm_w,
                     &s_rows,
                     &s_bytes,
                 )
@@ -1358,6 +1571,8 @@ where
                     &rx,
                     &cancel_w,
                     &tele_w,
+                    &diag_w,
+                    &sm_w,
                     &s_rows,
                     &s_bytes,
                 ),
@@ -1372,6 +1587,8 @@ where
                     &rx,
                     &cancel_w,
                     &tele_w,
+                    &diag_w,
+                    &sm_w,
                     &s_rows,
                     &s_bytes,
                 )
@@ -1421,6 +1638,7 @@ where
             return Err("目标写入通道发生异常，已中止读取".to_string());
         }
         let need = incoming_bytes as u64;
+        let mut bp_t0: Option<Instant> = None;
         loop {
             if cancel.is_aborted() {
                 return Err("任务已强行中止".to_string());
@@ -1442,7 +1660,38 @@ where
             ) {
                 break;
             }
+            if bp_t0.is_none() {
+                bp_t0 = Some(Instant::now());
+            }
             thread::sleep(Duration::from_millis(8));
+        }
+        if let Some(t0) = bp_t0 {
+            let wait_ms = t0.elapsed().as_millis() as u64;
+            if diag.is_enabled() && wait_ms >= 5 {
+                shard_metrics.backpressure_wait_ms.fetch_add(wait_ms, Ordering::Relaxed);
+                shard_metrics.backpressure_count.fetch_add(1, Ordering::Relaxed);
+                if wait_ms >= 50 {
+                    diag.trace_op(
+                        if wait_ms >= diag.slow_threshold_ms() { "WARN" } else { "DEBUG" },
+                        "backpressure",
+                        "backpressure_wait",
+                        &shard_metrics.label,
+                        wait_ms,
+                        0,
+                        need,
+                        "",
+                        &format!(
+                            "下游写入反压，源端读取等待 {} ms (缓冲 {:.1} MB / 盘中转 {:.1} MB / 队列 {})",
+                            wait_ms,
+                            telemetry.in_flight() as f64 / (1024.0 * 1024.0),
+                            telemetry.spilled() as f64 / (1024.0 * 1024.0),
+                            q1_tx.len()
+                        ),
+                        json!({"queue_depth": q1_tx.len(), "in_flight_mb": (telemetry.in_flight() as f64 / (1024.0 * 1024.0)).round()}),
+                        true,
+                    );
+                }
+            }
         }
         telemetry.set_queue_depth(q1_tx.len());
         Ok(())
@@ -1478,6 +1727,7 @@ where
             peer_aborted,
             fallback_write_sql,
             read_stage: read_stage.to_string(),
+            shard_metrics: shard_metrics.clone(),
         },
     )
 }
@@ -1506,6 +1756,8 @@ fn run_chunk_fanout_to_target<R>(
     read_stage: &str,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
+    shard_metrics: &Arc<ShardMetrics>,
     produce_chunks: R,
 ) -> Result<(u64, u64), ShardFailure>
 where
@@ -1539,6 +1791,8 @@ where
         read_stage,
         cancel,
         telemetry,
+        diag,
+        shard_metrics,
         produce_chunks,
     );
     handle.join_and_finalize()
@@ -1563,6 +1817,8 @@ fn pg_persistent_copy_writer(
     rx: &Receiver<RawChunk>,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
+    sm: &Arc<ShardMetrics>,
     shard_rows: &AtomicU64,
     shard_bytes: &AtomicU64,
 ) -> Result<(), String> {
@@ -1577,13 +1833,40 @@ fn pg_persistent_copy_writer(
     if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
         return Ok(());
     }
+    let perm_t0 = Instant::now();
     let _permit = match permits {
         Some(p) => Some(p.acquire(cancel)?),
         None => None,
     };
+    if diag.is_enabled() && permits.is_some() {
+        let p_ms = perm_t0.elapsed().as_millis() as u64;
+        if p_ms >= 10 {
+            sm.pool_wait_ms.fetch_add(p_ms, Ordering::Relaxed);
+            diag.trace_op("DEBUG", "connect", "writer_permit_wait", &sm.label, p_ms, 0, 0, "", &format!("等待目标写并发令牌 {} ms", p_ms), Value::Null, true);
+        }
+    }
     telemetry.inc_writers();
     let res = (|| -> Result<(), String> {
+        let conn_t0 = Instant::now();
         let mut conn = PgConn::connect_with_slot(ep, 60, false, writer_slot)?;
+        if diag.is_enabled() {
+            let c_ms = conn_t0.elapsed().as_millis() as u64;
+            sm.connect_ms.fetch_add(c_ms, Ordering::Relaxed);
+            sm.add_note(format!("目标PG连接: {}/{}/{}", conn.transport_used, conn.auth_used, conn.protocol_used));
+            diag.trace_op(
+                "DEBUG",
+                "connect",
+                "pg_tgt_connect",
+                &sm.label,
+                c_ms,
+                0,
+                0,
+                "",
+                &format!("目标 PG/DWS 连接就绪 ({} ms, transport={}, auth={})", c_ms, conn.transport_used, conn.auth_used),
+                json!({"transport": conn.transport_used, "auth": conn.auth_used, "protocol": conn.protocol_used, "slot": writer_slot}),
+                true,
+            );
+        }
         let hook_id = conn.register_cancel(cancel);
         let mut last_lag_check = Instant::now();
         let mut in_copy = false;
@@ -1600,7 +1883,7 @@ fn pg_persistent_copy_writer(
             if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
                 break;
             }
-            let raw_bytes = match chunk.materialize() {
+            let raw_bytes = match chunk.materialize_diag(Some((diag, sm))) {
                 Ok(b) => b,
                 Err(e) => {
                     run_res = Err(e);
@@ -1617,7 +1900,11 @@ fn pg_persistent_copy_writer(
                     last_lag_check = Instant::now();
                     match conn.probe_replication_lag_ms() {
                         Some(lag) if lag > lag_limit_ms => {
-                            thread::sleep(Duration::from_millis(lag.min(2000)));
+                            let sleep_ms = lag.min(2000);
+                            if diag.is_enabled() {
+                                diag.trace_op("WARN", "write", "pg_lag_throttle", &sm.label, sleep_ms, 0, 0, "", &format!("目标主备复制延迟 {} ms 超限 ({} ms)，退避休眠 {} ms", lag, lag_limit_ms, sleep_ms), json!({"lag_ms": lag, "limit_ms": lag_limit_ms}), false);
+                            }
+                            thread::sleep(Duration::from_millis(sleep_ms));
                         }
                         None => {
                             lag_supported.store(false, Ordering::Relaxed);
@@ -1625,20 +1912,44 @@ fn pg_persistent_copy_writer(
                         _ => {}
                     }
                 }
+                let b_t0 = Instant::now();
                 if let Err(e) = conn.begin_copy_in(schema, table, target_cols) {
                     run_res = Err(e);
                     break;
+                }
+                if diag.is_enabled() {
+                    let b_ms = b_t0.elapsed().as_millis() as u64;
+                    sm.write_ms.fetch_add(b_ms, Ordering::Relaxed);
                 }
                 in_copy = true;
                 pending_bytes = 0;
                 pending_rows = 0;
             }
 
+            let w_t0 = Instant::now();
             if let Err(e) = conn.write_copy_in_bytes_with_progress(raw_bytes, |frame_len| {
                 telemetry.add_written_bytes(frame_len as u64);
             }) {
                 run_res = Err(e);
                 break;
+            }
+            if diag.is_enabled() {
+                let w_ms = w_t0.elapsed().as_millis() as u64;
+                sm.write_ms.fetch_add(w_ms, Ordering::Relaxed);
+                sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                diag.trace_op(
+                    "DEBUG",
+                    "write",
+                    "pg_copy_send",
+                    &sm.label,
+                    w_ms,
+                    row_cnt,
+                    byte_len as u64,
+                    "",
+                    &format!("COPY IN 发送块 {:.2} MB / {} 行 ({} ms)", byte_len as f64 / (1024.0 * 1024.0), row_cnt, w_ms),
+                    Value::Null,
+                    true,
+                );
             }
             chunk.release_in_flight();
             telemetry.set_queue_depth(rx.len());
@@ -1654,10 +1965,34 @@ fn pg_persistent_copy_writer(
                 if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
                     break;
                 }
+                let cm_t0 = Instant::now();
                 if let Err(e) = conn.finish_copy_in_commit() {
                     in_copy = false;
                     run_res = Err(e);
                     break;
+                }
+                if diag.is_enabled() {
+                    let cm_ms = cm_t0.elapsed().as_millis() as u64;
+                    sm.commit_ms.fetch_add(cm_ms, Ordering::Relaxed);
+                    sm.commits.fetch_add(1, Ordering::Relaxed);
+                    diag.trace_op(
+                        "DEBUG",
+                        "commit",
+                        "pg_copy_commit",
+                        &sm.label,
+                        cm_ms,
+                        pending_rows,
+                        pending_bytes as u64,
+                        "",
+                        &format!(
+                            "COPY IN 窗口提交完成: {} 行 / {:.2} MB ({} ms)",
+                            pending_rows,
+                            pending_bytes as f64 / (1024.0 * 1024.0),
+                            cm_ms
+                        ),
+                        Value::Null,
+                        true,
+                    );
                 }
                 shard_rows.fetch_add(pending_rows, Ordering::Relaxed);
                 shard_bytes.fetch_add(pending_bytes as u64, Ordering::Relaxed);
@@ -1673,8 +2008,32 @@ fn pg_persistent_copy_writer(
             || reader_failed.load(Ordering::SeqCst);
 
         if !aborted_or_failed && in_copy {
+            let cm_t0 = Instant::now();
             match conn.finish_copy_in_commit() {
                 Ok(_) => {
+                    if diag.is_enabled() {
+                        let cm_ms = cm_t0.elapsed().as_millis() as u64;
+                        sm.commit_ms.fetch_add(cm_ms, Ordering::Relaxed);
+                        sm.commits.fetch_add(1, Ordering::Relaxed);
+                        diag.trace_op(
+                            "DEBUG",
+                            "commit",
+                            "pg_copy_commit",
+                            &sm.label,
+                            cm_ms,
+                            pending_rows,
+                            pending_bytes as u64,
+                            "",
+                            &format!(
+                                "COPY IN 尾部提交完成: {} 行 / {:.2} MB ({} ms)",
+                                pending_rows,
+                                pending_bytes as f64 / (1024.0 * 1024.0),
+                                cm_ms
+                            ),
+                            Value::Null,
+                            true,
+                        );
+                    }
                     shard_rows.fetch_add(pending_rows, Ordering::Relaxed);
                     shard_bytes.fetch_add(pending_bytes as u64, Ordering::Relaxed);
                 }
@@ -1717,6 +2076,8 @@ fn doris_stream_load_writer(
     rx: &Receiver<RawChunk>,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
+    sm: &Arc<ShardMetrics>,
     shard_rows: &AtomicU64,
     shard_bytes: &AtomicU64,
 ) -> Result<(), String> {
@@ -1730,10 +2091,17 @@ fn doris_stream_load_writer(
     if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
         return Ok(());
     }
+    let perm_t0 = Instant::now();
     let _permit = match permits {
         Some(p) => Some(p.acquire(cancel)?),
         None => None,
     };
+    if diag.is_enabled() && permits.is_some() {
+        let p_ms = perm_t0.elapsed().as_millis() as u64;
+        if p_ms >= 10 {
+            sm.pool_wait_ms.fetch_add(p_ms, Ordering::Relaxed);
+        }
+    }
     telemetry.inc_writers();
     let res = (|| -> Result<(), String> {
         let mut fallback_mysql: Option<mysql::Conn> = None;
@@ -1750,35 +2118,73 @@ fn doris_stream_load_writer(
             if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let raw_bytes = chunk.materialize()?;
+            let chunk_rows = chunk.rows;
+            let raw_bytes = chunk.materialize_diag(Some((diag, sm)))?;
             let blen = raw_bytes.len();
+            let w_t0 = Instant::now();
             let written = if !disable_sl {
                 match stream_load_doris_csv(ep, schema, table, target_cols, raw_bytes) {
-                    Ok(n) => n,
-                    Err(_) => {
-                        if fallback_mysql.is_none() {
-                            fallback_mysql = Some(open_mysql_conn(ep, false)?);
+                    Ok(n) => {
+                        if diag.is_enabled() {
+                            let w_ms = w_t0.elapsed().as_millis() as u64;
+                            sm.write_ms.fetch_add(w_ms, Ordering::Relaxed);
+                            sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                            diag.trace_op("DEBUG", "write", "doris_stream_load", &sm.label, w_ms, n, blen as u64, "", &format!("Doris Stream Load 写入 {} 行 ({:.2} MB, {} ms)", n, blen as f64 / (1024.0 * 1024.0), w_ms), Value::Null, true);
                         }
-                        write_csv_chunk_to_mysql(
+                        n
+                    }
+                    Err(sl_err) => {
+                        if diag.is_enabled() {
+                            sm.add_note("Doris Stream Load 回退 MySQL Batch");
+                            diag.trace_op("WARN", "fallback", "doris_stream_load_fallback", &sm.label, w_t0.elapsed().as_millis() as u64, chunk_rows, blen as u64, "", &format!("Doris HTTP Stream Load 失败，降级为 MySQL 批量写: {}", sl_err), Value::Null, false);
+                        }
+                        if fallback_mysql.is_none() {
+                            let ct0 = Instant::now();
+                            fallback_mysql = Some(open_mysql_conn(ep, false)?);
+                            if diag.is_enabled() {
+                                sm.connect_ms.fetch_add(ct0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            }
+                        }
+                        let mt0 = Instant::now();
+                        let n = write_csv_chunk_to_mysql(
                             fallback_mysql.as_mut().unwrap(),
                             schema,
                             table,
                             target_cols,
                             raw_bytes,
-                        )?
+                        )?;
+                        if diag.is_enabled() {
+                            let m_ms = mt0.elapsed().as_millis() as u64;
+                            sm.write_ms.fetch_add(m_ms, Ordering::Relaxed);
+                            sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                            diag.trace_op("DEBUG", "write", "mysql_batch_write", &sm.label, m_ms, n, blen as u64, "", &format!("Doris 回退 MySQL 批写 {} 行 ({} ms)", n, m_ms), Value::Null, true);
+                        }
+                        n
                     }
                 }
             } else {
                 if fallback_mysql.is_none() {
+                    let ct0 = Instant::now();
                     fallback_mysql = Some(open_mysql_conn(ep, false)?);
+                    if diag.is_enabled() {
+                        sm.connect_ms.fetch_add(ct0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
                 }
-                write_csv_chunk_to_mysql(
+                let mt0 = Instant::now();
+                let n = write_csv_chunk_to_mysql(
                     fallback_mysql.as_mut().unwrap(),
                     schema,
                     table,
                     target_cols,
                     raw_bytes,
-                )?
+                )?;
+                if diag.is_enabled() {
+                    let m_ms = mt0.elapsed().as_millis() as u64;
+                    sm.write_ms.fetch_add(m_ms, Ordering::Relaxed);
+                    sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                    diag.trace_op("DEBUG", "write", "mysql_batch_write", &sm.label, m_ms, n, blen as u64, "", &format!("Doris MySQL 批写 {} 行 ({} ms)", n, m_ms), Value::Null, true);
+                }
+                n
             };
             chunk.release_in_flight();
             telemetry.set_queue_depth(rx.len());
@@ -1804,6 +2210,8 @@ fn mysql_batch_writer(
     rx: &Receiver<RawChunk>,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
+    sm: &Arc<ShardMetrics>,
     shard_rows: &AtomicU64,
     shard_bytes: &AtomicU64,
 ) -> Result<(), String> {
@@ -1817,13 +2225,26 @@ fn mysql_batch_writer(
     if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
         return Ok(());
     }
+    let perm_t0 = Instant::now();
     let _permit = match permits {
         Some(p) => Some(p.acquire(cancel)?),
         None => None,
     };
+    if diag.is_enabled() && permits.is_some() {
+        let p_ms = perm_t0.elapsed().as_millis() as u64;
+        if p_ms >= 10 {
+            sm.pool_wait_ms.fetch_add(p_ms, Ordering::Relaxed);
+        }
+    }
     telemetry.inc_writers();
     let res = (|| -> Result<(), String> {
+        let conn_t0 = Instant::now();
         let mut conn = open_mysql_conn(ep, false)?;
+        if diag.is_enabled() {
+            let c_ms = conn_t0.elapsed().as_millis() as u64;
+            sm.connect_ms.fetch_add(c_ms, Ordering::Relaxed);
+            diag.trace_op("DEBUG", "connect", "mysql_tgt_connect", &sm.label, c_ms, 0, 0, "", &format!("目标 MySQL 连接就绪 ({} ms)", c_ms), Value::Null, true);
+        }
         let hook_id = register_mysql_cancel(&conn, ep, cancel);
         let loop_r = (|| -> Result<(), String> {
             for mut chunk in std::iter::once(first).chain(rx.iter()) {
@@ -1833,9 +2254,16 @@ fn mysql_batch_writer(
                 if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                let raw_bytes = chunk.materialize()?;
+                let raw_bytes = chunk.materialize_diag(Some((diag, sm)))?;
                 let blen = raw_bytes.len();
+                let wt0 = Instant::now();
                 let written = write_csv_chunk_to_mysql(&mut conn, schema, table, target_cols, raw_bytes)?;
+                if diag.is_enabled() {
+                    let w_ms = wt0.elapsed().as_millis() as u64;
+                    sm.write_ms.fetch_add(w_ms, Ordering::Relaxed);
+                    sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                    diag.trace_op("DEBUG", "write", "mysql_batch_write", &sm.label, w_ms, written, blen as u64, "", &format!("MySQL 批量写入 {} 行 ({:.2} MB, {} ms)", written, blen as f64 / (1024.0 * 1024.0), w_ms), Value::Null, true);
+                }
                 chunk.release_in_flight();
                 telemetry.set_queue_depth(rx.len());
                 telemetry.add_written(written, blen as u64);
@@ -1869,6 +2297,8 @@ fn inceptor_batch_writer(
     rx: &Receiver<RawChunk>,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
+    sm: &Arc<ShardMetrics>,
     shard_rows: &AtomicU64,
     shard_bytes: &AtomicU64,
 ) -> Result<(), (Option<String>, String)> {
@@ -1888,7 +2318,38 @@ fn inceptor_batch_writer(
     }
 
     let mut pooled = match conn_pool {
-        Some(p) => Some(p.checkout(cancel).map_err(|e| (None, e))?),
+        Some(p) => {
+            let (pc, wait_ms, warm, conn_ms) = p.checkout_with_stats(cancel).map_err(|e| (None, e))?;
+            if diag.is_enabled() {
+                if wait_ms > 0 {
+                    sm.pool_wait_ms.fetch_add(wait_ms, Ordering::Relaxed);
+                }
+                if conn_ms > 0 {
+                    sm.connect_ms.fetch_add(conn_ms, Ordering::Relaxed);
+                }
+                if !warm || wait_ms >= 20 {
+                    diag.trace_op(
+                        "DEBUG",
+                        "connect",
+                        "inceptor_tgt_pool_checkout",
+                        &sm.label,
+                        wait_ms + conn_ms,
+                        0,
+                        0,
+                        "",
+                        &format!(
+                            "目标 Inceptor 连接池借出 ({}, 排队 {} ms, 建连 {} ms)",
+                            if warm { "温复用" } else { "新冷建连" },
+                            wait_ms,
+                            conn_ms
+                        ),
+                        json!({"warm_hit": warm, "wait_ms": wait_ms, "connect_ms": conn_ms, "slot": writer_slot}),
+                        true,
+                    );
+                }
+            }
+            Some(pc)
+        }
         None => None,
     };
     if table_fatal_abort.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
@@ -1896,7 +2357,14 @@ fn inceptor_batch_writer(
         return Ok(());
     }
     let mut standalone = if pooled.is_none() {
-        Some(InceptorConn::connect_with_slot(ep, 60, writer_slot).map_err(|e| (None, e))?)
+        let ct0 = Instant::now();
+        let c = InceptorConn::connect_with_slot(ep, 60, writer_slot).map_err(|e| (None, e))?;
+        if diag.is_enabled() {
+            let c_ms = ct0.elapsed().as_millis() as u64;
+            sm.connect_ms.fetch_add(c_ms, Ordering::Relaxed);
+            diag.trace_op("DEBUG", "connect", "inceptor_tgt_connect", &sm.label, c_ms, 0, 0, "", &format!("目标 Inceptor 独立建连就绪 ({} ms, {}/{})", c_ms, c.transport_used, c.protocol_used), json!({"transport": c.transport_used, "protocol": c.protocol_used}), true);
+        }
+        Some(c)
     } else {
         None
     };
@@ -1908,6 +2376,10 @@ fn inceptor_batch_writer(
             (_, Some(c)) => c,
             _ => unreachable!(),
         };
+        if diag.is_enabled() {
+            conn.set_diag(diag.clone(), sm.clone());
+            sm.add_note(format!("目标Inceptor: {}/{}", conn.transport_used, conn.protocol_used));
+        }
         let hook_id = conn.register_cancel(cancel);
         let total_pool_writers = conn_pool.map(|p| p.max_permits()).unwrap_or(6);
         let mut buffered = InceptorBufferedWriter::new_staggered(
@@ -1922,6 +2394,7 @@ fn inceptor_batch_writer(
             total_pool_writers,
         )
         .map_err(|e| {
+            conn.clear_diag();
             cancel.unregister_hook(hook_id);
             telemetry.dec_writers();
             (None, e)
@@ -1937,7 +2410,7 @@ fn inceptor_batch_writer(
                 }
                 // Materialize spilled chunk if needed, then transfer exact RAM byte tracking into buffered writer
                 // so `in_flight` and `telemetry.add_written` tick smoothly after EVERY single committed SQL batch!
-                let _ = chunk.materialize().map_err(|e| (None, e))?;
+                let _ = chunk.materialize_diag(Some((diag, sm))).map_err(|e| (None, e))?;
                 let chunk_credit = chunk.disarm_ram_tracking();
                 let raw_bytes = match &chunk.storage {
                     ChunkStorage::Memory(b) => b.as_slice(),
@@ -1982,6 +2455,7 @@ fn inceptor_batch_writer(
         if leftover > 0 {
             telemetry.add_in_flight(-(leftover as i64));
         }
+        conn.clear_diag();
         cancel.unregister_hook(hook_id);
         inner_res
     };
@@ -2006,6 +2480,8 @@ fn sqlite_batch_writer(
     rx: &Receiver<RawChunk>,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
+    sm: &Arc<ShardMetrics>,
     shard_rows: &AtomicU64,
     shard_bytes: &AtomicU64,
 ) -> Result<(), String> {
@@ -2025,7 +2501,12 @@ fn sqlite_batch_writer(
     };
     telemetry.inc_writers();
     let res = (|| -> Result<(), String> {
+        let ct0 = Instant::now();
         let mut conn = open_sqlite_writable(ep)?;
+        if diag.is_enabled() {
+            let c_ms = ct0.elapsed().as_millis() as u64;
+            sm.connect_ms.fetch_add(c_ms, Ordering::Relaxed);
+        }
         let hook_id = register_sqlite_cancel(&conn, cancel);
         let loop_r = (|| -> Result<(), String> {
             for mut chunk in std::iter::once(first).chain(rx.iter()) {
@@ -2035,9 +2516,16 @@ fn sqlite_batch_writer(
                 if writer_failed.load(Ordering::SeqCst) || reader_failed.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                let raw_bytes = chunk.materialize()?;
+                let raw_bytes = chunk.materialize_diag(Some((diag, sm)))?;
                 let blen = raw_bytes.len();
+                let wt0 = Instant::now();
                 let written = write_csv_chunk_to_sqlite(&mut conn, schema, table, target_cols, raw_bytes)?;
+                if diag.is_enabled() {
+                    let w_ms = wt0.elapsed().as_millis() as u64;
+                    sm.write_ms.fetch_add(w_ms, Ordering::Relaxed);
+                    sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                    diag.trace_op("DEBUG", "write", "sqlite_batch_write", &sm.label, w_ms, written, blen as u64, "", &format!("SQLite 事务批量写入 {} 行 ({} ms)", written, w_ms), Value::Null, true);
+                }
                 chunk.release_in_flight();
                 telemetry.set_queue_depth(rx.len());
                 telemetry.add_written(written, blen as u64);
@@ -2069,14 +2557,38 @@ fn stream_source_shard(
     cancel: &CancelCoordinator,
     shard_cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
+    sm: &Arc<ShardMetrics>,
     tx: &Sender<RawChunk>,
     backpressure_wait: &dyn Fn(usize) -> Result<(), String>,
 ) -> Result<(), (String, String)> {
     let first_sql = select_sqls.first().cloned().unwrap_or_default();
+    if diag.is_enabled() {
+        sm.set_sql_preview(&first_sql, diag.capture_sql());
+    }
     match src_fam {
         DialectFamily::PgDws(_) => {
+            let ct0 = Instant::now();
             let mut conn = PgConn::connect_with_slot(src_ep, 60, true, slot_idx)
                 .map_err(|e| (first_sql.clone(), e))?;
+            if diag.is_enabled() {
+                let c_ms = ct0.elapsed().as_millis() as u64;
+                sm.connect_ms.fetch_add(c_ms, Ordering::Relaxed);
+                sm.add_note(format!("源PG连接: {}/{}/{}", conn.transport_used, conn.auth_used, conn.protocol_used));
+                diag.trace_op(
+                    "DEBUG",
+                    "connect",
+                    "pg_src_connect",
+                    &sm.label,
+                    c_ms,
+                    0,
+                    0,
+                    "",
+                    &format!("源 PG/DWS 连接就绪 ({} ms, transport={}, auth={})", c_ms, conn.transport_used, conn.auth_used),
+                    json!({"transport": conn.transport_used, "auth": conn.auth_used, "protocol": conn.protocol_used}),
+                    true,
+                );
+            }
             let hook_id = conn.register_cancel(cancel);
             let shard_hook_id = conn.register_cancel(shard_cancel);
             let warmup_bytes = (chunk_bytes / 8).clamp(256 * 1024, 1024 * 1024);
@@ -2094,23 +2606,52 @@ fn stream_source_shard(
                     stream_res = Err((sel_sql.clone(), "任务已强行中止".to_string()));
                     break;
                 }
+                let q_t0 = Instant::now();
+                let mut got_first_byte = false;
+                let mut sql_rows = 0u64;
+                let mut sql_bytes = 0u64;
                 match conn.stream_copy_out_csv(sel_sql, cancel, |raw| {
+                    if !got_first_byte {
+                        got_first_byte = true;
+                        if diag.is_enabled() {
+                            sm.query_exec_ms.fetch_add(q_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    sql_bytes += raw.len() as u64;
                     telemetry.add_read_bytes(raw.len() as u64);
                     splitter.push(raw, |bytes, rows| {
+                        sql_rows += rows;
                         telemetry.add_read_rows(rows);
+                        if diag.is_enabled() {
+                            sm.batches_read.fetch_add(1, Ordering::Relaxed);
+                            sm.rows_read.fetch_add(rows, Ordering::Relaxed);
+                            sm.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        }
                         backpressure_wait(bytes.len())?;
-                        let chunk = RawChunk::new_staged(
+                        let chunk = RawChunk::new_staged_diag(
                             bytes,
                             rows,
                             telemetry,
                             spill_arena,
                             mem_budget_u64,
                             spill_limit_bytes,
+                            Some((diag, sm)),
                         )?;
                         tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
                     })
                 }) {
-                    Ok(_) => {}
+                    Ok(read_mode) => {
+                        if diag.is_enabled() {
+                            let r_ms = q_t0.elapsed().as_millis() as u64;
+                            sm.read_ms.fetch_add(r_ms, Ordering::Relaxed);
+                            if read_mode == "select_stream" {
+                                sm.add_note("COPY TO STDOUT 降级 SELECT 流");
+                                diag.trace_op("WARN", "fallback", "pg_copy_out_fallback", &sm.label, r_ms, sql_rows, sql_bytes, sel_sql, &format!("源端 COPY TO STDOUT 不可用，已降级为 SELECT 流 ({} 行, {} ms)", sql_rows, r_ms), json!({"read_mode": read_mode}), false);
+                            } else {
+                                diag.trace_op("DEBUG", "extract", "pg_copy_out", &sm.label, r_ms, sql_rows, sql_bytes, sel_sql, &format!("COPY TO STDOUT 抽取完成 ({} 行, {:.2} MB, {} ms)", sql_rows, sql_bytes as f64 / (1024.0 * 1024.0), r_ms), json!({"read_mode": read_mode}), true);
+                            }
+                        }
+                    }
                     Err(e) => {
                         stream_res = Err((sel_sql.clone(), e));
                         break;
@@ -2121,14 +2662,20 @@ fn stream_source_shard(
                 splitter
                     .finish(|bytes, rows| {
                         telemetry.add_read_rows(rows);
+                        if diag.is_enabled() {
+                            sm.batches_read.fetch_add(1, Ordering::Relaxed);
+                            sm.rows_read.fetch_add(rows, Ordering::Relaxed);
+                            sm.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                        }
                         backpressure_wait(bytes.len())?;
-                        let chunk = RawChunk::new_staged(
+                        let chunk = RawChunk::new_staged_diag(
                             bytes,
                             rows,
                             telemetry,
                             spill_arena,
                             mem_budget_u64,
                             spill_limit_bytes,
+                            Some((diag, sm)),
                         )?;
                         tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
                     })
@@ -2142,25 +2689,54 @@ fn stream_source_shard(
             finish_res
         }
         DialectFamily::Mysql | DialectFamily::Doris => {
+            let ct0 = Instant::now();
             let mut conn = open_mysql_conn(src_ep, true).map_err(|e| (first_sql.clone(), e))?;
+            if diag.is_enabled() {
+                let c_ms = ct0.elapsed().as_millis() as u64;
+                sm.connect_ms.fetch_add(c_ms, Ordering::Relaxed);
+                diag.trace_op("DEBUG", "connect", "mysql_src_connect", &sm.label, c_ms, 0, 0, "", &format!("源 MySQL 连接就绪 ({} ms)", c_ms), Value::Null, true);
+            }
             let hook_id = register_mysql_cancel(&conn, src_ep, cancel);
             let shard_hook_id = register_mysql_cancel(&conn, src_ep, shard_cancel);
             let mut res: Result<(), (String, String)> = Ok(());
             for sel_sql in select_sqls {
+                let q_t0 = Instant::now();
+                let mut got_first = false;
+                let mut sql_rows = 0u64;
+                let mut sql_bytes = 0u64;
                 res = stream_mysql_to_csv(&mut conn, sel_sql, chunk_bytes, cancel, |bytes, rows| {
+                    if !got_first {
+                        got_first = true;
+                        if diag.is_enabled() {
+                            sm.query_exec_ms.fetch_add(q_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    sql_rows += rows;
+                    sql_bytes += bytes.len() as u64;
                     telemetry.add_read(rows, bytes.len() as u64);
+                    if diag.is_enabled() {
+                        sm.batches_read.fetch_add(1, Ordering::Relaxed);
+                        sm.rows_read.fetch_add(rows, Ordering::Relaxed);
+                        sm.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    }
                     backpressure_wait(bytes.len())?;
-                    let chunk = RawChunk::new_staged(
+                    let chunk = RawChunk::new_staged_diag(
                         bytes,
                         rows,
                         telemetry,
                         spill_arena,
                         mem_budget_u64,
                         spill_limit_bytes,
+                        Some((diag, sm)),
                     )?;
                     tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
                 })
                 .map_err(|e| (sel_sql.clone(), e));
+                if diag.is_enabled() && res.is_ok() {
+                    let r_ms = q_t0.elapsed().as_millis() as u64;
+                    sm.read_ms.fetch_add(r_ms, Ordering::Relaxed);
+                    diag.trace_op("DEBUG", "extract", "mysql_stream_read", &sm.label, r_ms, sql_rows, sql_bytes, sel_sql, &format!("MySQL 流读取完成 ({} 行, {:.2} MB, {} ms)", sql_rows, sql_bytes as f64 / (1024.0 * 1024.0), r_ms), Value::Null, true);
+                }
                 if res.is_err() {
                     break;
                 }
@@ -2171,11 +2747,52 @@ fn stream_source_shard(
         }
         DialectFamily::Inceptor => {
             let mut pooled = match inceptor_src_pool {
-                Some(p) => Some(p.checkout(cancel).map_err(|e| (first_sql.clone(), e))?),
+                Some(p) => {
+                    let (pc, wait_ms, warm, conn_ms) = p
+                        .checkout_with_stats(cancel)
+                        .map_err(|e| (first_sql.clone(), e))?;
+                    if diag.is_enabled() {
+                        if wait_ms > 0 {
+                            sm.pool_wait_ms.fetch_add(wait_ms, Ordering::Relaxed);
+                        }
+                        if conn_ms > 0 {
+                            sm.connect_ms.fetch_add(conn_ms, Ordering::Relaxed);
+                        }
+                        if !warm || wait_ms >= 20 {
+                            diag.trace_op(
+                                "DEBUG",
+                                "connect",
+                                "inceptor_src_pool_checkout",
+                                &sm.label,
+                                wait_ms + conn_ms,
+                                0,
+                                0,
+                                "",
+                                &format!(
+                                    "源 Inceptor 连接池借出 ({}, 排队 {} ms, 建连 {} ms)",
+                                    if warm { "温复用" } else { "新冷建连" },
+                                    wait_ms,
+                                    conn_ms
+                                ),
+                                json!({"warm_hit": warm, "wait_ms": wait_ms, "connect_ms": conn_ms}),
+                                true,
+                            );
+                        }
+                    }
+                    Some(pc)
+                }
                 None => None,
             };
             let mut standalone = if pooled.is_none() {
-                Some(InceptorConn::connect_with_slot(src_ep, 60, slot_idx).map_err(|e| (first_sql.clone(), e))?)
+                let ct0 = Instant::now();
+                let c = InceptorConn::connect_with_slot(src_ep, 60, slot_idx)
+                    .map_err(|e| (first_sql.clone(), e))?;
+                if diag.is_enabled() {
+                    let c_ms = ct0.elapsed().as_millis() as u64;
+                    sm.connect_ms.fetch_add(c_ms, Ordering::Relaxed);
+                    diag.trace_op("DEBUG", "connect", "inceptor_src_connect", &sm.label, c_ms, 0, 0, "", &format!("源 Inceptor 独立建连就绪 ({} ms, {}/{})", c_ms, c.transport_used, c.protocol_used), json!({"transport": c.transport_used, "protocol": c.protocol_used}), true);
+                }
+                Some(c)
             } else {
                 None
             };
@@ -2185,6 +2802,10 @@ fn stream_source_shard(
                     (_, Some(c)) => c,
                     _ => unreachable!(),
                 };
+                if diag.is_enabled() {
+                    conn.set_diag(diag.clone(), sm.clone());
+                    sm.add_note(format!("源Inceptor: {}/{}", conn.transport_used, conn.protocol_used));
+                }
                 let hook_id = conn.register_cancel(cancel);
                 let shard_hook_id = conn.register_cancel(shard_cancel);
                 let mut r: Result<(), (String, String)> = Ok(());
@@ -2199,13 +2820,14 @@ fn stream_source_shard(
                             |bytes, rows| {
                                 telemetry.add_read(rows, bytes.len() as u64);
                                 backpressure_wait(bytes.len())?;
-                                let chunk = RawChunk::new_staged(
+                                let chunk = RawChunk::new_staged_diag(
                                     bytes,
                                     rows,
                                     telemetry,
                                     spill_arena,
                                     mem_budget_u64,
                                     spill_limit_bytes,
+                                    Some((diag, sm)),
                                 )?;
                                 tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
                             },
@@ -2215,6 +2837,7 @@ fn stream_source_shard(
                         break;
                     }
                 }
+                conn.clear_diag();
                 shard_cancel.unregister_hook(shard_hook_id);
                 cancel.unregister_hook(hook_id);
                 r
@@ -2227,25 +2850,52 @@ fn stream_source_shard(
             res
         }
         DialectFamily::Sqlite => {
+            let ct0 = Instant::now();
             let conn = open_sqlite_readonly(src_ep).map_err(|e| (first_sql.clone(), e))?;
+            if diag.is_enabled() {
+                sm.connect_ms.fetch_add(ct0.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
             let hook_id = register_sqlite_cancel(&conn, cancel);
             let shard_hook_id = register_sqlite_cancel(&conn, shard_cancel);
             let mut res: Result<(), (String, String)> = Ok(());
             for sel_sql in select_sqls {
+                let q_t0 = Instant::now();
+                let mut got_first = false;
+                let mut sql_rows = 0u64;
+                let mut sql_bytes = 0u64;
                 res = stream_sqlite_to_csv(&conn, sel_sql, chunk_bytes, cancel, |bytes, rows| {
+                    if !got_first {
+                        got_first = true;
+                        if diag.is_enabled() {
+                            sm.query_exec_ms.fetch_add(q_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        }
+                    }
+                    sql_rows += rows;
+                    sql_bytes += bytes.len() as u64;
                     telemetry.add_read(rows, bytes.len() as u64);
+                    if diag.is_enabled() {
+                        sm.batches_read.fetch_add(1, Ordering::Relaxed);
+                        sm.rows_read.fetch_add(rows, Ordering::Relaxed);
+                        sm.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    }
                     backpressure_wait(bytes.len())?;
-                    let chunk = RawChunk::new_staged(
+                    let chunk = RawChunk::new_staged_diag(
                         bytes,
                         rows,
                         telemetry,
                         spill_arena,
                         mem_budget_u64,
                         spill_limit_bytes,
+                        Some((diag, sm)),
                     )?;
                     tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
                 })
                 .map_err(|e| (sel_sql.clone(), e));
+                if diag.is_enabled() && res.is_ok() {
+                    let r_ms = q_t0.elapsed().as_millis() as u64;
+                    sm.read_ms.fetch_add(r_ms, Ordering::Relaxed);
+                    diag.trace_op("DEBUG", "extract", "sqlite_stream_read", &sm.label, r_ms, sql_rows, sql_bytes, sel_sql, &format!("SQLite 流读取完成 ({} 行, {} ms)", sql_rows, r_ms), Value::Null, true);
+                }
                 if res.is_err() {
                     break;
                 }
@@ -2262,6 +2912,7 @@ fn run_db2db_job(
     emitter: &Emitter,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
 ) -> Result<Value, StageError> {
     let src_ep = env
         .source
@@ -2293,6 +2944,7 @@ fn run_db2db_job(
         use_staging,
         &write_table,
         cancel,
+        diag,
     )?));
 
     let pending: Vec<ShardSpec> = env
@@ -2423,10 +3075,57 @@ fn run_db2db_job(
         eff_readers
     };
     let async_drain_enabled = spill_arena.is_some() && !matches!(tgt_fam, DialectFamily::Sqlite);
+    if diag.is_enabled() {
+        diag.trace_op(
+            "INFO",
+            "prepare",
+            "rust_job_config",
+            "",
+            0,
+            0,
+            0,
+            "",
+            &format!(
+                "Rust 管道启动: {} -> {}, 待跑分片 {}, 读 {} 路, 写 {} 路 (每片扇出 {}), 块 {} MB, 提交 {} MB, 内存配额 {} MB, 盘中转={}, 异步排空={}, 脱敏={}",
+                src_ep.db_type,
+                tgt_ep.db_type,
+                pending.len(),
+                eff_readers,
+                eff_writers,
+                fanout_writers,
+                env.perf.chunk_bytes_mb,
+                env.perf.commit_bytes_mb,
+                env.perf.memory_budget_mb,
+                env.perf.disk_spill_enabled,
+                async_drain_enabled,
+                masker.is_some()
+            ),
+            json!({
+                "src_db_type": src_ep.db_type,
+                "tgt_db_type": tgt_ep.db_type,
+                "pending_shards": pending.len(),
+                "eff_readers": eff_readers,
+                "eff_writers": eff_writers,
+                "fanout_writers": fanout_writers,
+                "chunk_bytes_mb": env.perf.chunk_bytes_mb,
+                "commit_bytes_mb": env.perf.commit_bytes_mb,
+                "memory_budget_mb": env.perf.memory_budget_mb,
+                "disk_spill_enabled": env.perf.disk_spill_enabled,
+                "async_drain_enabled": async_drain_enabled,
+                "masking_enabled": masker.is_some(),
+                "write_mode": env.write_mode,
+            }),
+            false,
+        );
+    }
 
+    let table_key_ref = env.table_key.clone();
     let record_shard_result = |sh: &ShardSpec,
                                elapsed: u64,
                                res: Result<(u64, u64), ShardFailure>,
+                               sm_ref: &ShardMetrics,
+                               diag_ref: &DiagTracer,
+                               tkey: &str,
                                cancel_ref: &CancelCoordinator,
                                emit_ref: &Emitter,
                                t_rows_ref: &AtomicU64,
@@ -2442,11 +3141,43 @@ fn run_db2db_job(
                 t_rows_ref.fetch_add(r, Ordering::Relaxed);
                 t_bytes_ref.fetch_add(b, Ordering::Relaxed);
                 d_shards_ref.fetch_add(1, Ordering::Relaxed);
+                if diag_ref.is_enabled() {
+                    let prof = sm_ref.to_profile_json(tkey, "done", r, b, elapsed, "");
+                    diag_ref.record_shard_profile(prof);
+                    diag_ref.trace_op(
+                        "INFO",
+                        "finish",
+                        "shard_done",
+                        &sh.label,
+                        elapsed,
+                        r,
+                        b,
+                        "",
+                        &format!(
+                            "分片完成: {} 行 / {:.2} MB, 总耗时 {} ms (读 {} ms / 写 {} ms / 提交 {} ms / 反压 {} ms / 锁等 {} ms / 连接 {} ms)",
+                            r,
+                            b as f64 / (1024.0 * 1024.0),
+                            elapsed,
+                            sm_ref.read_ms.load(Ordering::Relaxed),
+                            sm_ref.write_ms.load(Ordering::Relaxed),
+                            sm_ref.commit_ms.load(Ordering::Relaxed),
+                            sm_ref.backpressure_wait_ms.load(Ordering::Relaxed),
+                            sm_ref.lock_wait_ms.load(Ordering::Relaxed),
+                            sm_ref.connect_ms.load(Ordering::Relaxed),
+                        ),
+                        json!({"shard_idx": sh.shard_idx, "retries": sm_ref.retries.load(Ordering::Relaxed)}),
+                        false,
+                    );
+                }
                 emit_ref.emit_shard_update(sh, "done", r, b, elapsed, "");
                 true
             }
             Err(sf) => {
                 if cancel_ref.is_aborted() || (sf.stage == "peer_abort" && sf.committed_rows == 0) {
+                    if diag_ref.is_enabled() {
+                        let prof = sm_ref.to_profile_json(tkey, "pending", 0, 0, elapsed, &sf.message);
+                        diag_ref.record_shard_profile(prof);
+                    }
                     emit_ref.emit_shard_update(sh, "pending", 0, 0, elapsed, "");
                     return false;
                 }
@@ -2472,6 +3203,23 @@ fn run_db2db_job(
                             "elapsed_ms": elapsed,
                         }));
                     }
+                }
+                if diag_ref.is_enabled() {
+                    let prof = sm_ref.to_profile_json(tkey, "failed", sf.committed_rows, 0, elapsed, &sf.message);
+                    diag_ref.record_shard_profile(prof);
+                    diag_ref.trace_op(
+                        "ERROR",
+                        &sf.stage,
+                        "shard_failed",
+                        &sh.label,
+                        elapsed,
+                        sf.committed_rows,
+                        0,
+                        &sf.sql,
+                        &format!("分片失败 ({} ms, 阶段={}): {}", elapsed, sf.stage, sf.message),
+                        json!({"shard_idx": sh.shard_idx, "retries": sm_ref.retries.load(Ordering::Relaxed)}),
+                        false,
+                    );
                 }
                 emit_ref.emit_shard_update_with_diag(
                     sh,
@@ -2501,6 +3249,8 @@ fn run_db2db_job(
             let frx_c = frx.clone();
             let cancel_f = cancel.clone();
             let emit_f = emitter.clone();
+            let diag_f = diag.clone();
+            let tkey_f = table_key_ref.clone();
             let t_rows_f = total_rows.clone();
             let t_bytes_f = total_bytes.clone();
             let d_shards_f = done_shards.clone();
@@ -2510,12 +3260,16 @@ fn run_db2db_job(
             let fatal_f = table_fatal_abort.clone();
             f_handles.push(thread::spawn(move || {
                 while let Ok((sh, t0, drain)) = frx_c.recv() {
+                    let sm_done = drain.shard_metrics.clone();
                     let res = drain.join_and_finalize();
                     let elapsed = t0.elapsed().as_millis() as u64;
                     let _ = record_shard_result(
                         &sh,
                         elapsed,
                         res,
+                        &sm_done,
+                        &diag_f,
+                        &tkey_f,
                         &cancel_f,
                         &emit_f,
                         &t_rows_f,
@@ -2574,6 +3328,8 @@ fn run_db2db_job(
         let cancel_c = cancel.clone();
         let tele_c = telemetry.clone();
         let emit_c = emitter.clone();
+        let diag_c = diag.clone();
+        let tkey_c = table_key_ref.clone();
         let proofs_c = sql_proofs.clone();
         let t_rows = total_rows.clone();
         let t_bytes = total_bytes.clone();
@@ -2610,6 +3366,25 @@ fn run_db2db_job(
                     }
                 }
                 emit_c.emit_shard_update(&sh, "running", 0, 0, 0, "");
+                let sm = ShardMetrics::from_shard(&sh);
+                if diag_c.is_enabled() {
+                    if let Some(first_s) = sel_sqls.first() {
+                        sm.set_sql_preview(first_s, diag_c.capture_sql());
+                    }
+                    diag_c.trace_op(
+                        "DEBUG",
+                        "extract",
+                        "shard_start",
+                        &sh.label,
+                        0,
+                        0,
+                        0,
+                        sel_sqls.first().map(|s| s.as_str()).unwrap_or(""),
+                        &format!("开始执行分片 {} (SQL 数量 {})", sh.label, sel_sqls.len()),
+                        json!({"shard_idx": sh.shard_idx, "sql_count": sel_sqls.len(), "partition": sh.partition_name}),
+                        true,
+                    );
+                }
 
                 let mut attempt = 0usize;
                 let mut handed_off_async = false;
@@ -2640,6 +3415,8 @@ fn run_db2db_job(
                         "extract",
                         &cancel_c,
                         &tele_c,
+                        &diag_c,
+                        &sm,
                         |tx, shard_cancel, bp| {
                             stream_source_shard(
                                 &src_ep_c,
@@ -2656,6 +3433,8 @@ fn run_db2db_job(
                                 &cancel_c,
                                 shard_cancel,
                                 &tele_c,
+                                &diag_c,
+                                &sm,
                                 tx,
                                 bp,
                             )
@@ -2688,6 +3467,22 @@ fn run_db2db_job(
                                 && is_transient_stream_error(&sf.message)
                             {
                                 attempt += 1;
+                                sm.retries.fetch_add(1, Ordering::Relaxed);
+                                if diag_c.is_enabled() {
+                                    diag_c.trace_op(
+                                        "WARN",
+                                        &sf.stage,
+                                        "shard_transient_retry",
+                                        &sh.label,
+                                        1500,
+                                        0,
+                                        0,
+                                        &sf.sql,
+                                        &format!("分片零提交遭遇瞬时断流，1.5s 后自动无损重试 (attempt={}): {}", attempt, sf.message),
+                                        json!({"attempt": attempt, "shard_idx": sh.shard_idx}),
+                                        false,
+                                    );
+                                }
                                 for _ in 0..15 {
                                     if cancel_c.is_aborted() || cancel_c.is_paused() {
                                         break;
@@ -2710,6 +3505,9 @@ fn run_db2db_job(
                             &sh,
                             elapsed,
                             res,
+                            &sm,
+                            &diag_c,
+                            &tkey_c,
                             &cancel_c,
                             &emit_c,
                             &t_rows,
@@ -2748,7 +3546,7 @@ fn run_db2db_job(
             telemetry.set_phase("merging", "正在执行服务端集合级 MERGE 合并并清理临时表...");
             emitter.emit_phase("merging", "正在执行服务端集合级 MERGE 合并并清理临时表...");
         }
-        match finalize_staging_merge(tgt_ep, &tgt_fam, env, &write_table, do_merge, cancel) {
+        match finalize_staging_merge(tgt_ep, &tgt_fam, env, &write_table, do_merge, cancel, diag) {
             Ok(Some(msql)) => {
                 if let Ok(mut ps) = sql_proofs.lock() {
                     ps.push(msql);
@@ -2798,6 +3596,7 @@ fn run_export_job(
     emitter: &Emitter,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
 ) -> Result<Value, StageError> {
     let src_ep = env
         .source
@@ -2871,6 +3670,8 @@ fn run_export_job(
         let cancel_c = cancel.clone();
         let tele_c = telemetry.clone();
         let emit_c = emitter.clone();
+        let diag_c = diag.clone();
+        let tkey_c = env.table_key.clone();
         let exp_c = exported_shards.clone();
         let proofs_c = sql_proofs.clone();
         let errs_c = errors.clone();
@@ -2903,6 +3704,12 @@ fn run_export_job(
                     }
                 }
                 emit_c.emit_shard_update(&sh, "running", 0, 0, 0, "");
+                let sm = ShardMetrics::from_shard(&sh);
+                if diag_c.is_enabled() {
+                    if let Some(first_s) = sel_sqls.first() {
+                        sm.set_sql_preview(first_s, diag_c.capture_sql());
+                    }
+                }
 
                 let res = (|| -> Result<ArchiveShardSpec, StageError> {
                     let mut writer = AtomicArchiveShardWriter::create(
@@ -2921,11 +3728,14 @@ fn run_export_job(
                     let shard_cancel_r = CancelCoordinator::new();
                     let shard_cancel_w = shard_cancel_r.clone();
                     let tele_r = tele_c.clone();
+                    let diag_r = diag_c.clone();
+                    let sm_r = sm.clone();
                     let sel_r = sel_sqls.clone();
                     let slot_r = sh.shard_idx;
                     let reader_th = thread::spawn(move || {
                         tele_r.inc_readers();
                         let bp_export = |incoming_bytes: usize| -> Result<(), String> {
+                            let mut bp_t0: Option<Instant> = None;
                             loop {
                                 if cancel_r.is_aborted() {
                                     return Err("任务已强行中止".to_string());
@@ -2941,7 +3751,17 @@ fn run_export_job(
                                     false,
                                     0,
                                 ) {
+                                    if let Some(t0) = bp_t0 {
+                                        let w = t0.elapsed().as_millis() as u64;
+                                        if diag_r.is_enabled() && w >= 5 {
+                                            sm_r.backpressure_wait_ms.fetch_add(w, Ordering::Relaxed);
+                                            sm_r.backpressure_count.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
                                     return Ok(());
+                                }
+                                if bp_t0.is_none() {
+                                    bp_t0 = Some(Instant::now());
                                 }
                                 thread::sleep(Duration::from_millis(8));
                             }
@@ -2961,6 +3781,8 @@ fn run_export_job(
                             &cancel_r,
                             &shard_cancel_r,
                             &tele_r,
+                            &diag_r,
+                            &sm_r,
                             &q_tx,
                             &bp_export,
                         );
@@ -2984,8 +3806,14 @@ fn run_export_job(
                                     break;
                                 }
                             };
+                            let tf_t0 = Instant::now();
                             match m.transform_pg_csv_chunk(raw_slice) {
-                                Ok(v) => v,
+                                Ok(v) => {
+                                    if diag_c.is_enabled() {
+                                        sm.transform_ms.fetch_add(tf_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                    }
+                                    v
+                                }
                                 Err(e) => {
                                     write_err = Some(StageError::new("transform", "", e));
                                     shard_cancel_w.request_abort();
@@ -3003,8 +3831,13 @@ fn run_export_job(
                                 }
                             }
                         };
+                        let aw_t0 = Instant::now();
                         match writer.write_pg_csv_chunk(&eff_bytes, eff_rows) {
                             Ok(n) => {
+                                if diag_c.is_enabled() {
+                                    sm.write_ms.fetch_add(aw_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                                    sm.batches_written.fetch_add(1, Ordering::Relaxed);
+                                }
                                 chunk.release_in_flight();
                                 tele_c.add_written(n, eff_bytes.len() as u64);
                             }
@@ -3027,9 +3860,14 @@ fn run_export_job(
                         return Err(e);
                     }
                     read_res.map_err(|(rsql, msg)| StageError::new("extract", rsql, msg))?;
-                    writer
+                    let cm_t0 = Instant::now();
+                    let committed = writer
                         .commit()
-                        .map_err(|e| StageError::new("archive_write", "", e))
+                        .map_err(|e| StageError::new("archive_write", "", e))?;
+                    if diag_c.is_enabled() {
+                        sm.commit_ms.fetch_add(cm_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    }
+                    Ok(committed)
                 })();
 
                 let elapsed = t0.elapsed().as_millis() as u64;
@@ -3038,6 +3876,10 @@ fn run_export_job(
                         t_rows.fetch_add(meta.rows, Ordering::Relaxed);
                         t_bytes.fetch_add(meta.bytes, Ordering::Relaxed);
                         d_shards.fetch_add(1, Ordering::Relaxed);
+                        if diag_c.is_enabled() {
+                            diag_c.record_shard_profile(sm.to_profile_json(&tkey_c, "done", meta.rows, meta.bytes, elapsed, ""));
+                            diag_c.trace_op("INFO", "archive_write", "archive_shard_done", &sh.label, elapsed, meta.rows, meta.bytes, "", &format!("归档分片落盘完成: {} 行 / {:.2} MB ({} ms)", meta.rows, meta.bytes as f64 / (1024.0 * 1024.0), elapsed), json!({"file": meta.file, "compression": meta.compression}), false);
+                        }
                         emit_c.emit_shard_update(&sh, "done", meta.rows, meta.bytes, elapsed, "");
                         if let Ok(mut list) = exp_c.lock() {
                             list.push(meta);
@@ -3049,6 +3891,10 @@ fn run_export_job(
                             break;
                         }
                         f_shards.fetch_add(1, Ordering::Relaxed);
+                        if diag_c.is_enabled() {
+                            diag_c.record_shard_profile(sm.to_profile_json(&tkey_c, "failed", 0, 0, elapsed, &se.message));
+                            diag_c.trace_op("ERROR", &se.stage, "archive_shard_failed", &sh.label, elapsed, 0, 0, &se.sql, &format!("归档分片失败 ({} ms): {}", elapsed, se.message), Value::Null, false);
+                        }
                         if let Ok(mut es) = errs_c.lock() {
                             es.push(format!("{}: {}", sh.label, se.message));
                         }
@@ -3116,6 +3962,7 @@ fn run_restore_job(
     emitter: &Emitter,
     cancel: &CancelCoordinator,
     telemetry: &Telemetry,
+    diag: &DiagTracer,
 ) -> Result<Value, StageError> {
     let tgt_ep = env
         .target
@@ -3142,6 +3989,7 @@ fn run_restore_job(
         use_staging,
         &write_table,
         cancel,
+        diag,
     )?));
 
     let pending: Vec<ShardSpec> = env
@@ -3248,6 +4096,8 @@ fn run_restore_job(
         let cancel_c = cancel.clone();
         let tele_c = telemetry.clone();
         let emit_c = emitter.clone();
+        let diag_c = diag.clone();
+        let tkey_c = env.table_key.clone();
         let t_rows = total_rows.clone();
         let t_bytes = total_bytes.clone();
         let d_shards = done_shards.clone();
@@ -3284,6 +4134,7 @@ fn run_restore_job(
                 };
                 let t0 = Instant::now();
                 emit_c.emit_shard_update(&sh, "running", 0, 0, 0, "");
+                let sm = ShardMetrics::from_shard(&sh);
 
                 let res = run_chunk_fanout_to_target(
                     &tgt_ep_c,
@@ -3308,8 +4159,11 @@ fn run_restore_job(
                     "archive_read",
                     &cancel_c,
                     &tele_c,
+                    &diag_c,
+                    &sm,
                     |tx, _shard_cancel, bp| {
-                        stream_archive_shard_to_pg_csv(
+                        let ar_t0 = Instant::now();
+                        let ar_res = stream_archive_shard_to_pg_csv(
                             &arc_path,
                             &arc_sh,
                             &src_cols,
@@ -3317,20 +4171,30 @@ fn run_restore_job(
                             &cancel_c,
                             |bytes, rows| {
                                 tele_c.add_read(rows, bytes.len() as u64);
+                                if diag_c.is_enabled() {
+                                    sm.batches_read.fetch_add(1, Ordering::Relaxed);
+                                    sm.rows_read.fetch_add(rows, Ordering::Relaxed);
+                                    sm.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                                }
                                 bp(bytes.len())?;
-                                let chunk = RawChunk::new_staged(
+                                let chunk = RawChunk::new_staged_diag(
                                     bytes,
                                     rows,
                                     &tele_c,
                                     spill_c.as_deref(),
                                     mem_budget_bytes as u64,
                                     spill_limit_bytes,
+                                    Some((&diag_c, &sm)),
                                 )?;
                                 tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
                             },
                         )
                         .map(|_| ())
-                        .map_err(|e| (String::new(), e))
+                        .map_err(|e| (String::new(), e));
+                        if diag_c.is_enabled() {
+                            sm.read_ms.fetch_add(ar_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+                        }
+                        ar_res
                     },
                 );
 
@@ -3340,6 +4204,10 @@ fn run_restore_job(
                         t_rows.fetch_add(r, Ordering::Relaxed);
                         t_bytes.fetch_add(b, Ordering::Relaxed);
                         d_shards.fetch_add(1, Ordering::Relaxed);
+                        if diag_c.is_enabled() {
+                            diag_c.record_shard_profile(sm.to_profile_json(&tkey_c, "done", r, b, elapsed, ""));
+                            diag_c.trace_op("INFO", "archive_read", "restore_shard_done", &sh.label, elapsed, r, b, "", &format!("归档分片还原完成: {} 行 / {:.2} MB ({} ms)", r, b as f64 / (1024.0 * 1024.0), elapsed), Value::Null, false);
+                        }
                         emit_c.emit_shard_update(&sh, "done", r, b, elapsed, "");
                     }
                     Err(sf) => {
@@ -3348,6 +4216,10 @@ fn run_restore_job(
                             break;
                         }
                         f_shards.fetch_add(1, Ordering::Relaxed);
+                        if diag_c.is_enabled() {
+                            diag_c.record_shard_profile(sm.to_profile_json(&tkey_c, "failed", sf.committed_rows, 0, elapsed, &sf.message));
+                            diag_c.trace_op("ERROR", &sf.stage, "restore_shard_failed", &sh.label, elapsed, sf.committed_rows, 0, &sf.sql, &format!("归档分片还原失败 ({} ms): {}", elapsed, sf.message), Value::Null, false);
+                        }
                         if let Ok(mut es) = errs_c.lock() {
                             es.push(format!("{}: {}", sh.label, sf.message));
                         }
@@ -3386,7 +4258,7 @@ fn run_restore_job(
         let do_merge = failed_shards.load(Ordering::Relaxed) == 0
             && !cancel.is_aborted()
             && !cancel.is_paused();
-        match finalize_staging_merge(tgt_ep, &tgt_fam, env, &write_table, do_merge, cancel) {
+        match finalize_staging_merge(tgt_ep, &tgt_fam, env, &write_table, do_merge, cancel, diag) {
             Ok(Some(msql)) => {
                 if let Ok(mut ps) = sql_proofs.lock() {
                     ps.push(msql);
@@ -3630,6 +4502,18 @@ mod tests {
 
     #[test]
     fn test_shard_drain_peer_abort_classification_zero_vs_partial_commit() {
+        let dummy_sh = ShardSpec {
+            shard_id: "s0".to_string(),
+            shard_idx: 0,
+            label: "s0".to_string(),
+            predicate_sql: String::new(),
+            partition_name: String::new(),
+            partition_names: Vec::new(),
+            table_sample_sql: String::new(),
+            status: "pending".to_string(),
+            strategy: "single".to_string(),
+            archive_shard: None,
+        };
         // 1) Peer-aborted shard with 0 committed rows -> stage="peer_abort" (marked pending, zero noise)
         let h_zero = ShardDrainHandle {
             mask_handles: Vec::new(),
@@ -3642,6 +4526,7 @@ mod tests {
             peer_aborted: Arc::new(AtomicBool::new(true)),
             fallback_write_sql: "INSERT INTO t VALUES (...)".to_string(),
             read_stage: "extract".to_string(),
+            shard_metrics: ShardMetrics::from_shard(&dummy_sh),
         };
         let sf_zero = h_zero.join_and_finalize().unwrap_err();
         assert_eq!(sf_zero.stage, "peer_abort");
@@ -3659,6 +4544,7 @@ mod tests {
             peer_aborted: Arc::new(AtomicBool::new(true)),
             fallback_write_sql: "INSERT INTO t VALUES (...)".to_string(),
             read_stage: "extract".to_string(),
+            shard_metrics: ShardMetrics::from_shard(&dummy_sh),
         };
         let sf_partial = h_partial.join_and_finalize().unwrap_err();
         assert_eq!(sf_partial.stage, "write");
@@ -3676,6 +4562,7 @@ mod tests {
             peer_aborted: Arc::new(AtomicBool::new(false)),
             fallback_write_sql: "INSERT INTO t VALUES (...)".to_string(),
             read_stage: "extract".to_string(),
+            shard_metrics: ShardMetrics::from_shard(&dummy_sh),
         };
         assert_eq!(h_empty.join_and_finalize().unwrap(), (0, 0));
     }

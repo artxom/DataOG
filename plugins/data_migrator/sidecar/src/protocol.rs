@@ -239,6 +239,14 @@ pub struct JobEnvelope {
     pub archive_path: String,
     #[serde(default = "default_comp")]
     pub archive_compression: String,
+    #[serde(default)]
+    pub diagnostic_mode: bool,
+    #[serde(default = "default_diag_slow_ms")]
+    pub diagnostic_slow_threshold_ms: u64,
+    #[serde(default = "default_diag_sample_ms")]
+    pub diagnostic_sample_interval_ms: u64,
+    #[serde(default = "default_true")]
+    pub diagnostic_capture_sql: bool,
 }
 
 fn default_proto_v() -> u32 {
@@ -255,6 +263,12 @@ fn default_write_mode() -> String {
 }
 fn default_comp() -> String {
     "zstd".to_string()
+}
+fn default_diag_slow_ms() -> u64 {
+    1000
+}
+fn default_diag_sample_ms() -> u64 {
+    1000
 }
 
 #[derive(Debug, Clone, Deserialize)]

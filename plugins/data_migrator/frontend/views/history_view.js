@@ -133,6 +133,7 @@ export class HistoryView {
           : r.status === "paused" || r.status === "partial"
           ? "dm-dot-warn"
           : "dm-dot-danger";
+      const isDiagItem = Boolean(r.summary?.diagnostic_mode || r.summary?.diagnostic_summary?.enabled);
       leftList.appendChild(
         el(
           "button",
@@ -148,7 +149,12 @@ export class HistoryView {
             "div",
             { className: "dm-flex-between" },
             el("span", { className: "dm-title-sm", text: ACTION_LABELS[r.action_type] || r.action_type }),
-            el("span", { className: `dm-dot ${dotCls}` })
+            el(
+              "div",
+              { className: "dm-flex-row", style: { gap: "5px" } },
+              isDiagItem ? el("span", { className: "dm-tag dm-tag-uat", style: { padding: "1px 6px", fontSize: "10px" }, text: "诊断" }) : null,
+              el("span", { className: `dm-dot ${dotCls}` })
+            )
           ),
           el("div", {
             className: "dm-muted",
@@ -208,13 +214,69 @@ export class HistoryView {
       rawErrors.length > 0 ||
       ["failed", "partial", "aborted", "blocked"].includes(cur.status);
 
-    const openCurDiag = (focusTable = "") =>
+    const openCurDiag = (focusTable = "", initialTab = "") =>
       openDiagnosticLogSheet({
         jobId: cur.job_id || "",
         receiptId: cur.receipt_id,
         initialReport: cur,
         focusTable,
+        initialTab,
       });
+
+    const diagSummary = summary.diagnostic_summary || null;
+    const hasDiag = Boolean(summary.diagnostic_mode || diagSummary?.enabled);
+    if (hasDiag) {
+      const dCounts = diagSummary?.counts || {};
+      const slowCnt = Number(dCounts.slow_events || 0);
+      const retryFb = Number(dCounts.retries || 0) + Number(dCounts.fallbacks || 0);
+      detail.appendChild(
+        el(
+          "div",
+          { className: "dm-diag-summary-strip" },
+          el(
+            "div",
+            { className: "dm-flex-row", style: { minWidth: "0", flex: "1" } },
+            el("span", { className: "dm-tag dm-tag-uat", text: "诊断模式" }),
+            el("span", { className: "dm-title-sm", text: diagSummary?.primary_bottleneck || "底层轨迹已留存" }),
+            el("span", {
+              className: "dm-muted tnum",
+              text: `${Number(dCounts.trace_events || 0)} 条轨迹 · ${slowCnt} 慢 · ${retryFb} 重试/降级`,
+            })
+          ),
+          el(
+            "div",
+            { className: "dm-flex-row" },
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "3px 10px", fontSize: "12px" },
+              text: "性能剖析",
+              onClick: () => openCurDiag("", "perf"),
+            }),
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "3px 10px", fontSize: "12px" },
+              text: "导出慢/错 (.md)",
+              onClick: async (e) => {
+                const btn = e.currentTarget;
+                if (btn.disabled) return;
+                btn.disabled = true;
+                btn.textContent = "导出中...";
+                try {
+                  await migratorApi.downloadReceipt(cur.receipt_id, "md", "slow_errors");
+                } catch (err) {
+                  Toast.error(err.message || "导出诊断报告失败");
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = "导出慢/错 (.md)";
+                }
+              },
+            })
+          )
+        )
+      );
+    }
 
     if (hasFailure) {
       const firstEd = errDetails[0] || null;
@@ -391,13 +453,53 @@ export class HistoryView {
         })
       );
     }
-    footActs.appendChild(
+    const extraFootBtns = [
       el("button", {
         type: "button",
         className: "mac-btn",
-        text: "详细日志",
-        onClick: () => openCurDiag(""),
+        text: hasDiag ? "诊断剖析" : "详细日志",
+        onClick: () => openCurDiag("", hasDiag && !hasFailure ? "perf" : ""),
       }),
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        text: "导出 .md",
+        onClick: async (e) => {
+          const btn = e.currentTarget;
+          if (btn.disabled) return;
+          btn.disabled = true;
+          btn.textContent = "导出中...";
+          try {
+            await migratorApi.downloadReceipt(cur.receipt_id, "md");
+          } catch (err) {
+            Toast.error(err.message || "导出 Markdown 诊断失败");
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "导出 .md";
+          }
+        },
+      }),
+      hasDiag
+        ? el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: "导出 .jsonl",
+            onClick: async (e) => {
+              const btn = e.currentTarget;
+              if (btn.disabled) return;
+              btn.disabled = true;
+              btn.textContent = "导出中...";
+              try {
+                await migratorApi.downloadReceipt(cur.receipt_id, "jsonl");
+              } catch (err) {
+                Toast.error(err.message || "导出 JSONL 轨迹失败");
+              } finally {
+                btn.disabled = false;
+                btn.textContent = "导出 .jsonl";
+              }
+            },
+          })
+        : null,
       el("button", {
         type: "button",
         className: "mac-btn",
@@ -436,26 +538,8 @@ export class HistoryView {
           }
         },
       }),
-      el("button", {
-        type: "button",
-        className: "mac-btn",
-        text: "导出 JSON",
-        onClick: async (e) => {
-          const btn = e.currentTarget;
-          if (btn.disabled) return;
-          btn.disabled = true;
-          btn.textContent = "导出中...";
-          try {
-            await migratorApi.downloadReceipt(cur.receipt_id, "json");
-          } catch (err) {
-            Toast.error(err.message || "导出 JSON 失败");
-          } finally {
-            btn.disabled = false;
-            btn.textContent = "导出 JSON";
-          }
-        },
-      })
-    );
+    ].filter(Boolean);
+    footActs.append(...extraFootBtns);
 
     detail.appendChild(
       el(

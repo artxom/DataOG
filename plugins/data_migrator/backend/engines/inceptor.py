@@ -513,6 +513,15 @@ def _is_broken_transport_exc(err: BaseException) -> bool:
     )
 
 
+def _emit_inceptor_diag(raw_conn: Any, payload: Dict[str, Any]) -> None:
+    cb = getattr(raw_conn, "_dm_diag_cb", None)
+    if cb is not None:
+        try:
+            cb(payload)
+        except Exception:
+            pass
+
+
 def _exec_with_lock_retry(
     raw_conn: Any,
     sql: str,
@@ -532,6 +541,18 @@ def _exec_with_lock_retry(
                 jitter_s = ((threading.get_ident() * 73 + attempt * 41) % 220) / 1000.0
                 wait_s = _LOCK_RETRY_BACKOFFS[attempt] + jitter_s
                 attempt += 1
+                _emit_inceptor_diag(
+                    raw_conn,
+                    {
+                        "level": "WARN",
+                        "stage": "write",
+                        "op": "inceptor_lock_retry",
+                        "duration_ms": int(wait_s * 1000),
+                        "sql": sql,
+                        "message": f"星环锁冲突退避重试第 {attempt} 次 ({int(wait_s * 1000)} ms): {exc}",
+                        "meta": {"attempt": attempt, "backoff_ms": int(wait_s * 1000)},
+                    },
+                )
                 deadline = time.monotonic() + wait_s
                 while time.monotonic() < deadline:
                     if cancel_token is not None and cancel_token.abort_requested:
@@ -1897,8 +1918,25 @@ class InceptorAdapter(BaseProtocolAdapter):
                         _exec_rows_batch(part_clause, raw_rows[mid:], is_dynamic=is_dynamic)
                         return
                     _disable_var_substitute_if_needed(raw_conn, vec_sql)
+                    vec_t0 = time.perf_counter()
                     try:
                         _exec_with_lock_retry(raw_conn, vec_sql, cancel_token=cancel_token)
+                        vec_ms = int((time.perf_counter() - vec_t0) * 1000)
+                        _emit_inceptor_diag(
+                            raw_conn,
+                            {
+                                "level": "DEBUG",
+                                "stage": "write",
+                                "op": "inceptor_explode_batch",
+                                "duration_ms": vec_ms,
+                                "rows": len(raw_rows),
+                                "bytes": len(vec_sql.encode("utf-8", errors="replace")),
+                                "sql": vec_sql,
+                                "message": f"Python 星环 explode 写入 {len(raw_rows)} 行 ({vec_ms} ms)",
+                                "meta": {"mode": "vector_explode", "dynamic_partition": is_dynamic},
+                                "sample_fast": True,
+                            },
+                        )
                         return
                     except JobAbortedError:
                         raise
@@ -1953,9 +1991,34 @@ class InceptorAdapter(BaseProtocolAdapter):
                         if len(raw_rows) >= VECTOR_EXPLODE_MIN_ROWS * 2 and _is_batch_too_large_error(exc):
                             state.shrink_vector_limits(len(raw_rows))
                             mid = len(raw_rows) // 2
+                            _emit_inceptor_diag(
+                                raw_conn,
+                                {
+                                    "level": "WARN",
+                                    "stage": "write",
+                                    "op": "inceptor_batch_bisect",
+                                    "duration_ms": int((time.perf_counter() - vec_t0) * 1000),
+                                    "rows": len(raw_rows),
+                                    "sql": vec_sql,
+                                    "message": f"Python 星环 explode 载荷超限折半 {len(raw_rows)} -> {mid} 行: {exc}",
+                                    "meta": {"from_rows": len(raw_rows), "to_rows": mid},
+                                },
+                            )
                             _exec_rows_batch(part_clause, raw_rows[:mid], is_dynamic=is_dynamic)
                             _exec_rows_batch(part_clause, raw_rows[mid:], is_dynamic=is_dynamic)
                             return
+                        _emit_inceptor_diag(
+                            raw_conn,
+                            {
+                                "level": "WARN",
+                                "stage": "fallback",
+                                "op": "inceptor_explode_downgrade",
+                                "duration_ms": int((time.perf_counter() - vec_t0) * 1000),
+                                "rows": len(raw_rows),
+                                "sql": vec_sql,
+                                "message": f"Python 星环 explode 降级为 UNION ALL: {exc}",
+                            },
+                        )
                         state.vector_explode_disabled = True
 
             union_cap = max(1, state.effective_max_rows(base_max_rows))
@@ -2005,7 +2068,23 @@ class InceptorAdapter(BaseProtocolAdapter):
             cache_key = f"{fq.lower()}|{part_pairs}"
 
             # 同分区并发写互斥（消除同分区 ZooKeeper/Shiva 锁冲突自旋，不同分区 100% 无锁并行）
+            part_lock_t0 = time.perf_counter()
             with state.get_partition_lock(cache_key):
+                lock_wait_ms = int((time.perf_counter() - part_lock_t0) * 1000)
+                if lock_wait_ms >= 10:
+                    _emit_inceptor_diag(
+                        raw_conn,
+                        {
+                            "level": "DEBUG",
+                            "stage": "write",
+                            "op": "inceptor_part_lock_wait",
+                            "duration_ms": lock_wait_ms,
+                            "rows": len(group_rows),
+                            "message": f"同分区互斥锁等待 {lock_wait_ms} ms ({part_pairs}, 批 {len(group_rows)} 行)",
+                            "meta": {"partition": part_pairs},
+                            "sample_fast": True,
+                        },
+                    )
                 if getattr(raw_conn, "_dm_force_dyn_part", False) or state.prefer_dynamic_partition:
                     _flush_dynamic_raw_rows(group_rows)
                     if on_batch_progress is not None:
@@ -2043,6 +2122,18 @@ class InceptorAdapter(BaseProtocolAdapter):
                         raise
 
                     state.stargate_precreate = True
+                    _emit_inceptor_diag(
+                        raw_conn,
+                        {
+                            "level": "WARN",
+                            "stage": "fallback",
+                            "op": "inceptor_stargate_20014",
+                            "duration_ms": 0,
+                            "rows": len(group_rows),
+                            "message": f"星环静态分区不存在 (20014)，自动补分区或切换动态分区 ({part_pairs}): {exc}",
+                            "meta": {"partition": part_pairs},
+                        },
+                    )
                     if state.alter_partition_denied:
                         ensured_ok = False
                         if not add_part_err:

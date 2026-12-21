@@ -3,7 +3,7 @@
   "api_version": "4.0",
   "plugin_id": "data_migrator",
   "name": "数据迁移",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "summary": "高性能跨异构数据库同步、数据对比映射复用、极速归档与轧差验收工作台",
   "author": "artxom",
   "min_platform_version": "4.0.0",
@@ -34,7 +34,8 @@
       "plg_data_migrator_shards",
       "plg_data_migrator_index_backups",
       "plg_data_migrator_audit_receipts",
-      "plg_data_migrator_settings"
+      "plg_data_migrator_settings",
+      "plg_data_migrator_diag_traces"
     ],
     "workspace_meta_keys": [
       "data_migrator_last_src_conn_id",

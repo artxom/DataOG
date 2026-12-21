@@ -21,6 +21,13 @@ class SidecarSettingsPayload(BaseModel):
     default_archive_dir: Optional[str] = None
 
 
+class DiagnosticSettingsPayload(BaseModel):
+    enabled: Optional[bool] = None
+    slow_threshold_ms: Optional[int] = Field(default=None, ge=50, le=60000)
+    sample_interval_ms: Optional[int] = Field(default=None, ge=250, le=10000)
+    capture_sql_preview: Optional[bool] = None
+
+
 class SidecarProbeConnPayload(BaseModel):
     connection_id: str = Field(..., min_length=1, max_length=120)
 
@@ -104,6 +111,7 @@ class JobStartPayload(PreflightPayload):
     title: str = ""
     plan_id: str = ""
     run_sync: bool = False  # 测试或轻量任务可选择同步等待完成
+    diagnostic_mode: Optional[bool] = None
 
 
 class JobStopPayload(BaseModel):
@@ -113,6 +121,7 @@ class JobStopPayload(BaseModel):
 class JobResumePayload(BaseModel):
     mode: str = "unfinished"  # unfinished | failed_only | fresh
     run_sync: bool = False
+    diagnostic_mode: Optional[bool] = None
 
 
 class ReconcilePayload(BaseModel):
@@ -137,6 +146,7 @@ class PlanSavePayload(PreflightPayload):
 class PlanRunPayload(BaseModel):
     variables: Dict[str, Any] = Field(default_factory=dict)
     run_sync: bool = False
+    diagnostic_mode: Optional[bool] = None
 
 
 class ScheduleUpdatePayload(BaseModel):

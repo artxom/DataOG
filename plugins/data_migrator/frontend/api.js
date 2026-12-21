@@ -80,6 +80,17 @@ export const migratorApi = {
       body: { connection_id: connectionId },
     }),
 
+  getDiagnosticSettings: () => requestJson(`${BASE}/diagnostic-settings`),
+  updateDiagnosticSettings: (payload) =>
+    requestJson(`${BASE}/diagnostic-settings`, {
+      method: "PUT",
+      body: payload,
+    }),
+  purgeDiagnosticTraces: (keepLatest = 0) =>
+    requestJson(`${BASE}/diagnostic-traces?keep_latest=${encodeURIComponent(keepLatest)}`, {
+      method: "DELETE",
+    }),
+
   inspectArchive: (archivePath, verifyChecksums = false, opts = {}) =>
     requestJson(
       `${BASE}/archive/inspect`,
@@ -122,17 +133,25 @@ export const migratorApi = {
       withRequestOpts({ trackInRing: false, cache: "no-store" }, opts)
     ),
 
-  getJobDiagnosticLog: (jobId, opts = {}) =>
-    requestJson(
-      `${BASE}/jobs/${encodeURIComponent(jobId)}/diagnostic-log`,
+  getJobDiagnosticLog: (jobId, { includeTrace = true, maxEvents = 4000, ...opts } = {}) => {
+    const qs = new URLSearchParams({
+      include_trace: includeTrace ? "true" : "false",
+      max_events: String(maxEvents || 4000),
+    });
+    return requestJson(
+      `${BASE}/jobs/${encodeURIComponent(jobId)}/diagnostic-log?${qs.toString()}`,
       withRequestOpts({ trackInRing: false, cache: "no-store" }, opts)
-    ),
+    );
+  },
 
-  downloadJobDiagnosticLog: (jobId, fmt = "log") =>
-    downloadApiFile(
-      `${BASE}/jobs/${encodeURIComponent(jobId)}/diagnostic-log/download?fmt=${encodeURIComponent(fmt)}`,
-      { fallbackName: `${jobId}_diagnostic.${fmt}` }
-    ),
+  downloadJobDiagnosticLog: (jobId, fmt = "log", scope = "all") => {
+    const qs = new URLSearchParams({ fmt: String(fmt || "log"), scope: String(scope || "all") });
+    const suffix = scope === "slow_errors" ? "_slow_errors" : "";
+    return downloadApiFile(
+      `${BASE}/jobs/${encodeURIComponent(jobId)}/diagnostic-log/download?${qs.toString()}`,
+      { fallbackName: `${jobId}_diagnostic${suffix}.${fmt}` }
+    );
+  },
 
   streamJobEvents: (jobId, { signal = undefined, onEvent = null } = {}) =>
     streamSseGet(`${BASE}/jobs/${encodeURIComponent(jobId)}/events`, {
@@ -190,11 +209,14 @@ export const migratorApi = {
     requestJson(
       `${BASE}/receipts?limit=${encodeURIComponent(limit)}&action_type=${encodeURIComponent(actionType)}`
     ),
-  downloadReceipt: (receiptId, fmt = "html") =>
-    downloadApiFile(
-      `${BASE}/receipts/${encodeURIComponent(receiptId)}/download?fmt=${encodeURIComponent(fmt)}`,
-      { fallbackName: `${receiptId}.${fmt}` }
-    ),
+  downloadReceipt: (receiptId, fmt = "html", scope = "all") => {
+    const qs = new URLSearchParams({ fmt: String(fmt || "html"), scope: String(scope || "all") });
+    const suffix = scope === "slow_errors" ? "_slow_errors" : "";
+    return downloadApiFile(
+      `${BASE}/receipts/${encodeURIComponent(receiptId)}/download?${qs.toString()}`,
+      { fallbackName: `${receiptId}${suffix}.${fmt}` }
+    );
+  },
 
   listIndexBackups: (pendingOnly = false) =>
     requestJson(`${BASE}/index-backups?pending_only=${pendingOnly ? "true" : "false"}`),

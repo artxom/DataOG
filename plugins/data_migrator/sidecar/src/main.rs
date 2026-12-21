@@ -10,6 +10,7 @@
 //!                        and injecting credentials via DATAOG_SRC_* / DATAOG_TGT_* env vars
 
 mod archive;
+mod diag;
 mod inceptor_wire;
 mod masking;
 mod mysql_wire;
@@ -91,7 +92,8 @@ fn main() {
                     "doris_http_stream_load",
                     "dogarc_multithread_zstd_atomic",
                     "sqlite_wal_bundled",
-                    "connection_handshake_probe"
+                    "connection_handshake_probe",
+                    "diagnostic_trace_v1"
                 ]
             });
             println!("{}", payload);
@@ -368,6 +370,8 @@ fn render_vars(raw: &str, vars: &HashMap<String, String>) -> String {
 fn run_headless_cli(args: &[String]) -> Result<(), String> {
     let mut plan_file = String::new();
     let mut cli_vars: HashMap<String, String> = HashMap::new();
+    let mut cli_diag = false;
+    let mut cli_slow_ms: Option<u64> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -378,6 +382,16 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             "--var" if i + 1 < args.len() => {
                 if let Some((k, v)) = args[i + 1].split_once('=') {
                     cli_vars.insert(k.trim().to_string(), v.trim().to_string());
+                }
+                i += 2;
+            }
+            "--diagnostic" | "--diag" => {
+                cli_diag = true;
+                i += 1;
+            }
+            "--slow-ms" if i + 1 < args.len() => {
+                if let Ok(v) = args[i + 1].parse::<u64>() {
+                    cli_slow_ms = Some(v.clamp(50, 60_000));
                 }
                 i += 2;
             }
@@ -548,6 +562,21 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             perf_cfg.shard_sleep_ms = v;
         }
     }
+
+    let diag_mode = cli_diag
+        || manifest
+            .get("advanced")
+            .and_then(|v| v.get("diagnostic_mode"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+    let diag_slow_ms = cli_slow_ms.unwrap_or_else(|| {
+        manifest
+            .get("advanced")
+            .and_then(|v| v.get("diagnostic_slow_threshold_ms"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(1000)
+            .clamp(50, 60_000)
+    });
 
     let tables = manifest
         .get("tables")
@@ -746,6 +775,10 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             perf: perf_cfg.clone(),
             archive_path: archive_path.clone(),
             archive_compression: archive_comp.clone(),
+            diagnostic_mode: diag_mode,
+            diagnostic_slow_threshold_ms: diag_slow_ms,
+            diagnostic_sample_interval_ms: 1000,
+            diagnostic_capture_sql: true,
         };
 
         let done = execute_job_envelope(&env_job, &emitter, &cancel);

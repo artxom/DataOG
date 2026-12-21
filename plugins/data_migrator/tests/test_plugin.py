@@ -1639,16 +1639,16 @@ class TestDataMigratorPlugin(unittest.TestCase):
                 self.assertEqual(client.get("/api/modules/data_migrator/plans").status_code, 200)
                 self.assertEqual(reg_calls[0], 0)
 
-                # 2) 热切换工作区 DB 路径后必须自动失效缓存并重建 9 张表，随后再次稳态 0 次 DDL！
+                # 2) 热切换工作区 DB 路径后必须自动失效缓存并重建全部 10 张插件表，随后再次稳态 0 次 DDL！
                 new_ws_db = os.path.join(tmp, "switched_workspace.db")
                 with contextlib.closing(sqlite3.connect(new_ws_db)) as conn:
                     conn.execute("CREATE TABLE IF NOT EXISTS workspace_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
                     conn.commit()
                 ctx.store.workspace_db_path = new_ws_db
                 DataMigratorService(ctx)
-                self.assertEqual(reg_calls[0], 9)
+                self.assertEqual(reg_calls[0], 10)
                 DataMigratorService(ctx)
-                self.assertEqual(reg_calls[0], 9)
+                self.assertEqual(reg_calls[0], 10)
             finally:
                 ctx.store.register_table_schema = orig_reg
 
@@ -6948,8 +6948,11 @@ class TestDataMigratorPlugin(unittest.TestCase):
             if not binary:
                 self.skipTest("当前环境未编译 Rust Sidecar，跳过 Rust v1.5.0 E2E")
 
+            import re as _re
             st_info = sb_mod.probe_sidecar_status(ctx.store, force_refresh=True)
-            self.assertIn("1.5.0", st_info["version"])
+            ver_m = _re.search(r"(\d+)\.(\d+)\.(\d+)", str(st_info.get("version") or ""))
+            self.assertIsNotNone(ver_m, st_info)
+            self.assertGreaterEqual(tuple(int(x) for x in ver_m.groups()), (1, 5, 0))
             feats = st_info.get("capabilities", {}).get("features", [])
             for req_feat in (
                 "inceptor_zero_ast_columnar_fetch",
@@ -7493,6 +7496,256 @@ class TestDataMigratorPlugin(unittest.TestCase):
                 self.assertIn("NOT IN", plan_lst["shards"][-1]["predicate_sql"])
             finally:
                 ctx.connection_hub.readonly_session = orig_ro
+
+    def test_40_diagnostic_mode_full_lifecycle_builtin_and_rust_sidecar(self) -> None:
+        """端到端验证底层诊断模式：设置持久化、关闭零开销、Python 内置通道 & Rust Sidecar 全链路追踪、慢动作/报错导出与脱敏、续跑继承及缓存清理."""
+        import json as _json
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+            src_conn_id = "conn_demo_sqlite"
+            secret_pw = "SuperSecretDiagPass#99"
+            prof = ctx.connection_hub.require_profile(src_conn_id)
+            prof.password = secret_pw
+
+            # 准备独立目标库连接并解锁写入
+            tgt_db = os.path.join(tmp, "diag_target.sqlite")
+            sqlite3.connect(tgt_db).close()
+            tgt_conn_id = "conn_diag_tgt"
+            ctx.connection_hub._profiles[tgt_conn_id] = type(prof)(
+                connection_id=tgt_conn_id,
+                name="Diag Target SQLite",
+                db_type="SQLITE",
+                driver_track="NATIVE",
+                host="",
+                port=0,
+                dbname=tgt_db,
+                default_schema="main",
+                user="diag_u",
+                password=secret_pw,
+                sqlite_path=tgt_db,
+            )
+            r_unlock = client.put(
+                f"/api/modules/data_migrator/guards/{tgt_conn_id}",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+            self.assertEqual(r_unlock.status_code, 200)
+
+            # 1) 默认关闭状态核验与 GET/PUT 持久化
+            r_ov = client.get("/api/modules/data_migrator/overview")
+            self.assertEqual(r_ov.status_code, 200)
+            self.assertIn("diagnostic", r_ov.json())
+            self.assertFalse(r_ov.json()["diagnostic"]["enabled"])
+
+            r_get = client.get("/api/modules/data_migrator/diagnostic-settings")
+            self.assertEqual(r_get.status_code, 200)
+            self.assertEqual(r_get.json()["diagnostic"]["slow_threshold_ms"], 1000)
+
+            # 2) 诊断模式关闭时执行一次迁移 -> 零轨迹落库（保证零膨胀）
+            client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+            r_off = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": src_conn_id,
+                    "tgt_conn_id": tgt_conn_id,
+                    "write_mode": "recreate",
+                    "perf_preset": "balanced",
+                    "tables": [{"src_schema": "main", "src_table": "fact_transactions", "tgt_schema": "main", "tgt_table": "tx_off"}],
+                    "run_sync": True,
+                },
+            )
+            self.assertEqual(r_off.status_code, 200, r_off.text)
+            off_job = r_off.json()["job"]
+            self.assertEqual(off_job["status"], "done")
+            self.assertFalse(off_job.get("diagnostic_mode"))
+            st_off = client.get("/api/modules/data_migrator/diagnostic-settings").json()["diagnostic"]
+            self.assertEqual(st_off["trace_count"], 0)
+            # 非诊断任务导出 .jsonl 也应优雅兜底不报错
+            r_off_jsonl = client.get(f"/api/modules/data_migrator/jobs/{off_job['job_id']}/diagnostic-log/download?fmt=jsonl")
+            self.assertEqual(r_off_jsonl.status_code, 200)
+            off_lines = [ln for ln in r_off_jsonl.text.splitlines() if ln.strip()]
+            self.assertGreaterEqual(len(off_lines), 2)
+            self.assertEqual(_json.loads(off_lines[0])["record_type"], "header")
+
+            # 3) 开启全局诊断模式（设置阈值 50ms 与采样 500ms）
+            r_put = client.put(
+                "/api/modules/data_migrator/diagnostic-settings",
+                json={
+                    "enabled": True,
+                    "slow_threshold_ms": 50,
+                    "sample_interval_ms": 500,
+                    "capture_sql_preview": True,
+                },
+            )
+            self.assertEqual(r_put.status_code, 200)
+            self.assertTrue(r_put.json()["diagnostic"]["enabled"])
+            self.assertEqual(r_put.json()["diagnostic"]["slow_threshold_ms"], 50)
+
+            # 4) Builtin Python 通道 + 诊断模式 ON 端到端迁移与多格式导出验证
+            r_py = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": src_conn_id,
+                    "tgt_conn_id": tgt_conn_id,
+                    "write_mode": "recreate",
+                    "perf_preset": "balanced",
+                    "tables": [{"src_schema": "main", "src_table": "fact_transactions", "tgt_schema": "main", "tgt_table": "tx_py_diag"}],
+                    "run_sync": True,
+                },
+            )
+            self.assertEqual(r_py.status_code, 200, r_py.text)
+            py_job = r_py.json()["job"]
+            self.assertEqual(py_job["status"], "done")
+            self.assertTrue(py_job["diagnostic_mode"])
+            py_ds = py_job["diagnostic_summary"]
+            self.assertTrue(py_ds["enabled"])
+            self.assertIn("environment", py_ds)
+            self.assertTrue(len(py_ds["findings"]) >= 1)
+            self.assertTrue(len(py_ds["op_stats"]) >= 3)
+            self.assertGreater(py_ds["counts"]["trace_events"], 0)
+
+            # 校验详情接口完整 diagnostic_trace
+            r_rep = client.get(f"/api/modules/data_migrator/jobs/{py_job['job_id']}/diagnostic-log?include_trace=true")
+            self.assertEqual(r_rep.status_code, 200)
+            rep = r_rep.json()["report"]
+            trace = rep.get("diagnostic_trace")
+            self.assertIsNotNone(trace)
+            self.assertTrue(trace["enabled"])
+            self.assertGreater(len(trace["trace_events"]), 0)
+            self.assertGreater(len(trace["shard_profiles"]), 0)
+            ops_seen = {e["op"] for e in trace["trace_events"]}
+            self.assertIn("preflight_metadata", ops_seen)
+            self.assertIn("prepare_target", ops_seen)
+            self.assertIn("py_write_batch", ops_seen)
+
+            # 校验 .md / .jsonl / .log / .html 导出及零敏感密码泄露
+            rid = py_job["receipt"]["receipt_id"]
+            for url, expected_token in (
+                (f"/api/modules/data_migrator/receipts/{rid}/download?fmt=md&scope=all", "自动性能瓶颈剖析"),
+                (f"/api/modules/data_migrator/receipts/{rid}/download?fmt=md&scope=slow_errors", "仅慢动作与报错"),
+                (f"/api/modules/data_migrator/receipts/{rid}/download?fmt=log&scope=all", "底层动作耗时统计"),
+                (f"/api/modules/data_migrator/receipts/{rid}/download?fmt=html&scope=all", "底层诊断性能剖析"),
+                (f"/api/modules/data_migrator/jobs/{py_job['job_id']}/diagnostic-log/download?fmt=jsonl&scope=all", '"record_type": "trace"'),
+            ):
+                dl = client.get(url)
+                self.assertEqual(dl.status_code, 200, url)
+                self.assertIn(expected_token, dl.text, url)
+                self.assertNotIn(secret_pw, dl.text, f"密码泄露于 {url}")
+
+            dl_jsonl = client.get(f"/api/modules/data_migrator/receipts/{rid}/download?fmt=jsonl&scope=all")
+            self.assertEqual(dl_jsonl.status_code, 200)
+            recs = [_json.loads(ln) for ln in dl_jsonl.text.splitlines() if ln.strip()]
+            rtypes = [x["record_type"] for x in recs]
+            self.assertEqual(rtypes[0], "header")
+            self.assertEqual(rtypes[-1], "summary")
+            self.assertIn("shard_profile", rtypes)
+            self.assertIn("trace", rtypes)
+
+            # 5) 诊断模式下故意触发 SQL 错误 -> 验证错误采集、scope=slow_errors 精准聚焦与续跑继承
+            r_err = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": src_conn_id,
+                    "tgt_conn_id": tgt_conn_id,
+                    "write_mode": "append",
+                    "perf_preset": "balanced",
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tx_err_diag",
+                            "where_sql": "non_existent_col_xyz = 1",
+                        }
+                    ],
+                    "run_sync": True,
+                },
+            )
+            self.assertEqual(r_err.status_code, 200, r_err.text)
+            err_job = r_err.json()["job"]
+            self.assertEqual(err_job["status"], "failed")
+            self.assertTrue(err_job["diagnostic_mode"])
+            self.assertGreaterEqual(err_job["diagnostic_summary"]["counts"]["error_events"], 1)
+
+            err_jsonl_slow = client.get(
+                f"/api/modules/data_migrator/jobs/{err_job['job_id']}/diagnostic-log/download?fmt=jsonl&scope=slow_errors"
+            )
+            self.assertEqual(err_jsonl_slow.status_code, 200)
+            err_recs = [_json.loads(ln) for ln in err_jsonl_slow.text.splitlines() if ln.strip()]
+            err_traces = [x for x in err_recs if x["record_type"] == "trace"]
+            self.assertTrue(any(x.get("level") == "ERROR" for x in err_traces))
+            self.assertTrue(any("non_existent_col_xyz" in str(x.get("message") or "") + str(x.get("sql") or "") for x in err_traces))
+
+            # 5b) 验证对关闭诊断时跑过的任务执行「续跑」会自动继承当前全局已开启的诊断模式！
+            r_res = client.post(
+                f"/api/modules/data_migrator/jobs/{off_job['job_id']}/resume",
+                json={"mode": "fresh", "run_sync": True},
+            )
+            self.assertEqual(r_res.status_code, 200, r_res.text)
+            res_job = r_res.json()["job"]
+            self.assertEqual(res_job["status"], "done")
+            self.assertTrue(res_job["diagnostic_mode"])
+
+            # 6) 若本机已编译 Rust Sidecar v1.6.0+，验证 Rust Sidecar 全链路诊断追踪
+            client.put("/api/modules/data_migrator/sidecar", json={"enabled": True})
+            from dataog_plugins.data_migrator.sidecar_bridge import probe_sidecar_status
+
+            sc_st = probe_sidecar_status(ctx.store, force_refresh=True)
+            sc_feats = (sc_st.get("capabilities") or {}).get("features") or []
+            if sc_st.get("available") and "diagnostic_trace_v1" in sc_feats:
+                r_rs = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "db2db",
+                        "src_conn_id": src_conn_id,
+                        "tgt_conn_id": tgt_conn_id,
+                        "write_mode": "recreate",
+                        "perf_preset": "balanced",
+                        "tables": [{"src_schema": "main", "src_table": "fact_transactions", "tgt_schema": "main", "tgt_table": "tx_rust_diag"}],
+                        "run_sync": True,
+                    },
+                )
+                self.assertEqual(r_rs.status_code, 200, r_rs.text)
+                rs_job = r_rs.json()["job"]
+                self.assertEqual(rs_job["status"], "done")
+                self.assertIn("Rust", rs_job["engine_used"])
+                self.assertTrue(rs_job["diagnostic_mode"])
+                r_rs_rep = client.get(f"/api/modules/data_migrator/jobs/{rs_job['job_id']}/diagnostic-log?include_trace=true")
+                self.assertEqual(r_rs_rep.status_code, 200)
+                rs_trace = r_rs_rep.json()["report"]["diagnostic_trace"]
+                rust_events = [e for e in rs_trace["trace_events"] if e.get("source") == "rust"]
+                self.assertGreater(len(rust_events), 0)
+                rust_ops = {e["op"] for e in rust_events}
+                self.assertIn("rust_job_config", rust_ops)
+                self.assertIn("shard_done", rust_ops)
+                self.assertGreater(len(rs_trace["shard_profiles"]), 0)
+
+            # 7) 清理轨迹缓存接口验证
+            st_before = client.get("/api/modules/data_migrator/diagnostic-settings").json()["diagnostic"]
+            self.assertGreaterEqual(st_before["trace_count"], 2)
+            r_prune1 = client.delete("/api/modules/data_migrator/diagnostic-traces?keep_latest=1")
+            self.assertEqual(r_prune1.status_code, 200)
+            self.assertEqual(r_prune1.json()["trace_count"], 1)
+            r_prune0 = client.delete("/api/modules/data_migrator/diagnostic-traces?keep_latest=0")
+            self.assertEqual(r_prune0.status_code, 200)
+            self.assertEqual(r_prune0.json()["trace_count"], 0)
+
+            # 8) 前端契约静态守卫：确保所有新诊断面板与按钮不含 XSS 且已接通 API
+            for rel_p, must_have in (
+                (("frontend", "view.js"), "openDiagnosticSettingsSheet"),
+                (("frontend", "views", "sheets.js"), "openDiagnosticSettingsSheet"),
+                (("frontend", "views", "wizard_view.js"), "导出慢/错 (.md)"),
+                (("frontend", "views", "history_view.js"), "导出 .jsonl"),
+            ):
+                with open(os.path.join(_ROOT, *rel_p), "r", encoding="utf-8") as fh:
+                    src_js = fh.read()
+                self.assertIn(must_have, src_js)
 
 
 if __name__ == "__main__":

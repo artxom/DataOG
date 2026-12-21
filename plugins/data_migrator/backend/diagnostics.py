@@ -19,11 +19,15 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 STAGE_LABELS: Dict[str, str] = {
     "preflight": "前置体检",
+    "connect": "连接/握手",
     "prepare": "目标建表/清理",
     "index_drop": "卸载二级索引",
     "extract": "源端读取",
     "transform": "字段转换/脱敏",
     "write": "目标写入",
+    "commit": "事务提交",
+    "backpressure": "背压等待",
+    "spill": "硬盘中转",
     "copy_pipe": "COPY 直通",
     "merge": "临时表合并",
     "archive_write": "归档写入",
@@ -604,9 +608,38 @@ def collect_unified_error_details(summary: Dict[str, Any], fallback_error_msg: s
     return out
 
 
-def format_diagnostic_report_text(receipt: Dict[str, Any], *, format_kind: str = "log") -> str:
-    """将审计回执或任务详情渲染为人类可读的详细 `.log` 文本或 `.md` Markdown 诊断报告."""
+def _fmt_bytes_short(nbytes: Any) -> str:
+    b = int(nbytes or 0)
+    if b <= 0:
+        return "-"
+    if b >= 1024 * 1024 * 1024:
+        return f"{b / (1024 * 1024 * 1024):.2f} GB"
+    if b >= 1024 * 1024:
+        return f"{b / (1024 * 1024):.2f} MB"
+    if b >= 1024:
+        return f"{b / 1024:.1f} KB"
+    return f"{b} B"
+
+
+def _is_issue_trace_event(ev: Dict[str, Any], slow_ms: int) -> bool:
+    lv = str(ev.get("level") or "").upper()
+    op = str(ev.get("op") or "").lower()
+    if lv in ("ERROR", "WARN") or bool(ev.get("slow")) or int(ev.get("duration_ms") or 0) >= slow_ms:
+        return True
+    if str(ev.get("stage") or "").lower() == "fallback":
+        return True
+    return any(tok in op for tok in ("retry", "fallback", "downgrade", "bisect", "stargate_20014", "failed"))
+
+
+def format_diagnostic_report_text(
+    receipt: Dict[str, Any],
+    *,
+    format_kind: str = "log",
+    scope: str = "all",
+) -> str:
+    """将审计回执或任务详情渲染为人类可读的详细 `.log` 文本或 `.md` Markdown 诊断报告（原生支持诊断模式深度剖析与慢动作/报错聚焦）."""
     is_md = str(format_kind or "log").strip().lower() in ("md", "markdown")
+    only_slow_err = str(scope or "all").strip().lower() in ("slow_errors", "slow_and_errors", "issues")
     summary = receipt.get("summary") if isinstance(receipt.get("summary"), dict) else {}
     reconcile = receipt.get("reconcile") if isinstance(receipt.get("reconcile"), dict) else {}
     job_meta = summary.get("job_meta") if isinstance(summary.get("job_meta"), dict) else {}
@@ -618,6 +651,14 @@ def format_diagnostic_report_text(receipt: Dict[str, Any], *, format_kind: str =
     fallback_reasons = summary.get("fallback_reasons") or receipt.get("fallback_reasons") or []
     sidecar_stderr = summary.get("sidecar_stderr") or receipt.get("sidecar_stderr") or []
     err_details = collect_unified_error_details(summary, fallback_error_msg=str(receipt.get("error_msg") or ""))
+
+    diag_trace = receipt.get("diagnostic_trace") if isinstance(receipt.get("diagnostic_trace"), dict) else None
+    diag_summary = summary.get("diagnostic_summary") if isinstance(summary.get("diagnostic_summary"), dict) else None
+    diag_data = diag_trace if (diag_trace and diag_trace.get("enabled")) else (
+        diag_summary if (diag_summary and diag_summary.get("enabled")) else None
+    )
+    diag_enabled = bool(diag_data) or bool(summary.get("diagnostic_mode") or job_meta.get("diagnostic_mode"))
+    slow_threshold_ms = int((diag_data or {}).get("slow_threshold_ms") or 1000)
 
     lines: List[str] = []
     rid = str(receipt.get("receipt_id") or "")
@@ -645,16 +686,23 @@ def format_diagnostic_report_text(receipt: Dict[str, Any], *, format_kind: str =
             lines.append(f"[{title}]")
             lines.append("=" * 72)
 
+    scope_tag = "仅慢动作与报错" if only_slow_err else "全量明细"
     if is_md:
         lines.append(f"# Data.O.G 数据迁移详细诊断报告 · {rid or jid}")
     else:
         lines.append("Data.O.G 数据迁移详细诊断日志报告")
         lines.append("=" * 72)
 
+    diag_meta_str = (
+        f"开启 (慢动作阈值 ≥ {slow_threshold_ms} ms · 导出范围: {scope_tag})"
+        if diag_enabled
+        else f"未开启 (导出范围: {scope_tag})"
+    )
     meta_pairs = [
         ("回执编号", rid or "-"),
         ("作业编号", jid or "-"),
         ("最终状态", status or "-"),
+        ("诊断模式", diag_meta_str),
         ("数据源链路", f"{src_label} -> {tgt_label}"),
         ("数据库方言", f"{job_meta.get('src_db_type') or '-'} -> {job_meta.get('tgt_db_type') or '-'}"),
         ("作业模式 / 写入策略", f"{job_meta.get('job_mode') or receipt.get('job_mode') or '-'} / {job_meta.get('write_mode') or receipt.get('write_mode') or '-'}"),
@@ -665,8 +713,187 @@ def format_diagnostic_report_text(receipt: Dict[str, Any], *, format_kind: str =
         ("对象/分片统计", f"表 {done_tables}/{total_tables} 完成 · 分片 {done_shards}/{total_shards} 完成 (失败 {failed_shards_cnt})"),
         ("传输量/吞吐", f"{total_rows:,} 行 · {total_bytes / (1024 * 1024):.2f} MB · 均速 {avg_spd:.2f} MB/s"),
     ]
+    if diag_data:
+        env = diag_data.get("environment") or {}
+        peaks = diag_data.get("peaks") or {}
+        counts = diag_data.get("counts") or {}
+        if env:
+            sc_ver = env.get("sidecar_version") or ("可用" if env.get("sidecar_available") else "未启用")
+            meta_pairs.append(
+                (
+                    "运行环境快照",
+                    f"{env.get('os') or '-'} {env.get('arch') or ''} · {env.get('cpu_count') or '-'} CPU · RAM {env.get('host_ram_mb') or '-'} MB · Python {env.get('python_version') or '-'} · 插件 v{env.get('plugin_version') or '-'} · Sidecar {sc_ver}",
+                )
+            )
+            perf_c = env.get("perf_config") or {}
+            if perf_c:
+                meta_pairs.append(
+                    (
+                        "通道高级参数",
+                        f"内存配额={perf_c.get('memory_budget_mb', '-')}MB · 块={perf_c.get('chunk_bytes_mb', '-')}MB · 提交窗={perf_c.get('commit_bytes_mb', '-')}MB · 硬盘中转={'开' if perf_c.get('disk_spill_enabled') else '关'}({perf_c.get('disk_spill_limit_gb', '-')}GB) · 卸索引={'开' if perf_c.get('drop_indexes') else '关'}",
+                    )
+                )
+        meta_pairs.append(
+            (
+                "资源峰值与采集计数",
+                f"峰值 RSS {peaks.get('rss_mb', 0)} MB · 缓冲 {peaks.get('buffer_mb', 0)} MB · 盘中转 {peaks.get('spill_mb', 0)} MB (溢出 {int(peaks.get('total_spill_chunks') or 0)} 块 / {_fmt_bytes_short(peaks.get('total_spilled_bytes'))}) · 轨迹 {int(counts.get('trace_events') or 0)} 条 (慢 {int(counts.get('slow_events') or 0)} / 报错 {int(counts.get('error_events') or 0)} / 重试 {int(counts.get('retries') or 0)} / 降级 {int(counts.get('fallbacks') or 0)})",
+            )
+        )
     for k, v in meta_pairs:
         lines.append(f"- **{k}**: {v}" if is_md else f"{k}: {v}")
+
+    # 0. 诊断模式性能瓶颈剖析与底层统计
+    if diag_data:
+        findings = diag_data.get("findings") or []
+        if findings:
+            _sec(f"自动性能瓶颈剖析 ({len(findings)} 项结论)")
+            for idx, fd in enumerate(findings, start=1):
+                sev = str(fd.get("severity") or "info").upper()
+                code = str(fd.get("code") or "")
+                title = str(fd.get("title") or "")
+                ev_txt = str(fd.get("evidence") or "")
+                sug = str(fd.get("suggestion") or "")
+                if is_md:
+                    lines.append(f"### #{idx} [{sev}] {title} (`{code}`)")
+                    if ev_txt:
+                        lines.append(f"- **依据**: {ev_txt}")
+                    if sug:
+                        lines.append(f"- **优化建议**: {sug}")
+                else:
+                    lines.append(f"#{idx} [{sev}] [{code}] {title}")
+                    if ev_txt:
+                        lines.append(f"  依据: {ev_txt}")
+                    if sug:
+                        lines.append(f"  建议: {sug}")
+
+        phase_rows = diag_data.get("phase_breakdown") or []
+        if phase_rows:
+            _sec("阶段耗时分布 (Phase Breakdown · 多线程累计耗时)")
+            if is_md:
+                lines.append("| 阶段 | 动作次数 | 累计耗时 (ms) | 占比 | 单次最大 (ms) | 慢动作 | 报错 |")
+                lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+                for pr in phase_rows:
+                    lines.append(
+                        f"| {pr.get('stage_label') or stage_label(pr.get('stage') or '')} (`{pr.get('stage')}`) | {int(pr.get('count') or 0):,} | {int(pr.get('total_ms') or 0):,} | {float(pr.get('pct_share') or 0.0):.1f}% | {int(pr.get('max_ms') or 0):,} | {int(pr.get('slow_count') or 0)} | {int(pr.get('error_count') or 0)} |"
+                    )
+            else:
+                for pr in phase_rows:
+                    lines.append(
+                        f"- {pr.get('stage_label') or stage_label(pr.get('stage') or '')} ({pr.get('stage')}): 次数={int(pr.get('count') or 0):,} · 累计={int(pr.get('total_ms') or 0):,}ms ({float(pr.get('pct_share') or 0.0):.1f}%) · 最大={int(pr.get('max_ms') or 0):,}ms · 慢={int(pr.get('slow_count') or 0)} · 错={int(pr.get('error_count') or 0)}"
+                    )
+
+        op_stats = diag_data.get("op_stats") or []
+        if op_stats:
+            _sec(f"底层动作耗时统计 (Op Stats · 共 {len(op_stats)} 类)")
+            if is_md:
+                lines.append("| 阶段 | 底层动作 | 次数 | 累计 (ms) | 均值 (ms) | P95 (ms) | 最大 (ms) | 慢次 | 报错 | 涉及行数 | 字节 |")
+                lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+                for os_row in op_stats[:40]:
+                    lines.append(
+                        f"| {os_row.get('stage_label') or stage_label(os_row.get('stage') or '')} | `{os_row.get('op')}` | {int(os_row.get('count') or 0):,} | {int(os_row.get('total_ms') or 0):,} | {float(os_row.get('avg_ms') or 0.0):.1f} | {int(os_row.get('p95_ms') or 0):,} | {int(os_row.get('max_ms') or 0):,} | {int(os_row.get('slow_count') or 0)} | {int(os_row.get('error_count') or 0)} | {int(os_row.get('rows') or 0):,} | {_fmt_bytes_short(os_row.get('bytes'))} |"
+                    )
+            else:
+                for os_row in op_stats[:40]:
+                    lines.append(
+                        f"- [{os_row.get('stage')}] {os_row.get('op')}: count={int(os_row.get('count') or 0)} total={int(os_row.get('total_ms') or 0)}ms avg={float(os_row.get('avg_ms') or 0.0):.1f}ms p95={int(os_row.get('p95_ms') or 0)}ms max={int(os_row.get('max_ms') or 0)}ms slow={int(os_row.get('slow_count') or 0)} err={int(os_row.get('error_count') or 0)} rows={int(os_row.get('rows') or 0):,} bytes={_fmt_bytes_short(os_row.get('bytes'))}"
+                    )
+
+        all_shards = diag_data.get("top_slow_shards") or diag_data.get("shard_profiles") or []
+        if only_slow_err:
+            filt_shards = [
+                s for s in all_shards
+                if s.get("status") != "done" or int(s.get("elapsed_ms") or 0) >= slow_threshold_ms or int(s.get("retries") or 0) > 0
+            ]
+            shown_shards = filt_shards if filt_shards else all_shards[:10]
+        else:
+            shown_shards = all_shards[:25]
+        if shown_shards:
+            _sec(f"最慢/异常分片画像 Top {len(shown_shards)} (Shard Profiles)")
+            if is_md:
+                lines.append("| 表 / 分片 | 状态 | 总耗时(ms) | 建连/池 | 源读 | 写批 | 提交 | 反压 | 锁等 | 盘中转 | 重试 | 行数 |")
+                lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+                for sp in shown_shards:
+                    t_lbl = f"{sp.get('table_key') or '-'} / {sp.get('label') or ('#' + str(sp.get('shard_idx', '')))}"
+                    conn_ms = int(sp.get("connect_ms") or 0) + int(sp.get("pool_wait_ms") or 0)
+                    spill_ms = int(sp.get("spill_write_ms") or 0) + int(sp.get("spill_read_ms") or 0)
+                    lines.append(
+                        f"| `{t_lbl}` | {sp.get('status') or '-'} | {int(sp.get('elapsed_ms') or 0):,} | {conn_ms:,} | {int(sp.get('read_ms') or 0):,} | {int(sp.get('write_ms') or 0):,} | {int(sp.get('commit_ms') or 0):,} | {int(sp.get('backpressure_wait_ms') or 0):,} | {int(sp.get('lock_wait_ms') or 0):,} | {spill_ms:,} | {int(sp.get('retries') or 0)} | {int(sp.get('rows_done') or 0):,} |"
+                    )
+            else:
+                for sp in shown_shards:
+                    t_lbl = f"{sp.get('table_key') or '-'} / {sp.get('label') or ('#' + str(sp.get('shard_idx', '')))}"
+                    conn_ms = int(sp.get("connect_ms") or 0) + int(sp.get("pool_wait_ms") or 0)
+                    spill_ms = int(sp.get("spill_write_ms") or 0) + int(sp.get("spill_read_ms") or 0)
+                    lines.append(
+                        f"- [{t_lbl}] status={sp.get('status') or '-'} total={int(sp.get('elapsed_ms') or 0)}ms (conn={conn_ms}ms read={int(sp.get('read_ms') or 0)}ms write={int(sp.get('write_ms') or 0)}ms commit={int(sp.get('commit_ms') or 0)}ms bp={int(sp.get('backpressure_wait_ms') or 0)}ms lock={int(sp.get('lock_wait_ms') or 0)}ms spill={spill_ms}ms) retries={int(sp.get('retries') or 0)} rows={int(sp.get('rows_done') or 0):,}"
+                    )
+                    if sp.get("error_msg"):
+                        lines.append(f"  错误: {sp['error_msg']}")
+
+        slow_ops = diag_data.get("top_slow_ops") or []
+        if only_slow_err:
+            filt_ops = [o for o in slow_ops if int(o.get("duration_ms") or 0) >= slow_threshold_ms or str(o.get("level") or "").upper() in ("ERROR", "WARN")]
+            shown_ops = filt_ops if filt_ops else slow_ops[:15]
+        else:
+            shown_ops = slow_ops[:30]
+        if shown_ops:
+            _sec(f"最慢底层动作明细 Top {len(shown_ops)} (Slowest Operations)")
+            for idx, op_ev in enumerate(shown_ops, start=1):
+                dur_v = int(op_ev.get("duration_ms") or 0)
+                src_tag = str(op_ev.get("source") or "python").upper()
+                stg_l = op_ev.get("stage_label") or stage_label(op_ev.get("stage") or "")
+                sc_str = " / ".join(x for x in (str(op_ev.get("table_key") or ""), str(op_ev.get("shard_label") or "")) if x)
+                flag = " [SLOW]" if (op_ev.get("slow") or dur_v >= slow_threshold_ms) else ""
+                head = f"#{idx} {dur_v:,} ms{flag} | {src_tag} | {stg_l} | {op_ev.get('op')}" + (f" | {sc_str}" if sc_str else "")
+                lines.append(f"- **{head}**" if is_md else f"- {head}")
+                lines.append(
+                    f"  时间={op_ev.get('ts') or '-'} (T+{int(op_ev.get('t_ms') or 0)}ms) · 行={int(op_ev.get('rows') or 0):,} · 字节={_fmt_bytes_short(op_ev.get('bytes'))}"
+                    + (f" · SQL大小={_fmt_bytes_short(op_ev.get('sql_bytes'))}" if int(op_ev.get("sql_bytes") or 0) > 0 else "")
+                    + f" · {op_ev.get('message') or ''}"
+                )
+                if op_ev.get("detail"):
+                    lines.append(f"  详情: {op_ev['detail']}")
+                if op_ev.get("sql"):
+                    if is_md:
+                        lines.append("```sql\n" + str(op_ev["sql"]) + "\n```")
+                    else:
+                        lines.append(f"  SQL: {op_ev['sql']}")
+
+        rf_events = diag_data.get("retry_fallback_events") or []
+        if rf_events:
+            _sec(f"重试、降级与告警事件 ({len(rf_events)} 条)")
+            for ev in rf_events[:80]:
+                sc_str = " / ".join(x for x in (str(ev.get("table_key") or ""), str(ev.get("shard_label") or "")) if x)
+                lines.append(
+                    f"- [{ev.get('ts') or ''}] [{str(ev.get('level') or 'WARN').upper()}] [{str(ev.get('source') or '').upper()}/{ev.get('op') or ''}]"
+                    + (f" [{sc_str}]" if sc_str else "")
+                    + (f" ({int(ev.get('duration_ms') or 0):,} ms)" if int(ev.get("duration_ms") or 0) > 0 else "")
+                    + f" {ev.get('message') or ''}"
+                )
+                if ev.get("detail"):
+                    lines.append(f"  详情: {ev['detail']}")
+
+        tel_series = diag_data.get("telemetry_series") or []
+        if tel_series:
+            step = max(1, len(tel_series) // 35)
+            sampled_tel = tel_series[::step]
+            if tel_series[-1] not in sampled_tel:
+                sampled_tel.append(tel_series[-1])
+            _sec(f"吞吐与资源时间序列采样 (共 {len(tel_series)} 点，展示 {len(sampled_tel)} 点)")
+            if is_md:
+                lines.append("| 相对时间 | 阶段 | 瞬时速率 (MB/s) | 行/s | 读/写并发 | 队列 | 缓冲/RSS/中转 (MB) | 累计写入行 |")
+                lines.append("| ---: | --- | ---: | ---: | --- | ---: | --- | ---: |")
+                for pt in sampled_tel:
+                    t_sec = int(pt.get("t_ms") or 0) / 1000.0
+                    lines.append(
+                        f"| +{t_sec:.1f}s | {pt.get('phase') or '-'} | {float(pt.get('mb_per_sec') or 0.0):.2f} | {int(pt.get('rows_per_sec') or 0):,} | R{int(pt.get('active_readers') or 0)}/W{int(pt.get('active_writers') or 0)} | {int(pt.get('queue_depth') or 0)} | {pt.get('buffer_mb', 0)}/{pt.get('rss_mb', 0)}/{pt.get('spill_mb', 0)} | {int(pt.get('rows_done') or 0):,} |"
+                    )
+            else:
+                for pt in sampled_tel:
+                    t_sec = int(pt.get("t_ms") or 0) / 1000.0
+                    lines.append(
+                        f"- +{t_sec:6.1f}s [{pt.get('phase') or '-'}] {float(pt.get('mb_per_sec') or 0.0):.2f} MB/s ({int(pt.get('rows_per_sec') or 0):,} rows/s) R{int(pt.get('active_readers') or 0)}/W{int(pt.get('active_writers') or 0)} Q={int(pt.get('queue_depth') or 0)} buf={pt.get('buffer_mb', 0)}MB rss={pt.get('rss_mb', 0)}MB spill={pt.get('spill_mb', 0)}MB rows={int(pt.get('rows_done') or 0):,}"
+                    )
 
     # 1. 异常诊断明细
     _sec(f"异常诊断明细 ({len(err_details)} 项)")
@@ -755,26 +982,66 @@ def format_diagnostic_report_text(receipt: Dict[str, Any], *, format_kind: str =
             for te in t.get("errors") or []:
                 lines.append(f"  [异常] {te}")
             proofs = t.get("sql_proofs") or []
-            if proofs:
+            if proofs and not only_slow_err:
                 lines.append(f"  SQL 存证 ({len(proofs)} 条):")
                 for sp in proofs[:20]:
                     lines.append(f"    ; {sp}")
 
-    # 5. 完整执行时间线日志
-    _sec(f"执行时间线日志 ({len(logs)} 条)")
-    if not logs:
-        lines.append("无时间线日志（旧版历史回执未采集细粒度时间线）。")
+    # 5. 底层诊断 Trace 事件明细（仅在开启诊断模式且采集到 trace_events 时输出）
+    trace_events = (diag_data or {}).get("trace_events") or []
+    if trace_events:
+        if only_slow_err:
+            filtered_traces = [ev for ev in trace_events if _is_issue_trace_event(ev, slow_threshold_ms)]
+        else:
+            filtered_traces = trace_events
+        max_render = 1200
+        truncated_note = ""
+        if len(filtered_traces) > max_render:
+            shown_traces = filtered_traces[: max_render // 2] + filtered_traces[-(max_render - max_render // 2) :]
+            truncated_note = f"（共 {len(filtered_traces)} 条，文本报告展示首尾 {max_render} 条，如需全量无截断请导出 .jsonl）"
+        else:
+            shown_traces = filtered_traces
+        _sec(f"底层诊断 Trace 事件流 ({len(shown_traces)} 条 · {scope_tag}){truncated_note}")
+        if not shown_traces:
+            lines.append("当前筛选范围内无匹配的底层 Trace 事件。")
+        else:
+            for ev in shown_traces:
+                ts = str(ev.get("ts") or "")
+                lv = str(ev.get("level") or "DEBUG").upper()
+                src_t = str(ev.get("source") or "py").upper()
+                op_n = str(ev.get("op") or "")
+                dur_v = int(ev.get("duration_ms") or 0)
+                scope_s = " / ".join(x for x in (str(ev.get("table_key") or ""), str(ev.get("shard_label") or "")) if x)
+                dur_part = f" [{dur_v}ms{' SLOW' if ev.get('slow') else ''}]" if dur_v > 0 else ""
+                lines.append(
+                    f"[{ts}] [{lv:<5}] [{src_t}/{op_n}]{dur_part}"
+                    + (f" [{scope_s}]" if scope_s else "")
+                    + f" {ev.get('message') or ''}"
+                )
+                if ev.get("detail"):
+                    lines.append(f"    详情: {ev['detail']}")
+                if ev.get("sql") and (ev.get("slow") or lv in ("ERROR", "WARN")):
+                    lines.append(f"    SQL: {ev['sql']}")
+
+    # 6. 完整执行时间线日志
+    shown_logs = [
+        e for e in logs
+        if (not only_slow_err) or (not isinstance(e, dict)) or str(e.get("level") or "INFO").upper() in ("ERROR", "WARN")
+    ]
+    _sec(f"执行时间线日志 ({len(shown_logs)} 条)")
+    if not shown_logs:
+        lines.append("无匹配的时间线日志。" if only_slow_err else "无时间线日志（旧版历史回执未采集细粒度时间线）。")
     else:
-        for entry in logs:
+        for entry in shown_logs:
             if not isinstance(entry, dict):
                 lines.append(str(entry))
                 continue
             ts = str(entry.get("ts") or "")
             lv = str(entry.get("level") or "INFO").upper()
             stg = str(entry.get("stage_label") or stage_label(entry.get("stage") or ""))
-            scope = " / ".join(x for x in (str(entry.get("table_key") or ""), str(entry.get("shard_label") or "")) if x)
+            scope_l = " / ".join(x for x in (str(entry.get("table_key") or ""), str(entry.get("shard_label") or "")) if x)
             msg = str(entry.get("message") or "")
-            head = f"[{ts}] [{lv:<5}] [{stg}]" + (f" [{scope}]" if scope else "")
+            head = f"[{ts}] [{lv:<5}] [{stg}]" + (f" [{scope_l}]" if scope_l else "")
             lines.append(f"{head} {msg}")
             if entry.get("sqlstate"):
                 lines.append(f"    SQLSTATE: {entry['sqlstate']}")
@@ -785,7 +1052,7 @@ def format_diagnostic_report_text(receipt: Dict[str, Any], *, format_kind: str =
             if entry.get("sql"):
                 lines.append(f"    SQL: {entry['sql']}")
 
-    # 6. 跨库轧差结果
+    # 7. 跨库轧差结果
     if reconcile and isinstance(reconcile.get("tables"), list) and reconcile["tables"]:
         _sec("跨库轧差验收")
         lines.append(f"结论: {'一致' if reconcile.get('matched') else '存在差异'} · 耗时 {int(reconcile.get('elapsed_ms') or 0)} ms")
@@ -798,5 +1065,7 @@ def format_diagnostic_report_text(receipt: Dict[str, Any], *, format_kind: str =
         _sec("完整性存证")
         lines.append(f"SHA-256: {receipt.get('sha256_digest')}")
         lines.append(f"验签状态: {'有效' if receipt.get('digest_valid') else '异常'}")
+
+    return "\n".join(lines) + "\n"
 
     return "\n".join(lines).strip() + "\n"

@@ -42,6 +42,18 @@ from .compare_bridge import (
     try_get_table_metadata,
 )
 from .db_session import get_endpoint_fingerprint, get_profile_summary, open_readonly_conn, open_writable_conn
+from .diag_tracer import (
+    JobDiagnosticTracer,
+    collect_environment_snapshot,
+    get_diagnostic_settings,
+    load_job_trace,
+    load_job_trace_jsonl_text,
+    purge_diag_traces,
+    render_fallback_jsonl_from_report,
+    resolve_effective_diagnostic_config,
+    save_job_trace,
+    update_diagnostic_settings,
+)
 from .diagnostics import (
     build_error_detail_from_text,
     collect_unified_error_details,
@@ -217,6 +229,9 @@ class _LiveJobState:
         mem_budget_mb: int = 1024,
         phase: str = "preparing",
         phase_detail: str = "正在初始化传输通道...",
+        diagnostic_mode: bool = False,
+        diagnostic_slow_threshold_ms: int = 1000,
+        diag_tracer: Optional[JobDiagnosticTracer] = None,
     ) -> None:
         self.lock = threading.Lock()
         self.job_id = job_id
@@ -224,6 +239,9 @@ class _LiveJobState:
         self.src_label = src_label
         self.tgt_label = tgt_label
         self.is_resume = bool(is_resume)
+        self.diagnostic_mode = bool(diagnostic_mode)
+        self.diagnostic_slow_threshold_ms = int(diagnostic_slow_threshold_ms or 1000)
+        self.diag_tracer = diag_tracer
         self.cancel_token = CancelToken()
         self.status = "running"
         self.engine_used = engine_used
@@ -657,12 +675,24 @@ class _LiveJobState:
                 if eff_rps > 0:
                     eta_ms = int(((self.total_estimated_rows - eff_rows) / eff_rps) * 1000)
 
+            diag_counts = self.diag_tracer.live_counters() if (self.diag_tracer and self.diag_tracer.enabled) else {
+                "events": 0,
+                "slow": 0,
+                "errors": 0,
+                "retries": 0,
+                "fallbacks": 0,
+            }
             return {
                 "job_id": self.job_id,
                 "job_mode": self.job_mode,
                 "src_label": self.src_label,
                 "tgt_label": self.tgt_label,
                 "is_resume": self.is_resume,
+                "diagnostic_mode": self.diagnostic_mode,
+                "diagnostic_slow_threshold_ms": self.diagnostic_slow_threshold_ms,
+                "diag_event_count": diag_counts["events"],
+                "diag_slow_count": diag_counts["slow"],
+                "diag_error_count": diag_counts["errors"],
                 "status": self.status,
                 "phase": self.phase,
                 "phase_detail": self.phase_detail,
@@ -753,6 +783,7 @@ class DataMigratorService:
             "plugin_id": "data_migrator",
             "connections": connections,
             "sidecar": sidecar,
+            "diagnostic": get_diagnostic_settings(self.ctx.store),
             "presets": list(PERF_PRESETS.values()),
             "mask_rules": [{"id": k, **v} for k, v in MASK_RULES.items()],
             "write_modes": [
@@ -771,6 +802,28 @@ class DataMigratorService:
             "active_jobs": active_jobs,
             "compare_pair_count": compare_pair_count,
         }
+
+    def get_diagnostic_settings(self) -> Dict[str, Any]:
+        return get_diagnostic_settings(self.ctx.store)
+
+    def update_diagnostic_settings(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        slow_threshold_ms: Optional[int] = None,
+        sample_interval_ms: Optional[int] = None,
+        capture_sql_preview: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return update_diagnostic_settings(
+            self.ctx.store,
+            enabled=enabled,
+            slow_threshold_ms=slow_threshold_ms,
+            sample_interval_ms=sample_interval_ms,
+            capture_sql_preview=capture_sql_preview,
+        )
+
+    def purge_diagnostic_traces(self, *, keep_latest: int = 0) -> Dict[str, Any]:
+        return purge_diag_traces(self.ctx.store, keep_latest=keep_latest)
 
     # =========================================================================
     # 1.5 数据对比共享映射桥接、目标表元数据探测与本地智能配对
@@ -930,7 +983,8 @@ class DataMigratorService:
             "archive_table_meta": None,
         }
 
-    def preflight(self, req: Dict[str, Any]) -> Dict[str, Any]:
+    def preflight(self, req: Dict[str, Any], *, diag_tracer: Optional[JobDiagnosticTracer] = None) -> Dict[str, Any]:
+        pf_t0 = time.perf_counter()
         job_mode = str(req.get("job_mode") or "db2db").strip().lower()
         src_conn_id = str(req.get("src_conn_id") or "").strip()
         tgt_conn_id = str(req.get("tgt_conn_id") or "").strip()
@@ -1090,6 +1144,7 @@ class DataMigratorService:
             ).strip()
 
             # 2) 探测源表与目标表真实元数据
+            meta_t0 = time.perf_counter()
             meta_info = self._get_source_columns(
                 job_mode=job_mode,
                 src_conn_id=src_conn_id,
@@ -1111,6 +1166,15 @@ class DataMigratorService:
             }
             if job_mode != "export" and tgt_conn_id and tgt_table:
                 tgt_meta = try_get_table_metadata(self.ctx, tgt_conn_id, tgt_schema, tgt_table)
+            if diag_tracer is not None and diag_tracer.enabled:
+                diag_tracer.record_op(
+                    "INFO",
+                    "preflight",
+                    "preflight_metadata",
+                    f"元数据探查完成：源 {len(src_cols)} 列 / 目标存在={bool(tgt_meta.get('exists'))} ({len(tgt_meta.get('columns') or [])} 列)",
+                    table_key=f"{src_schema}.{src_table}",
+                    duration_ms=int((time.perf_counter() - meta_t0) * 1000),
+                )
 
             target_exists = bool(tgt_meta.get("exists"))
             use_existing_target_schema = target_exists and eff_write_mode != "recreate"
@@ -1459,6 +1523,7 @@ class DataMigratorService:
                     ],
                 }
             else:
+                sh_plan_t0 = time.perf_counter()
                 shard_plan = plan_table_shards(
                     self.ctx,
                     src_conn_id=src_conn_id,
@@ -1474,6 +1539,21 @@ class DataMigratorService:
                     custom_predicates=spec.get("custom_predicates") or [],
                     variables=variables,
                 )
+                if diag_tracer is not None and diag_tracer.enabled:
+                    diag_tracer.record_op(
+                        "INFO",
+                        "preflight",
+                        "preflight_plan_shards",
+                        f"分片规划完成：{shard_plan.get('strategy_label') or shard_plan.get('strategy_used')} ({len(shard_plan.get('shards') or [])} 片 · 预估 {int(shard_plan.get('estimated_rows') or 0):,} 行)",
+                        table_key=f"{src_schema}.{src_table}",
+                        duration_ms=int((time.perf_counter() - sh_plan_t0) * 1000),
+                        rows=int(shard_plan.get("estimated_rows") or 0),
+                        meta={
+                            "strategy": shard_plan.get("strategy_used"),
+                            "shard_count": len(shard_plan.get("shards") or []),
+                            "highway": highway.get("highway"),
+                        },
+                    )
 
             reconcile_cols = list(spec.get("reconcile_columns") or auto_reconcile_cols[:4])
             est_rows = int(shard_plan.get("estimated_rows") or 0)
@@ -1547,6 +1627,15 @@ class DataMigratorService:
 
         total_est_rows = sum(int(t.get("estimated_rows") or 0) for t in planned_tables)
         total_shards = sum(len(t.get("shards") or []) for t in planned_tables)
+        if diag_tracer is not None and diag_tracer.enabled:
+            diag_tracer.record_op(
+                "INFO",
+                "preflight",
+                "preflight_total",
+                f"前置体检总完成：{len(planned_tables)} 张表 · {total_shards} 片 · 预估 {total_est_rows:,} 行",
+                duration_ms=int((time.perf_counter() - pf_t0) * 1000),
+                rows=total_est_rows,
+            )
 
         src_fp = get_endpoint_fingerprint(src_prof) if src_prof else ""
         tgt_fp = get_endpoint_fingerprint(tgt_prof) if tgt_prof else ""
@@ -1842,6 +1931,20 @@ class DataMigratorService:
                 ),
             )
 
+        diag_cfg = resolve_effective_diagnostic_config(self.ctx.store, req)
+        secret_vals = tuple(
+            str(getattr(p, "password", "") or "")
+            for p in (src_prof, tgt_prof)
+            if p is not None and len(str(getattr(p, "password", "") or "")) >= 3
+        )
+        tracer = JobDiagnosticTracer(
+            job_id,
+            enabled=bool(diag_cfg["enabled"]),
+            slow_threshold_ms=int(diag_cfg["slow_threshold_ms"]),
+            sample_interval_ms=int(diag_cfg["sample_interval_ms"]),
+            capture_sql=bool(diag_cfg["capture_sql_preview"]),
+            secrets=secret_vals,
+        )
         live = _LiveJobState(
             job_id,
             max(1, len(raw_tables)),
@@ -1854,13 +1957,17 @@ class DataMigratorService:
             mem_budget_mb=int(perf_preview.get("memory_budget_mb") or 1024),
             phase="preparing",
             phase_detail="正在分析表结构、规划分片并唤醒高速引擎...",
-        )
-        secret_vals = tuple(
-            str(getattr(p, "password", "") or "")
-            for p in (src_prof, tgt_prof)
-            if p is not None and len(str(getattr(p, "password", "") or "")) >= 3
+            diagnostic_mode=bool(diag_cfg["enabled"]),
+            diagnostic_slow_threshold_ms=int(diag_cfg["slow_threshold_ms"]),
+            diag_tracer=tracer,
         )
         live.set_secrets(secret_vals)
+        if tracer.enabled:
+            live.add_log(
+                "INFO",
+                "preflight",
+                f"底层诊断模式已启用（慢动作阈值 ≥ {tracer.slow_threshold_ms} ms · 采样间隔 {tracer.sample_interval_ms} ms · SQL 预览={'开' if tracer.capture_sql else '关'}）",
+            )
         live.table_states = [
             {
                 "table_key": f"{t.get('src_schema') or 'main'}.{t.get('src_table') or ''}",
@@ -1886,7 +1993,7 @@ class DataMigratorService:
 
         # 同步模式（单元测试用）：同步执行体检与任务
         if req.get("run_sync"):
-            plan = self.preflight(req)
+            plan = self.preflight(req, diag_tracer=tracer)
             self._populate_job_plan_state(
                 job_id=job_id,
                 plan=plan,
@@ -1911,7 +2018,7 @@ class DataMigratorService:
         def _async_bootstrap_and_run() -> None:
             try:
                 live.set_phase("preparing", "正在体检表结构、计算零重叠分片并建立通道...")
-                plan = self.preflight(req)
+                plan = self.preflight(req, diag_tracer=tracer)
                 self._populate_job_plan_state(
                     job_id=job_id,
                     plan=plan,
@@ -1937,18 +2044,38 @@ class DataMigratorService:
                     sqlstate=ed["sqlstate"],
                     hint=ed["hint"],
                 )
+                if tracer.enabled:
+                    tracer.set_environment(
+                        collect_environment_snapshot(
+                            sidecar_status=probe_sidecar_status(self.ctx.store),
+                            perf_cfg=perf_preview,
+                            eff_table_conc=1,
+                        )
+                    )
+                    tracer.record_op(
+                        "ERROR",
+                        "preflight",
+                        "preflight_failed",
+                        ed["message"],
+                        detail=ed["db_detail"] or ed["cause"],
+                        sqlstate=ed["sqlstate"],
+                        sql=ed["sql"],
+                    )
                 snap = live.snapshot()
                 finished_at = _now_str()
-                preflight_summary = {
+                pf_diag_summary = tracer.build_compact_summary(snap["elapsed_ms"]) if tracer.enabled else None
+                preflight_summary: Dict[str, Any] = {
                     "job_meta": {
                         "job_mode": job_mode,
                         "write_mode": write_mode,
                         "perf_preset": perf_preset,
+                        "diagnostic_mode": bool(tracer.enabled),
                         "src_db_type": normalize_dialect(getattr(src_prof, "db_type", "")) if src_prof else "",
                         "tgt_db_type": normalize_dialect(getattr(tgt_prof, "db_type", "")) if tgt_prof else "",
                         "started_at": now_s,
                         "finished_at": finished_at,
                     },
+                    "diagnostic_mode": bool(tracer.enabled),
                     "total_tables": snap["total_tables"],
                     "done_tables": 0,
                     "total_shards": snap["total_shards"],
@@ -1966,13 +2093,15 @@ class DataMigratorService:
                     "logs": snap["logs"],
                     "sidecar_stderr": [],
                 }
+                if pf_diag_summary is not None:
+                    preflight_summary["diagnostic_summary"] = pf_diag_summary
                 # 先落盘 SQLite 终态与审计回执，再切换 live.status 防止 SSE 读到未提交的旧态或空回执！
                 with self.ctx.store.module_db(scope="private") as conn:
                     conn.execute(
                         "UPDATE plg_data_migrator_jobs SET status = 'failed', summary_json = ?, error_msg = ?, elapsed_ms = ?, finished_at = ? WHERE job_id = ?",
                         (json.dumps(preflight_summary, ensure_ascii=False), ed["message"], snap["elapsed_ms"], finished_at, job_id),
                     )
-                record_receipt(
+                rcp = record_receipt(
                     self.ctx.store,
                     action_type="migration" if job_mode == "db2db" else f"archive_{job_mode}",
                     status="failed",
@@ -1984,6 +2113,24 @@ class DataMigratorService:
                     elapsed_ms=snap["elapsed_ms"],
                     summary=preflight_summary,
                 )
+                if tracer.enabled:
+                    try:
+                        save_job_trace(
+                            self.ctx.store,
+                            job_id=job_id,
+                            receipt_id=str(rcp.get("receipt_id") or ""),
+                            tracer=tracer,
+                            job_header={
+                                "status": "failed",
+                                "engine_used": "preparing",
+                                "source_label": src_label,
+                                "target_label": tgt_label,
+                                "job_meta": preflight_summary["job_meta"],
+                            },
+                            total_elapsed_ms=snap["elapsed_ms"],
+                        )
+                    except Exception:
+                        pass
                 with live.lock:
                     live.status = "failed"
                     live.phase = "failed"
@@ -2097,6 +2244,33 @@ class DataMigratorService:
         else:
             table_perf_cfg = dict(perf_cfg)
 
+        tracer = live.diag_tracer if live.diag_tracer is not None else JobDiagnosticTracer(job_id, enabled=False)
+        sample_stop_evt = threading.Event()
+        sample_thread: Optional[threading.Thread] = None
+        if tracer.enabled:
+            tracer.set_secrets(worker_secrets)
+            tracer.set_environment(
+                collect_environment_snapshot(
+                    sidecar_status=probe_sidecar_status(self.ctx.store),
+                    perf_cfg=perf_cfg,
+                    eff_table_conc=eff_table_conc,
+                )
+            )
+            interval_sec = max(0.25, tracer.sample_interval_ms / 1000.0)
+
+            def _py_telemetry_loop() -> None:
+                while not sample_stop_evt.wait(interval_sec):
+                    try:
+                        with live.lock:
+                            sc_recent = (time.perf_counter() - live._last_sidecar_ts) < max(0.8, interval_sec * 1.2)
+                        if not sc_recent:
+                            tracer.record_python_telemetry_sample(live.snapshot())
+                    except Exception:
+                        pass
+
+            sample_thread = threading.Thread(target=_py_telemetry_loop, daemon=True, name=f"dm-diag-{job_id[:6]}")
+            sample_thread.start()
+
         def _on_shard_update(sh_upd: Dict[str, Any]) -> None:
             with shard_db_lock:
                 self._persist_shard_state(sh_upd)
@@ -2177,6 +2351,10 @@ class DataMigratorService:
                 },
                 "archive_path": archive_path,
                 "archive_compression": archive_comp,
+                "diagnostic_mode": bool(tracer.enabled),
+                "diagnostic_slow_threshold_ms": int(tracer.slow_threshold_ms),
+                "diagnostic_sample_interval_ms": int(tracer.sample_interval_ms),
+                "diagnostic_capture_sql": bool(tracer.capture_sql),
             }
 
             tgt_key = f"{tplan['tgt_schema']}.{tplan['tgt_table']}" if tplan.get("tgt_schema") else tplan["tgt_table"]
@@ -2189,6 +2367,10 @@ class DataMigratorService:
                     live.set_phase(str(evt.get("phase") or ""), str(evt.get("detail") or ""))
                 elif kind == "progress":
                     live.apply_sidecar_progress(evt, t_idx=t_idx)
+                elif kind == "diag_trace":
+                    tracer.ingest_rust_trace_event(evt, table_key=tplan["table_key"])
+                elif kind == "diag_telemetry":
+                    tracer.ingest_rust_telemetry_sample(evt, table_key=tplan["table_key"])
                 elif kind == "shard_update":
                     _on_shard_update(evt)
                     if str(evt.get("status") or "") == "failed" and str(evt.get("error_msg") or "").strip():
@@ -2243,6 +2425,15 @@ class DataMigratorService:
                     tgt_key=tgt_key,
                     secrets=worker_secrets,
                 )
+                if tracer.enabled:
+                    tracer.record_op(
+                        "ERROR",
+                        "sidecar",
+                        "sidecar_ipc_exception",
+                        ed["message"],
+                        table_key=tplan["table_key"],
+                        detail=ed["db_detail"] or ed["cause"],
+                    )
                 with live.lock:
                     slot = live._ensure_slot_locked(t_idx)
                     cur_rows = int(slot.get("rows_done") or 0)
@@ -2270,6 +2461,17 @@ class DataMigratorService:
                     f"Rust Sidecar 标准错误输出: {str(done['stderr_tail'])[:500]}",
                     table_key=tplan["table_key"],
                 )
+                if tracer.enabled:
+                    tracer.record_op(
+                        "WARN",
+                        "sidecar",
+                        "sidecar_stderr",
+                        str(done["stderr_tail"])[:500],
+                        source="rust",
+                        table_key=tplan["table_key"],
+                    )
+            if tracer.enabled and isinstance(done.get("diag_summary"), dict):
+                tracer.ingest_rust_diag_summary(done["diag_summary"], table_key=tplan["table_key"])
             final_rows = int(done.get("rows_done") or 0)
             final_bytes = int(done.get("bytes_done") or 0)
             with live.lock:
@@ -2382,6 +2584,15 @@ class DataMigratorService:
             if reason_txt:
                 with job_meta_lock:
                     fallback_reasons.append(f"{tplan['table_key']}: {reason_txt}")
+                if tracer.enabled:
+                    tracer.record_op(
+                        "WARN",
+                        "fallback",
+                        "rust_handshake_fallback",
+                        f"Rust 引擎握手降级至 {fallback_highway}",
+                        table_key=tplan["table_key"],
+                        detail=reason_txt,
+                    )
                 live.add_log(
                     "WARN",
                     "fallback",
@@ -2604,13 +2815,40 @@ class DataMigratorService:
                             exported_shards.append(sh_meta)
                             t_rows += int(sh_meta["rows"])
                             t_bytes += int(sh_meta["bytes"])
+                            sh_ms = int((time.perf_counter() - t0) * 1000)
+                            if tracer.enabled:
+                                tracer.record_op(
+                                    "INFO",
+                                    "archive_write",
+                                    "archive_shard_done",
+                                    f"归档分片完成：{int(sh_meta['rows']):,} 行 / {int(sh_meta['bytes']):,} B ({sh_ms} ms)",
+                                    table_key=tplan["table_key"],
+                                    shard_label=str(sh.get("label") or ""),
+                                    duration_ms=sh_ms,
+                                    rows=int(sh_meta["rows"]),
+                                    bytes_count=int(sh_meta["bytes"]),
+                                    sql=sel_sqls[0] if sel_sqls else "",
+                                )
+                                tracer.record_shard_profile(
+                                    {
+                                        "table_key": tplan["table_key"],
+                                        "shard_idx": int(sh.get("shard_idx") or 0),
+                                        "label": str(sh.get("label") or ""),
+                                        "status": "done",
+                                        "elapsed_ms": sh_ms,
+                                        "rows_done": int(sh_meta["rows"]),
+                                        "bytes_done": int(sh_meta["bytes"]),
+                                        "write_ms": sh_ms,
+                                        "sql": sel_sqls[0] if sel_sqls else "",
+                                    }
+                                )
                             _on_shard_update(
                                 {
                                     **sh,
                                     "status": "done",
                                     "rows_done": sh_meta["rows"],
                                     "bytes_done": sh_meta["bytes"],
-                                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                                    "elapsed_ms": sh_ms,
                                 }
                             )
                         except Exception as exc:
@@ -2628,6 +2866,29 @@ class DataMigratorService:
                                 elapsed_ms=sh_ms,
                                 secrets=worker_secrets,
                             )
+                            if tracer.enabled:
+                                tracer.record_op(
+                                    "ERROR",
+                                    "archive_write",
+                                    "archive_shard_failed",
+                                    ed["message"],
+                                    table_key=tplan["table_key"],
+                                    shard_label=str(sh.get("label") or ""),
+                                    duration_ms=sh_ms,
+                                    sql=ed["sql"],
+                                    sqlstate=ed["sqlstate"],
+                                )
+                                tracer.record_shard_profile(
+                                    {
+                                        "table_key": tplan["table_key"],
+                                        "shard_idx": int(sh.get("shard_idx") or 0),
+                                        "label": str(sh.get("label") or ""),
+                                        "status": "failed",
+                                        "elapsed_ms": sh_ms,
+                                        "error_msg": ed["message"],
+                                        "sql": ed["sql"],
+                                    }
+                                )
                             t_errors.append(ed["message"])
                             t_error_details.append(ed)
                             live.add_error_detail(ed)
@@ -2696,6 +2957,7 @@ class DataMigratorService:
             idx_backup_id = ""
             if perf_cfg.get("drop_indexes") and tplan["write_mode"] != "recreate":
                 live.set_phase("indexing", f"正在备份并临时卸载 {tplan['tgt_table']} 二级索引...")
+                idx_drop_t0 = time.perf_counter()
                 try:
                     bk = backup_and_drop_secondary_indexes(
                         self.ctx,
@@ -2707,6 +2969,15 @@ class DataMigratorService:
                     idx_backup_id = str(bk.get("backup_id") or "")
                     with live.lock:
                         live.table_states[t_idx]["index_backup_id"] = idx_backup_id
+                    if tracer.enabled:
+                        tracer.record_op(
+                            "INFO",
+                            "index_drop",
+                            "drop_secondary_indexes",
+                            f"二级索引卸载完成 (backup_id={idx_backup_id or 'none'})",
+                            table_key=tplan["table_key"],
+                            duration_ms=int((time.perf_counter() - idx_drop_t0) * 1000),
+                        )
                     if idx_backup_id:
                         live.add_log(
                             "INFO",
@@ -2715,6 +2986,15 @@ class DataMigratorService:
                             table_key=tplan["table_key"],
                         )
                 except Exception as idx_exc:
+                    if tracer.enabled:
+                        tracer.record_op(
+                            "WARN",
+                            "index_drop",
+                            "drop_secondary_indexes",
+                            f"临时卸载二级索引跳过: {sanitize_diagnostic_text(idx_exc, secrets=worker_secrets)}",
+                            table_key=tplan["table_key"],
+                            duration_ms=int((time.perf_counter() - idx_drop_t0) * 1000),
+                        )
                     live.add_log(
                         "WARN",
                         "index_drop",
@@ -2893,13 +3173,38 @@ class DataMigratorService:
                                 finally:
                                     live.cancel_token.unregister_handle(hkey)
                             t_rows += sh_rows
+                            sh_ms = int((time.perf_counter() - t0) * 1000)
+                            if tracer.enabled:
+                                tracer.record_op(
+                                    "INFO",
+                                    "archive_read",
+                                    "restore_shard_done",
+                                    f"归档还原分片完成：{sh_rows:,} 行 ({sh_ms} ms)",
+                                    table_key=tplan["table_key"],
+                                    shard_label=str(sh.get("label") or ""),
+                                    duration_ms=sh_ms,
+                                    rows=sh_rows,
+                                    bytes_count=sh_rows * 48,
+                                )
+                                tracer.record_shard_profile(
+                                    {
+                                        "table_key": tplan["table_key"],
+                                        "shard_idx": int(sh.get("shard_idx") or 0),
+                                        "label": str(sh.get("label") or ""),
+                                        "status": "done",
+                                        "elapsed_ms": sh_ms,
+                                        "rows_done": sh_rows,
+                                        "bytes_done": sh_rows * 48,
+                                        "write_ms": sh_ms,
+                                    }
+                                )
                             _on_shard_update(
                                 {
                                     **sh,
                                     "status": "done",
                                     "rows_done": sh_rows,
                                     "bytes_done": sh_rows * 48,
-                                    "elapsed_ms": int((time.perf_counter() - t0) * 1000),
+                                    "elapsed_ms": sh_ms,
                                 }
                             )
                         except Exception as exc:
@@ -2916,6 +3221,31 @@ class DataMigratorService:
                                 elapsed_ms=sh_ms,
                                 secrets=worker_secrets,
                             )
+                            if tracer.enabled:
+                                tracer.record_op(
+                                    "ERROR",
+                                    ed["stage"],
+                                    "restore_shard_failed",
+                                    ed["message"],
+                                    table_key=tplan["table_key"],
+                                    shard_label=str(sh.get("label") or ""),
+                                    duration_ms=sh_ms,
+                                    rows=sh_rows,
+                                    sql=ed["sql"],
+                                    sqlstate=ed["sqlstate"],
+                                )
+                                tracer.record_shard_profile(
+                                    {
+                                        "table_key": tplan["table_key"],
+                                        "shard_idx": int(sh.get("shard_idx") or 0),
+                                        "label": str(sh.get("label") or ""),
+                                        "status": "failed",
+                                        "elapsed_ms": sh_ms,
+                                        "rows_done": sh_rows,
+                                        "error_msg": ed["message"],
+                                        "sql": ed["sql"],
+                                    }
+                                )
                             t_errors.append(ed["message"])
                             t_error_details.append(ed)
                             live.add_error_detail(ed)
@@ -3030,14 +3360,34 @@ class DataMigratorService:
                         hint=str(ev.get("hint") or ""),
                     ),
                     secrets=worker_secrets,
+                    diag_tracer=tracer,
                 )
 
             if idx_backup_id and not res.get("errors") and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
                 live.set_phase("indexing", f"正在恢复 {tplan['tgt_table']} 二级索引...")
+                idx_res_t0 = time.perf_counter()
                 try:
                     restore_index_backup(self.ctx, idx_backup_id)
+                    if tracer.enabled:
+                        tracer.record_op(
+                            "INFO",
+                            "index_restore",
+                            "restore_secondary_indexes",
+                            f"已恢复目标表二级索引 (backup_id={idx_backup_id})",
+                            table_key=tplan["table_key"],
+                            duration_ms=int((time.perf_counter() - idx_res_t0) * 1000),
+                        )
                     live.add_log("INFO", "index_restore", f"已恢复目标表二级索引 (backup_id={idx_backup_id})", table_key=tplan["table_key"])
                 except Exception as r_exc:
+                    if tracer.enabled:
+                        tracer.record_op(
+                            "WARN",
+                            "index_restore",
+                            "restore_secondary_indexes",
+                            f"恢复二级索引异常: {sanitize_diagnostic_text(r_exc, secrets=worker_secrets)}",
+                            table_key=tplan["table_key"],
+                            duration_ms=int((time.perf_counter() - idx_res_t0) * 1000),
+                        )
                     live.add_log("WARN", "index_restore", f"恢复二级索引异常: {sanitize_diagnostic_text(r_exc, secrets=worker_secrets)}", table_key=tplan["table_key"])
 
             res_errors = list(res.get("errors") or [])
@@ -3140,6 +3490,12 @@ class DataMigratorService:
             final_status = "aborted" if live.cancel_token.abort_requested else "failed"
             final_err_msg = ed["message"][:500]
         finally:
+            sample_stop_evt.set()
+            if sample_thread is not None:
+                try:
+                    sample_thread.join(timeout=1.0)
+                except Exception:
+                    pass
             if plan_id:
                 LOCAL_SCHEDULER.release_plan_run(plan_id)
 
@@ -3150,6 +3506,8 @@ class DataMigratorService:
                 f"作业结束，最终状态={final_status}（表 {live.done_tables}/{live.total_tables} · 分片 {live.done_shards}/{live.total_shards} · 失败分片 {live.failed_shards} · 写入 {live.rows_done:,} 行）",
             )
             snap = live.snapshot()
+            if tracer.enabled:
+                tracer.record_python_telemetry_sample(snap)
             failed_shards_detail: List[Dict[str, Any]] = []
             try:
                 with self.ctx.store.module_db(scope="private") as sconn:
@@ -3179,6 +3537,7 @@ class DataMigratorService:
                 "job_mode": job_mode,
                 "write_mode": str(req.get("write_mode") or "append"),
                 "perf_preset": str(req.get("perf_preset") or "balanced"),
+                "diagnostic_mode": bool(tracer.enabled),
                 "src_db_type": str(plan.get("src_db_type") or ""),
                 "tgt_db_type": str(plan.get("tgt_db_type") or ""),
                 "reader_concurrency": int(perf_cfg.get("reader_concurrency") or 1),
@@ -3188,8 +3547,10 @@ class DataMigratorService:
                 "started_at": worker_started_at,
                 "finished_at": finished_at,
             }
-            summary_payload = {
+            diag_compact = tracer.build_compact_summary(snap["elapsed_ms"]) if tracer.enabled else None
+            summary_payload: Dict[str, Any] = {
                 "job_meta": job_meta_obj,
+                "diagnostic_mode": bool(tracer.enabled),
                 "total_tables": snap["total_tables"],
                 "done_tables": snap["done_tables"],
                 "total_shards": snap["total_shards"],
@@ -3208,7 +3569,9 @@ class DataMigratorService:
                 "logs": snap["logs"],
                 "sidecar_stderr": snap["sidecar_stderr"],
             }
-            # 原子化落盘顺序：必须先完成 SQLite 任务终态更新与 SHA-256 审计回执落盘，再切换 live.status，
+            if diag_compact is not None:
+                summary_payload["diagnostic_summary"] = diag_compact
+            # 原子化落盘顺序：必须先完成 SQLite 任务终态更新、SHA-256 审计回执与诊断轨迹落盘，再切换 live.status，
             # 彻底杜绝 SSE 消费者在竞态窗口读到 status=running 或 receipt=None 的问题！
             with self.ctx.store.module_db(scope="private") as conn:
                 conn.execute(
@@ -3240,7 +3603,7 @@ class DataMigratorService:
                 if job_mode == "export"
                 else ("archive_restore" if job_mode == "restore" else "migration")
             )
-            record_receipt(
+            rcp = record_receipt(
                 self.ctx.store,
                 action_type=action_type,
                 status=final_status,
@@ -3252,6 +3615,29 @@ class DataMigratorService:
                 elapsed_ms=snap["elapsed_ms"],
                 summary=summary_payload,
             )
+            if tracer.enabled:
+                try:
+                    save_job_trace(
+                        self.ctx.store,
+                        job_id=job_id,
+                        receipt_id=str(rcp.get("receipt_id") or ""),
+                        tracer=tracer,
+                        job_header={
+                            "receipt_id": str(rcp.get("receipt_id") or ""),
+                            "status": final_status,
+                            "engine_used": snap["engine_used"],
+                            "source_label": plan["source_summary"].get("name", ""),
+                            "target_label": plan["target_summary"].get("name", ""),
+                            "total_rows": snap["rows_done"],
+                            "total_bytes": snap["bytes_done"],
+                            "avg_mb_per_sec": snap["avg_mb_per_sec"],
+                            "failed_shards": snap["failed_shards"],
+                            "job_meta": job_meta_obj,
+                        },
+                        total_elapsed_ms=snap["elapsed_ms"],
+                    )
+                except Exception:
+                    pass
 
             with live.lock:
                 live.status = final_status
@@ -3274,7 +3660,14 @@ class DataMigratorService:
         live.cancel_token.request_graceful_pause()
         return {"ok": True, "mode": "graceful", "message": "已请求安全暂停：在途分片完成后自动停机保留干净断点"}
 
-    def resume_job(self, job_id: str, *, mode: str = "unfinished", run_sync: bool = False) -> Dict[str, Any]:
+    def resume_job(
+        self,
+        job_id: str,
+        *,
+        mode: str = "unfinished",
+        run_sync: bool = False,
+        diagnostic_mode: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         """断点续跑：自动复用原任务配置并在非 fresh 模式下严格跳过清表/删表重建."""
         with self.ctx.store.module_db(scope="private") as conn:
             row = conn.execute("SELECT * FROM plg_data_migrator_jobs WHERE job_id = ?", (job_id,)).fetchone()
@@ -3282,6 +3675,10 @@ class DataMigratorService:
             raise ValueError(f"未找到历史任务记录: {job_id}")
         orig_cfg = json.loads(row["config_json"] or "{}")
         orig_cfg["run_sync"] = run_sync
+        if diagnostic_mode is not None:
+            orig_cfg["diagnostic_mode"] = bool(diagnostic_mode)
+        else:
+            orig_cfg.pop("diagnostic_mode", None)
         is_resume = str(mode or "unfinished").lower() != "fresh"
         return self.start_job(orig_cfg, is_resume=is_resume, resume_from_job_id=job_id, resume_mode=mode)
 
@@ -3339,6 +3736,8 @@ class DataMigratorService:
             "bytes_done": int(d.get("total_bytes") or 0),
             "avg_mb_per_sec": float(d.get("avg_mb_per_sec") or 0.0),
             "elapsed_ms": int(d.get("elapsed_ms") or 0),
+            "diagnostic_mode": bool(summary.get("diagnostic_mode") or (summary.get("job_meta") or {}).get("diagnostic_mode")),
+            "diagnostic_summary": summary.get("diagnostic_summary"),
             "job_meta": summary.get("job_meta") or {},
             "table_states": summary.get("tables") or [],
             "shards": shards,
@@ -3354,8 +3753,14 @@ class DataMigratorService:
             "finished_at": d.get("finished_at", ""),
         }
 
-    def enrich_receipt_diagnostics(self, rcp: Dict[str, Any]) -> Dict[str, Any]:
-        """在不改动原始防篡改记录的前提下，为历史或新回执补齐关联分片错误与统一结构化诊断字段."""
+    def enrich_receipt_diagnostics(
+        self,
+        rcp: Dict[str, Any],
+        *,
+        include_trace: bool = False,
+        max_events: int = 4000,
+    ) -> Dict[str, Any]:
+        """在不改动原始防篡改记录的前提下，为历史或新回执补齐关联分片错误、统一结构化诊断字段及底层诊断轨迹."""
         out = dict(rcp)
         summary = dict(rcp.get("summary") or {})
         jid = str(rcp.get("job_id") or "").strip()
@@ -3379,27 +3784,91 @@ class DataMigratorService:
         if not summary.get("error_details"):
             summary["error_details"] = collect_unified_error_details(summary)
         out["summary"] = summary
+        if include_trace:
+            trace_key = jid or str(rcp.get("receipt_id") or "").strip()
+            trace_bundle = load_job_trace(self.ctx.store, trace_key, max_events=max_events)
+            if trace_bundle is not None:
+                out["diagnostic_trace"] = trace_bundle
         return out
 
-    def get_diagnostic_report(self, job_or_receipt_id: str) -> Dict[str, Any]:
-        """按 job_id 或 receipt_id 返回完整归一化诊断报告对象（供前端详细日志弹窗与导出共用）."""
+    def get_diagnostic_report(
+        self,
+        job_or_receipt_id: str,
+        *,
+        include_trace: bool = True,
+        max_events: int = 4000,
+    ) -> Dict[str, Any]:
+        """按 job_id 或 receipt_id 返回完整归一化诊断报告对象（支持运行中实时抓取与已完工回执，供弹窗与导出共用）."""
         key = str(job_or_receipt_id or "").strip()
         if not key:
             raise ValueError("缺少 job_id 或 receipt_id")
+        with _LIVE_JOBS_LOCK:
+            live = _LIVE_JOBS.get(key)
+        if live is not None:
+            snap = live.snapshot()
+            if snap.get("status") == "running":
+                live_summary: Dict[str, Any] = {
+                    "job_meta": {
+                        "job_mode": snap.get("job_mode", "db2db"),
+                        "diagnostic_mode": bool(snap.get("diagnostic_mode")),
+                    },
+                    "diagnostic_mode": bool(snap.get("diagnostic_mode")),
+                    "total_tables": snap.get("total_tables", 0),
+                    "done_tables": snap.get("done_tables", 0),
+                    "total_shards": snap.get("total_shards", 0),
+                    "done_shards": snap.get("done_shards", 0),
+                    "failed_shards": snap.get("failed_shards", 0),
+                    "total_rows": snap.get("rows_done", 0),
+                    "total_bytes": snap.get("bytes_done", 0),
+                    "avg_mb_per_sec": snap.get("avg_mb_per_sec", 0.0),
+                    "tables": snap.get("table_states") or [],
+                    "errors": [snap["error_msg"]] if snap.get("error_msg") else [],
+                    "error_details": snap.get("error_details") or [],
+                    "failed_shards_detail": [s for s in (snap.get("shards") or []) if s.get("status") == "failed"],
+                    "fallback_reasons": [],
+                    "logs": snap.get("logs") or [],
+                    "sidecar_stderr": snap.get("sidecar_stderr") or [],
+                }
+                out_live: Dict[str, Any] = {
+                    "receipt_id": "",
+                    "job_id": snap.get("job_id") or key,
+                    "action_type": "migration" if snap.get("job_mode") == "db2db" else f"archive_{snap.get('job_mode', 'export')}",
+                    "engine_used": snap.get("engine_used", ""),
+                    "source_label": snap.get("src_label", ""),
+                    "target_label": snap.get("tgt_label", ""),
+                    "status": "running",
+                    "elapsed_ms": snap.get("elapsed_ms", 0),
+                    "summary": live_summary,
+                    "reconcile": {},
+                    "sha256_digest": "",
+                    "digest_valid": False,
+                    "created_at": "",
+                }
+                if include_trace and live.diag_tracer is not None and live.diag_tracer.enabled:
+                    out_live["diagnostic_trace"] = live.diag_tracer.build_full_trace_bundle(
+                        snap.get("elapsed_ms", 0),
+                        max_events=max_events,
+                    )
+                    live_summary["diagnostic_summary"] = live.diag_tracer.build_compact_summary(snap.get("elapsed_ms", 0))
+                return out_live
+
         rcp = get_receipt(self.ctx.store, key)
         if rcp is not None:
-            return self.enrich_receipt_diagnostics(rcp)
+            return self.enrich_receipt_diagnostics(rcp, include_trace=include_trace, max_events=max_events)
         detail = self.get_job_detail(key)
         if isinstance(detail.get("receipt"), dict) and detail["receipt"].get("receipt_id"):
-            return self.enrich_receipt_diagnostics(detail["receipt"])
+            return self.enrich_receipt_diagnostics(detail["receipt"], include_trace=include_trace, max_events=max_events)
         summary_obj = {
             "job_meta": detail.get("job_meta") or {
                 "job_mode": detail.get("job_mode", "db2db"),
                 "write_mode": detail.get("write_mode", "append"),
                 "perf_preset": detail.get("perf_preset", "balanced"),
+                "diagnostic_mode": bool(detail.get("diagnostic_mode")),
                 "started_at": detail.get("started_at", ""),
                 "finished_at": detail.get("finished_at", ""),
             },
+            "diagnostic_mode": bool(detail.get("diagnostic_mode")),
+            "diagnostic_summary": detail.get("diagnostic_summary"),
             "total_tables": detail.get("total_tables", 0),
             "done_tables": detail.get("done_tables", 0),
             "total_shards": detail.get("total_shards", 0),
@@ -3422,7 +3891,7 @@ class DataMigratorService:
             summary_obj["error_details"] = collect_unified_error_details(
                 summary_obj, fallback_error_msg=str(detail.get("error_msg") or "")
             )
-        return {
+        out_job: Dict[str, Any] = {
             "receipt_id": "",
             "job_id": detail.get("job_id") or key,
             "action_type": "migration" if detail.get("job_mode") == "db2db" else f"archive_{detail.get('job_mode', 'export')}",
@@ -3437,6 +3906,42 @@ class DataMigratorService:
             "digest_valid": False,
             "created_at": detail.get("finished_at") or detail.get("started_at") or "",
         }
+        if include_trace:
+            tb = load_job_trace(self.ctx.store, str(detail.get("job_id") or key), max_events=max_events)
+            if tb is not None:
+                out_job["diagnostic_trace"] = tb
+        return out_job
+
+    def export_diagnostic_jsonl(self, job_or_receipt_id: str, *, scope: str = "all") -> str:
+        """导出零截断 JSONL 底层执行明细流（支持运行中任务、已存 Gzip 轨迹及普通任务兜底）."""
+        key = str(job_or_receipt_id or "").strip()
+        if not key:
+            raise ValueError("缺少 job_id 或 receipt_id")
+        with _LIVE_JOBS_LOCK:
+            live = _LIVE_JOBS.get(key)
+        if live is not None and live.diag_tracer is not None and live.diag_tracer.enabled:
+            snap = live.snapshot()
+            if snap.get("status") == "running":
+                return live.diag_tracer.render_jsonl(
+                    {
+                        "status": "running",
+                        "engine_used": snap.get("engine_used", ""),
+                        "source_label": snap.get("src_label", ""),
+                        "target_label": snap.get("tgt_label", ""),
+                    },
+                    snap.get("elapsed_ms", 0),
+                    scope=scope,
+                )
+        stored = load_job_trace_jsonl_text(self.ctx.store, key, scope=scope)
+        if stored is not None:
+            return stored
+        rcp = get_receipt(self.ctx.store, key)
+        if rcp and rcp.get("job_id"):
+            stored = load_job_trace_jsonl_text(self.ctx.store, str(rcp["job_id"]), scope=scope)
+            if stored is not None:
+                return stored
+        report = self.get_diagnostic_report(key, include_trace=False)
+        return render_fallback_jsonl_from_report(report, scope=scope)
 
     # =========================================================================
     # 4. 跨库一键轧差核对
@@ -3823,11 +4328,18 @@ class DataMigratorService:
             cur = conn.execute("DELETE FROM plg_data_migrator_plans WHERE plan_id = ?", (plan_id,))
             return bool(cur.rowcount)
 
-    def run_plan(self, plan_id: str, *, variables: Optional[Dict[str, Any]] = None, run_sync: bool = False) -> Dict[str, Any]:
+    def run_plan(
+        self,
+        plan_id: str,
+        *,
+        variables: Optional[Dict[str, Any]] = None,
+        run_sync: bool = False,
+        diagnostic_mode: Optional[bool] = None,
+    ) -> Dict[str, Any]:
         plan = self.get_plan(plan_id)
         merged_vars = dict(plan.get("variables") or {})
         merged_vars.update(variables or {})
-        req = {
+        req: Dict[str, Any] = {
             "plan_id": plan_id,
             "title": plan["name"],
             "job_mode": plan["job_mode"],
@@ -3842,6 +4354,8 @@ class DataMigratorService:
             "tables": plan["tables"],
             "run_sync": run_sync,
         }
+        if diagnostic_mode is not None:
+            req["diagnostic_mode"] = bool(diagnostic_mode)
         return self.start_job(req)
 
     def export_plan_cli(self, plan_id: str) -> Dict[str, Any]:
