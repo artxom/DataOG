@@ -51,10 +51,8 @@ jobs:
     outputs:
       plugins_json: ${{ steps.detect.outputs.plugins_json }}
       has_plugins: ${{ steps.detect.outputs.has_plugins }}
-      sidecar_core_matrix_json: ${{ steps.sidecar_detect.outputs.sidecar_core_matrix_json }}
-      has_sidecars_core: ${{ steps.sidecar_detect.outputs.has_sidecars_core }}
-      sidecar_macos_matrix_json: ${{ steps.sidecar_detect.outputs.sidecar_macos_matrix_json }}
-      has_sidecars_macos: ${{ steps.sidecar_detect.outputs.has_sidecars_macos }}
+      sidecar_matrix_json: ${{ steps.sidecar_detect.outputs.sidecar_matrix_json }}
+      has_sidecars: ${{ steps.sidecar_detect.outputs.has_sidecars }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -78,7 +76,7 @@ jobs:
             --input-plugin "${{ inputs.plugin_id || 'all' }}" \
             --github-output "$GITHUB_OUTPUT"
 
-      - name: Detect Rust Sidecar build matrix
+      - name: Detect Rust Sidecar build matrix (Windows x64 only)
         id: sidecar_detect
         env:
           PLUGINS_JSON: ${{ steps.detect.outputs.plugins_json }}
@@ -87,15 +85,10 @@ jobs:
           import json, os, re
 
           plugins = json.loads(os.environ.get("PLUGINS_JSON") or "[]")
-          core_targets = [
+          targets = [
               ("windows-latest", "windows-x64", ".exe"),
-              ("ubuntu-latest", "linux-x64", ""),
           ]
-          macos_targets = [
-              ("macos-latest", "macos-arm64", ""),
-          ]
-          core_matrix = []
-          macos_matrix = []
+          matrix = []
           for pid in plugins:
               cargo_toml = os.path.join("plugins", pid, "sidecar", "Cargo.toml")
               if not os.path.isfile(cargo_toml):
@@ -108,16 +101,8 @@ jobs:
                       bin_name = m.group(1).strip()
               except Exception:
                   pass
-              for runner_os, plat, ext in core_targets:
-                  core_matrix.append({
-                      "plugin": pid,
-                      "os": runner_os,
-                      "platform": plat,
-                      "bin_src": f"{bin_name}{ext}",
-                      "bin_dst": f"{bin_name}-{plat}{ext}",
-                  })
-              for runner_os, plat, ext in macos_targets:
-                  macos_matrix.append({
+              for runner_os, plat, ext in targets:
+                  matrix.append({
                       "plugin": pid,
                       "os": runner_os,
                       "platform": plat,
@@ -125,16 +110,12 @@ jobs:
                       "bin_dst": f"{bin_name}-{plat}{ext}",
                   })
 
-          has_core = "true" if core_matrix else "false"
-          has_macos = "true" if macos_matrix else "false"
-          core_payload = json.dumps(core_matrix, ensure_ascii=False)
-          macos_payload = json.dumps(macos_matrix, ensure_ascii=False)
-          print(f"[SIDECAR-DETECT] core={len(core_matrix)} macos={len(macos_matrix)}")
+          has_sc = "true" if matrix else "false"
+          payload = json.dumps(matrix, ensure_ascii=False)
+          print(f"[SIDECAR-DETECT] windows_x64={len(matrix)}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"sidecar_core_matrix_json={core_payload}\n")
-              out.write(f"has_sidecars_core={has_core}\n")
-              out.write(f"sidecar_macos_matrix_json={macos_payload}\n")
-              out.write(f"has_sidecars_macos={has_macos}\n")
+              out.write(f"sidecar_matrix_json={payload}\n")
+              out.write(f"has_sidecars={has_sc}\n")
           PY
 
   validate-and-test:
@@ -204,11 +185,11 @@ jobs:
             python3 tools/ci_plugin_runner.py verify "${{ matrix.plugin }}"
           fi
 
-  build-sidecar-core:
+  build-sidecar:
     name: Build Sidecar (${{ matrix.item.plugin }} / ${{ matrix.item.platform }})
     needs: detect
     if: >-
-      needs.detect.outputs.has_sidecars_core == 'true' &&
+      needs.detect.outputs.has_sidecars == 'true' &&
       (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ matrix.item.os }}
     permissions:
@@ -216,7 +197,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        item: ${{ fromJson(needs.detect.outputs.sidecar_core_matrix_json) }}
+        item: ${{ fromJson(needs.detect.outputs.sidecar_matrix_json) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -230,7 +211,7 @@ jobs:
           workspaces: plugins/${{ matrix.item.plugin }}/sidecar -> target
           key: sidecar-${{ matrix.item.plugin }}-${{ matrix.item.platform }}
 
-      - name: Build & smoke-test native Rust Sidecar
+      - name: Build & smoke-test native Rust Sidecar (Windows x64)
         shell: bash
         run: |
           set -euo pipefail
@@ -239,59 +220,6 @@ jobs:
           cargo build --release
           mkdir -p dist_sidecar
           cp "target/release/${{ matrix.item.bin_src }}" "dist_sidecar/${{ matrix.item.bin_dst }}"
-          if [ "${{ matrix.item.os }}" != "windows-latest" ]; then
-            chmod +x "dist_sidecar/${{ matrix.item.bin_dst }}"
-          fi
-          "./dist_sidecar/${{ matrix.item.bin_dst }}" --version
-          "./dist_sidecar/${{ matrix.item.bin_dst }}" --capabilities
-          "./dist_sidecar/${{ matrix.item.bin_dst }}" selftest
-          ls -lh "dist_sidecar/${{ matrix.item.bin_dst }}"
-
-      - name: Upload compiled Sidecar binary artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: sidecar-${{ matrix.item.plugin }}-${{ matrix.item.platform }}
-          path: plugins/${{ matrix.item.plugin }}/sidecar/dist_sidecar/${{ matrix.item.bin_dst }}
-          if-no-files-found: error
-          retention-days: 30
-
-  build-sidecar-macos:
-    name: Build Sidecar (${{ matrix.item.plugin }} / ${{ matrix.item.platform }})
-    needs: detect
-    if: >-
-      needs.detect.outputs.has_sidecars_macos == 'true' &&
-      (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
-    runs-on: ${{ matrix.item.os }}
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        item: ${{ fromJson(needs.detect.outputs.sidecar_macos_matrix_json) }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: plugins/${{ matrix.item.plugin }}/sidecar -> target
-          key: sidecar-${{ matrix.item.plugin }}-${{ matrix.item.platform }}
-
-      - name: Build & smoke-test native Rust Sidecar
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "plugins/${{ matrix.item.plugin }}/sidecar"
-          cargo test --release
-          cargo build --release
-          mkdir -p dist_sidecar
-          cp "target/release/${{ matrix.item.bin_src }}" "dist_sidecar/${{ matrix.item.bin_dst }}"
-          chmod +x "dist_sidecar/${{ matrix.item.bin_dst }}"
           "./dist_sidecar/${{ matrix.item.bin_dst }}" --version
           "./dist_sidecar/${{ matrix.item.bin_dst }}" --capabilities
           "./dist_sidecar/${{ matrix.item.bin_dst }}" selftest
@@ -310,13 +238,13 @@ jobs:
     needs:
       - detect
       - validate-and-test
-      - build-sidecar-core
+      - build-sidecar
     if: >-
       always() &&
       !cancelled() &&
       needs.detect.result == 'success' &&
       needs.validate-and-test.result == 'success' &&
-      (needs.build-sidecar-core.result == 'success' || needs.build-sidecar-core.result == 'skipped') &&
+      (needs.build-sidecar.result == 'success' || needs.build-sidecar.result == 'skipped') &&
       github.event_name != 'pull_request' &&
       needs.detect.outputs.has_plugins == 'true'
     runs-on: ubuntu-latest
@@ -388,22 +316,22 @@ jobs:
             --skip-verify
           ls -lh "dist_plugins/${{ matrix.plugin }}"
 
-      - name: Download compiled Rust Sidecar binaries
+      - name: Download compiled Rust Sidecar binary (Windows x64)
         if: >-
           steps.sign_check.outputs.can_pack == 'true' &&
           steps.meta.outputs.has_sidecar == 'true' &&
-          needs.build-sidecar-core.result == 'success'
+          needs.build-sidecar.result == 'success'
         uses: actions/download-artifact@v4
         with:
           pattern: sidecar-${{ matrix.plugin }}-*
           path: dist_plugins/${{ matrix.plugin }}
           merge-multiple: true
 
-      - name: Update SHA256SUMS.txt with Sidecar binaries
+      - name: Update SHA256SUMS.txt with Sidecar binary
         if: >-
           steps.sign_check.outputs.can_pack == 'true' &&
           steps.meta.outputs.has_sidecar == 'true' &&
-          needs.build-sidecar-core.result == 'success'
+          needs.build-sidecar.result == 'success'
         run: |
           python3 - <<'PY'
           import hashlib, os
@@ -498,17 +426,9 @@ jobs:
               if [ -f "${OUT}/data-migrator-worker-windows-x64.exe" ]; then
                 echo "  - Windows x64：\`data-migrator-worker-windows-x64.exe\`"
               fi
-              if [ -f "${OUT}/data-migrator-worker-linux-x64" ]; then
-                echo "  - Linux x64：\`data-migrator-worker-linux-x64\`"
-              fi
-              if [ -f "${OUT}/data-migrator-worker-macos-arm64" ]; then
-                echo "  - macOS Apple Silicon：\`data-migrator-worker-macos-arm64\`"
-              else
-                echo "  - macOS Apple Silicon：\`data-migrator-worker-macos-arm64\`（若 macOS Runner 正在排队，编完后将自动追加至此 Release）"
-              fi
               echo ""
               echo "### 启用 Rust Sidecar 方式（二选一，零配置）"
-              echo "1. 在「数据迁移」插件右上角点击 **「内置通道 / Rust 极速」→「导入引擎二进制」** 上传对应平台可执行文件，自动校验并托管安装；"
+              echo "1. 在「数据迁移」插件右上角点击 **「内置通道 / Rust 极速」→「导入引擎二进制」** 上传 \`data-migrator-worker-windows-x64.exe\`，自动校验并托管安装；"
               echo "2. 或直接将 \`data-migrator-worker-windows-x64.exe\` 放到 \`DataOG.exe\` 同级目录或 \`plugins/\` 目录下，插件自动发现启用。"
             fi
             echo ""
@@ -528,112 +448,3 @@ jobs:
               --title "Plugin: ${PNAME} (${PID}) v${VER}" \
               --notes-file "${NOTES_FILE}"
           fi
-
-  attach-macos-sidecar:
-    name: Attach macOS Sidecar (${{ matrix.item.plugin }})
-    needs:
-      - detect
-      - pack-and-release
-      - build-sidecar-macos
-    if: >-
-      needs.detect.result == 'success' &&
-      needs.pack-and-release.result == 'success' &&
-      needs.build-sidecar-macos.result == 'success' &&
-      needs.detect.outputs.has_sidecars_macos == 'true' &&
-      (github.ref_type == 'tag' || inputs.create_release == true)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        item: ${{ fromJson(needs.detect.outputs.sidecar_macos_matrix_json) }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Read plugin metadata
-        id: meta
-        run: |
-          python3 - <<'PY'
-          import json, os
-          pid = "${{ matrix.item.plugin }}"
-          with open(f"plugins/{pid}/plugin.json", "r", encoding="utf-8") as fh:
-              m = json.load(fh)
-          ver = str(m["version"]).strip()
-          name = str(m.get("name") or pid).strip()
-          tag = f"plugin/{pid}/v{ver}"
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"plugin_id={pid}\n")
-              out.write(f"plugin_name={name}\n")
-              out.write(f"version={ver}\n")
-              out.write(f"tag_name={tag}\n")
-          PY
-
-      - name: Download macOS Sidecar artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: sidecar-${{ matrix.item.plugin }}-${{ matrix.item.platform }}
-          path: dist_macos
-
-      - name: Upload macOS Sidecar and refresh SHA256SUMS on GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          PID="${{ steps.meta.outputs.plugin_id }}"
-          PNAME="${{ steps.meta.outputs.plugin_name }}"
-          VER="${{ steps.meta.outputs.version }}"
-          TAG="${{ steps.meta.outputs.tag_name }}"
-          BIN_DST="${{ matrix.item.bin_dst }}"
-
-          gh release download "${TAG}" -p SHA256SUMS.txt -D dist_macos --clobber || true
-          python3 - <<'PY'
-          import hashlib, os
-
-          out_dir = "dist_macos"
-          bin_dst = "${{ matrix.item.bin_dst }}"
-          sum_path = os.path.join(out_dir, "SHA256SUMS.txt")
-          lines = []
-          if os.path.isfile(sum_path):
-              for ln in open(sum_path, "r", encoding="utf-8"):
-                  s = ln.strip()
-                  if not s:
-                      continue
-                  parts = s.split()
-                  if len(parts) >= 2 and parts[-1] == bin_dst:
-                      continue
-                  lines.append(s)
-
-          h = hashlib.sha256()
-          with open(os.path.join(out_dir, bin_dst), "rb") as fh:
-              for chunk in iter(lambda: fh.read(65536), b""):
-                  h.update(chunk)
-          lines.append(f"{h.hexdigest()}  {bin_dst}")
-          with open(sum_path, "w", encoding="utf-8") as fh:
-              fh.write("\n".join(lines) + "\n")
-          PY
-
-          gh release upload "${TAG}" "dist_macos/${BIN_DST}" "dist_macos/SHA256SUMS.txt" --clobber
-
-          NOTES_FILE="$(mktemp)"
-          {
-            echo "## ${PNAME} (\`${PID}\`) v${VER}"
-            echo ""
-            echo "### 产物清单"
-            echo "- **插件安装包**：\`DataOG-Plugin-${PID}-v${VER}.dogapp\` / \`DataOG-Plugin-${PID}-v${VER}.zip\`（通过 Data.O.G 插件管理上传安装或放入 \`plugins/\` 目录自动吸纳）"
-            echo "- **Rust Sidecar 原生极速执行器（可选但强烈推荐）**："
-            echo "  - Windows x64：\`data-migrator-worker-windows-x64.exe\`"
-            echo "  - macOS Apple Silicon：\`data-migrator-worker-macos-arm64\`"
-            echo "  - Linux x64：\`data-migrator-worker-linux-x64\`"
-            echo ""
-            echo "### 启用 Rust Sidecar 方式（二选一，零配置）"
-            echo "1. 在「数据迁移」插件右上角点击 **「内置通道 / Rust 极速」→「导入引擎二进制」** 上传对应平台可执行文件，自动校验并托管安装；"
-            echo "2. 或直接将 \`data-migrator-worker-windows-x64.exe\` 放到 \`DataOG.exe\` 同级目录或 \`plugins/\` 目录下，插件自动发现启用。"
-            echo ""
-            echo "### SHA-256 校验摘要"
-            echo '```text'
-            cat "dist_macos/SHA256SUMS.txt"
-            echo '```'
-          } > "${NOTES_FILE}"
-          gh release edit "${TAG}" --title "Plugin: ${PNAME} (${PID}) v${VER}" --notes-file "${NOTES_FILE}"

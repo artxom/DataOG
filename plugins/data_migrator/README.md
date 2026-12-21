@@ -28,7 +28,7 @@ python3 tools/ci_plugin_runner.py verify data_migrator
 # 3. 热挂载到本机真实 Data.O.G 联调真实数据库
 python3 app.py --dev-plugin plugins/data_migrator
 
-# 4. 触发 GitHub Actions 独立插件签名打包与多平台 Rust Sidecar (.exe / macOS / Linux) Release 发布
+# 4. 触发 GitHub Actions 独立插件签名打包与 Windows x64 Rust Sidecar (.exe) Release 发布
 git tag -a plugin/data_migrator/v1.6.0 -m "Release plugin data_migrator v1.6.0"
 git push origin plugin/data_migrator/v1.6.0
 ```
