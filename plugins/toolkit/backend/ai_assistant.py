@@ -440,9 +440,12 @@ class ToolkitAIAssistant:
         elif "lock" in joined_err or "timeout" in joined_err or "deadlock" in joined_err:
             hints.append("根因：目标表被其他 ETL/会话持锁导致等待超时或死锁。")
             hints.append("建议：等待持锁会话释放（或通过 DWS 会话查杀处理）后，直接点击「失败表一键重试」。")
+        elif "10221" in joined_err or "acidoutputformat" in joined_err or ("overwrite" in joined_err and "not allowed" in joined_err):
+            hints.append("根因：目标表使用 AcidOutputFormat (ORC ACID) 且集群开启了 ACID 事务管理器，星环 Inceptor 禁止执行 INSERT OVERWRITE (Error 10221)。")
+            hints.append("建议：在高级选项将写入模式切换为「ACID DML (DELETE + INSERT)」，或升级至 v1.2.5+ 自动直走 ACID DELETE + INSERT INTO。")
         elif "transaction" in joined_err or "acid" in joined_err or "delete" in joined_err:
             hints.append("根因：Inceptor 事务模式未开启或目标表非 ORC ACID / Holodesk 表不支持 DELETE。")
-            hints.append("建议：在高级选项填写 transaction.type=inceptor，或对单键分区表切换为 INSERT OVERWRITE 模式。")
+            hints.append("建议：在高级选项填写 transaction.type=inceptor；若确认为非事务普通 Hive 分区表，可切换为 INSERT OVERWRITE 模式。")
         elif "partition" in joined_err or "split" in joined_err or "boundary" in joined_err:
             hints.append("根因：分区边界变更/分裂受限（可能存在不兼容分区边界或全局索引失效）。")
             hints.append("建议：勾选「自动附加 UPDATE GLOBAL INDEX」，或将分区策略切换为关闭 SPLIT 降级 DELETE 重试。")

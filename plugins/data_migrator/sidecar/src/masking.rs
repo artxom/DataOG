@@ -361,35 +361,51 @@ impl CsvChunkSplitter {
     }
 }
 
-/// Encode a single row of optional strings into RFC-4180 CSV line using `\N` for NULL (PG COPY csv format).
-pub fn write_pg_csv_row(out: &mut Vec<u8>, row: &[Option<String>]) {
-    for (i, cell) in row.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        match cell {
-            None => out.extend_from_slice(br"\N"),
-            Some(s) => {
-                // Quote if contains comma, quote, CR, LF, literally equals \N, or is a single-column empty string
-                let needs_quote = (row.len() == 1 && s.is_empty())
-                    || s == r"\N"
-                    || s.as_bytes()
+/// Encode a single cell directly from borrowed wire bytes into RFC-4180 PG CSV format (`\N` for NULL)
+/// with zero heap allocation on valid UTF-8.
+#[inline]
+pub fn write_pg_csv_cell_bytes(out: &mut Vec<u8>, is_first: bool, num_cols: usize, cell: Option<&[u8]>) {
+    if !is_first {
+        out.push(b',');
+    }
+    match cell {
+        None => out.extend_from_slice(br"\N"),
+        Some(raw) => {
+            let emit_str = |dst: &mut Vec<u8>, s_bytes: &[u8]| {
+                let needs_quote = (num_cols == 1 && s_bytes.is_empty())
+                    || s_bytes == br"\N"
+                    || s_bytes
                         .iter()
                         .any(|&b| b == b',' || b == b'"' || b == b'\n' || b == b'\r');
                 if !needs_quote {
-                    out.extend_from_slice(s.as_bytes());
+                    dst.extend_from_slice(s_bytes);
                 } else {
-                    out.push(b'"');
-                    for &b in s.as_bytes() {
+                    dst.push(b'"');
+                    for &b in s_bytes {
                         if b == b'"' {
-                            out.push(b'"');
+                            dst.push(b'"');
                         }
-                        out.push(b);
+                        dst.push(b);
                     }
-                    out.push(b'"');
+                    dst.push(b'"');
+                }
+            };
+            match std::str::from_utf8(raw) {
+                Ok(s) => emit_str(out, s.as_bytes()),
+                Err(_) => {
+                    let lossy = String::from_utf8_lossy(raw);
+                    emit_str(out, lossy.as_bytes());
                 }
             }
         }
+    }
+}
+
+/// Encode a single row of optional strings into RFC-4180 CSV line using `\N` for NULL (PG COPY csv format).
+pub fn write_pg_csv_row(out: &mut Vec<u8>, row: &[Option<String>]) {
+    let n = row.len();
+    for (i, cell) in row.iter().enumerate() {
+        write_pg_csv_cell_bytes(out, i == 0, n, cell.as_deref().map(|s| s.as_bytes()));
     }
     out.push(b'\n');
 }

@@ -640,7 +640,12 @@ def parse_inceptor_create_table_ddl(ddl_text: str) -> Dict[str, Any]:
         out["is_external"] = True
     if any(tok in low_ddl for tok in _HOLODESK_STORAGE_TOKENS):
         out["is_holodesk"] = True
-    if re.search(r"['\"]transactional['\"]\s*=\s*['\"]true['\"]", text, re.IGNORECASE):
+    explicit_non_txn = bool(re.search(r"['\"]transactional['\"]\s*=\s*['\"]false['\"]", text, re.IGNORECASE))
+    if not explicit_non_txn and (
+        re.search(r"['\"]transactional['\"]\s*=\s*['\"]true['\"]", text, re.IGNORECASE)
+        or re.search(r"\bCREATE\s+(?:EXTERNAL\s+)?TRANSACTIONAL\s+TABLE\b", text, re.IGNORECASE)
+        or "acidoutputformat" in low_ddl
+    ):
         out["is_orc_acid"] = True
     if re.search(r"\bSUBPARTITIONED\s+BY\b|\bSUBPARTITION\s+", text, re.IGNORECASE):
         out["has_subpartitions"] = True
@@ -1334,7 +1339,12 @@ class InceptorDialectAdapter(DialectAdapter):
             ]
         ).lower()
         is_holodesk = ddl_parsed["is_holodesk"] or any(tok in joined_storage for tok in _HOLODESK_STORAGE_TOKENS)
-        is_orc_acid = ddl_parsed["is_orc_acid"] or str(params.get("transactional") or "").strip().lower() == "true"
+        txn_param = str(params.get("transactional") or "").strip().lower()
+        is_orc_acid = (
+            ddl_parsed["is_orc_acid"]
+            or txn_param == "true"
+            or (txn_param != "false" and "acidoutputformat" in joined_storage)
+        )
 
         if is_holodesk:
             meta.storage_engine = "HOLODESK"
@@ -1999,7 +2009,12 @@ class InceptorDialectAdapter(DialectAdapter):
         if not p.is_partitioned:
             return f"{eng} 非分区表 (DELETE + INSERT)"
         if p.strategy == "hive_single" and p.date_col_is_partition_key:
-            if write_mode == "acid_dml" and meta.is_transactional:
+            use_acid_single = (
+                (write_mode == "acid_dml" and meta.is_transactional)
+                or (meta.storage_engine == "ORC_ACID" and write_mode != "insert_overwrite")
+                or bool(meta.extra.get("runtime_disallow_insert_overwrite"))
+            )
+            if use_acid_single:
                 return f"{eng} 单键分区 (ACID DELETE + INSERT)"
             return f"{eng} 单键分区 (原子 INSERT OVERWRITE)"
         if p.strategy == "hive_multi" and p.date_col_is_partition_key:
@@ -2102,35 +2117,64 @@ class InceptorDialectAdapter(DialectAdapter):
                 raise RuntimeError(f"单键分区表 [{fq}] 未解析到普通业务列，无法安全构造 PARTITION INSERT")
             select_non_part = ", ".join(self.quote_ident(c) for c in reg_col_names)
             prep = self._build_session_prep_steps(options, need_dynamic_partition=False)
-            if write_mode == "acid_dml" and meta.is_transactional:
-                return prep + [
+            part_spec_single = f"{self.quote_ident(dcol.name)}={tgt_part_lit}"
+            pre_add_steps: List[DayStepAction] = []
+            if bool(meta.extra.get("runtime_stargate_precreate")):
+                pre_add_steps.append(
                     DayStepAction(
-                        phase="CLEANUP",
-                        action_type="DELETE",
-                        sql=f"DELETE FROM {fq} WHERE {tgt_pred}",
-                        description=f"ACID 删除目标分区日 {target_date.isoformat()} 数据",
-                    ),
+                        phase="PREPARE",
+                        action_type="ADD_PARTITION",
+                        sql=f"ALTER TABLE {fq} ADD IF NOT EXISTS PARTITION ({part_spec_single})",
+                        description=f"预建目标静态分区 ({part_spec_single})",
+                        fallback_sql=f"ALTER TABLE {fq} ADD PARTITION ({part_spec_single})",
+                        fallback_action_type="ADD_PARTITION",
+                    )
+                )
+            # ORC ACID (AcidOutputFormat) 在 ACID 事务管理器下禁止 INSERT OVERWRITE (Error 10221)，默认直走 ACID DELETE + INSERT INTO
+            use_acid_single = (
+                (write_mode == "acid_dml" and meta.is_transactional)
+                or (meta.storage_engine == "ORC_ACID" and write_mode != "insert_overwrite")
+                or bool(meta.extra.get("runtime_disallow_insert_overwrite"))
+            )
+            if use_acid_single:
+                return (
+                    prep
+                    + [
+                        DayStepAction(
+                            phase="CLEANUP",
+                            action_type="DELETE",
+                            sql=f"DELETE FROM {fq} WHERE {tgt_pred}",
+                            description=f"ACID 删除目标分区日 {target_date.isoformat()} 数据",
+                        ),
+                    ]
+                    + pre_add_steps
+                    + [
+                        DayStepAction(
+                            phase="INSERT",
+                            action_type="INSERT",
+                            sql=(
+                                f"INSERT INTO TABLE {fq} PARTITION ({part_spec_single}) "
+                                f"SELECT {select_non_part} FROM {fq} WHERE {src_pred}"
+                            ),
+                            description=f"写入目标分区 {dcol.name}={target_date.isoformat()}",
+                        ),
+                    ]
+                )
+            return (
+                prep
+                + pre_add_steps
+                + [
                     DayStepAction(
-                        phase="INSERT",
-                        action_type="INSERT",
+                        phase="OVERWRITE",
+                        action_type="INSERT_OVERWRITE",
                         sql=(
-                            f"INSERT INTO TABLE {fq} PARTITION ({self.quote_ident(dcol.name)}={tgt_part_lit}) "
+                            f"INSERT OVERWRITE TABLE {fq} PARTITION ({part_spec_single}) "
                             f"SELECT {select_non_part} FROM {fq} WHERE {src_pred}"
                         ),
-                        description=f"写入目标分区 {dcol.name}={target_date.isoformat()}",
-                    ),
+                        description=f"原子覆写目标单键分区 {dcol.name}={target_date.isoformat()}",
+                    )
                 ]
-            return prep + [
-                DayStepAction(
-                    phase="OVERWRITE",
-                    action_type="INSERT_OVERWRITE",
-                    sql=(
-                        f"INSERT OVERWRITE TABLE {fq} PARTITION ({self.quote_ident(dcol.name)}={tgt_part_lit}) "
-                        f"SELECT {select_non_part} FROM {fq} WHERE {src_pred}"
-                    ),
-                    description=f"原子覆写目标单键分区 {dcol.name}={target_date.isoformat()}",
-                )
-            ]
+            )
 
         # 场景 2：多键 Hive 分区表且日期列在分区键中
         if live_part_info.strategy == "hive_multi" and live_part_info.date_col_is_partition_key:
@@ -2303,6 +2347,25 @@ class InceptorDialectAdapter(DialectAdapter):
         dcol = meta.date_column
         fmt = meta.detected_date_format
 
+        # 0) 会话需显式开启星环事务模式 (Code=20132 / transaction.type)
+        if ("20132" in low or "transaction.type" in low) and step.action_type in (
+            "DELETE",
+            "INSERT",
+            "INSERT_OVERWRITE",
+            "UPDATE",
+        ):
+            return (
+                [
+                    DayStepAction(
+                        phase="PREPARE",
+                        action_type="SET_SESSION",
+                        sql="SET transaction.type=inceptor",
+                        description="自动启用星环 Inceptor 事务会话模式",
+                    )
+                ],
+                step.sql,
+            )
+
         # 1) Stargate / Holodesk Code=20014 静态分区不存在（兼容官方拼写 partiton）
         is_nonexist_part = (
             "20014" in low
@@ -2323,6 +2386,7 @@ class InceptorDialectAdapter(DialectAdapter):
                     spec = step.sql[p_open + 1 : p_close].strip()
                     parts = [s.strip() for s in _split_top_level_csv(spec) if s.strip()]
                     if parts and all("=" in seg for seg in parts):
+                        meta.extra["runtime_stargate_precreate"] = True
                         add_step = DayStepAction(
                             phase="PREPARE",
                             action_type="ADD_PARTITION",
@@ -2384,15 +2448,39 @@ class InceptorDialectAdapter(DialectAdapter):
                 retry_sql,
             )
 
-        # 4) 事务单键分区表不支持 INSERT OVERWRITE 时，自动平滑降级为 ACID DELETE + INSERT INTO
+        # 4) AcidOutputFormat (Code=10221) / Holodesk / ACID 分区表拒绝 INSERT OVERWRITE 时，自动平滑降级为 ACID DELETE + INSERT INTO
+        is_overwrite_rejected = (
+            "10221" in low
+            or "acidoutputformat" in low
+            or (
+                "overwrite" in low
+                and any(
+                    tok in low
+                    for tok in (
+                        "not allowed",
+                        "not support",
+                        "unsupported",
+                        "cannot",
+                        "invalid",
+                        "crud",
+                        "holodesk",
+                        "transactional",
+                        "acid",
+                    )
+                )
+            )
+        )
         if (
             step.action_type == "INSERT_OVERWRITE"
-            and meta.is_transactional
-            and meta.partition_info.strategy == "hive_single"
+            and is_overwrite_rejected
+            and meta.partition_info.strategy in ("hive_single", "hive_multi")
             and meta.partition_info.date_col_is_partition_key
-            and "overwrite" in low
-            and any(tok in low for tok in ("not support", "unsupported", "cannot", "invalid", "crud", "holodesk", "transactional"))
         ):
+            # Error 10221 / AcidOutputFormat / Holodesk 明确证明当前表与会话处于 ACID 事务模式，记忆后多日区间后续天直接跳过 OVERWRITE
+            meta.is_transactional = True
+            if meta.storage_engine == "HIVE_NON_ACID" and ("10221" in low or "acidoutputformat" in low or "acid" in low):
+                meta.storage_engine = "ORC_ACID"
+            meta.extra["runtime_disallow_insert_overwrite"] = True
             tgt_pred = self.format_date_predicate(dcol.name, target_date, fmt, dcol.raw_type)
             retry_ins = re.sub(r"^\s*INSERT\s+OVERWRITE\b", "INSERT INTO", step.sql, count=1, flags=re.IGNORECASE)
             if retry_ins != step.sql:
@@ -2400,7 +2488,7 @@ class InceptorDialectAdapter(DialectAdapter):
                     phase="CLEANUP",
                     action_type="DELETE",
                     sql=f"DELETE FROM {fq} WHERE {tgt_pred}",
-                    description=f"表引擎不支持单分区 OVERWRITE，自动切换 ACID DELETE 清理 {target_date.isoformat()}",
+                    description=f"表引擎不支持 PARTITION OVERWRITE (ACID/10221)，自动切换 ACID DELETE 清理 {target_date.isoformat()}",
                 )
                 return ([del_step], retry_ins)
 

@@ -5610,6 +5610,7 @@ class TestDataMigratorPlugin(unittest.TestCase):
                     return []
 
             adapter = InceptorAdapter()
+            self.assertEqual(adapter.max_writer_concurrency, 12)
             fake_prof = types.SimpleNamespace(db_type="INCEPTOR")
             tgt_table_cols = [
                 {"column_name": "id", "data_type": "INT"},
@@ -5883,6 +5884,7 @@ class TestDataMigratorPlugin(unittest.TestCase):
             from dataog_plugins.data_migrator.type_mapper import build_create_table_ddl, map_column_type
 
             adapter = InceptorAdapter()
+            self.assertEqual(adapter.max_writer_concurrency, 12)
             fake_prof = types.SimpleNamespace(db_type="INCEPTOR")
             tcols = [
                 {"column_name": "id", "data_type": "INT"},
@@ -6288,6 +6290,7 @@ class TestDataMigratorPlugin(unittest.TestCase):
 
             # 4) InceptorAdapter.merge_staging_to_target 排除分区键于 UPDATE SET + transaction.type 自愈
             adapter = InceptorAdapter()
+            self.assertEqual(adapter.max_writer_concurrency, 12)
             fake_prof = types.SimpleNamespace(db_type="INCEPTOR")
 
             class _MergeConn:
@@ -6438,6 +6441,1058 @@ class TestDataMigratorPlugin(unittest.TestCase):
             cwl, hwl = classify_error_hint("Cannot modify stargate.dynamic.partition.enabled at runtime")
             self.assertIn("会话参数", cwl)
             self.assertIn("confwhitelist", hwl)
+
+    def test_38_inceptor_vector_explode_disk_spill_and_async_drain_hardening(self) -> None:
+        """全面验证星环 Inceptor 极速化改造与满内存硬盘中转：
+        1) 极速模式预设 (4096MB + 盘中转) 与高级参数钳位、Sidecar SemVer 最高版本优先选取；
+        2) Python Gear 1 向量化 LATERAL VIEW explode (特殊字符/空串/NULL/波浪号/@/二进制/中文/Stargate 20014 自愈保挡/Gear 2 回退/分页预热与 TBinaryColumn)；
+        3) Python 内置管道 _PythonSpillArena 满内存自动溢出硬盘、异常零残留、零物理路径泄露与 _LiveJobState 5s 平滑窗口 + spill_mb 汇总；
+        4) Rust Sidecar v1.4.0 真实 IPC：多分区向星环 Inceptor 温连接池复用 + Gear 1 向量化灌入 + 盘中转异步排空 + 跨分片写故障联动中止 (0 提交分片归 pending、不误标 done)。"""
+        import collections
+        import decimal
+        import socket
+        import sqlite3
+        import struct
+        import threading
+        import time
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            import dataog_plugins.data_migrator.sidecar_bridge as sb_mod
+            from dataog_plugins.data_migrator.engines.base import (
+                CancelToken,
+                _PythonSpillArena,
+                run_decoupled_db2db_table,
+            )
+            from dataog_plugins.data_migrator.engines.sqlite_engine import SqliteAdapter
+            from dataog_plugins.data_migrator.engines.inceptor import (
+                InceptorAdapter,
+                InceptorTableWriteState,
+                _extract_rows_with_null_mask,
+            )
+            from dataog_plugins.data_migrator.engines.pg_dws import _format_pg_csv_cell
+            from dataog_plugins.data_migrator.planner import (
+                PERF_PRESETS,
+                _default_turbo_memory_budget_mb,
+                resolve_perf_config,
+            )
+            from dataog_plugins.data_migrator.service import _LiveJobState
+
+            # 1) 极速模式动态物理内存配额 (45% 宿主机内存，[4096, 16384] MB) + 4 核云桌面不降级 12 路并发 + 32768 MB 手动上限
+            self.assertEqual(_default_turbo_memory_budget_mb(8192), 4096)
+            self.assertEqual(_default_turbo_memory_budget_mb(16384), 7168)
+            self.assertEqual(_default_turbo_memory_budget_mb(32768), 14336)
+            self.assertEqual(_default_turbo_memory_budget_mb(65536), 16384)
+            self.assertGreaterEqual(PERF_PRESETS["turbo"]["memory_budget_mb"], 4096)
+            self.assertLessEqual(PERF_PRESETS["turbo"]["memory_budget_mb"], 16384)
+            self.assertEqual(PERF_PRESETS["turbo"]["reader_concurrency"], 12)
+            self.assertEqual(PERF_PRESETS["turbo"]["writer_concurrency"], 16)
+            self.assertTrue(PERF_PRESETS["turbo"]["disk_spill_enabled"])
+            self.assertEqual(PERF_PRESETS["turbo"]["disk_spill_limit_gb"], 128)
+            self.assertFalse(PERF_PRESETS["balanced"]["disk_spill_enabled"])
+            self.assertFalse(PERF_PRESETS["gentle"]["disk_spill_enabled"])
+
+            with mock.patch("os.cpu_count", return_value=4):
+                cfg_vdi_turbo = resolve_perf_config("turbo")
+            self.assertEqual(cfg_vdi_turbo["reader_concurrency"], 12)
+            self.assertEqual(cfg_vdi_turbo["writer_concurrency"], 16)
+
+            cfg_clamped = resolve_perf_config(
+                "turbo",
+                {"memory_budget_mb": 65536, "disk_spill_limit_gb": 999},
+            )
+            self.assertEqual(cfg_clamped["memory_budget_mb"], 32768)
+            self.assertEqual(cfg_clamped["disk_spill_limit_gb"], 512)
+            self.assertTrue(cfg_clamped["disk_spill_enabled"])
+
+            cfg_bal_spill = resolve_perf_config(
+                "balanced",
+                {"disk_spill_enabled": True, "disk_spill_limit_gb": 16},
+            )
+            self.assertTrue(cfg_bal_spill["disk_spill_enabled"])
+            self.assertEqual(cfg_bal_spill["disk_spill_limit_gb"], 16)
+
+            # 2) Sidecar SemVer 自动优选（防止旧 @managed 二进制遮蔽新版编译产物）
+            old_bin = os.path.join(tmp, "worker_old")
+            new_bin = os.path.join(tmp, "worker_new")
+            with open(old_bin, "wb") as fp:
+                fp.write(b"old")
+            with open(new_bin, "wb") as fp:
+                fp.write(b"new")
+
+            def _fake_probe(p: str):
+                if p == old_bin:
+                    return True, "data-migrator-worker 1.4.0", {}, ""
+                return True, "data-migrator-worker 1.5.0", {"features": ["hybrid_ram_disk_spill"]}, ""
+
+            with mock.patch.object(
+                sb_mod,
+                "_discover_sidecar_candidates",
+                return_value=[("managed", old_bin, "托管旧版"), ("workspace_auto", new_bin, "内置新版")],
+            ), mock.patch.object(sb_mod, "_probe_binary_executable", side_effect=_fake_probe):
+                best, _ = sb_mod._select_best_sidecar_candidate(ctx.store)
+                self.assertIsNotNone(best)
+                self.assertEqual(best[1], new_bin)
+                self.assertIn("1.5.0", best[3])
+
+            # 3) Python InceptorAdapter Gear 1 向量化 LATERAL VIEW explode + 20014 保挡 + Gear 2 回退 + TBinaryColumn
+            rowset_bin = {
+                3: [
+                    {8: {1: [b"\xde\xad\x00\xbe\xef", b"", b"\xff"], 2: bytes([0b00000100])}},
+                ]
+            }
+            dec_bin = _extract_rows_with_null_mask(rowset_bin)
+            self.assertEqual(dec_bin, [[b"\xde\xad\x00\xbe\xef"], [b""], [None]])
+            self.assertEqual(_format_pg_csv_cell(b"\xde\xad\x00\xbe\xef"), "\\xdead00beef")
+            self.assertEqual(_format_pg_csv_cell(b""), "")
+
+            from dataog_plugins.data_migrator.engines.doris_starrocks import DorisStarRocksAdapter
+
+            captured_doris_body: List[bytes] = []
+
+            class _FakeHTTPResp:
+                status = 200
+
+                def read(self) -> bytes:
+                    return b'{"Status":"Success"}'
+
+            class _FakeHTTPConn:
+                def __init__(self, *a, **kw) -> None:
+                    _ = (a, kw)
+
+                def request(self, _m: str, _p: str, body: bytes = b"", headers=None) -> None:
+                    _ = headers
+                    captured_doris_body.append(body)
+
+                def getresponse(self) -> _FakeHTTPResp:
+                    return _FakeHTTPResp()
+
+                def close(self) -> None:
+                    pass
+
+            with mock.patch("http.client.HTTPConnection", _FakeHTTPConn):
+                doris_adp = DorisStarRocksAdapter()
+                n_doris = doris_adp._stream_load_http(
+                    host="127.0.0.1",
+                    http_port=8030,
+                    user="root",
+                    password="",
+                    db="ods",
+                    table="t_bin",
+                    target_cols=["id", "raw_bin", "empty_bin", "nil_bin"],
+                    rows=[[1, b"\xde\xad\x00\xbe\xef", b"", None]],
+                )
+            self.assertEqual(n_doris, 1)
+            self.assertEqual(captured_doris_body[0], b"1\x1f\\xdead00beef\x1f\x1f\\N\n")
+
+            adapter = InceptorAdapter()
+            self.assertEqual(adapter.max_writer_concurrency, 12)
+            fake_prof = types.SimpleNamespace(db_type="INCEPTOR")
+            vec_tcols = [
+                {"column_name": "id", "data_type": "INT"},
+                {"column_name": "amt", "data_type": "DECIMAL(18,8)"},
+                {"column_name": "flag", "data_type": "BOOLEAN"},
+                {"column_name": "raw_bin", "data_type": "BINARY"},
+                {"column_name": "note", "data_type": "STRING"},
+                {"column_name": "p_tag", "data_type": "STRING"},
+            ]
+
+            class _VecStargateConn:
+                def __init__(self, *, reject_lateral_view: bool = False) -> None:
+                    self.sqls: List[str] = []
+                    self.parts: set[str] = set()
+                    self.reject_lateral_view = reject_lateral_view
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if sql.upper().startswith("SET "):
+                        return
+                    if "ADD IF NOT EXISTS PARTITION (" in sql:
+                        spec = sql.split("ADD IF NOT EXISTS PARTITION (", 1)[1].split(")", 1)[0]
+                        self.parts.add(spec)
+                        return
+                    if self.reject_lateral_view and "LATERAL VIEW" in sql:
+                        raise RuntimeError("ParseException: cannot recognize input near 'LATERAL' 'VIEW'")
+                    if "PARTITION (`p_tag` = " in sql:
+                        spec = sql.split("PARTITION (", 1)[1].split(")", 1)[0]
+                        if spec not in self.parts:
+                            raise RuntimeError("Code=20014: Stargate partition table doesn't support insert into a non-existence partiton")
+
+            vec_rows = []
+            for idx in range(1, 41):
+                note_v = {
+                    1: None,
+                    2: "",
+                    3: "~",
+                    4: "@head",
+                    5: "a,b;c'd\\e${var}\n\t",
+                    6: '{"k":1,"arr":[10,20],"semi":"x;y"}',
+                }.get(idx, f"星环向量化文本_{idx}")
+                vec_rows.append(
+                    [
+                        idx,
+                        decimal.Decimal("0E-8") if idx == 1 else "12.34000000",
+                        (idx % 2 == 0),
+                        b"\xde\xad\x00\xbe\xef",
+                        note_v,
+                        "tpl_${env}",
+                    ]
+                )
+
+            c_vec = _VecStargateConn()
+            st_vec = InceptorTableWriteState()
+            sub_progress: List[int] = []
+            written_vec = adapter.write_batch(
+                c_vec,
+                "ods",
+                "t_vec_py",
+                ["id", "amt", "flag", "raw_bin", "note", "p_tag"],
+                vec_rows,
+                profile=fake_prof,
+                target_partition_keys=["p_tag"],
+                target_table_columns=vec_tcols,
+                table_state=st_vec,
+                on_batch_progress=sub_progress.append,
+            )
+            self.assertEqual(written_vec, 40)
+            self.assertEqual(sub_progress, [40])
+            self.assertFalse(st_vec.vector_explode_disabled, "20014 分区自愈严禁误关 Gear 1 向量化")
+            set_pos = next(i for i, s in enumerate(c_vec.sqls) if s == "SET hive.variable.substitute=false")
+            vec_ins = [(i, s) for i, s in enumerate(c_vec.sqls) if "LATERAL VIEW explode(array(" in s]
+            self.assertEqual(len(vec_ins), 2)  # 首次 20014 -> ADD PARTITION -> 二次单句向量化写入成功
+            self.assertLess(set_pos, vec_ins[0][0])
+            self.assertIn("@fg==", vec_ins[0][1])  # 字面量 '~' 受 Base64 保护
+            self.assertIn("3q0Avu8=", vec_ins[0][1])  # b'\xde\xad\x00\xbe\xef' Base64
+            self.assertIn('{"k":1,"arr":[10,20],"semi":"x;y"}', vec_ins[0][1])  # JSON 逗号/分号零 Base64 直通
+            self.assertIn("CAST(`_c`[0] AS INT) AS `c0`", vec_ins[0][1])  # 非空整型列极简稀疏投影（零 CASE WHEN）
+
+            # 超大向量批触发 Janino/语句超限时自动二分收窄向量限额且保持 Gear 1 开启（绝不退回 250 行 UNION ALL）
+            class _VecTooLargeOnceConn:
+                def __init__(self) -> None:
+                    self.sqls: List[str] = []
+                    self.first = True
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+                    if "LATERAL VIEW" in sql and self.first:
+                        self.first = False
+                        raise RuntimeError("org.codehaus.janino.InternalCompilerException: Constant pool has grown past JVM limit")
+
+            c_vbig = _VecTooLargeOnceConn()
+            st_vbig = InceptorTableWriteState()
+            big_vec_rows = [[i, "1.25", True, b"", f"plain_{i}", "p1"] for i in range(1, 81)]
+            self.assertEqual(
+                adapter.write_batch(
+                    c_vbig,
+                    "ods",
+                    "t_vec_bisect",
+                    ["id", "amt", "flag", "raw_bin", "note", "p_tag"],
+                    big_vec_rows,
+                    profile=fake_prof,
+                    target_table_columns=vec_tcols,
+                    table_state=st_vbig,
+                ),
+                80,
+            )
+            self.assertFalse(st_vbig.vector_explode_disabled)
+            self.assertLess(st_vbig.effective_vector_limits()[0], 30000)
+            # 纯非空/无转义字符串列应生成零 CASE WHEN 的直取投影 `_c`[4] AS `c4`
+            self.assertTrue(any("`_c`[4] AS `c4`" in s for s in c_vbig.sqls if "LATERAL VIEW" in s))
+
+            # 方言不支持 LATERAL VIEW 时自动降级 Gear 2 UNION ALL
+            c_fb = _VecStargateConn(reject_lateral_view=True)
+            st_fb = InceptorTableWriteState()
+            written_fb = adapter.write_batch(
+                c_fb,
+                "ods",
+                "t_vec_fb",
+                ["id", "amt", "flag", "raw_bin", "note", "p_tag"],
+                vec_rows,
+                profile=fake_prof,
+                target_partition_keys=["p_tag"],
+                target_table_columns=vec_tcols,
+                table_state=st_fb,
+            )
+            self.assertEqual(written_fb, 40)
+            self.assertTrue(st_fb.vector_explode_disabled)
+            self.assertTrue(any("UNION ALL" in s for s in c_fb.sqls))
+
+            # FetchResults 首包 2500 行快速预热 + 稳态 15000 行上限（即使传入 batch_size=50000）
+            class _FakePaginatedThriftConn:
+                T_STRUCT = 12
+                T_I32 = 8
+                T_I64 = 10
+
+                def __init__(self) -> None:
+                    self.requested_max_rows: List[int] = []
+                    self._calls = 0
+
+                def _execute_statement_raw(self, sql: str):
+                    _ = sql
+                    return b"\x00", True
+
+                def _send_framed_rpc(self, method: str, payload: bytes) -> bytes:
+                    self.assert_method = method
+                    req_sz = struct.unpack(">q", payload[-9:-1])[0]
+                    self.requested_max_rows.append(req_sz)
+                    self._calls += 1
+                    return b"resp"
+
+                def _parse_thrift_message(self, resp: bytes):
+                    _ = resp
+                    if self._calls <= 2:
+                        return {0: {1: {}, 3: {3: [{4: {1: [1, 2], 2: b"\x00"}}]}}}
+                    return {0: {1: {}, 3: {}}}
+
+                def _check_status(self, st) -> None:
+                    _ = st
+
+                def _close_operation(self, op: bytes) -> None:
+                    _ = op
+
+            fake_pconn = _FakePaginatedThriftConn()
+            pages = list(adapter.iter_read_batches(fake_pconn, "SELECT id FROM t", 50000, CancelToken()))
+            self.assertEqual(len(pages), 2)
+            self.assertEqual(fake_pconn.requested_max_rows[:2], [2500, 25000])
+
+            # 4) Python 内置管道满内存溢出本机硬盘中转 + 异常零残留 + _LiveJobState 5s 平滑窗口
+            arena = _PythonSpillArena()
+            arena_dir = arena._dir
+            sp_file = arena.spill_batch([[1, "alpha"], [2, "beta"]])
+            self.assertTrue(os.path.isfile(sp_file))
+            loaded = arena.load_and_unlink(sp_file)
+            self.assertEqual(loaded, [[1, "alpha"], [2, "beta"]])
+            self.assertFalse(os.path.exists(sp_file))
+            arena.cleanup()
+            self.assertFalse(os.path.exists(arena_dir))
+
+            src_sp_db = os.path.join(tmp, "spill_src.sqlite3")
+            tgt_sp_db = os.path.join(tmp, "spill_tgt.sqlite3")
+            with contextlib.closing(sqlite3.connect(src_sp_db)) as s_c:
+                s_c.execute("CREATE TABLE big_t (id INTEGER PRIMARY KEY, payload TEXT)")
+                s_c.executemany(
+                    "INSERT INTO big_t VALUES (?, ?)",
+                    [(i, f"payload_{i}_" + ("X" * 900)) for i in range(1, 241)],
+                )
+                s_c.commit()
+            with contextlib.closing(sqlite3.connect(tgt_sp_db)) as t_c:
+                t_c.execute("CREATE TABLE _init (x INT)")
+                t_c.commit()
+
+            ctx.connection_hub._profiles["sp_src"] = types.SimpleNamespace(
+                connection_id="sp_src",
+                name="SpillSrc",
+                db_type="SQLITE",
+                driver_track="NATIVE",
+                host="",
+                port=0,
+                sqlite_path=src_sp_db,
+                dbname=src_sp_db,
+                default_schema="main",
+            )
+            ctx.connection_hub._profiles["sp_tgt"] = types.SimpleNamespace(
+                connection_id="sp_tgt",
+                name="SpillTgt",
+                db_type="SQLITE",
+                driver_track="NATIVE",
+                host="",
+                port=0,
+                sqlite_path=tgt_sp_db,
+                dbname=tgt_sp_db,
+                default_schema="main",
+            )
+
+            @contextlib.contextmanager
+            def _sp_ro(cid: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                prof = ctx.connection_hub.require_profile(cid)
+                c = sqlite3.connect(f"file:{prof.sqlite_path}?mode=ro", uri=True, timeout=10.0)
+                try:
+                    yield c
+                finally:
+                    c.close()
+
+            orig_ro = ctx.connection_hub.readonly_session
+            ctx.connection_hub.readonly_session = _sp_ro
+            spill_events: List[int] = []
+            try:
+                import dataog_plugins.data_migrator.engines.base as base_mod
+
+                # 放大单批字节估值以在小型单测数据量下 100% 真实触发 Python 满内存硬盘中转与回读清理
+                orig_est = base_mod.estimate_batch_bytes
+                sq_adp = SqliteAdapter()
+                with mock.patch.object(base_mod, "estimate_batch_bytes", side_effect=lambda b: max(18 * 1024 * 1024, orig_est(b))):
+                    res_sp = run_decoupled_db2db_table(
+                        ctx,
+                        src_conn_id="sp_src",
+                        tgt_conn_id="sp_tgt",
+                        src_adapter=sq_adp,
+                        tgt_adapter=sq_adp,
+                        src_schema="main",
+                        src_table="big_t",
+                        tgt_schema="main",
+                        tgt_table="big_t_out",
+                        select_exprs=['"id"', '"payload"'],
+                        target_cols=["id", "payload"],
+                        create_ddl='CREATE TABLE "main"."big_t_out" ("id" INTEGER PRIMARY KEY, "payload" TEXT)',
+                        write_mode="recreate",
+                        delete_where_sql="",
+                        key_cols=[],
+                        shards=[
+                            {"shard_id": "s0", "shard_idx": 0, "label": "p1", "predicate_sql": "id <= 120", "status": "pending"},
+                            {"shard_id": "s1", "shard_idx": 1, "label": "p2", "predicate_sql": "id > 120", "status": "pending"},
+                        ],
+                        perf_cfg={
+                            "reader_concurrency": 2,
+                            "writer_concurrency": 1,
+                            "batch_size": 30,
+                            "memory_budget_mb": 32,
+                            "disk_spill_enabled": True,
+                            "disk_spill_limit_gb": 4,
+                        },
+                        row_transformer=None,
+                        cancel_token=CancelToken(),
+                        on_spill_progress=spill_events.append,
+                    )
+                self.assertEqual(res_sp["failed_shards"], 0, res_sp)
+                self.assertEqual(res_sp["rows_done"], 240)
+                self.assertTrue(any(v > 0 for v in spill_events), f"应触发真实硬盘临时中转: {spill_events}")
+                self.assertEqual(spill_events[-1], 0, "任务结束时盘中转计量必须归零")
+                with contextlib.closing(sqlite3.connect(tgt_sp_db)) as t_c:
+                    cnt_out = t_c.execute('SELECT COUNT(*) FROM "big_t_out"').fetchone()[0]
+                self.assertEqual(cnt_out, 240)
+
+                # 回归守护：当 in_flight <= memory_budget_mb 但 in_flight + b_size > memory_budget_mb 时，
+                # disk_spill_limit_gb 必须严格生效反压（严禁绕过硬盘中转空间上限无限写满磁盘！）
+                class _SlowSqliteAdapter(SqliteAdapter):
+                    def write_batch(self, raw_conn, schema_name, table_name, target_cols, rows, *, profile=None) -> int:
+                        time.sleep(0.025)
+                        return super().write_batch(raw_conn, schema_name, table_name, target_cols, rows, profile=profile)
+
+                capped_spill_events: List[int] = []
+                # 12 批 × 300 MB = 3.6 GB 总估值，memory_budget_mb=500 (单批 300MB 入内存后 300<=500 且 300+300>500)，disk_spill_limit_gb=1 (1024 MB)
+                with mock.patch.object(base_mod, "estimate_batch_bytes", return_value=300 * 1024 * 1024):
+                    res_cap = run_decoupled_db2db_table(
+                        ctx,
+                        src_conn_id="sp_src",
+                        tgt_conn_id="sp_tgt",
+                        src_adapter=sq_adp,
+                        tgt_adapter=_SlowSqliteAdapter(),
+                        src_schema="main",
+                        src_table="big_t",
+                        tgt_schema="main",
+                        tgt_table="big_t_capped",
+                        select_exprs=['"id"', '"payload"'],
+                        target_cols=["id", "payload"],
+                        create_ddl='CREATE TABLE "main"."big_t_capped" ("id" INTEGER PRIMARY KEY, "payload" TEXT)',
+                        write_mode="recreate",
+                        delete_where_sql="",
+                        key_cols=[],
+                        shards=[
+                            {"shard_id": "sc0", "shard_idx": 0, "label": "c1", "predicate_sql": "", "status": "pending"},
+                        ],
+                        perf_cfg={
+                            "reader_concurrency": 1,
+                            "writer_concurrency": 1,
+                            "batch_size": 20,
+                            "memory_budget_mb": 500,
+                            "disk_spill_enabled": True,
+                            "disk_spill_limit_gb": 1,
+                        },
+                        row_transformer=None,
+                        cancel_token=CancelToken(),
+                        on_spill_progress=capped_spill_events.append,
+                    )
+                self.assertEqual(res_cap["failed_shards"], 0, res_cap)
+                self.assertEqual(res_cap["rows_done"], 240)
+                self.assertTrue(any(v > 0 for v in capped_spill_events))
+                self.assertLessEqual(
+                    max(capped_spill_events),
+                    1024 * 1024 * 1024,
+                    f"单读线程下盘中转峰值严禁突破 disk_spill_limit_gb=1GB: max={max(capped_spill_events)}",
+                )
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
+
+            # 校验 _LiveJobState spill_mb 多表槽位聚合与 5s 平滑速率窗口（4s 大批提交中途绝不跌落 0.0 MB/s，16s 真停滞诚实归零）
+            live = _LiveJobState("JOB-SPILL", 2, 4, "rust_sidecar", mem_budget_mb=4096)
+            live.set_spill_progress(256 * 1024 * 1024, t_idx=0)
+            live.apply_sidecar_progress({"rows_done": 100, "bytes_done": 1024, "spill_mb": 128.0}, t_idx=1)
+            self.assertAlmostEqual(live.snapshot()["spill_mb"], 384.0, places=1)
+
+            win_q: collections.deque = collections.deque()
+            _LiveJobState._sample_window(win_q, 0.0, 0, 0)
+            mb_t1, _ = _LiveJobState._sample_window(win_q, 2.0, 20 * 1024 * 1024, 20000)
+            self.assertGreater(mb_t1, 9.0)
+            # 模拟下一批 Spark 5000 行提交耗时 4.5s（超过旧版 2s 窗口）：在 t=6.0s 时仍保留锚点平滑衰减，绝不突变为 0.0！
+            _LiveJobState._sample_window(win_q, 4.0, 20 * 1024 * 1024, 20000)
+            mb_mid, _ = _LiveJobState._sample_window(win_q, 6.0, 20 * 1024 * 1024, 20000)
+            self.assertGreater(mb_mid, 2.5)
+            # 超过 15s 空闲真停滞后诚实跌回 0.0 MB/s；而 active_io=True（活跃大包提交中）则可平滑保持锚点至 45s
+            win_active = collections.deque(win_q)
+            mb_active_24, _ = _LiveJobState._sample_window(win_active, 24.0, 20 * 1024 * 1024, 20000, active_io=True)
+            self.assertGreater(mb_active_24, 0.5)
+            _LiveJobState._sample_window(win_active, 48.0, 20 * 1024 * 1024, 20000, active_io=True)
+            mb_active_52, _ = _LiveJobState._sample_window(win_active, 52.0, 20 * 1024 * 1024, 20000, active_io=True)
+            self.assertEqual(mb_active_52, 0.0)
+
+            _LiveJobState._sample_window(win_q, 18.0, 20 * 1024 * 1024, 20000)
+            mb_stalled, _ = _LiveJobState._sample_window(win_q, 24.0, 20 * 1024 * 1024, 20000)
+            self.assertEqual(mb_stalled, 0.0)
+
+            # 5) Rust Sidecar v1.5.0 真实 IPC E2E：12 分区错峰温连接池复用 + 超向量稀疏灌入 + 盘中转异步排空 + 跨分片写失败联动中止
+            binary = sb_mod.resolve_active_sidecar_binary(ctx.store)
+            if not binary:
+                self.skipTest("当前环境未编译 Rust Sidecar，跳过 Rust v1.5.0 E2E")
+
+            st_info = sb_mod.probe_sidecar_status(ctx.store, force_refresh=True)
+            self.assertIn("1.5.0", st_info["version"])
+            feats = st_info.get("capabilities", {}).get("features", [])
+            for req_feat in (
+                "inceptor_zero_ast_columnar_fetch",
+                "inceptor_vector_explode_bulk",
+                "inceptor_hyper_vector_sparse_8mb",
+                "inceptor_v12_staggered_partition_guard",
+                "inceptor_warm_session_pool",
+                "hybrid_ram_disk_spill",
+            ):
+                self.assertIn(req_feat, feats)
+
+            def _wh(ftype: int, fid: int) -> bytes:
+                return struct.pack(">Bh", ftype, fid)
+
+            def _wb(raw: bytes) -> bytes:
+                return struct.pack(">I", len(raw)) + raw
+
+            def _ok_status() -> bytes:
+                return _wh(12, 1) + _wh(8, 1) + struct.pack(">i", 0) + b"\x00"
+
+            def _err_status(code: int, msg: str) -> bytes:
+                mb = msg.encode("utf-8")
+                return (
+                    _wh(12, 1)
+                    + _wh(8, 1) + struct.pack(">i", 3)
+                    + _wh(11, 3) + _wb(b"42000")
+                    + _wh(8, 4) + struct.pack(">i", code)
+                    + _wh(11, 5) + _wb(mb)
+                    + b"\x00"
+                )
+
+            def _pack_reply(method: str, seq: int, body: bytes) -> bytes:
+                mb = method.encode("utf-8")
+                msg = struct.pack(">II", 0x80010002, len(mb)) + mb + struct.pack(">i", seq) + body + b"\x00"
+                return struct.pack(">I", len(msg)) + msg
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    ch = sock.recv(n - len(buf))
+                    if not ch:
+                        raise EOFError("eof")
+                    buf.extend(ch)
+                return bytes(buf)
+
+            def _extract_stmt_sql(raw: bytes, nlen: int) -> str:
+                # TExecuteStatementReq: struct(fid=1) -> struct(sessionHandle, fid=1 ending in \x00\x00) -> string(statement, fid=2)
+                marker = b"\x00\x00" + _wh(11, 2)
+                pos = raw.find(marker, 12 + nlen)
+                if pos < 0:
+                    return ""
+                slen = struct.unpack_from(">I", raw, pos + 5)[0]
+                return raw[pos + 9 : pos + 9 + slen].decode("utf-8", errors="replace")
+
+            stop_evt = threading.Event()
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_sock.bind(("127.0.0.1", 0))
+            inc_port = srv_sock.getsockname()[1]
+            srv_sock.listen(16)
+            srv_sock.settimeout(0.2)
+
+            srv_lock = threading.Lock()
+            open_sessions = [0]
+            received_sqls: List[str] = []
+            fail_writes = [False]
+
+            def _serve_conn(conn: socket.socket) -> None:
+                try:
+                    h1 = _recv_exact(conn, 5)
+                    _recv_exact(conn, struct.unpack(">BI", h1)[1])
+                    h2 = _recv_exact(conn, 5)
+                    _recv_exact(conn, struct.unpack(">BI", h2)[1])
+                    conn.sendall(struct.pack(">BI", 5, 0))
+                    while True:
+                        flen = struct.unpack(">I", _recv_exact(conn, 4))[0]
+                        raw = _recv_exact(conn, flen)
+                        nlen = struct.unpack_from(">I", raw, 4)[0]
+                        method = raw[8 : 8 + nlen].decode("utf-8")
+                        seq = struct.unpack_from(">i", raw, 8 + nlen)[0]
+                        if method == "OpenSession":
+                            with srv_lock:
+                                open_sessions[0] += 1
+                            hid = _wh(11, 1) + _wb(b"1234567890abcdef") + _wh(11, 2) + _wb(b"fedcba0987654321") + b"\x00"
+                            sh = _wh(12, 1) + hid + b"\x00"
+                            body = _wh(12, 0) + _ok_status() + _wh(8, 2) + struct.pack(">i", 4) + _wh(12, 3) + sh + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                        elif method == "ExecuteStatement":
+                            sql = _extract_stmt_sql(raw, nlen)
+                            with srv_lock:
+                                received_sqls.append(sql)
+                                should_fail = fail_writes[0] and sql.upper().startswith("INSERT INTO")
+                            if should_fail:
+                                time.sleep(0.05)
+                                body = _wh(12, 0) + _err_status(40000, "HiveAccessControlException: Permission denied on target table") + b"\x00"
+                                conn.sendall(_pack_reply(method, seq, body))
+                            else:
+                                if sql.upper().startswith("INSERT INTO"):
+                                    time.sleep(0.09 if "big_spill_inc" in sql else 0.03)
+                                hid = _wh(11, 1) + _wb(b"op1234567890abcd") + _wh(11, 2) + _wb(b"opsec_0987654321") + b"\x00"
+                                oph = _wh(12, 1) + hid + _wh(8, 2) + struct.pack(">i", 0) + _wh(2, 3) + b"\x00\x00"
+                                body = _wh(12, 0) + _ok_status() + _wh(12, 2) + oph + b"\x00"
+                                conn.sendall(_pack_reply(method, seq, body))
+                        elif method in ("CloseOperation", "CloseSession"):
+                            body = _wh(12, 0) + _ok_status() + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                            if method == "CloseSession":
+                                break
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            def _accept_loop() -> None:
+                while not stop_evt.is_set():
+                    try:
+                        c, _ = srv_sock.accept()
+                        threading.Thread(target=_serve_conn, args=(c,), daemon=True).start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            ath = threading.Thread(target=_accept_loop, daemon=True)
+            ath.start()
+            try:
+                # 构造 12 个分区 × 每分区 45 行 = 540 行的源 SQLite 表 -> 灌入目标星环 Inceptor (读 12 路、写 6 路 + 盘中转开启)
+                inc_src_sq = os.path.join(tmp, "sq_to_inc_12parts.db")
+                with contextlib.closing(sqlite3.connect(inc_src_sq)) as sc:
+                    sc.execute("CREATE TABLE fact_p (id INTEGER PRIMARY KEY, note TEXT, dt TEXT)")
+                    rows_12p = []
+                    for p_i in range(1, 13):
+                        dt_s = f"2026-03-{p_i:02d}"
+                        for r_i in range(1, 46):
+                            gid = (p_i - 1) * 45 + r_i
+                            note_s = "~" if r_i == 1 else ('{"a":1,"b":"c;d"}' if r_i == 2 else f"val_{gid}")
+                            rows_12p.append((gid, note_s, dt_s))
+                    sc.executemany("INSERT INTO fact_p VALUES (?, ?, ?)", rows_12p)
+                    sc.commit()
+
+                shards_12p = [
+                    {
+                        "shard_id": f"p{p_i}",
+                        "shard_idx": p_i - 1,
+                        "label": f"分区 dt=2026-03-{p_i:02d}",
+                        "predicate_sql": f"dt = '2026-03-{p_i:02d}'",
+                        "status": "pending",
+                    }
+                    for p_i in range(1, 13)
+                ]
+
+                def _make_env(job_id: str) -> dict:
+                    return {
+                        "protocol_version": 1,
+                        "job_id": job_id,
+                        "job_mode": "db2db",
+                        "table_key": "main.fact_p",
+                        "source": {"db_type": "SQLITE", "sqlite_path": inc_src_sq},
+                        "target": {
+                            "db_type": "INCEPTOR",
+                            "host": "127.0.0.1",
+                            "port": inc_port,
+                            "dbname": "ods",
+                            "default_schema": "ods",
+                            "user": "hive",
+                            "password": "secret",
+                            "auth_mode": "LDAP",
+                        },
+                        "src_schema": "main",
+                        "src_table": "fact_p",
+                        "tgt_schema": "ods",
+                        "tgt_table": "fact_p_inc",
+                        "select_exprs": ['"id"', '"note"', '"dt"'],
+                        "target_cols": ["id", "note", "dt"],
+                        "target_partition_keys": ["dt"],
+                        "target_table_columns": [
+                            {"column_name": "id", "data_type": "INT"},
+                            {"column_name": "note", "data_type": "STRING"},
+                            {"column_name": "dt", "data_type": "DATE"},
+                        ],
+                        "column_mappings": [
+                            {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                            {"source_column": "note", "target_column": "note", "keep": True, "mask_rule": "none"},
+                            {"source_column": "dt", "target_column": "dt", "keep": True, "mask_rule": "none"},
+                        ],
+                        "write_mode": "append",
+                        "auto_create_target": False,
+                        "shards": [dict(s) for s in shards_12p],
+                        "perf": {
+                            "reader_concurrency": 12,
+                            "writer_concurrency": 6,
+                            "batch_size": 50000,
+                            "chunk_bytes_mb": 1,
+                            "commit_bytes_mb": 8,
+                            "memory_budget_mb": 64,
+                            "disk_spill_enabled": True,
+                            "disk_spill_limit_gb": 4,
+                        },
+                    }
+
+                # 5a) 正常 12 分片极速灌入：校验全部走 Gear 1 超向量稀疏 LATERAL VIEW explode 且温连接池复用 (1 次 prepare + <=6 次 writer OpenSession，绝非 1+12=13 次！)
+                res_ok = sb_mod.run_sidecar_ipc_job(binary, _make_env("RUST-INC-TURBO-OK"))
+                self.assertTrue(res_ok.get("ok"), res_ok)
+                self.assertEqual(res_ok.get("rows_done"), 540)
+                self.assertEqual(res_ok.get("done_shards"), 12)
+                with srv_lock:
+                    vec_sqls = [s for s in received_sqls if "LATERAL VIEW explode(array(" in s]
+                    sess_cnt = open_sessions[0]
+                self.assertEqual(len(vec_sqls), 12, f"12 个 45 行分区应各生成 1 条单句超向量 INSERT: {received_sqls}")
+                self.assertTrue(all('{"a":1,"b":"c;d"}' in s for s in vec_sqls), "Rust Sidecar JSON 逗号/分号必须免 Base64 直通")
+                self.assertTrue(all("CAST(`_c`[0] AS INT) AS `c0`" in s for s in vec_sqls), "非空列必须生成稀疏极简投影")
+                self.assertLessEqual(sess_cnt, 7, f"InceptorConnPool 应在 12 个分区间复用 <=6 条写入温会话 (+1 prepare): got {sess_cnt}")
+
+                # 5b) 目标端写入致命权限异常：并发排空中的其余 0 提交分片必须联动中止并归为 pending（绝不误标 done，也绝不继续盲建新连接撞库）
+                with srv_lock:
+                    fail_writes[0] = True
+                    open_sessions[0] = 0
+                    received_sqls.clear()
+                shard_statuses: Dict[str, str] = {}
+
+                def _track_evt(ev: dict) -> None:
+                    if ev.get("event") == "shard":
+                        shard_statuses[str(ev.get("shard_id"))] = str(ev.get("status"))
+
+                res_fail = sb_mod.run_sidecar_ipc_job(binary, _make_env("RUST-INC-TURBO-FAIL"), on_event=_track_evt)
+                self.assertFalse(res_fail.get("ok"), res_fail)
+                self.assertEqual(res_fail.get("done_shards"), 0)
+                self.assertGreaterEqual(int(res_fail.get("failed_shards") or 0), 1)
+                self.assertNotIn("done", shard_statuses.values(), f"任何分片均严禁误标为 done: {shard_statuses}")
+                self.assertTrue(
+                    any("Permission denied" in e for e in (res_fail.get("errors") or [])),
+                    res_fail,
+                )
+
+                # 5c) 真实 >64 MB 数据流跨过 Rust memory_budget_mb=64 上限：验证子进程真实落盘 SpillArena、遥测上报 spill_mb > 0 且完成后临时目录 0 残留
+                with srv_lock:
+                    fail_writes[0] = False
+                    received_sqls.clear()
+                heavy_sq = os.path.join(tmp, "heavy_75mb.db")
+                pad_4k = "S" * 4200
+                with contextlib.closing(sqlite3.connect(heavy_sq)) as hc:
+                    hc.execute("CREATE TABLE big_spill (id INTEGER PRIMARY KEY, body TEXT)")
+                    hc.executemany(
+                        "INSERT INTO big_spill VALUES (?, ?)",
+                        [(i, pad_4k) for i in range(1, 18501)],  # ~77.7 MB > 64 MB budget
+                    )
+                    hc.commit()
+
+                seen_spill_mbs: List[float] = []
+
+                def _track_spill_evt(ev: dict) -> None:
+                    if ev.get("event") == "progress":
+                        seen_spill_mbs.append(float(ev.get("spill_mb") or 0.0))
+
+                env_heavy = {
+                    "protocol_version": 1,
+                    "job_id": "RUST-INC-REAL-SPILL",
+                    "job_mode": "db2db",
+                    "table_key": "main.big_spill",
+                    "source": {"db_type": "SQLITE", "sqlite_path": heavy_sq},
+                    "target": {
+                        "db_type": "INCEPTOR",
+                        "host": "127.0.0.1",
+                        "port": inc_port,
+                        "dbname": "ods",
+                        "default_schema": "ods",
+                        "user": "hive",
+                        "password": "secret",
+                        "auth_mode": "LDAP",
+                    },
+                    "src_schema": "main",
+                    "src_table": "big_spill",
+                    "tgt_schema": "ods",
+                    "tgt_table": "big_spill_inc",
+                    "select_exprs": ['"id"', '"body"'],
+                    "target_cols": ["id", "body"],
+                    "target_partition_keys": [],
+                    "target_table_columns": [
+                        {"column_name": "id", "data_type": "INT"},
+                        {"column_name": "body", "data_type": "STRING"},
+                    ],
+                    "column_mappings": [
+                        {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                        {"source_column": "body", "target_column": "body", "keep": True, "mask_rule": "none"},
+                    ],
+                    "write_mode": "append",
+                    "auto_create_target": False,
+                    "shards": [
+                        {"shard_id": "hs0", "shard_idx": 0, "label": "h0", "predicate_sql": "id <= 9250", "status": "pending"},
+                        {"shard_id": "hs1", "shard_idx": 1, "label": "h1", "predicate_sql": "id > 9250", "status": "pending"},
+                    ],
+                    "perf": {
+                        "reader_concurrency": 2,
+                        "writer_concurrency": 1,
+                        "batch_size": 50000,
+                        "chunk_bytes_mb": 4,
+                        "commit_bytes_mb": 16,
+                        "memory_budget_mb": 64,
+                        "disk_spill_enabled": True,
+                        "disk_spill_limit_gb": 4,
+                    },
+                }
+                res_heavy = sb_mod.run_sidecar_ipc_job(binary, env_heavy, on_event=_track_spill_evt)
+                self.assertTrue(res_heavy.get("ok"), res_heavy)
+                self.assertEqual(res_heavy.get("rows_done"), 18500)
+                self.assertTrue(
+                    any(v > 0.0 for v in seen_spill_mbs),
+                    f"77.7MB 数据在 64MB 内存配额 + 慢目标下应真实触发 Rust 硬盘中转遥测: {seen_spill_mbs}",
+                )
+
+                # 5d) 36 分片 (> drain_q_cap 有界异步排空窗口) + SM3 脱敏并发盘中转灌入：验证多分区句柄门控不爆线程且 0 漏数
+                shards_36 = [
+                    {
+                        "shard_id": f"m{idx}",
+                        "shard_idx": idx,
+                        "label": f"m_{idx}",
+                        "predicate_sql": f"(id % 36) = {idx}",
+                        "status": "pending",
+                    }
+                    for idx in range(36)
+                ]
+                env_36 = dict(_make_env("RUST-INC-36SHARDS-MASKED"))
+                env_36["target_partition_keys"] = []
+                env_36["shards"] = shards_36
+                env_36["column_mappings"] = [
+                    {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                    {"source_column": "note", "target_column": "note", "keep": True, "mask_rule": "hash_salt"},
+                    {"source_column": "dt", "target_column": "dt", "keep": True, "mask_rule": "none"},
+                ]
+                env_36["perf"] = {
+                    "reader_concurrency": 6,
+                    "writer_concurrency": 2,
+                    "batch_size": 5000,
+                    "chunk_bytes_mb": 1,
+                    "commit_bytes_mb": 8,
+                    "memory_budget_mb": 64,
+                    "disk_spill_enabled": True,
+                    "disk_spill_limit_gb": 2,
+                }
+                res_36 = sb_mod.run_sidecar_ipc_job(binary, env_36)
+                self.assertTrue(res_36.get("ok"), res_36)
+                self.assertEqual(res_36.get("done_shards"), 36)
+                self.assertEqual(res_36.get("rows_done"), 540)
+            finally:
+                stop_evt.set()
+                srv_sock.close()
+                ath.join(timeout=2)
+
+    def test_39_inceptor_typed_partition_pruning_and_range_list_ddl_sharding(self) -> None:
+        """验证星环 Inceptor 强类型分区裁剪 (DATE CAST / INT 免引号) 与零扫表 SHOW CREATE TABLE RANGE/LIST 分片规划."""
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.planner import plan_table_shards
+
+            ctx.connection_hub._profiles["inc_src"] = types.SimpleNamespace(
+                connection_id="inc_src",
+                name="InceptorSrc",
+                db_type="INCEPTOR",
+                driver_track="NATIVE",
+                host="127.0.0.1",
+                port=10000,
+                dbname="brsk_data",
+                default_schema="brsk_data",
+            )
+            ctx.connection_hub._profiles["pg_tgt"] = types.SimpleNamespace(
+                connection_id="pg_tgt",
+                name="PgTgt",
+                db_type="PGSQL",
+                driver_track="NATIVE",
+                host="127.0.0.1",
+                port=5432,
+                dbname="dw",
+                default_schema="public",
+            )
+
+            current_mock_conn: List[Any] = [None]
+
+            @contextlib.contextmanager
+            def _mock_ro(cid: str, timeout_sec: int = 12):
+                _ = (cid, timeout_sec)
+                yield current_mock_conn[0]
+
+            orig_ro = ctx.connection_hub.readonly_session
+            ctx.connection_hub.readonly_session = _mock_ro
+            try:
+                # 1) DATE 单值分区表（12 分区）：谓词必须使用 CAST('YYYY-MM-DD' AS DATE) 触发分区裁剪，且支持 CAST/DATE WHERE 过滤裁剪
+                class _DatePartConn:
+                    def __init__(self) -> None:
+                        self.queries: List[str] = []
+
+                    def execute_query(self, sql: str, max_rows: int = 500):
+                        _ = max_rows
+                        self.queries.append(sql)
+                        up = sql.upper()
+                        if up.startswith("DESCRIBE FORMATTED"):
+                            return [
+                                ["id", "bigint", ""],
+                                ["dw_snsh_dt", "date", ""],
+                                ["# Detailed Table Information", "", ""],
+                                ["", "numRows", "4200000"],
+                            ]
+                        if up.startswith("SHOW PARTITIONS"):
+                            return [[f"dw_snsh_dt=2026-08-{d:02d}"] for d in range(1, 13)]
+                        return []
+
+                hw_rust = {"engine": "rust_sidecar", "highway": "Rust 极速"}
+                turbo_perf = {"reader_concurrency": 12, "writer_concurrency": 16, "null_fallback_shard": True}
+
+                c_dt = _DatePartConn()
+                current_mock_conn[0] = c_dt
+                plan_dt = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_src",
+                    schema_name="brsk_data",
+                    table_name="t_date_12p",
+                    columns=[{"column_name": "id", "data_type": "BIGINT"}, {"column_name": "dw_snsh_dt", "data_type": "DATE"}],
+                    highway=hw_rust,
+                    perf_cfg=turbo_perf,
+                    base_where="dw_snsh_dt >= CAST('2026-08-05' AS DATE) AND dw_snsh_dt <= DATE '2026-08-08'",
+                )
+                self.assertEqual(plan_dt["strategy_used"], "partition")
+                self.assertIn("Inceptor 分区并行", plan_dt["strategy_label"])
+                self.assertEqual(len(plan_dt["shards"]), 4)
+                self.assertTrue(
+                    all("CAST('2026-08-0" in s["predicate_sql"] and "AS DATE)" in s["predicate_sql"] for s in plan_dt["shards"]),
+                    plan_dt["shards"],
+                )
+
+                # 2) INT 单值分区表（40 分区打包分组）：IN (...) 必须使用无引号整型常量，杜绝 Hive UDFToDouble 全表扫
+                class _IntPartConn:
+                    def execute_query(self, sql: str, max_rows: int = 500):
+                        _ = max_rows
+                        up = sql.upper()
+                        if up.startswith("DESCRIBE FORMATTED"):
+                            return [["id", "bigint", ""], ["ym", "int", ""], ["", "numRows", "3600000"]]
+                        if up.startswith("SHOW PARTITIONS"):
+                            return [[f"ym={202301 + i}"] for i in range(40)]
+                        return []
+
+                current_mock_conn[0] = _IntPartConn()
+                plan_int = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_src",
+                    schema_name="brsk_data",
+                    table_name="t_int_40p",
+                    columns=[{"column_name": "id", "data_type": "BIGINT"}, {"column_name": "ym", "data_type": "INT"}],
+                    highway=hw_rust,
+                    perf_cfg=turbo_perf,
+                )
+                self.assertEqual(plan_int["strategy_used"], "partition")
+                self.assertIn("Inceptor 分区分组并行", plan_int["strategy_label"])
+                self.assertTrue(all("`ym` IN (2023" in s["predicate_sql"] or "`ym` = 2023" in s["predicate_sql"] for s in plan_int["shards"]))
+                self.assertFalse(any("'2023" in s["predicate_sql"] for s in plan_int["shards"]), "整型分区键严禁加单引号字符串比较")
+
+                # 3) 星环 Holodesk / ArgoDB PARTITIONED BY RANGE 零扫表 DDL 分片（严禁触发 SELECT MIN/MAX 全表扫描）
+                class _RangeDdlConn:
+                    def __init__(self) -> None:
+                        self.queries: List[str] = []
+
+                    def execute_query(self, sql: str, max_rows: int = 500):
+                        _ = max_rows
+                        self.queries.append(sql)
+                        up = sql.upper()
+                        if up.startswith("DESCRIBE FORMATTED"):
+                            return [["id", "bigint", ""], ["tx_dt", "date", ""], ["", "numRows", "4800000"]]
+                        if up.startswith("SHOW PARTITIONS"):
+                            raise RuntimeError("Table is range partitioned")
+                        if up.startswith("SHOW CREATE TABLE"):
+                            return [
+                                [
+                                    "CREATE TABLE `brsk_data`.`t_holo_rng` (`id` BIGINT, `tx_dt` DATE)\n"
+                                    "PARTITIONED BY RANGE (`tx_dt`) (\n"
+                                    "  PARTITION `p202601` VALUES LESS THAN ('2026-02-01'),\n"
+                                    "  PARTITION `p202602` VALUES LESS THAN ('2026-03-01'),\n"
+                                    "  PARTITION `p202603` VALUES LESS THAN ('2026-04-01'),\n"
+                                    "  PARTITION `pmax` VALUES LESS THAN (MAXVALUE)\n"
+                                    ") STORED AS HOLODESK"
+                                ]
+                            ]
+                        raise AssertionError(f"RANGE 分区表不应触发扫表 SQL: {sql}")
+
+                c_rng = _RangeDdlConn()
+                current_mock_conn[0] = c_rng
+                plan_rng = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_src",
+                    schema_name="brsk_data",
+                    table_name="t_holo_rng",
+                    columns=[{"column_name": "id", "data_type": "BIGINT"}, {"column_name": "tx_dt", "data_type": "DATE"}],
+                    highway=hw_rust,
+                    perf_cfg=turbo_perf,
+                )
+                self.assertEqual(plan_rng["strategy_used"], "partition")
+                self.assertIn("Inceptor Range 分区并行", plan_rng["strategy_label"])
+                self.assertEqual(len(plan_rng["shards"]), 5)  # <02-01, [02-01,03-01), [03-01,04-01), >=04-01, IS NULL
+                self.assertFalse(any("MIN(" in q.upper() for q in c_rng.queries))
+                self.assertIn("CAST('2026-02-01' AS DATE)", plan_rng["shards"][0]["predicate_sql"])
+                self.assertIn("IS NULL", plan_rng["shards"][-1]["predicate_sql"])
+
+                # 4) 星环 PARTITIONED BY LIST 零扫表 DDL 分片
+                class _ListDdlConn:
+                    def execute_query(self, sql: str, max_rows: int = 500):
+                        _ = max_rows
+                        up = sql.upper()
+                        if up.startswith("DESCRIBE FORMATTED"):
+                            return [["id", "bigint", ""], ["org_cd", "string", ""], ["", "numRows", "1200000"]]
+                        if up.startswith("SHOW PARTITIONS"):
+                            return []
+                        if up.startswith("SHOW CREATE TABLE"):
+                            return [
+                                [
+                                    "CREATE TABLE `brsk_data`.`t_list` (`id` BIGINT, `org_cd` STRING) "
+                                    "PARTITIONED BY LIST (`org_cd`) ("
+                                    "PARTITION p_north VALUES IN ('BJ', 'TJ'), "
+                                    "PARTITION p_east VALUES IN ('SH', 'HZ'), "
+                                    "PARTITION p_def VALUES IN (DEFAULT))"
+                                ]
+                            ]
+                        return []
+
+                current_mock_conn[0] = _ListDdlConn()
+                plan_lst = plan_table_shards(
+                    ctx,
+                    src_conn_id="inc_src",
+                    schema_name="brsk_data",
+                    table_name="t_list",
+                    columns=[{"column_name": "id", "data_type": "BIGINT"}, {"column_name": "org_cd", "data_type": "STRING"}],
+                    highway=hw_rust,
+                    perf_cfg=turbo_perf,
+                )
+                self.assertEqual(plan_lst["strategy_used"], "partition")
+                self.assertIn("Inceptor List 分区并行", plan_lst["strategy_label"])
+                self.assertEqual(len(plan_lst["shards"]), 3)  # p_north, p_east, NULL/DEFAULT 兜底
+                self.assertIn("IN ('BJ', 'TJ')", plan_lst["shards"][0]["predicate_sql"])
+                self.assertIn("NOT IN", plan_lst["shards"][-1]["predicate_sql"])
+            finally:
+                ctx.connection_hub.readonly_session = orig_ro
 
 
 if __name__ == "__main__":

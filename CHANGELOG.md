@@ -8,6 +8,38 @@
 
 ---
 
+## [5.4.1] - 2026-12-21
+
+> **星环 Inceptor 超向量大包并发引擎、自适应大内存+本机硬盘中转与 `AcidOutputFormat` (`Error 10221`) 彻底修复**：同步发布官方外置插件 **`data_migrator v1.5.0`**（Rust Sidecar `v1.5.0` + Python 内置双轨超向量引擎）、**`toolkit v1.2.5`**（日期数据复制星环 ACID 事务表防 `10221` 规划与四轮链式自愈）及主程序 **`v5.4.1`**（`InceptorThriftClient` `TColumn.nulls` 位图/`TBinaryColumn` 精确解码、零重分配 `recv_into` 帧读取与无结果集 `execute_statement` 加速）。
+
+### Added
+- **官方外置插件 `data_migrator v1.5.0`（Rust Sidecar `v1.5.0`）：星环 Inceptor 超向量稀疏并发引擎与混合内存+硬盘中转架构 (`plugins/data_migrator/`)**：
+  - **`30,000 行 / 8 MB` 超向量稀疏 `LATERAL VIEW explode` 写入引擎 (`sidecar/src/inceptor_wire.rs`, `backend/engines/inceptor.py`)**：
+    - 将单条向量化批量容量从 `5,000 行 / 2 MB` 提升至 **`30,000 行 / 8 MB`**（`32 KB` 字符串块，安全低于 Thrift `TFramedTransport` 16 MB 帧上限与 JVM 64 KB 常量池上限），把 35 万行单分区的 Spark 作业提交与 Metastore 锁申请次数从 1,400 次（旧 `UNION ALL`）压缩至约 **12 次**；若遇超宽表触发 Janino/常量池限额，自动二分收窄向量限额且保持超向量一挡不退回 `UNION ALL`；
+    - 升级单字符零正则分隔协议（列分隔 `` ` ``、行分隔 `~`、空值 `@`、保留字符 `@<base64>`，命中 OpenJDK `String.split` 单字符快路径），使常规 JSON、逗号 `,`、分号 `;` 与中英文文本 **100% 免 Base64 编码与免 `unbase64()` 解码**；同步按批统计每列真实 `NULL`/转义特征生成极简稀疏投影（非空无转义列直出 `` `_c`[i] `` 或 `` CAST(`_c`[i] AS T) ``，消除冗余 `CASE WHEN`）；
+  - **12 路 V12 相位错峰并发写入、同分区互斥与协议热建连 (`sidecar/src/inceptor_wire.rs`, `sidecar/src/pipeline.rs`)**：
+    - 星环目标写入并发上限与 `InceptorConnPool` 温会话池由 `6` 路提升至 **`12` 路**（源端读取池上限 `16` 路，聚拢缓冲提升至 `64 MB`），`InceptorConnPool` 记忆首次握手协商成功的 `(FramingMode, protocol_version)` 使第 2..N 条连接一步直连，稳态 `FetchResults` 分页提升至 `25,000` 行；
+    - 新增 **V12 槽位相位错峰首次冲刷**（打破多写线程同时向 HMS/ZooKeeper 提交造成的脉冲式波峰停顿）与 `InceptorTableWriteState` **按分区细粒度写互斥锁**（同分区串行消除 Shiva/ZK 锁冲突重试，不同分区 100% 无锁并行）；活跃 I/O 期间平滑速率锚点延长至 `45s`（消除大包 Spark 提交间隙瞬时掉 `0.0 MB/s` 锯齿）；
+  - **极速模式自适应吃满宿主机内存缓存 + 自动本机硬盘中转抗反压 (`backend/planner.py`, `backend/engines/base.py`, `sidecar/src/pipeline.rs`, `frontend/views/{sheets,wizard_view}.js`)**：
+    - 极速模式 (`turbo`) 自动探测 Windows/macOS/Linux 宿主机物理内存并按 **45%** 动态分配高速内存缓存（默认 `[4096, 16384] MB`，高级调优手动上限提升至 **`32768 MB`**），同时默认开启本机临时硬盘中转（默认上限 `128 GB`、可调至 `512 GB`，64 MB Zstd/二进制块原子落盘，读取即删、结束或异常整目录 `0o700` 物理自毁且零路径暴露），并在 4 核办公云桌面上保留完整 12 路读 / 16 路写远端 I/O 并发；
+  - **星环强类型分区裁剪与零扫表 `RANGE` / `LIST` DDL 分片 (`backend/planner.py`)**：
+    - 结合 `DESCRIBE FORMATTED` 真实分区列类型生成裁剪谓词（`INT/BIGINT` 免引号防 `UDFToDouble` 全表扫、`DATE` 生成 `CAST('YYYY-MM-DD' AS DATE)` 常量折叠裁剪），扩展 `WHERE` 剪枝识别 `CAST`/`DATE`/`TO_DATE`；对 `SHOW PARTITIONS` 不返回行的 Holodesk/ArgoDB `PARTITIONED BY RANGE/LIST` 表直接解析 `SHOW CREATE TABLE` 零扫表生成无重叠范围/列表分片与 `NULL/DEFAULT` 兜底片。
+
+### Fixed
+- **官方外置插件 `toolkit v1.2.5`：彻底修复星环 Inceptor `AcidOutputFormat` 触发 `Code=10221` 覆写异常 (`plugins/toolkit/`)**：
+  - **前置识别与安全规划 (`backend/dialects/inceptor.py`)**：`parse_inceptor_create_table_ddl` 与 `inspect_table` 新增识别 `CREATE TRANSACTIONAL TABLE` 与 `AcidOutputFormat`（在未显式关闭 `transactional=false` 时统一归为 `ORC_ACID`）；`ORC_ACID` 单键日期分区表在 `auto` 模式下直接规划 `DELETE FROM ... WHERE + INSERT INTO` 替代 `INSERT OVERWRITE`，从源头规避 `Semantic error [Error 10221] INSERT OVERWRITE not allowed on table with OutputFormat that implements AcidOutputFormat`；
+  - **四轮链式自愈与跨日粘性记忆 (`backend/dialects/inceptor.py`, `backend/tools/copy_date.py`, `backend/ai_assistant.py`)**：即使目标表元数据未暴露事务属性导致首步执行 `INSERT OVERWRITE` 抛出 `Code=10221`（含先经 `Code=20014` 自动补建分区后再抛 `10221` 的复合链路），自愈引擎立即捕获 `10221` / `acidoutputformat` / `not allowed`、将表运行期晋升为 ACID 事务表并改写为 `DELETE + INSERT INTO`，同步补齐 `Code=20132` (`SET transaction.type=inceptor`) 自愈、单日最多 4 轮链式恢复与跨日粘性记忆（第 2..N 天直接预建分区并走 `DELETE + INSERT`），AI 失败诊断同步补充 `10221` 专项指引。
+- **底座 `InceptorThriftClient` 空值位图、二进制列与无结果集 DML 加速 (`core/platform/inceptor_client.py`)**：
+  - `_extract_rows_from_rowset` 完整解析 HiveServer2 列存 `TColumn.nulls` 位图与 `TBinaryColumn` / `TBinaryValue` (`field_id == 8`)，防止 `NULL` 数值/布尔/空串混淆或二进制字节被误按 UTF-8 损坏；
+  - 新增 `TCP_NODELAY` + `SO_KEEPALIVE`、基于 `memoryview` + `sock.recv_into` 的零重分配帧接收，以及免多余 `FetchResults` 往返的 `execute_statement(sql)` 接口。
+
+### Changed
+- **全仓版本声明与回归测试同步 (`tests/test_core.py`, `plugins/data_migrator/`, `plugins/toolkit/`)**：
+  - 升级主程序版本 `5.4.0 -> 5.4.1`、插件 `data_migrator 1.4.5 -> 1.5.0`（Rust Sidecar `1.5.0`）与 `toolkit 1.2.4 -> 1.2.5`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 全仓 **232** 项主仓单测、`data_migrator` **39** 项单测、Rust Sidecar **27** 项单测与 `toolkit` **72** 项单测 100% 通过。
+
+---
+
 ## [5.4.0] - 2026-12-18
 
 > **「数据探查」新增全库图形化「分区透视」工作台（Apple macOS HIG 风格）**：面向系统内全部主流数据库提供 100% 只读的分区定义、数据分布、分区间倾斜与 MPP 物理节点/分桶倾斜可视化诊断能力，支持目录秒级估算与有界精确重算双模式、Schema 级分区表快速发现、任意字段倾斜试算及全链路 SQL 存证审计。

@@ -837,7 +837,7 @@ class CopyDateTool(BaseTool):
                                     executed_sql = cur_step.sql
                                     action_type = cur_step.action_type
                                     res = None
-                                    for recover_round in range(3):
+                                    for recover_round in range(5):
                                         executed_sql = cur_step.sql
                                         action_type = cur_step.action_type
                                         try:
@@ -879,7 +879,7 @@ class CopyDateTool(BaseTool):
                                             break
                                         except Exception as step_exc:
                                             recovery = None
-                                            if recover_round < 2 and not session.in_transaction:
+                                            if recover_round < 4 and not session.in_transaction:
                                                 recovery = dialect.try_recover_step_error(
                                                     session, meta, cur_step, src_date, tgt_d, step_exc, options
                                                 )

@@ -1851,7 +1851,9 @@ export function openAdvancedSheet({ advanced, onSave }) {
     batch_size: advanced?.batch_size ?? 20000,
     chunk_bytes_mb: advanced?.chunk_bytes_mb ?? 8,
     commit_bytes_mb: advanced?.commit_bytes_mb ?? 64,
-    memory_budget_mb: advanced?.memory_budget_mb ?? 1024,
+    memory_budget_mb: Math.min(32768, Math.max(128, Number(advanced?.memory_budget_mb ?? 1024))),
+    disk_spill_enabled: Boolean(advanced?.disk_spill_enabled),
+    disk_spill_limit_gb: Math.min(512, Math.max(8, Number(advanced?.disk_spill_limit_gb ?? 128))),
     drop_indexes: advanced?.drop_indexes !== false,
     null_fallback_shard: advanced?.null_fallback_shard !== false,
     lag_limit_ms: advanced?.lag_limit_ms ?? 5000,
@@ -1873,17 +1875,26 @@ export function openAdvancedSheet({ advanced, onSave }) {
     return el("div", { className: "dm-row" }, el("span", { className: "dm-title-sm", text: label }), el("div", { className: "dm-flex-row" }, inp, valLbl));
   };
 
-  const makeToggleRow = (label, key) => {
+  const makeToggleRow = (label, key, onChange) => {
     const sw = el("button", {
       type: "button",
       className: `dm-switch ${cur[key] ? "is-on" : ""}`,
       onClick: () => {
         cur[key] = !cur[key];
         sw.classList.toggle("is-on", cur[key]);
+        onChange?.(cur[key]);
       },
     });
     return el("div", { className: "dm-row" }, el("span", { className: "dm-title-sm", text: label }), sw);
   };
+
+  const spillLimitRow = makeNumRow("硬盘中转空间上限", "disk_spill_limit_gb", 8, 512, 8, " GB");
+  const syncSpillLimitState = (on) => {
+    spillLimitRow.style.opacity = on ? "1" : "0.45";
+    const rng = spillLimitRow.querySelector("input");
+    if (rng) rng.disabled = !on;
+  };
+  syncSpillLimitState(cur.disk_spill_enabled);
 
   const card = el(
     "div",
@@ -1893,7 +1904,9 @@ export function openAdvancedSheet({ advanced, onSave }) {
     makeNumRow("多表并行度", "table_concurrency", 1, 8, 1, " 表"),
     makeNumRow("单块传输大小", "chunk_bytes_mb", 1, 32, 1, " MB"),
     makeNumRow("持久化提交窗口 (DWS/PG)", "commit_bytes_mb", 8, 256, 8, " MB"),
-    makeNumRow("本机内存配额上限", "memory_budget_mb", 128, 6144, 128, " MB"),
+    makeNumRow("本机内存配额上限", "memory_budget_mb", 128, 32768, 128, " MB"),
+    makeToggleRow("内存满后启用硬盘临时中转", "disk_spill_enabled", syncSpillLimitState),
+    spillLimitRow,
     makeNumRow("非 COPY 模式批大小", "batch_size", 1000, 50000, 1000, " 行"),
     makeToggleRow("导入前合并备份并临时卸载二级索引", "drop_indexes"),
     makeToggleRow("默认开启空值兜底分片 (IS NULL 防漏数)", "null_fallback_shard")

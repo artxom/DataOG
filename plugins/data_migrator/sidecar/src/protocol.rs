@@ -135,6 +135,10 @@ pub struct PerfConfig {
     #[serde(default = "default_commit_mb")]
     pub commit_bytes_mb: usize,
     #[serde(default)]
+    pub disk_spill_enabled: bool,
+    #[serde(default = "default_spill_gb")]
+    pub disk_spill_limit_gb: usize,
+    #[serde(default)]
     pub lag_limit_ms: u64,
     #[serde(default)]
     pub shard_sleep_ms: u64,
@@ -158,6 +162,9 @@ fn default_chunk_mb() -> usize {
 fn default_commit_mb() -> usize {
     64
 }
+fn default_spill_gb() -> usize {
+    64
+}
 
 impl Default for PerfConfig {
     fn default() -> Self {
@@ -168,6 +175,8 @@ impl Default for PerfConfig {
             memory_budget_mb: default_mem_mb(),
             chunk_bytes_mb: default_chunk_mb(),
             commit_bytes_mb: default_commit_mb(),
+            disk_spill_enabled: false,
+            disk_spill_limit_gb: default_spill_gb(),
             lag_limit_ms: 0,
             shard_sleep_ms: 0,
         }

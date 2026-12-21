@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
+import pickle
 import queue
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -34,6 +38,89 @@ def _tag_exc(exc: BaseException, *, stage: str = "", sql: str = "") -> BaseExcep
 
 class JobAbortedError(RuntimeError):
     """强行中止信号触发时中断分片执行."""
+
+
+class _PythonSpillArena:
+    """内置通道按需惰性创建的本地临时硬盘中转仓（结束或异常时自动整目录物理清理，严禁向外暴露物理路径）."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seq = 0
+        self._created = False
+        self._dir = os.path.join(
+            tempfile.gettempdir(),
+            "dataog_dm_spill",
+            f"py_{os.getpid()}_{uuid.uuid4().hex[:12]}",
+        )
+
+    def _ensure_dir(self) -> None:
+        if self._created:
+            return
+        with self._lock:
+            if self._created:
+                return
+            parent = os.path.dirname(self._dir)
+            if os.path.isdir(parent):
+                now_ts = time.time()
+                try:
+                    for name in os.listdir(parent):
+                        cand = os.path.join(parent, name)
+                        if os.path.isdir(cand):
+                            try:
+                                if (now_ts - os.path.getmtime(cand)) > 43200:
+                                    shutil.rmtree(cand, ignore_errors=True)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            os.makedirs(self._dir, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(self._dir, 0o700)
+            except Exception:
+                pass
+            self._created = True
+
+    def spill_batch(self, rows: List[List[Any]]) -> str:
+        self._ensure_dir()
+        with self._lock:
+            self._seq += 1
+            seq = self._seq
+        path = os.path.join(self._dir, f"b_{seq:08x}.pkl")
+        payload = pickle.dumps(rows, protocol=pickle.HIGHEST_PROTOCOL)
+        try:
+            with open(path, "wb") as fp:
+                fp.write(payload)
+        except OSError as exc:
+            reason = getattr(exc, "strerror", "") or exc.__class__.__name__
+            raise RuntimeError(f"写入本机硬盘临时中转缓存块失败 ({reason})，请检查磁盘剩余空间") from None
+        return path
+
+    @staticmethod
+    def load_and_unlink(path: str) -> List[List[Any]]:
+        try:
+            with open(path, "rb") as fp:
+                data = pickle.load(fp)
+        except OSError as exc:
+            reason = getattr(exc, "strerror", "") or exc.__class__.__name__
+            raise RuntimeError(f"读取本机硬盘临时中转缓存块失败 ({reason})") from None
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return data
+
+    @staticmethod
+    def safe_unlink(path: str) -> None:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def cleanup(self) -> None:
+        if self._created:
+            shutil.rmtree(self._dir, ignore_errors=True)
 
 
 class CancelToken:
@@ -102,7 +189,7 @@ def estimate_batch_bytes(rows: Sequence[Sequence[Any]]) -> int:
         for cell in r:
             if cell is None:
                 total += 4
-            elif isinstance(cell, (bytes, bytearray)):
+            elif isinstance(cell, (bytes, bytearray, memoryview)):
                 total += len(cell)
             else:
                 total += len(str(cell)) + 2
@@ -445,15 +532,21 @@ def run_decoupled_db2db_table(
     on_shard_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_progress: Optional[Callable[[int, int, int], None]] = None,
     on_read_progress: Optional[Callable[[int, int, int], None]] = None,
+    on_spill_progress: Optional[Callable[[int], None]] = None,
     on_log_event: Optional[Callable[[Dict[str, Any]], None]] = None,
     secrets: Sequence[str] = (),
 ) -> Dict[str, Any]:
-    """读写解耦有界背压管道：支持 R 路并发读 + 单流扇出 W 路并发写 + 临时表高速 STAGE_UPSERT."""
+    """读写解耦有界背压管道：支持 R 路并发读 + 单流扇出 W 路并发写 + 满内存自动硬盘中转 + 临时表高速 STAGE_UPSERT."""
     tgt_prof = ctx.connection_hub.require_profile(tgt_conn_id)
     src_prof = ctx.connection_hub.require_profile(src_conn_id)
     batch_size = int(perf_cfg.get("batch_size") or 5000)
     mem_budget_bytes = max(32, int(perf_cfg.get("memory_budget_mb") or 512)) * 1024 * 1024
-    max_queue_items = max(4, mem_budget_bytes // max(1, batch_size * 256))
+    disk_spill_enabled = bool(perf_cfg.get("disk_spill_enabled", False))
+    disk_spill_limit_bytes = max(1, int(perf_cfg.get("disk_spill_limit_gb") or 64)) * 1024 * 1024 * 1024
+    if disk_spill_enabled:
+        max_queue_items = max(64, min(16384, (mem_budget_bytes + min(disk_spill_limit_bytes, 32 * 1024 * 1024 * 1024)) // max(1, batch_size * 256)))
+    else:
+        max_queue_items = max(4, mem_budget_bytes // max(1, batch_size * 256))
     lag_limit_ms = int(perf_cfg.get("lag_limit_ms") or 0)
     shard_sleep_ms = int(perf_cfg.get("shard_sleep_ms") or 0)
 
@@ -719,7 +812,9 @@ def run_decoupled_db2db_table(
         )
         stats_lock = threading.Lock()
         in_flight_bytes = [0]
+        spilled_bytes = [0]
         lag_probe_enabled = [lag_limit_ms > 0]
+        spill_arena: Optional[_PythonSpillArena] = _PythonSpillArena() if disk_spill_enabled else None
 
         def _process_single_shard(sh: Dict[str, Any]) -> None:
             nonlocal total_rows, total_bytes, done_shards, failed_shards
@@ -866,7 +961,7 @@ def run_decoupled_db2db_table(
                             )
                         return
 
-            chunk_q: "queue.Queue[Optional[Tuple[List[List[Any]], int]]]" = queue.Queue(maxsize=max_queue_items)
+            chunk_q: "queue.Queue[Optional[Tuple[Optional[List[List[Any]]], Optional[str], int]]]" = queue.Queue(maxsize=max_queue_items)
             writer_err: List[BaseException] = []
             read_failed_evt = threading.Event()
             src_conn_lock = threading.Lock()
@@ -902,16 +997,35 @@ def run_decoupled_db2db_table(
                                         break
                                     except queue.Empty:
                                         continue
-                                released = False
-                                b_size = 0
+                                ram_owed = [0]
+                                pending_spill_path: Optional[str] = None
+                                pending_spill_size = 0
                                 try:
                                     if item is None:
                                         return
-                                    batch_rows, b_size = item
+                                    mem_rows, spill_path, b_size = item
+                                    if spill_path:
+                                        pending_spill_path = spill_path
+                                        pending_spill_size = b_size
+                                    else:
+                                        ram_owed[0] = b_size
                                     if cancel_token.abort_requested:
                                         raise JobAbortedError("任务已强行中止")
                                     if writer_err or read_failed_evt.is_set():
                                         return
+                                    if spill_path:
+                                        batch_rows = _PythonSpillArena.load_and_unlink(spill_path)
+                                        pending_spill_path = None
+                                        with stats_lock:
+                                            spilled_bytes[0] = max(0, spilled_bytes[0] - pending_spill_size)
+                                            cur_spill = spilled_bytes[0]
+                                            in_flight_bytes[0] += b_size
+                                        pending_spill_size = 0
+                                        ram_owed[0] = b_size
+                                        if on_spill_progress:
+                                            on_spill_progress(cur_spill)
+                                    else:
+                                        batch_rows = mem_rows or []
                                     # 限频主备延迟探测（最多每 5 秒一次，不支持时自动永久关闭，严禁每批往返！）
                                     if lag_probe_enabled[0] and (time.monotonic() - last_lag_ts) >= 5.0:
                                         last_lag_ts = time.monotonic()
@@ -921,6 +1035,26 @@ def run_decoupled_db2db_table(
                                         elif lag > lag_limit_ms:
                                             time.sleep(min(2.0, lag / 1000.0))
                                     if is_inceptor_target:
+                                        total_batch_rows = max(1, len(batch_rows))
+                                        inc_rows_accounted = [0]
+
+                                        def _on_inc_subbatch(sub_rows: int) -> None:
+                                            if sub_rows <= 0:
+                                                return
+                                            with stats_lock:
+                                                sub_b = min(
+                                                    ram_owed[0],
+                                                    max(0, (b_size * sub_rows) // total_batch_rows),
+                                                )
+                                                ram_owed[0] = max(0, ram_owed[0] - sub_b)
+                                                inc_rows_accounted[0] += sub_rows
+                                                shard_rows[0] += sub_rows
+                                                shard_bytes[0] += sub_b
+                                                in_flight_bytes[0] = max(0, in_flight_bytes[0] - sub_b)
+                                                cur_m = in_flight_bytes[0]
+                                            if on_progress:
+                                                on_progress(sub_rows, sub_b, cur_m)
+
                                         written = tgt_adapter.write_batch(
                                             wconn,
                                             tgt_schema,
@@ -932,7 +1066,18 @@ def run_decoupled_db2db_table(
                                             target_table_columns=eff_write_table_cols,
                                             table_state=inceptor_table_state,
                                             cancel_token=cancel_token,
+                                            on_batch_progress=_on_inc_subbatch,
                                         )
+                                        with stats_lock:
+                                            rem_rows = max(0, written - inc_rows_accounted[0])
+                                            rem_b = ram_owed[0]
+                                            ram_owed[0] = 0
+                                            shard_rows[0] += rem_rows
+                                            shard_bytes[0] += rem_b
+                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - rem_b)
+                                            cur_mem = in_flight_bytes[0]
+                                        if (rem_rows > 0 or rem_b > 0) and on_progress:
+                                            on_progress(rem_rows, rem_b, cur_mem)
                                     else:
                                         written = tgt_adapter.write_batch(
                                             wconn,
@@ -942,18 +1087,28 @@ def run_decoupled_db2db_table(
                                             batch_rows,
                                             profile=tgt_prof,
                                         )
-                                    with stats_lock:
-                                        shard_rows[0] += written
-                                        shard_bytes[0] += b_size
-                                        in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
-                                        cur_mem = in_flight_bytes[0]
-                                        released = True
-                                    if on_progress:
-                                        on_progress(written, b_size, cur_mem)
-                                finally:
-                                    if item is not None and not released and b_size > 0:
                                         with stats_lock:
-                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
+                                            rem_b = ram_owed[0]
+                                            ram_owed[0] = 0
+                                            shard_rows[0] += written
+                                            shard_bytes[0] += rem_b
+                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - rem_b)
+                                            cur_mem = in_flight_bytes[0]
+                                        if on_progress:
+                                            on_progress(written, rem_b, cur_mem)
+                                finally:
+                                    if pending_spill_path:
+                                        _PythonSpillArena.safe_unlink(pending_spill_path)
+                                    if pending_spill_size > 0:
+                                        with stats_lock:
+                                            spilled_bytes[0] = max(0, spilled_bytes[0] - pending_spill_size)
+                                            cur_sp = spilled_bytes[0]
+                                        if on_spill_progress:
+                                            on_spill_progress(cur_sp)
+                                    if ram_owed[0] > 0:
+                                        with stats_lock:
+                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - ram_owed[0])
+                                            ram_owed[0] = 0
                                     chunk_q.task_done()
                         finally:
                             cancel_token.unregister_handle(whkey)
@@ -994,30 +1149,74 @@ def run_decoupled_db2db_table(
                                 else:
                                     out_batch = raw_batch
                                 b_size = estimate_batch_bytes(out_batch)
-                                # 字节配额背压控制（永不 OOM）
-                                while in_flight_bytes[0] > mem_budget_bytes and not cancel_token.abort_requested and not writer_err:
+                                batch_len = len(out_batch)
+                                # 字节配额背压 + 极速模式满内存自动溢出本机硬盘中转（严格同时守护内存上限与硬盘中转空间上限）
+                                while not cancel_token.abort_requested and not writer_err:
+                                    cur_ram_b = in_flight_bytes[0]
+                                    cur_sp_b = spilled_bytes[0]
+                                    if cur_ram_b == 0 or (cur_ram_b + b_size <= mem_budget_bytes):
+                                        break
+                                    if spill_arena is not None and (
+                                        (cur_ram_b == 0 and cur_sp_b == 0)
+                                        or (cur_sp_b + b_size <= disk_spill_limit_bytes)
+                                    ):
+                                        break
                                     time.sleep(0.02)
                                 if writer_err:
                                     raise writer_err[0]
                                 if cancel_token.abort_requested:
                                     raise JobAbortedError("任务已强行中止")
-                                with stats_lock:
-                                    in_flight_bytes[0] += b_size
-                                    shard_read_rows[0] += len(out_batch)
-                                    cur_mem = in_flight_bytes[0]
+
+                                q_item: Tuple[Optional[List[List[Any]]], Optional[str], int]
+                                is_spilled = False
+                                sp_path: Optional[str] = None
+                                cur_ram_now = in_flight_bytes[0]
+                                cur_sp_now = spilled_bytes[0]
+                                should_spill = (
+                                    spill_arena is not None
+                                    and cur_ram_now > 0
+                                    and (cur_ram_now + b_size > mem_budget_bytes)
+                                    and ((cur_ram_now == 0 and cur_sp_now == 0) or (cur_sp_now + b_size <= disk_spill_limit_bytes))
+                                )
+                                if should_spill and spill_arena is not None:
+                                    sp_path = spill_arena.spill_batch(out_batch)
+                                    del out_batch
+                                    is_spilled = True
+                                    with stats_lock:
+                                        spilled_bytes[0] += b_size
+                                        shard_read_rows[0] += batch_len
+                                        cur_mem = in_flight_bytes[0]
+                                        cur_sp = spilled_bytes[0]
+                                    q_item = (None, sp_path, b_size)
+                                    if on_spill_progress:
+                                        on_spill_progress(cur_sp)
+                                else:
+                                    with stats_lock:
+                                        in_flight_bytes[0] += b_size
+                                        shard_read_rows[0] += batch_len
+                                        cur_mem = in_flight_bytes[0]
+                                    q_item = (out_batch, None, b_size)
+
                                 if on_read_progress:
-                                    on_read_progress(len(out_batch), b_size, cur_mem)
+                                    on_read_progress(batch_len, b_size, cur_mem)
                                 while True:
-                                    if writer_err:
-                                        with stats_lock:
-                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
-                                        raise writer_err[0]
-                                    if cancel_token.abort_requested:
-                                        with stats_lock:
-                                            in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
+                                    if writer_err or cancel_token.abort_requested:
+                                        if is_spilled:
+                                            if sp_path:
+                                                _PythonSpillArena.safe_unlink(sp_path)
+                                            with stats_lock:
+                                                spilled_bytes[0] = max(0, spilled_bytes[0] - b_size)
+                                                c_sp = spilled_bytes[0]
+                                            if on_spill_progress:
+                                                on_spill_progress(c_sp)
+                                        else:
+                                            with stats_lock:
+                                                in_flight_bytes[0] = max(0, in_flight_bytes[0] - b_size)
+                                        if writer_err:
+                                            raise writer_err[0]
                                         raise JobAbortedError("任务已强行中止")
                                     try:
-                                        chunk_q.put((out_batch, b_size), timeout=0.2)
+                                        chunk_q.put(q_item, timeout=0.2)
                                         break
                                     except queue.Full:
                                         continue
@@ -1038,8 +1237,17 @@ def run_decoupled_db2db_table(
                         try:
                             dropped = chunk_q.get_nowait()
                             if dropped is not None:
-                                with stats_lock:
-                                    in_flight_bytes[0] = max(0, in_flight_bytes[0] - int(dropped[1]))
+                                _, d_path, d_sz = dropped
+                                if d_path:
+                                    _PythonSpillArena.safe_unlink(d_path)
+                                    with stats_lock:
+                                        spilled_bytes[0] = max(0, spilled_bytes[0] - int(d_sz))
+                                        c_sp = spilled_bytes[0]
+                                    if on_spill_progress:
+                                        on_spill_progress(c_sp)
+                                else:
+                                    with stats_lock:
+                                        in_flight_bytes[0] = max(0, in_flight_bytes[0] - int(d_sz))
                             chunk_q.task_done()
                         except queue.Empty:
                             break
@@ -1166,10 +1374,16 @@ def run_decoupled_db2db_table(
             if shard_sleep_ms > 0 and not cancel_token.abort_requested:
                 time.sleep(shard_sleep_ms / 1000.0)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=eff_readers) as pool:
-            futs = [pool.submit(_process_single_shard, sh) for sh in pending_shards]
-            for f in futs:
-                f.result()
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_readers) as pool:
+                futs = [pool.submit(_process_single_shard, sh) for sh in pending_shards]
+                for f in futs:
+                    f.result()
+        finally:
+            if spill_arena is not None:
+                spill_arena.cleanup()
+            if on_spill_progress:
+                on_spill_progress(0)
 
     # 4. 若为 STAGE_UPSERT，全部切片落齐后执行服务端单句 MERGE 并清理临时表
     if use_staging:

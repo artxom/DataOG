@@ -242,6 +242,7 @@ class _LiveJobState:
         self.mem_mb = 0.0
         self.buffer_mb = 0.0
         self.rss_mb = 0.0
+        self.spill_mb = 0.0
         self.mem_budget_mb = max(64, int(mem_budget_mb or 1024))
         self.mb_per_sec = 0.0
         self.rows_per_sec = 0
@@ -283,6 +284,7 @@ class _LiveJobState:
                     "queue_depth": 0,
                     "buffer_mb": 0.0,
                     "rss_mb": 0.0,
+                    "spill_mb": 0.0,
                     "mb_per_sec": 0.0,
                     "rows_per_sec": 0,
                     "sidecar_active": False,
@@ -305,6 +307,7 @@ class _LiveJobState:
                 "queue_depth": 0,
                 "buffer_mb": 0.0,
                 "rss_mb": 0.0,
+                "spill_mb": 0.0,
                 "mb_per_sec": 0.0,
                 "rows_per_sec": 0,
                 "sidecar_active": False,
@@ -326,6 +329,7 @@ class _LiveJobState:
         self.queue_depth = sum(int(s["queue_depth"]) for s in self._table_slots.values())
         self.buffer_mb = round(sum(float(s["buffer_mb"]) for s in self._table_slots.values()), 1)
         self.rss_mb = round(sum(float(s["rss_mb"]) for s in self._table_slots.values()), 1)
+        self.spill_mb = round(sum(float(s.get("spill_mb") or 0.0) for s in self._table_slots.values()), 1)
         self.mem_mb = round(max(self.buffer_mb, self.rss_mb), 1)
         if use_sidecar_rates and any(s.get("sidecar_active") for s in self._table_slots.values()):
             self.mb_per_sec = round(sum(float(s["mb_per_sec"]) for s in self._table_slots.values()), 4)
@@ -361,6 +365,7 @@ class _LiveJobState:
                     "queue_depth": 0,
                     "buffer_mb": 0.0,
                     "rss_mb": 0.0,
+                    "spill_mb": 0.0,
                     "mb_per_sec": 0.0,
                     "rows_per_sec": 0,
                     "sidecar_active": False,
@@ -383,6 +388,7 @@ class _LiveJobState:
             slot["queue_depth"] = 0
             slot["buffer_mb"] = 0.0
             slot["rss_mb"] = 0.0
+            slot["spill_mb"] = 0.0
             slot["mb_per_sec"] = 0.0
             slot["rows_per_sec"] = 0
             slot["sidecar_active"] = False
@@ -476,10 +482,24 @@ class _LiveJobState:
                 self.sidecar_stderr.append(clean)
 
     @staticmethod
-    def _sample_window(win: collections.deque, now: float, total_bytes: int, total_rows: int) -> tuple[float, int]:
+    def _sample_window(
+        win: collections.deque,
+        now: float,
+        total_bytes: int,
+        total_rows: int,
+        *,
+        active_io: bool = False,
+    ) -> tuple[float, int]:
         win.append((now, total_bytes, total_rows))
-        while len(win) > 2 and (now - win[0][0]) > 2.0:
-            win.popleft()
+        plateau_cap = 45.0 if active_io else 15.0
+        while len(win) > 2:
+            age = now - win[0][0]
+            if age > 5.0:
+                if win[1][1] == total_bytes and age <= plateau_cap:
+                    break
+                win.popleft()
+                continue
+            break
         old_ts, old_b, old_r = win[0]
         dt = now - old_ts
         if dt >= 0.15:
@@ -489,8 +509,21 @@ class _LiveJobState:
         return 0.0, 0
 
     def _record_window_locked(self, now: float, eff_bytes: int, eff_rows: int) -> None:
-        w_mb, w_rps = self._sample_window(self._window, now, self.bytes_done, self.rows_done)
-        r_mb, r_rps = self._sample_window(self._read_window, now, self.bytes_read, self.rows_read)
+        has_active_io = (self.active_writers > 0) or (self.active_readers > 0) or (self.queue_depth > 0)
+        w_mb, w_rps = self._sample_window(
+            self._window,
+            now,
+            self.bytes_done,
+            self.rows_done,
+            active_io=has_active_io,
+        )
+        r_mb, r_rps = self._sample_window(
+            self._read_window,
+            now,
+            self.bytes_read,
+            self.rows_read,
+            active_io=has_active_io,
+        )
         if self.bytes_done > 0:
             self.mb_per_sec = w_mb
             self.rows_per_sec = w_rps if w_rps > 0 else r_rps
@@ -543,6 +576,16 @@ class _LiveJobState:
             self.mem_mb = max(buf_mb, self.rss_mb)
             self._record_window_locked(now, self.bytes_done, self.rows_done)
 
+    def set_spill_progress(self, spill_bytes: int, *, t_idx: Optional[int] = None) -> None:
+        sp_mb = round(max(0, int(spill_bytes or 0)) / (1024 * 1024), 1)
+        with self.lock:
+            if t_idx is not None:
+                slot = self._ensure_slot_locked(t_idx)
+                slot["spill_mb"] = sp_mb
+                self.spill_mb = round(sum(float(s.get("spill_mb") or 0.0) for s in self._table_slots.values()), 1)
+                return
+            self.spill_mb = sp_mb
+
     def apply_sidecar_progress(
         self,
         evt: Dict[str, Any],
@@ -566,6 +609,7 @@ class _LiveJobState:
             slot["bytes_read"] = max(t_read_bytes, t_bytes)
             slot["buffer_mb"] = round(float(evt.get("buffer_mb") or 0.0), 1)
             slot["rss_mb"] = round(float(evt.get("rss_mb") or evt.get("mem_mb") or 0.0), 1)
+            slot["spill_mb"] = round(float(evt.get("spill_mb") or 0.0), 1)
             slot["mb_per_sec"] = round(float(evt.get("mb_per_sec") or 0.0), 4)
             slot["rows_per_sec"] = int(evt.get("rows_per_sec") or 0)
             slot["active_readers"] = int(evt.get("active_readers") or 0)
@@ -636,6 +680,7 @@ class _LiveJobState:
                 "mem_mb": self.mem_mb,
                 "buffer_mb": self.buffer_mb,
                 "rss_mb": self.rss_mb,
+                "spill_mb": self.spill_mb,
                 "mem_budget_mb": self.mem_budget_mb,
                 "mb_per_sec": self.mb_per_sec,
                 "rows_per_sec": self.rows_per_sec,
@@ -2048,6 +2093,7 @@ class DataMigratorService:
             table_perf_cfg["reader_concurrency"] = max(1, int(perf_cfg.get("reader_concurrency") or 4) // eff_table_conc)
             table_perf_cfg["writer_concurrency"] = max(1, int(perf_cfg.get("writer_concurrency") or 8) // eff_table_conc)
             table_perf_cfg["memory_budget_mb"] = max(128, int(perf_cfg.get("memory_budget_mb") or 1024) // eff_table_conc)
+            table_perf_cfg["disk_spill_limit_gb"] = max(4, int(perf_cfg.get("disk_spill_limit_gb") or 64) // eff_table_conc)
         else:
             table_perf_cfg = dict(perf_cfg)
 
@@ -2126,6 +2172,8 @@ class DataMigratorService:
                     "commit_bytes_mb": int(table_perf_cfg.get("commit_bytes_mb") or 64),
                     "lag_limit_ms": int(table_perf_cfg.get("lag_limit_ms") or 0),
                     "shard_sleep_ms": int(table_perf_cfg.get("shard_sleep_ms") or 0),
+                    "disk_spill_enabled": bool(table_perf_cfg.get("disk_spill_enabled", False)),
+                    "disk_spill_limit_gb": int(table_perf_cfg.get("disk_spill_limit_gb") or 64),
                 },
                 "archive_path": archive_path,
                 "archive_compression": archive_comp,
@@ -2969,6 +3017,7 @@ class DataMigratorService:
                     on_shard_update=_on_shard_update,
                     on_progress=lambda r, b, m, _ti=t_idx: live.add_progress(r, b, m, t_idx=_ti),
                     on_read_progress=lambda r, b, m, _ti=t_idx: live.add_read_progress(r, b, m, t_idx=_ti),
+                    on_spill_progress=lambda sp, _ti=t_idx: live.set_spill_progress(sp, t_idx=_ti),
                     on_log_event=lambda ev: live.add_log(
                         str(ev.get("level") or "INFO"),
                         str(ev.get("stage") or "unknown"),

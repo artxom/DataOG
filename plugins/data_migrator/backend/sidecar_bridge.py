@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -275,17 +276,52 @@ def _probe_binary_executable(abs_path: str) -> Tuple[bool, str, Dict[str, Any], 
     return True, version_line, caps, ""
 
 
+_SEMVER_RE = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
+
+
+def _parse_sidecar_semver(ver_line: str) -> Tuple[int, int, int]:
+    m = _SEMVER_RE.search(str(ver_line or ""))
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _select_best_sidecar_candidate(
+    store: Any,
+) -> Tuple[Optional[Tuple[str, str, str, str, Dict[str, Any]]], str]:
+    """探测并返回最优可用 Sidecar 候选；显式指定路径或 @managed 优先，自动模式下优先选取最高 SemVer 版本（防止旧托管缓存遮蔽新版编译产物）."""
+    configured_raw = get_setting(store, SETTING_SIDECAR_PATH, "").strip()
+    explicit_lock = bool(configured_raw and configured_raw != AUTO_TOKEN)
+    last_err = ""
+    valid_hits: List[Tuple[Tuple[int, int, int], int, str, str, str, str, Dict[str, Any]]] = []
+
+    for idx, (source, abs_path, disp_label) in enumerate(_discover_sidecar_candidates(store)):
+        if not os.path.isfile(abs_path):
+            if source == "configured":
+                last_err = f"指定的 Rust Sidecar 文件不存在: {disp_label}"
+            continue
+        ok, ver, caps, err_msg = _probe_binary_executable(abs_path)
+        if ok:
+            if explicit_lock or source in ("configured", "env"):
+                return (source, abs_path, disp_label, ver, caps), last_err
+            valid_hits.append((_parse_sidecar_semver(ver), -idx, source, abs_path, disp_label, ver, caps))
+        else:
+            last_err = f"探测 {disp_label} 失败: {err_msg}"
+
+    if valid_hits:
+        valid_hits.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        _, _, src, ap, dl, ver, caps = valid_hits[0]
+        return (src, ap, dl, ver, caps), last_err
+    return None, last_err
+
+
 def resolve_active_sidecar_binary(store: Any) -> Optional[str]:
     """仅供后端执行器内部调用：返回当前可用且已启用的 Rust Sidecar 真实可执行路径（严禁透传给前端）."""
     enabled_raw = get_setting(store, SETTING_SIDECAR_ENABLED, "1").strip().lower()
     if enabled_raw in ("0", "false", "no", "off"):
         return None
-    for _, abs_path, _ in _discover_sidecar_candidates(store):
-        if os.path.isfile(abs_path):
-            ok, _, _, _ = _probe_binary_executable(abs_path)
-            if ok:
-                return abs_path
-    return None
+    best, _ = _select_best_sidecar_candidate(store)
+    return best[1] if best is not None else None
 
 
 def _can_local_cargo_build() -> bool:
@@ -340,30 +376,23 @@ def probe_sidecar_status(store: Any, *, force_refresh: bool = False) -> Dict[str
         "default_archive_dir": archive_dir,
     }
 
-    last_err = ""
-    for source, abs_path, disp_label in _discover_sidecar_candidates(store):
-        if not os.path.isfile(abs_path):
-            if source == "configured":
-                last_err = f"指定的 Rust Sidecar 文件不存在: {disp_label}"
-            continue
-        ok, ver, caps, err_msg = _probe_binary_executable(abs_path)
-        if ok:
-            status["binary_found"] = True
-            status["source"] = source
-            status["display_path"] = disp_label
-            status["version"] = ver
-            status["sha256"] = _sha256_file(abs_path)
-            status["capabilities"] = caps
-            if isinstance(caps.get("supported_dialects"), list) and caps["supported_dialects"]:
-                status["supported_dialects"] = [str(x) for x in caps["supported_dialects"]]
-            status["available"] = bool(enabled)
-            status["note"] = (
-                f"Rust 极速引擎已就绪 ({ver}) · {disp_label} · DWS/PG 双栈 TLS 与 COPY 零解析直通、Inceptor 分页流式引擎与 Zstd 归档已启用。"
-                if enabled
-                else f"已检测到 Rust 极速引擎 ({ver})，当前已手动切换为内置通道。"
-            )
-            break
-        last_err = f"探测 {disp_label} 失败: {err_msg}"
+    best, last_err = _select_best_sidecar_candidate(store)
+    if best is not None:
+        source, abs_path, disp_label, ver, caps = best
+        status["binary_found"] = True
+        status["source"] = source
+        status["display_path"] = disp_label
+        status["version"] = ver
+        status["sha256"] = _sha256_file(abs_path)
+        status["capabilities"] = caps
+        if isinstance(caps.get("supported_dialects"), list) and caps["supported_dialects"]:
+            status["supported_dialects"] = [str(x) for x in caps["supported_dialects"]]
+        status["available"] = bool(enabled)
+        status["note"] = (
+            f"Rust 极速引擎已就绪 ({ver}) · {disp_label} · DWS/PG 双栈 TLS 与 COPY 直通、Inceptor 超向量稀疏并发引擎、自适应大内存+硬盘中转与 Zstd 归档已启用。"
+            if enabled
+            else f"已检测到 Rust 极速引擎 ({ver})，当前已手动切换为内置通道。"
+        )
 
     if not status["binary_found"] and last_err:
         status["note"] = f"{last_err}（已自动回退至内置高速通道）"
