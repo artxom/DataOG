@@ -12,6 +12,8 @@ function shortEngineLabel(raw) {
   if (!txt) return "-";
   if (txt.includes("降级")) return "内置降级";
   if (txt.includes("Tier 0") || txt.includes("库内直传")) return "库内直传";
+  if (txt.includes("Rust") && txt.includes("CSV") && txt.includes("COPY")) return "Rust CSV COPY";
+  if (txt.includes("Rust") && txt.includes("CSV")) return "Rust CSV 极速";
   if (txt.includes("Rust") && txt.includes("COPY")) return "Rust COPY";
   if (txt.includes("Rust") && txt.includes("Inceptor")) return "Rust Inceptor";
   if (txt.includes("Rust")) return "Rust 极速";
@@ -23,6 +25,7 @@ function shortEngineLabel(raw) {
 
 const ACTION_LABELS = {
   migration: "库到库迁移",
+  csv_import: "CSV 极速导入",
   archive_export: "本地归档导出",
   archive_restore: "归档还原",
   reconcile: "跨库轧差验收",

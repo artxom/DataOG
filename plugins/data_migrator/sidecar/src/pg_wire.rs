@@ -248,6 +248,83 @@ impl PgIo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyInOptions {
+    pub delimiter: u8,
+    pub quote: u8,
+    pub null_str: String,
+}
+
+impl Default for CopyInOptions {
+    fn default() -> Self {
+        Self {
+            delimiter: b',',
+            quote: b'"',
+            null_str: "\\N".to_string(),
+        }
+    }
+}
+
+fn format_pg_copy_char_literal(b: u8) -> String {
+    match b {
+        b'\t' => "E'\\t'".to_string(),
+        b'\x01' => "E'\\x01'".to_string(),
+        b'\'' => "''''".to_string(),
+        b'\\' => "E'\\\\'".to_string(),
+        0x20..=0x7E => format!("'{}'", b as char),
+        other => format!("E'\\x{:02x}'", other),
+    }
+}
+
+fn format_pg_copy_null_literal(null_str: &str) -> String {
+    if null_str == "\\N" {
+        "'\\N'".to_string()
+    } else if null_str.is_empty() {
+        "''".to_string()
+    } else {
+        format!("'{}'", null_str.replace('\'', "''"))
+    }
+}
+
+pub fn build_pg_copy_in_sqls(
+    schema_name: &str,
+    table_name: &str,
+    target_cols: &[String],
+    opts: &CopyInOptions,
+) -> [String; 2] {
+    let fq = qualify_pg_table(schema_name, table_name);
+    let cols_sql = target_cols
+        .iter()
+        .map(|c| quote_pg_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if opts.delimiter == b',' && opts.quote == b'"' && opts.null_str == "\\N" {
+        return [
+            format!("COPY {} ({}) FROM STDIN WITH (FORMAT csv, NULL '\\N')", fq, cols_sql),
+            format!("COPY {} ({}) FROM STDIN CSV NULL '\\N'", fq, cols_sql),
+        ];
+    }
+    let null_lit = format_pg_copy_null_literal(&opts.null_str);
+    if opts.delimiter == b',' && opts.quote == b'"' {
+        return [
+            format!("COPY {} ({}) FROM STDIN WITH (FORMAT csv, NULL {})", fq, cols_sql, null_lit),
+            format!("COPY {} ({}) FROM STDIN CSV NULL {}", fq, cols_sql, null_lit),
+        ];
+    }
+    let delim_lit = format_pg_copy_char_literal(opts.delimiter);
+    let quote_lit = format_pg_copy_char_literal(opts.quote);
+    [
+        format!(
+            "COPY {} ({}) FROM STDIN WITH (FORMAT csv, DELIMITER {}, QUOTE {}, NULL {})",
+            fq, cols_sql, delim_lit, quote_lit, null_lit
+        ),
+        format!(
+            "COPY {} ({}) FROM STDIN CSV DELIMITER {} QUOTE {} NULL {}",
+            fq, cols_sql, delim_lit, quote_lit, null_lit
+        ),
+    ]
+}
+
 #[derive(Debug, Clone)]
 pub struct CancelHandle {
     pub host: String,
@@ -1182,16 +1259,18 @@ impl PgConn {
         table_name: &str,
         target_cols: &[String],
     ) -> Result<(), String> {
-        let fq = qualify_pg_table(schema_name, table_name);
-        let cols_sql = target_cols
-            .iter()
-            .map(|c| quote_pg_ident(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let variants = [
-            format!("COPY {} ({}) FROM STDIN WITH (FORMAT csv, NULL '\\N')", fq, cols_sql),
-            format!("COPY {} ({}) FROM STDIN CSV NULL '\\N'", fq, cols_sql),
-        ];
+        self.begin_copy_in_with_opts(schema_name, table_name, target_cols, &CopyInOptions::default())
+    }
+
+    /// Begin a persistent streaming `COPY fq (cols) FROM STDIN` session with custom CSV delimiter/quote/NULL options.
+    pub fn begin_copy_in_with_opts(
+        &mut self,
+        schema_name: &str,
+        table_name: &str,
+        target_cols: &[String],
+        opts: &CopyInOptions,
+    ) -> Result<(), String> {
+        let variants = build_pg_copy_in_sqls(schema_name, table_name, target_cols, opts);
 
         let mut last_err = String::new();
         for (idx, copy_sql) in variants.iter().enumerate() {

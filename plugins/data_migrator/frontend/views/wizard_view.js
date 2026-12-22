@@ -9,13 +9,14 @@
  * 100% 零 innerHTML，所有 SVG 均通过 createElementNS 安全构造。
  */
 
-import { clearEl, el } from "/js/core/dom.js";
+import { clearEl, el, pickLocalFile } from "/js/core/dom.js";
 import { Modal } from "/js/ui/modal.js";
 import { Toast } from "/js/ui/toast.js";
 import { isAbortError, migratorApi } from "../api.js";
 import {
   openAdvancedSheet,
   openCompareImportSheet,
+  openCsvPreviewSheet,
   openDiagnosticLogSheet,
   openMappingSheet,
   openSqlProofSheet,
@@ -50,15 +51,28 @@ function fmtSpeed(mbPerSec) {
   return `${v.toFixed(1)} MB/s`;
 }
 
+function fmtBytes(n) {
+  const b = Number(n || 0);
+  if (!Number.isFinite(b) || b <= 0) return "0 B";
+  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${b} B`;
+}
+
 function shortEngineLabel(raw) {
   const txt = String(raw || "");
   if (!txt) return "内置通道";
   if (txt.includes("降级")) return "内置降级";
   if (txt.includes("Tier 0") || txt.includes("库内直传")) return "库内直传";
+  if (txt.includes("Rust") && txt.includes("CSV") && txt.includes("COPY")) return "Rust CSV COPY";
+  if (txt.includes("Rust") && txt.includes("CSV")) return "Rust CSV 极速";
   if (txt.includes("Rust") && txt.includes("COPY")) return "Rust COPY";
   if (txt.includes("Rust") && txt.includes("Inceptor")) return "Rust Inceptor";
   if (txt.includes("Rust") && txt.includes("Stream Load")) return "Rust Stream";
   if (txt.includes("Rust")) return "Rust 极速";
+  if (txt.includes("CSV") && txt.includes("COPY")) return "CSV COPY";
+  if (txt.includes("CSV")) return "CSV 极速";
   if (txt.includes("JDBC")) return "JDBC Batch";
   if (txt.includes("Stream Load")) return "Stream Load";
   if (txt.includes("归档")) return "原子归档";
@@ -92,13 +106,28 @@ export class WizardView {
     this.root.appendChild(this.stage);
 
     this.step = 1; // 1 | 2 | 3 | 4
-    this.jobMode = "db2db"; // db2db | export | restore
+    this.jobMode = "db2db"; // db2db | csv_import | export | restore
     this.srcConnId = "";
     this.tgtConnId = "";
     this.selectedTables = []; // [{ schema_name, table_name }]
     this.archivePath = "";
     this.archiveCompression = "zstd";
     this.archiveInfo = null;
+
+    // CSV 高速导入状态（支持单文件与多文件批量）
+    this.csvItems = [];
+    this.csvActiveIdx = 0;
+    this.csvBusy = false;
+    this.csvUploadPct = 0;
+    this.csvDragOver = false;
+    this.csvTargetCatalog = null;
+    this.csvTargetCatalogConnId = "";
+    this.csvTargetCatalogEverTruncated = false;
+    this.csvTargetFilter = "";
+    this._csvCatalogSeq = 0;
+    this._csvCatalogDebounce = null;
+    this.csvSmartMatching = false;
+    this.csvInlineDerivedOpen = false;
 
     this.writeMode = "append";
     this.perfPreset = "balanced";
@@ -272,6 +301,188 @@ export class WizardView {
     return (this.hooks.getConnections() || []).find((c) => c.connection_id === id) || null;
   }
 
+  _newCsvItem() {
+    return {
+      id: `csv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      file_path: "",
+      display_name: "",
+      csv_options: {
+        encoding: "auto",
+        delimiter: "auto",
+        has_header: null,
+        skip_rows: 0,
+        empty_as_null: true,
+        trim_whitespace: false,
+        quote_char: '"',
+        escape_char: "",
+        compression: "auto",
+      },
+      csv_info: null,
+      tgt_mode: "existing", // existing | new
+      tgt_schema: "",
+      tgt_table: "",
+      formatOpen: false,
+    };
+  }
+
+  _ensureCsvItems() {
+    if (!this.csvItems.length) {
+      this.csvItems.push(this._newCsvItem());
+      this.csvActiveIdx = 0;
+    }
+    if (this.csvActiveIdx < 0 || this.csvActiveIdx >= this.csvItems.length) {
+      this.csvActiveIdx = 0;
+    }
+    return this.csvItems[this.csvActiveIdx];
+  }
+
+  _fetchCsvTargetCatalog(connId, schemaName = "", query = "") {
+    if (!connId) return;
+    const seq = ++this._csvCatalogSeq;
+    const prevConn = this.csvTargetCatalogConnId;
+    this.csvTargetCatalogConnId = connId;
+    if (prevConn !== connId) {
+      this.csvTargetCatalog = null;
+      this.csvTargetCatalogEverTruncated = false;
+    }
+    migratorApi
+      .getTargetCatalog(connId, { schemaName: schemaName || "", query: query || "", limit: 500 })
+      .then((res) => {
+        if (seq !== this._csvCatalogSeq || this.tgtConnId !== connId) return;
+        this.csvTargetCatalog = res;
+        if (res?.truncated) this.csvTargetCatalogEverTruncated = true;
+        const item = this._ensureCsvItems();
+        if (!item.tgt_schema && res?.default_schema) {
+          item.tgt_schema = res.default_schema;
+        }
+        if (item.tgt_mode === "existing" && !item.tgt_table && Array.isArray(res?.tables) && res.tables.length) {
+          const sameSch = res.tables.find(
+            (t) => !item.tgt_schema || String(t.schema_name || "").toLowerCase() === item.tgt_schema.toLowerCase()
+          );
+          if (sameSch) {
+            item.tgt_schema = sameSch.schema_name || item.tgt_schema;
+            item.tgt_table = sameSch.table_name || "";
+          }
+        }
+        if (this.step === 1 && this.jobMode === "csv_import") {
+          this.render();
+        }
+      })
+      .catch(() => {
+        // 静默回退，允许手工填写新表名
+      });
+  }
+
+  async _inspectCsvItem(item, { silent = false } = {}) {
+    const fpath = String(item?.file_path || "").trim();
+    if (!fpath) {
+      if (!silent) Toast.error("请先选择本地 CSV 文件或粘贴文件路径");
+      return;
+    }
+    this.csvBusy = true;
+    this.render();
+    try {
+      const opts = item.csv_options || {};
+      const res = await migratorApi.inspectCsv({
+        file_path: fpath,
+        encoding: opts.encoding || "auto",
+        delimiter: opts.delimiter || "auto",
+        quote_char: opts.quote_char ?? '"',
+        escape_char: opts.escape_char || "",
+        has_header: opts.has_header,
+        skip_rows: Number(opts.skip_rows || 0),
+        empty_as_null: opts.empty_as_null !== false,
+        trim_whitespace: Boolean(opts.trim_whitespace),
+        compression: opts.compression || "auto",
+      });
+      const info = res.csv || res;
+      item.csv_info = info;
+      item.display_name = info.display_name || item.display_name || "import.csv";
+      if (!item.tgt_table && info.suggested_table_name) {
+        // 若目标库存在同名表则优先命中已有表，否则默认新表名
+        const catTables = this.csvTargetCatalog?.tables || [];
+        const exactHit = catTables.find(
+          (t) => String(t.table_name || "").toLowerCase() === String(info.suggested_table_name).toLowerCase()
+        );
+        if (exactHit) {
+          item.tgt_mode = "existing";
+          item.tgt_schema = exactHit.schema_name || item.tgt_schema;
+          item.tgt_table = exactHit.table_name;
+        } else if (item.tgt_mode === "new" || !catTables.length) {
+          item.tgt_mode = "new";
+          item.tgt_table = info.suggested_table_name;
+        }
+      }
+      this.tableOverrides.delete(`csv.${item.display_name}`);
+      this.preflightData = null;
+      if (!silent) {
+        Toast.success(`已解析 ${item.display_name}（${info.column_count} 列 · 约 ${fmtRows(info.estimated_rows)} 行）`);
+      }
+    } catch (err) {
+      Toast.error(err.message || "解析 CSV 文件失败");
+    } finally {
+      this.csvBusy = false;
+      this.render();
+    }
+  }
+
+  async _handleCsvUploadFile(item, file) {
+    if (!file) return;
+    this.csvBusy = true;
+    this.csvUploadPct = 1;
+    this.render();
+    try {
+      const up = await migratorApi.uploadCsv(file, (pct) => {
+        this.csvUploadPct = Math.max(1, Math.min(99, Math.round(Number(pct || 0))));
+      });
+      item.file_path = up.upload_token;
+      item.display_name = up.display_name || file.name;
+      this.csvUploadPct = 0;
+      await this._inspectCsvItem(item);
+    } catch (err) {
+      this.csvBusy = false;
+      this.csvUploadPct = 0;
+      Toast.error(err.message || "上传 CSV 文件失败");
+      this.render();
+    }
+  }
+
+  async _handleCsvUploadPick(item) {
+    try {
+      const file = await pickLocalFile(".csv,.tsv,.txt,.dat,.gz,.zst");
+      if (!file) return;
+      await this._handleCsvUploadFile(item, file);
+    } catch (err) {
+      Toast.error(err.message || "选择 CSV 文件失败");
+    }
+  }
+
+  async _handleCsvBrowse(item) {
+    if (this.csvBusy) return;
+    this.csvBusy = true;
+    this.render();
+    try {
+      const res = await migratorApi.browseCsv();
+      this.csvBusy = false;
+      if (res?.cancelled) {
+        this.render();
+        return;
+      }
+      if (res?.supported === false || !res?.file_path) {
+        this.render();
+        await this._handleCsvUploadPick(item);
+        return;
+      }
+      item.file_path = res.file_path;
+      item.display_name = res.display_name || "";
+      await this._inspectCsvItem(item);
+    } catch (_err) {
+      this.csvBusy = false;
+      this.render();
+      await this._handleCsvUploadPick(item);
+    }
+  }
+
   applyCompareImport(res) {
     if (!res || !Array.isArray(res.tables) || !res.tables.length) return;
     this.jobMode = "db2db";
@@ -341,6 +552,43 @@ export class WizardView {
     this.extraVariables = vars;
 
     this.tableOverrides.clear();
+    if (this.jobMode === "csv_import") {
+      this.csvItems = [];
+      for (const t of plan.tables || []) {
+        const opts = { ...(t.csv_options || {}) };
+        const fpath = String(t.csv_path || opts.file_path || "").trim();
+        const item = this._newCsvItem();
+        item.file_path = fpath;
+        item.display_name = String(t.src_table || "import.csv");
+        item.csv_options = { ...item.csv_options, ...opts };
+        item.tgt_mode = t.auto_create_target ? "new" : "existing";
+        item.tgt_schema = String(t.tgt_schema || "");
+        item.tgt_table = String(t.tgt_table || "");
+        this.csvItems.push(item);
+        const key = `csv.${item.display_name}`;
+        this.tableOverrides.set(key, {
+          tgt_schema: item.tgt_schema,
+          tgt_table: item.tgt_table,
+          write_mode: t.write_mode && t.write_mode !== this.writeMode ? t.write_mode : "",
+          delete_where_sql: t.delete_where_sql || t.tgt_where_sql || "",
+          tgt_where_sql: t.tgt_where_sql || t.delete_where_sql || "",
+          key_columns: Array.isArray(t.key_columns) ? t.key_columns : [],
+          column_mappings: Array.isArray(t.column_mappings) ? t.column_mappings : [],
+          derived_columns: Array.isArray(t.derived_columns) ? t.derived_columns : [],
+          auto_create_target: t.auto_create_target,
+          mapping_source: t.mapping_source || "",
+          csv_path: fpath,
+          csv_options: item.csv_options,
+        });
+      }
+      this.csvActiveIdx = 0;
+      this.selectedTables = [];
+      this.preflightData = null;
+      this.hooks.onModeChanged?.("csv_import");
+      this.runPreflightAndProceed();
+      return;
+    }
+
     const nextTables = [];
     for (const t of plan.tables || []) {
       const sch = t.src_schema || "main";
@@ -378,14 +626,75 @@ export class WizardView {
   }
 
   _buildRequestPayload({ enrichFromPreflight = false } = {}) {
+    const pfByKey = enrichFromPreflight
+      ? new Map((this.preflightData?.tables || []).map((pt) => [pt.table_key, pt]))
+      : new Map();
+
+    if (this.jobMode === "csv_import") {
+      const validItems = (this.csvItems || []).filter((it) => String(it.file_path || "").trim());
+      const tables = validItems.map((it) => {
+        const disp = it.display_name || it.csv_info?.display_name || "import.csv";
+        const key = `csv.${disp}`;
+        const ov = this.tableOverrides.get(key) || {};
+        const pfT = pfByKey.get(key) || null;
+        const effTgtSchema = ov.tgt_schema || it.tgt_schema || pfT?.tgt_schema || "";
+        const effTgtTable =
+          ov.tgt_table || it.tgt_table || pfT?.tgt_table || it.csv_info?.suggested_table_name || "";
+        const effTgtWhere =
+          ov.tgt_where_sql || ov.delete_where_sql || pfT?.tgt_where_sql || pfT?.delete_where_sql || "";
+        const csvOpts = { ...(it.csv_options || {}), ...(ov.csv_options || {}), file_path: it.file_path.trim() };
+        return {
+          src_schema: "csv",
+          src_table: disp,
+          tgt_schema: effTgtSchema,
+          tgt_table: effTgtTable,
+          write_mode: ov.write_mode || this.writeMode,
+          where_sql: "",
+          delete_where_sql: ov.delete_where_sql || effTgtWhere,
+          tgt_where_sql: effTgtWhere,
+          shard_strategy: "auto",
+          shard_column: "",
+          shard_count: 0,
+          custom_predicates: [],
+          key_columns:
+            Array.isArray(ov.key_columns) && ov.key_columns.length ? ov.key_columns : pfT?.key_columns || [],
+          column_mappings:
+            Array.isArray(ov.column_mappings) && ov.column_mappings.length
+              ? ov.column_mappings
+              : pfT?.column_mappings || [],
+          derived_columns:
+            Array.isArray(ov.derived_columns) && ov.derived_columns.length
+              ? ov.derived_columns
+              : pfT?.derived_columns || [],
+          reconcile_columns: [],
+          auto_create_target:
+            ov.auto_create_target !== undefined
+              ? ov.auto_create_target
+              : it.tgt_mode === "new",
+          mapping_source: ov.mapping_source || pfT?.mapping_source || "",
+          csv_path: it.file_path.trim(),
+          csv_options: csvOpts,
+        };
+      });
+      return {
+        job_mode: "csv_import",
+        src_conn_id: "",
+        tgt_conn_id: this.tgtConnId,
+        archive_path: "",
+        archive_compression: this.archiveCompression,
+        write_mode: this.writeMode,
+        perf_preset: this.perfPreset,
+        variables: { ...this.extraVariables, biz_date: this.bizDate },
+        advanced: this.advanced,
+        tables,
+      };
+    }
+
     const sameConn = this.jobMode === "db2db" && this.srcConnId && this.srcConnId === this.tgtConnId;
     const srcTables =
       this.jobMode === "restore" && this.archiveInfo?.tables?.length
         ? this.archiveInfo.tables.map((t) => ({ schema_name: t.schema_name || "main", table_name: t.table_name }))
         : this.selectedTables;
-    const pfByKey = enrichFromPreflight
-      ? new Map((this.preflightData?.tables || []).map((pt) => [pt.table_key, pt]))
-      : new Map();
 
     const tables = srcTables.map((t) => {
       const key = `${t.schema_name || "main"}.${t.table_name}`;
@@ -735,6 +1044,7 @@ export class WizardView {
       { className: "dm-seg" },
       [
         ["db2db", "库到库同步"],
+        ["csv_import", "CSV 导入"],
         ["export", "导出本地归档"],
         ["restore", "归档还原"],
       ].map(([id, label]) =>
@@ -745,14 +1055,27 @@ export class WizardView {
           onClick: () => {
             this.jobMode = id;
             this.preflightData = null;
+            if (id === "csv_import") {
+              this._ensureCsvItems();
+              if (this.tgtConnId && this.csvTargetCatalogConnId !== this.tgtConnId) {
+                this._fetchCsvTargetCatalog(this.tgtConnId);
+              }
+            }
+            this.hooks.onModeChanged?.(id);
             this.render();
           },
         })
       )
     );
 
+    const validCsvItems = (this.csvItems || []).filter((it) => String(it.file_path || "").trim());
+    const csvTotalRows = validCsvItems.reduce((acc, it) => acc + Number(it.csv_info?.estimated_rows || 0), 0);
     const countText =
-      this.jobMode === "restore"
+      this.jobMode === "csv_import"
+        ? validCsvItems.length
+          ? `${validCsvItems.length} 个 CSV${csvTotalRows ? ` · 约 ${fmtRows(csvTotalRows)} 行` : ""}`
+          : "选择本地 CSV 文件"
+        : this.jobMode === "restore"
         ? this.archiveInfo
           ? `归档含 ${this.archiveInfo.tables?.length || 0} 张表`
           : "请加载 .dogarc 清单"
@@ -783,7 +1106,288 @@ export class WizardView {
     this.stage.appendChild(el("div", { className: "dm-flex-between" }, modeSeg, topRightBar));
 
     const cardA = el("div", { className: "dm-card dm-end-card" });
-    if (this.jobMode === "restore") {
+    if (this.jobMode === "csv_import") {
+      if (this.tgtConnId && this.csvTargetCatalogConnId !== this.tgtConnId) {
+        this._fetchCsvTargetCatalog(this.tgtConnId);
+      }
+      const item = this._ensureCsvItems();
+      const info = item.csv_info;
+      const isManagedToken = String(item.file_path || "").startsWith("@csv_upload:");
+      cardA.classList.add("dm-csv-dropzone");
+      if (this.csvDragOver) cardA.classList.add("is-dragover");
+      cardA.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        if (!this.csvDragOver) {
+          this.csvDragOver = true;
+          cardA.classList.add("is-dragover");
+        }
+      });
+      cardA.addEventListener("dragleave", (e) => {
+        if (!cardA.contains(e.relatedTarget)) {
+          this.csvDragOver = false;
+          cardA.classList.remove("is-dragover");
+        }
+      });
+      cardA.addEventListener("drop", (e) => {
+        e.preventDefault();
+        this.csvDragOver = false;
+        cardA.classList.remove("is-dragover");
+        const dropped = e.dataTransfer?.files?.[0];
+        if (dropped) {
+          this._handleCsvUploadFile(item, dropped);
+        }
+      });
+
+      const pathInp = el("input", {
+        type: "text",
+        className: "mac-input mono",
+        placeholder: "选择或粘贴本机 CSV / GZ / ZST 路径（大文件零拷贝直读）",
+        value: isManagedToken ? item.display_name || "已上传文件" : item.file_path,
+        readOnly: isManagedToken,
+        style: { flex: "1", minWidth: "160px", fontSize: "12px" },
+        onInput: (e) => {
+          item.file_path = e.target.value;
+          item.csv_info = null;
+          this.preflightData = null;
+        },
+        onKeydown: (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            this._inspectCsvItem(item);
+          }
+        },
+      });
+
+      const browseBtn = el("button", {
+        type: "button",
+        className: "mac-btn",
+        disabled: this.csvBusy,
+        style: { padding: "5px 10px", fontSize: "12px" },
+        text: this.csvBusy && this.csvUploadPct > 0 ? `上传 ${this.csvUploadPct}%` : "选择文件",
+        title: "调用系统文件对话框零拷贝直读超大 CSV",
+        onClick: () => this._handleCsvBrowse(item),
+      });
+
+      const uploadBtn = el("button", {
+        type: "button",
+        className: "mac-btn",
+        disabled: this.csvBusy,
+        style: { padding: "5px 9px", fontSize: "12px" },
+        text: "上传",
+        title: "拖拽或从浏览器上传文件（≤2 GB）",
+        onClick: () => this._handleCsvUploadPick(item),
+      });
+
+      const inspectBtn =
+        !isManagedToken && item.file_path.trim() && !info
+          ? el("button", {
+              type: "button",
+              className: "mac-btn mac-btn-primary",
+              disabled: this.csvBusy,
+              style: { padding: "5px 10px", fontSize: "12px" },
+              text: this.csvBusy ? "解析中..." : "解析",
+              onClick: () => this._inspectCsvItem(item),
+            })
+          : null;
+
+      cardA.append(
+        el(
+          "div",
+          { className: "dm-flex-between" },
+          el("span", { className: "dm-muted", text: "来源 CSV 文件" }),
+          el(
+            "div",
+            { className: "dm-flex-row", style: { gap: "6px" } },
+            info
+              ? el("span", {
+                  className: "dm-tag dm-tag-ok tnum",
+                  text: `${fmtBytes(info.file_size_bytes)} · ${info.column_count} 列`,
+                })
+              : el("span", { className: "dm-tag dm-tag-muted", text: "支持拖放 / GZ / ZST" }),
+            this.csvItems.length > 1 || info
+              ? el("button", {
+                  type: "button",
+                  className: "mac-btn",
+                  style: { padding: "2px 8px", fontSize: "11px" },
+                  text: "+ 添加",
+                  title: "添加更多 CSV 批量导入",
+                  onClick: () => {
+                    const nxt = this._newCsvItem();
+                    nxt.tgt_schema = item.tgt_schema || "";
+                    this.csvItems.push(nxt);
+                    this.csvActiveIdx = this.csvItems.length - 1;
+                    this.render();
+                  },
+                })
+              : null
+          )
+        )
+      );
+      if (this.csvItems.length > 1) {
+        cardA.appendChild(
+          el(
+            "div",
+            { className: "dm-chips" },
+            this.csvItems.map((ci, idx) =>
+              el(
+                "span",
+                {
+                  className: "dm-chip mono",
+                  style: {
+                    cursor: "pointer",
+                    borderColor: idx === this.csvActiveIdx ? "var(--os-accent)" : "",
+                    color: idx === this.csvActiveIdx ? "var(--os-accent)" : "",
+                  },
+                  onClick: () => {
+                    this.csvActiveIdx = idx;
+                    this.render();
+                  },
+                },
+                el("span", { text: ci.display_name || `文件 ${idx + 1}` }),
+                el("button", {
+                  type: "button",
+                  className: "dm-chip-x",
+                  text: "×",
+                  onClick: (e) => {
+                    e.stopPropagation();
+                    this.csvItems.splice(idx, 1);
+                    this.csvActiveIdx = Math.max(0, Math.min(this.csvActiveIdx, this.csvItems.length - 1));
+                    this.preflightData = null;
+                    this.render();
+                  },
+                })
+              )
+            )
+          )
+        );
+      }
+      cardA.appendChild(el("div", { className: "dm-flex-row", style: { gap: "6px" } }, pathInp, browseBtn, uploadBtn, inspectBtn));
+
+      if (info) {
+        const metaTxt = `约 ${fmtRows(info.estimated_rows)} 行 · ${String(info.encoding || "utf-8").toUpperCase()} · ${
+          info.delimiter_label || info.delimiter
+        }${info.compression && info.compression !== "none" ? ` · ${String(info.compression).toUpperCase()}` : ""}`;
+        cardA.appendChild(
+          el(
+            "div",
+            { className: "dm-csv-meta-strip" },
+            el("span", { className: "dm-muted tnum", text: metaTxt }),
+            el(
+              "div",
+              { className: "dm-flex-row", style: { gap: "6px" } },
+              el("button", {
+                type: "button",
+                className: "mac-btn",
+                style: { padding: "3px 9px", fontSize: "11.5px" },
+                text: "预览",
+                onClick: () => openCsvPreviewSheet({ csvInfo: info }),
+              }),
+              el("button", {
+                type: "button",
+                className: `mac-btn ${item.formatOpen ? "is-active-soft" : ""}`.trim(),
+                style: { padding: "3px 9px", fontSize: "11.5px" },
+                text: item.formatOpen ? "收起格式" : "格式",
+                onClick: () => {
+                  item.formatOpen = !item.formatOpen;
+                  this.render();
+                },
+              })
+            )
+          )
+        );
+      }
+
+      if (item.formatOpen && info) {
+        const opts = item.csv_options;
+        const encSel = el(
+          "select",
+          {
+            className: "mac-input mono",
+            style: { padding: "3px 6px", fontSize: "11.5px", width: "106px" },
+            onChange: (e) => {
+              opts.encoding = e.target.value;
+              this._inspectCsvItem(item, { silent: true });
+            },
+          },
+          [
+            ["auto", "自动识别"],
+            ["utf-8", "UTF-8"],
+            ["utf-8-sig", "UTF-8 BOM"],
+            ["gb18030", "GB18030/GBK"],
+            ["utf-16le", "UTF-16LE"],
+            ["latin1", "Latin1"],
+          ].map(([v, l]) => el("option", { value: v, selected: (opts.encoding || "auto") === v, text: l }))
+        );
+        const delimSel = el(
+          "select",
+          {
+            className: "mac-input",
+            style: { padding: "3px 6px", fontSize: "11.5px", width: "106px" },
+            onChange: (e) => {
+              opts.delimiter = e.target.value;
+              this._inspectCsvItem(item, { silent: true });
+            },
+          },
+          [
+            ["auto", "自动识别"],
+            [",", "逗号 (,)"],
+            ["\t", "制表符 (Tab)"],
+            ["|", "竖线 (|)"],
+            [";", "分号 (;)"],
+            ["\x01", "Hive \\x01"],
+          ].map(([v, l]) => el("option", { value: v, selected: (opts.delimiter || "auto") === v, text: l }))
+        );
+        const hdrOn = opts.has_header !== null && opts.has_header !== undefined ? Boolean(opts.has_header) : Boolean(info.has_header);
+        const hdrSw = el("button", {
+          type: "button",
+          className: `dm-switch ${hdrOn ? "is-on" : ""}`,
+          onClick: () => {
+            opts.has_header = !hdrOn;
+            this._inspectCsvItem(item, { silent: true });
+          },
+        });
+        const emptyNullSw = el("button", {
+          type: "button",
+          className: `dm-switch ${opts.empty_as_null !== false ? "is-on" : ""}`,
+          onClick: () => {
+            opts.empty_as_null = opts.empty_as_null === false;
+            this._inspectCsvItem(item, { silent: true });
+          },
+        });
+        const trimSw = el("button", {
+          type: "button",
+          className: `dm-switch ${opts.trim_whitespace ? "is-on" : ""}`,
+          onClick: () => {
+            opts.trim_whitespace = !opts.trim_whitespace;
+            this._inspectCsvItem(item, { silent: true });
+          },
+        });
+        const skipInp = el("input", {
+          type: "number",
+          min: "0",
+          max: "1000",
+          className: "mac-input mono tnum",
+          value: String(opts.skip_rows || 0),
+          style: { width: "68px", padding: "3px 6px", fontSize: "11.5px", textAlign: "center" },
+          onChange: (e) => {
+            opts.skip_rows = Math.max(0, Number(e.target.value || 0));
+            this._inspectCsvItem(item, { silent: true });
+          },
+        });
+        cardA.appendChild(
+          el(
+            "div",
+            { className: "dm-csv-fmt-grid" },
+            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "字符编码" }), encSel),
+            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "列分隔符" }), delimSel),
+            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "首行为列名" }), hdrSw),
+            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "跳过前置行" }), skipInp),
+            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "空串转 NULL" }), emptyNullSw),
+            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "去首尾空格" }), trimSw)
+          )
+        );
+      }
+    } else if (this.jobMode === "restore") {
       const arcInp = el("input", {
         type: "text",
         className: "mac-input mono",
@@ -941,6 +1545,13 @@ export class WizardView {
           onChange: (e) => {
             this.tgtConnId = e.target.value;
             this.preflightData = null;
+            if (this.jobMode === "csv_import") {
+              for (const ci of this.csvItems) {
+                ci.tgt_schema = "";
+                if (ci.tgt_mode === "existing") ci.tgt_table = "";
+              }
+              this._fetchCsvTargetCatalog(this.tgtConnId);
+            }
             this.render();
           },
         },
@@ -956,7 +1567,7 @@ export class WizardView {
         el(
           "div",
           { className: "dm-flex-between" },
-          el("span", { className: "dm-muted", text: "目标端" }),
+          el("span", { className: "dm-muted", text: this.jobMode === "csv_import" ? "目标表" : "目标端" }),
           el("span", {
             className: tgtLocked ? "dm-tag dm-tag-prod" : "dm-tag dm-tag-ok",
             text: tgtLocked ? `${tgtConn?.env_tier || "未定级"} · 写入锁定` : `${tgtConn?.env_tier || "DEV"} · 允许写入`,
@@ -968,6 +1579,149 @@ export class WizardView {
           text: tgtConn ? `${tgtConn.db_type} · ${tgtConn.host || tgtConn.dbname || "本地"}` : "",
         })
       );
+
+      if (this.jobMode === "csv_import") {
+        const item = this._ensureCsvItems();
+        const cat = this.csvTargetCatalog;
+        const schemas = cat?.schemas?.length ? [...cat.schemas] : [item.tgt_schema || tgtConn?.default_schema || "main"];
+        if (item.tgt_schema && !schemas.includes(item.tgt_schema)) schemas.unshift(item.tgt_schema);
+
+        const tgtModeSeg = el(
+          "div",
+          { className: "dm-seg" },
+          [
+            ["existing", "已有目标表"],
+            ["new", "新建目标表"],
+          ].map(([mId, mLbl]) =>
+            el("button", {
+              type: "button",
+              className: `dm-seg-btn ${item.tgt_mode === mId ? "is-active" : ""}`.trim(),
+              text: mLbl,
+              onClick: () => {
+                const prevMode = item.tgt_mode;
+                item.tgt_mode = mId;
+                if (mId === "new" && item.csv_info?.suggested_table_name) {
+                  const isExistingCatTbl = (cat?.tables || []).some(
+                    (ct) => String(ct.table_name || "").toLowerCase() === String(item.tgt_table || "").toLowerCase()
+                  );
+                  if (!item.tgt_table || (prevMode === "existing" && isExistingCatTbl)) {
+                    item.tgt_table = item.csv_info.suggested_table_name;
+                  }
+                }
+                this.preflightData = null;
+                this.render();
+              },
+            })
+          )
+        );
+        cardB.appendChild(el("div", { className: "dm-flex-between", style: { marginTop: "2px" } }, tgtModeSeg));
+
+        if (item.tgt_mode === "existing") {
+          const schSel = el(
+            "select",
+            {
+              className: "mac-input mono",
+              style: { width: "120px", padding: "4px 8px", fontSize: "12px" },
+              onChange: (e) => {
+                item.tgt_schema = e.target.value;
+                item.tgt_table = "";
+                this._fetchCsvTargetCatalog(this.tgtConnId, item.tgt_schema, this.csvTargetFilter);
+                this.render();
+              },
+            },
+            schemas.map((sn) => el("option", { value: sn, selected: sn === item.tgt_schema, text: sn }))
+          );
+
+          const wasCsvFilterFocused =
+            typeof document !== "undefined" && document.activeElement?.dataset?.csvTgtFilter === "1";
+          const filterInp = el("input", {
+            type: "text",
+            className: "mac-input",
+            placeholder: "筛选表名...",
+            value: this.csvTargetFilter,
+            dataset: { csvTgtFilter: "1" },
+            style: { width: "104px", padding: "4px 8px", fontSize: "12px" },
+            onInput: (e) => {
+              this.csvTargetFilter = e.target.value.trim().toLowerCase();
+              this.render();
+              if (this._csvCatalogDebounce) clearTimeout(this._csvCatalogDebounce);
+              if (this.csvTargetCatalogEverTruncated || this.csvTargetCatalog?.truncated) {
+                this._csvCatalogDebounce = setTimeout(() => {
+                  this._csvCatalogDebounce = null;
+                  this._fetchCsvTargetCatalog(this.tgtConnId, item.tgt_schema, this.csvTargetFilter);
+                }, 180);
+              }
+            },
+          });
+
+          const catTables = (cat?.tables || []).filter((t) => {
+            if (item.tgt_schema && String(t.schema_name || "").toLowerCase() !== item.tgt_schema.toLowerCase()) {
+              return false;
+            }
+            if (this.csvTargetFilter && !String(t.table_name || "").toLowerCase().includes(this.csvTargetFilter)) {
+              return false;
+            }
+            return true;
+          });
+          const tblOpts = catTables.map((t) => t.table_name);
+          if (item.tgt_table && !tblOpts.some((n) => n.toLowerCase() === item.tgt_table.toLowerCase())) {
+            tblOpts.unshift(item.tgt_table);
+          }
+
+          const tblSel = el(
+            "select",
+            {
+              className: "mac-input mono",
+              style: { flex: "1", minWidth: "140px", padding: "4px 8px", fontSize: "12px" },
+              onChange: (e) => {
+                item.tgt_table = e.target.value;
+                this.tableOverrides.delete(`csv.${item.display_name}`);
+                this.preflightData = null;
+                this.render();
+              },
+            },
+            tblOpts.length
+              ? [
+                  el("option", { value: "", selected: !item.tgt_table, text: "— 选择目标表 —" }),
+                  ...tblOpts.map((tn) =>
+                    el("option", {
+                      value: tn,
+                      selected: item.tgt_table && tn.toLowerCase() === item.tgt_table.toLowerCase(),
+                      text: tn,
+                    })
+                  ),
+                ]
+              : [el("option", { value: "", text: cat ? "当前 Schema 无表（可切换新建表）" : "加载目录中..." })]
+          );
+          cardB.appendChild(el("div", { className: "dm-flex-row", style: { gap: "6px" } }, schSel, filterInp, tblSel));
+          if (wasCsvFilterFocused) {
+            setTimeout(() => filterInp.focus(), 0);
+          }
+        } else {
+          const schInp = el("input", {
+            type: "text",
+            className: "mac-input mono",
+            placeholder: "Schema",
+            value: item.tgt_schema || tgtConn?.default_schema || "",
+            style: { width: "110px", padding: "4px 8px", fontSize: "12px" },
+            onInput: (e) => {
+              item.tgt_schema = e.target.value.trim();
+            },
+          });
+          const tblInp = el("input", {
+            type: "text",
+            className: "mac-input mono",
+            placeholder: "新表名（自动建表）",
+            value: item.tgt_table,
+            style: { flex: "1", minWidth: "150px", padding: "4px 8px", fontSize: "12px" },
+            onInput: (e) => {
+              item.tgt_table = e.target.value.trim();
+              this.preflightData = null;
+            },
+          });
+          cardB.appendChild(el("div", { className: "dm-flex-row", style: { gap: "6px" } }, schInp, tblInp));
+        }
+      }
       if (tgtLocked && tgtConn) {
         cardB.appendChild(
           el(
@@ -1022,10 +1776,21 @@ export class WizardView {
       );
     }
 
+    const csvReady =
+      this.jobMode === "csv_import" &&
+      validCsvItems.length > 0 &&
+      validCsvItems.every(
+        (ci) =>
+          Boolean(ci.file_path.trim()) &&
+          Boolean(ci.tgt_table.trim() || (ci.tgt_mode === "new" && ci.csv_info?.suggested_table_name))
+      );
     const canProceed =
       !this.loadingPreflight &&
+      !this.csvBusy &&
       !tgtLocked &&
-      ((this.jobMode === "restore" && Boolean(this.archivePath.trim())) || this.selectedTables.length > 0);
+      (this.jobMode === "csv_import"
+        ? csvReady && Boolean(this.tgtConnId)
+        : (this.jobMode === "restore" && Boolean(this.archivePath.trim())) || this.selectedTables.length > 0);
 
     this.stage.appendChild(
       el(
@@ -1034,7 +1799,9 @@ export class WizardView {
         el("span", {
           className: "dm-muted",
           text:
-            this.jobMode === "db2db" && this.srcConnId && this.srcConnId === this.tgtConnId
+            this.jobMode === "csv_import"
+              ? "华为 DWS 走并发 COPY 直灌，星环 Inceptor 走多核超向量批量写"
+              : this.jobMode === "db2db" && this.srcConnId && this.srcConnId === this.tgtConnId
               ? "同库复制将自动为目标表添加 _mig 后缀防覆盖"
               : "体检将自动推导跨库类型、零重叠分片与最优传输通道",
         }),
@@ -1042,7 +1809,11 @@ export class WizardView {
           type: "button",
           className: "mac-btn mac-btn-primary",
           disabled: !canProceed,
-          text: this.loadingPreflight ? "体检分析中..." : "体检并继续 →",
+          text: this.loadingPreflight
+            ? "体检分析中..."
+            : this.jobMode === "csv_import"
+            ? "下一步：列映射 →"
+            : "体检并继续 →",
           onClick: () => this.runPreflightAndProceed(),
         })
       )
@@ -1186,13 +1957,24 @@ export class WizardView {
       if (t.mask_count > 0) {
         rightParts.push(el("span", { className: "dm-tag dm-tag-info tnum", text: `脱敏 ${t.mask_count} 列` }));
       }
+      if (this.jobMode === "csv_import" && t.csv_info) {
+        rightParts.push(
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            style: { padding: "4px 9px", fontSize: "12px" },
+            text: "预览",
+            onClick: () => openCsvPreviewSheet({ csvInfo: t.csv_info }),
+          })
+        );
+      }
       rightParts.push(
         diagTag,
         el("button", {
           type: "button",
           className: "mac-btn",
           style: { padding: "4px 10px", fontSize: "12px" },
-          text: "映射与切片 ›",
+          text: this.jobMode === "csv_import" ? (tables.length === 1 ? "更多设置 ›" : "列映射 ›") : "映射与切片 ›",
           onClick: () =>
             openMappingSheet({
               tablePlan: t,
@@ -1219,7 +2001,9 @@ export class WizardView {
           ? el("span", { className: "dm-tag dm-tag-ok", text: "复用对比映射" })
           : t.mapping_source === "compare_reverse"
           ? el("span", { className: "dm-tag dm-tag-info", text: "对比反向映射" })
-          : t.mapping_source === "target_smart"
+          : t.mapping_source === "csv_positional"
+          ? el("span", { className: "dm-tag dm-tag-info", text: "按列序映射" })
+          : t.mapping_source === "target_smart" || t.mapping_source === "csv_smart"
           ? el("span", { className: "dm-tag dm-tag-info", text: "智能配对" })
           : null;
 
@@ -1268,6 +2052,11 @@ export class WizardView {
     }
     this.stage.appendChild(listCard);
 
+    // 单文件 CSV 导入模式：在第 2 步直接呈现苹果风格内联交互列映射卡片（无需额外点开弹窗即可一键映射）
+    if (this.jobMode === "csv_import" && tables.length === 1) {
+      this.stage.appendChild(this._renderInlineCsvMappingCard(tables[0]));
+    }
+
     if (this.jobMode !== "export") {
       const writeModes = this.hooks.getWriteModes();
       const wmSeg = el(
@@ -1294,7 +2083,10 @@ export class WizardView {
         { className: "dm-card dm-card-pad", style: { display: "flex", flexDirection: "column", gap: "10px" } },
         el("div", { className: "dm-flex-between" }, el("span", { className: "dm-muted", text: "目标写入策略" }), wmSeg)
       );
-      if (this.writeMode === "delete_insert") {
+      const hasBizDateExpr = tables.some((t) =>
+        (t.derived_columns || []).some((d) => String(d.expr || "").includes("${biz_date}"))
+      );
+      if (this.writeMode === "delete_insert" || hasBizDateExpr) {
         wmCard.appendChild(
           el(
             "div",
@@ -1394,6 +2186,8 @@ export class WizardView {
             ? "重新体检中..."
             : this.jobMode === "export"
             ? "开始原子归档"
+            : this.jobMode === "csv_import"
+            ? "开始极速导入"
             : "开始迁移",
           onClick: () => this._confirmAndStartJob(),
         })
@@ -1401,13 +2195,466 @@ export class WizardView {
     );
   }
 
+  _renderInlineCsvMappingCard(t) {
+    const mappings = Array.isArray(t.column_mappings) ? t.column_mappings : [];
+    const derived = Array.isArray(t.derived_columns) ? t.derived_columns : [];
+    const tgtCols = Array.isArray(t.target_columns) ? t.target_columns : [];
+    const useTgtDrop = Boolean(t.target_exists) && this.writeMode !== "recreate" && tgtCols.length > 0;
+    const tgtColMap = new Map(tgtCols.map((tc) => [String(tc.column_name || "").toLowerCase(), tc]));
+    const partKeySet = new Set((t.target_partition_keys || []).map((k) => String(k || "").toLowerCase()));
+    const maskRules = this.hooks.getMaskRules() || [];
+
+    const syncOverrideAndRefresh = ({ silent = true, fullRender = true } = {}) => {
+      const keptCnt = mappings.filter((m) => m.keep !== false && String(m.target_column || "").trim()).length;
+      t.kept_col_count = keptCnt;
+      const prevOv = this.tableOverrides.get(t.table_key) || {};
+      this.tableOverrides.set(t.table_key, {
+        ...prevOv,
+        tgt_schema: t.tgt_schema,
+        tgt_table: t.tgt_table,
+        auto_create_target: !t.target_exists || this.writeMode === "recreate",
+        mapping_source: t.mapping_source || "manual",
+        column_mappings: mappings.map((m) => ({ ...m })),
+        derived_columns: derived.map((d) => ({ ...d })),
+      });
+      if (fullRender) this.render();
+      if (silent) this.runPreflightAndProceed({ silentRefresh: true });
+    };
+
+    const runCsvRematch = async (mode) => {
+      if (this.csvSmartMatching || !t.target_exists) return;
+      this.csvSmartMatching = true;
+      this.render();
+      try {
+        const res = await migratorApi.smartMatchCsvColumns({
+          file_path: t.csv_path || "",
+          csv_columns: t.csv_info?.columns || [],
+          csv_options: t.csv_options || {},
+          tgt_conn_id: this.tgtConnId,
+          tgt_schema: t.tgt_schema,
+          tgt_table: t.tgt_table,
+          mode,
+        });
+        const prevBySrc = new Map(mappings.map((m) => [String(m.source_column || "").toLowerCase(), m]));
+        const nextMaps = (res.column_mappings || []).map((m) => {
+          const old = prevBySrc.get(String(m.source_column || "").toLowerCase());
+          return { ...m, mask_rule: old?.mask_rule || m.mask_rule || "none" };
+        });
+        t.column_mappings = nextMaps;
+        t.mapping_source = mode === "positional" ? "csv_positional" : "csv_smart";
+        const prevOv = this.tableOverrides.get(t.table_key) || {};
+        this.tableOverrides.set(t.table_key, {
+          ...prevOv,
+          mapping_source: t.mapping_source,
+          column_mappings: nextMaps,
+          derived_columns: derived.map((d) => ({ ...d })),
+        });
+        Toast.success(
+          `${mode === "positional" ? "按列序映射" : "智能配对"} ${res.matched_count}/${res.total_source_columns} 列`
+        );
+        this.csvSmartMatching = false;
+        this.runPreflightAndProceed({ silentRefresh: true });
+        this.render();
+      } catch (err) {
+        this.csvSmartMatching = false;
+        Toast.error(err.message || "列配对失败");
+        this.render();
+      }
+    };
+
+    const keptCount = mappings.filter((m) => m.keep !== false && String(m.target_column || "").trim()).length;
+    const allKept = mappings.length > 0 && keptCount === mappings.length;
+
+    const toolbar = el(
+      "div",
+      { className: "dm-flex-row", style: { gap: "6px" } },
+      useTgtDrop
+        ? el("button", {
+            type: "button",
+            className: "mac-btn",
+            disabled: this.csvSmartMatching,
+            style: { padding: "3px 9px", fontSize: "12px" },
+            text: this.csvSmartMatching ? "配对中..." : "⚡ 智能配对",
+            onClick: () => runCsvRematch("smart"),
+          })
+        : null,
+      useTgtDrop
+        ? el("button", {
+            type: "button",
+            className: "mac-btn",
+            disabled: this.csvSmartMatching,
+            style: { padding: "3px 9px", fontSize: "12px" },
+            text: "按列序",
+            onClick: () => runCsvRematch("positional"),
+          })
+        : null,
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        style: { padding: "3px 9px", fontSize: "12px" },
+        text: allKept ? "清空勾选" : "全选",
+        onClick: () => {
+          for (const m of mappings) {
+            if (allKept) {
+              m.keep = false;
+              if (useTgtDrop) m.target_column = "";
+            } else {
+              m.keep = true;
+              if (!m.target_column && !useTgtDrop) m.target_column = m.source_column;
+            }
+          }
+          t.mapping_source = "manual";
+          syncOverrideAndRefresh();
+        },
+      }),
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        style: { padding: "3px 9px", fontSize: "12px" },
+        text: "+ 常量列",
+        onClick: () => {
+          this.csvInlineDerivedOpen = !this.csvInlineDerivedOpen;
+          this.render();
+        },
+      })
+    );
+
+    const card = el("div", { className: "dm-card dm-csv-map-card" });
+    card.appendChild(
+      el(
+        "div",
+        { className: "dm-csv-map-hd" },
+        el(
+          "div",
+          { className: "dm-flex-row" },
+          el("span", { className: "dm-title-sm", text: "列映射" }),
+          el("span", { className: "dm-tag dm-tag-info tnum", text: `${keptCount} / ${mappings.length} 列` }),
+          derived.length
+            ? el("span", { className: "dm-tag dm-tag-ok tnum", text: `+${derived.length} 常量` })
+            : null
+        ),
+        toolbar
+      )
+    );
+
+    // 未映射的目标表必填列 / Inceptor 分区键一键补齐护栏
+    const missingReqs = Array.isArray(t.missing_required_target_cols) ? t.missing_required_target_cols : [];
+    const uncoveredReqs = missingReqs.filter((req) => {
+      const low = String(req.column_name || "").toLowerCase();
+      return (
+        !mappings.some((m) => m.keep !== false && String(m.target_column || "").toLowerCase() === low) &&
+        !derived.some((d) => d.keep !== false && String(d.target_column || "").toLowerCase() === low)
+      );
+    });
+    if (uncoveredReqs.length) {
+      const addReqDerived = (req) => {
+        if (!derived.some((d) => String(d.target_column || "").toLowerCase() === String(req.column_name).toLowerCase())) {
+          derived.push({
+            expr: req.suggested_expr || "'${biz_date}'",
+            target_column: req.column_name,
+            target_type: req.data_type || "VARCHAR(64)",
+            keep: true,
+          });
+        }
+      };
+      card.appendChild(
+        el(
+          "div",
+          { style: { padding: "10px 14px", borderBottom: "1px solid var(--os-border)" } },
+          el(
+            "div",
+            { className: "dm-danger-banner" },
+            el(
+              "div",
+              { className: "dm-flex-between" },
+              el("span", {
+                className: "dm-title-sm",
+                style: { color: "var(--status-danger)" },
+                text: `目标表有 ${uncoveredReqs.length} 个必填/分区列未映射`,
+              }),
+              el("button", {
+                type: "button",
+                className: "mac-btn",
+                style: { padding: "3px 10px", fontSize: "12px" },
+                text: "全部补值",
+                onClick: () => {
+                  for (const req of uncoveredReqs) addReqDerived(req);
+                  t.derived_columns = derived;
+                  syncOverrideAndRefresh();
+                },
+              })
+            ),
+            el(
+              "div",
+              { className: "dm-chips" },
+              uncoveredReqs.map((req) =>
+                el(
+                  "span",
+                  { className: "dm-chip mono" },
+                  el("span", { text: `${req.column_name}${req.is_partition_key ? " [分区]" : ""}` }),
+                  el("button", {
+                    type: "button",
+                    className: "mac-btn",
+                    style: { padding: "1px 6px", fontSize: "11px" },
+                    text: `+ ${req.suggested_expr || "'${biz_date}'"}`,
+                    onClick: () => {
+                      addReqDerived(req);
+                      t.derived_columns = derived;
+                      syncOverrideAndRefresh();
+                    },
+                  })
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+
+    const scroll = el("div", { className: "dm-csv-map-scroll" });
+    scroll.appendChild(
+      el(
+        "div",
+        { className: "dm-csv-map-row is-head" },
+        el("span", { text: "" }),
+        el("span", { text: "CSV 来源列 · 样本" }),
+        el("span", { text: "" }),
+        el("span", { text: "目标表字段" }),
+        el("span", { text: "目标类型" }),
+        el("span", { text: "脱敏" })
+      )
+    );
+
+    for (const col of mappings) {
+      const isKept = col.keep !== false && Boolean(String(col.target_column || "").trim() || !useTgtDrop);
+      const sampleVal =
+        Array.isArray(col.sample_values) && col.sample_values.length ? String(col.sample_values[0]) : "";
+
+      const cb = el("input", {
+        type: "checkbox",
+        checked: isKept,
+        onChange: (e) => {
+          col.keep = e.target.checked;
+          if (col.keep && !col.target_column && !useTgtDrop) {
+            col.target_column = col.source_column;
+          }
+          t.mapping_source = "manual";
+          syncOverrideAndRefresh();
+        },
+      });
+
+      const srcCell = el(
+        "div",
+        { style: { minWidth: "0" } },
+        el(
+          "div",
+          { className: "dm-flex-row", style: { gap: "5px" } },
+          el("span", { className: "mono dm-title-sm", text: col.source_column || "" }),
+          col.match_reason && isKept && !["精确同名", "同名推导"].includes(col.match_reason)
+            ? el("span", { className: "dm-muted", style: { fontSize: "10.5px" }, text: col.match_reason })
+            : null
+        ),
+        el(
+          "div",
+          { className: "dm-flex-row", style: { gap: "5px", marginTop: "2px" } },
+          el("span", { className: "mono dm-muted", style: { fontSize: "11px" }, text: col.source_type || "TEXT" }),
+          sampleVal
+            ? el("span", {
+                className: "dm-csv-sample-pill mono",
+                title: sampleVal,
+                text: sampleVal.length > 18 ? `${sampleVal.slice(0, 18)}…` : sampleVal,
+              })
+            : null
+        )
+      );
+
+      let tgtControl;
+      let typeControl;
+      if (useTgtDrop) {
+        const curTgt = String(col.target_column || "");
+        const opts = [el("option", { value: "", selected: !curTgt, text: "— 忽略此列 —" })];
+        for (const tc of tgtCols) {
+          const cn = String(tc.column_name || "");
+          const ct = String(tc.data_type || "");
+          const mark = partKeySet.has(cn.toLowerCase())
+            ? " [分区]"
+            : tc.is_primary_key
+            ? " [PK]"
+            : tc.is_not_null
+            ? " *"
+            : "";
+          opts.push(
+            el("option", {
+              value: cn,
+              selected: curTgt.toLowerCase() === cn.toLowerCase(),
+              text: `${cn} (${ct})${mark}`,
+            })
+          );
+        }
+        tgtControl = el(
+          "select",
+          {
+            className: "mac-input mono",
+            style: { width: "100%", padding: "3px 7px", fontSize: "12px" },
+            onChange: (e) => {
+              const v = e.target.value;
+              col.target_column = v;
+              col.keep = Boolean(v);
+              const hit = tgtColMap.get(v.toLowerCase());
+              col.target_type = hit ? String(hit.data_type || "") : "";
+              col.match_reason = v ? "手工选定" : "未映射";
+              t.mapping_source = "manual";
+              syncOverrideAndRefresh();
+            },
+          },
+          opts
+        );
+        typeControl = el("span", {
+          className: "mono dm-muted",
+          style: { fontSize: "11px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+          title: col.target_type || "",
+          text: col.target_type || "—",
+        });
+      } else {
+        tgtControl = el("input", {
+          type: "text",
+          className: "mac-input mono",
+          value: col.target_column || col.source_column || "",
+          style: { width: "100%", padding: "3px 7px", fontSize: "12px" },
+          onChange: (e) => {
+            col.target_column = e.target.value.trim();
+            t.mapping_source = "manual";
+            syncOverrideAndRefresh({ fullRender: false });
+          },
+        });
+        typeControl = el("input", {
+          type: "text",
+          className: "mac-input mono",
+          value: col.target_type || col.source_type || "VARCHAR(255)",
+          style: { width: "100%", padding: "3px 6px", fontSize: "11.5px" },
+          onChange: (e) => {
+            col.target_type = e.target.value.trim();
+            syncOverrideAndRefresh({ fullRender: false });
+          },
+        });
+      }
+
+      const maskSel = el(
+        "select",
+        {
+          className: "mac-input",
+          style: { width: "100%", padding: "3px 5px", fontSize: "11.5px" },
+          onChange: (e) => {
+            col.mask_rule = e.target.value;
+            syncOverrideAndRefresh({ fullRender: false });
+          },
+        },
+        maskRules.map((r) =>
+          el("option", { value: r.id, selected: (col.mask_rule || "none") === r.id, text: r.label })
+        )
+      );
+
+      scroll.appendChild(
+        el(
+          "div",
+          { className: `dm-csv-map-row ${isKept ? "" : "is-unkept"}`.trim() },
+          cb,
+          srcCell,
+          el("span", { className: "dm-muted", style: { textAlign: "center" }, text: "→" }),
+          tgtControl,
+          typeControl,
+          maskSel
+        )
+      );
+    }
+    card.appendChild(scroll);
+
+    if (derived.length || this.csvInlineDerivedOpen) {
+      const foot = el("div", { className: "dm-csv-map-foot" });
+      if (derived.length) {
+        foot.appendChild(
+          el(
+            "div",
+            { className: "dm-chips" },
+            derived.map((d, dIdx) =>
+              el(
+                "span",
+                { className: "dm-chip mono" },
+                el("span", { text: `${d.expr} → ${d.target_column}` }),
+                el("button", {
+                  type: "button",
+                  className: "dm-chip-x",
+                  text: "×",
+                  onClick: () => {
+                    derived.splice(dIdx, 1);
+                    t.derived_columns = derived;
+                    syncOverrideAndRefresh();
+                  },
+                })
+              )
+            )
+          )
+        );
+      }
+      if (this.csvInlineDerivedOpen) {
+        const colInp = el("input", {
+          type: "text",
+          className: "mac-input mono",
+          placeholder: "目标列名（如 dt）",
+          style: { width: "150px", padding: "4px 8px", fontSize: "12px" },
+        });
+        const valInp = el("input", {
+          type: "text",
+          className: "mac-input mono",
+          placeholder: "常量或日期变量，如 '${biz_date}'",
+          value: "'${biz_date}'",
+          style: { flex: "1", minWidth: "180px", padding: "4px 8px", fontSize: "12px" },
+        });
+        foot.appendChild(
+          el(
+            "div",
+            { className: "dm-flex-row", style: { gap: "6px" } },
+            colInp,
+            valInp,
+            el("button", {
+              type: "button",
+              className: "mac-btn mac-btn-primary",
+              style: { padding: "4px 10px", fontSize: "12px" },
+              text: "添加",
+              onClick: () => {
+                const tc = colInp.value.trim();
+                const ex = valInp.value.trim();
+                if (!tc || !ex) return Toast.error("请填写目标列名与常量值");
+                derived.push({ expr: ex, target_column: tc, target_type: "VARCHAR(64)", keep: true });
+                t.derived_columns = derived;
+                this.csvInlineDerivedOpen = false;
+                syncOverrideAndRefresh();
+              },
+            })
+          )
+        );
+      }
+      card.appendChild(foot);
+    }
+
+    return card;
+  }
+
   _openSavePlanModal() {
-    const firstTbl = this.selectedTables[0]?.table_name || this.archiveInfo?.tables?.[0]?.table_name || "任务";
-    const totalT = this.selectedTables.length || this.archiveInfo?.tables?.length || 1;
+    const firstTbl =
+      this.jobMode === "csv_import"
+        ? this.csvItems[0]?.tgt_table || this.csvItems[0]?.display_name || "CSV"
+        : this.selectedTables[0]?.table_name || this.archiveInfo?.tables?.[0]?.table_name || "任务";
+    const totalT =
+      this.jobMode === "csv_import"
+        ? this.csvItems.filter((x) => x.file_path.trim()).length || 1
+        : this.selectedTables.length || this.archiveInfo?.tables?.length || 1;
     const defaultPlanName =
       this.editingPlanName ||
       (this.jobMode === "export"
         ? `归档导出 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 表` : ""}`
+        : this.jobMode === "csv_import"
+        ? `CSV 导入 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 文件` : ""}`
         : `异构同步 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 表` : ""}`);
     const nameInp = el("input", {
       type: "text",
@@ -2068,7 +3315,8 @@ export class WizardView {
     );
     card.appendChild(kpiGrid);
 
-    if (isDone && snap.job_mode === "db2db") {
+    if (isDone && (snap.job_mode === "db2db" || snap.job_mode === "csv_import")) {
+      const isCsvRec = snap.job_mode === "csv_import";
       const rec = snap.reconcile && snap.reconcile.tables ? snap.reconcile : null;
       const recCls = rec ? (rec.matched ? "dm-reconcile-box is-matched" : "dm-reconcile-box is-diff") : "dm-reconcile-box";
       const recBox = el("div", { className: recCls });
@@ -2081,14 +3329,19 @@ export class WizardView {
             el(
               "div",
               {},
-              el("div", { className: "dm-title-sm", text: "跨库数据轧差验收" }),
-              el("div", { className: "dm-muted", text: "并发比对源/目标总行数与关键金额列（Decimal 精确汇总）" })
+              el("div", { className: "dm-title-sm", text: isCsvRec ? "目标表行数验收" : "跨库数据轧差验收" }),
+              el("div", {
+                className: "dm-muted",
+                text: isCsvRec
+                  ? "直连目标库核对导入行数与表最新总行数"
+                  : "并发比对源/目标总行数与关键金额列（Decimal 精确汇总）",
+              })
             ),
             el("button", {
               type: "button",
               className: "mac-btn mac-btn-primary",
               disabled: this.reconciling,
-              text: this.reconciling ? "并发核对中..." : "一键轧差核对",
+              text: this.reconciling ? "核对中..." : isCsvRec ? "一键验收行数" : "一键轧差核对",
               onClick: async () => {
                 if (this.reconciling) return;
                 this.reconciling = true;
@@ -2096,10 +3349,10 @@ export class WizardView {
                 try {
                   const r = await migratorApi.reconcile({ job_id: snap.job_id });
                   this.jobSnap = { ...this.jobSnap, reconcile: r };
-                  Toast.success(r.matched ? "轧差验收通过：行数与金额 0 差异" : "轧差发现差异，请核查明细");
+                  Toast.success(r.matched ? "验收通过：行数一致" : "验收发现差异，请核查明细");
                   this.hooks.onJobFinished?.();
                 } catch (err) {
-                  Toast.error(err.message || "轧差核对失败");
+                  Toast.error(err.message || "验收核对失败");
                 } finally {
                   this.reconciling = false;
                   this.render();
@@ -2115,7 +3368,11 @@ export class WizardView {
             { className: "dm-flex-between" },
             el("span", {
               className: "dm-title-sm",
-              text: rec.matched ? "✓ 轧差验收通过 · 行数与金额 100% 一致" : "⚠ 轧差存在差异 · 请逐项核查",
+              text: rec.matched
+                ? isCsvRec
+                  ? "✓ 行数验收通过 · 导入与目标表 100% 一致"
+                  : "✓ 轧差验收通过 · 行数与金额 100% 一致"
+                : "⚠ 验收存在差异 · 请逐项核查",
             }),
             el("span", { className: "dm-muted tnum", text: `并发耗时 ${rec.elapsed_ms || 0} ms` })
           )

@@ -17,11 +17,14 @@ from core.platform.http_utils import MEDIA_TYPE_HTML, MEDIA_TYPE_JSON, file_down
 
 from .archive import inspect_archive
 from .audit import get_receipt, list_receipts, render_receipt_html, render_receipt_log
+from .csv_import import browse_local_csv_file, inspect_csv_file, save_uploaded_csv_fileobj
 from .guard import WriteGuardBlockedError, list_connection_guards, update_connection_guard
 from .index_guard import list_index_backups, restore_index_backup
 from .schemas import (
     ArchiveInspectPayload,
     CompareImportPayload,
+    CsvInspectPayload,
+    CsvSmartMatchPayload,
     DiagnosticSettingsPayload,
     GuardUpdatePayload,
     JobResumePayload,
@@ -277,7 +280,77 @@ def api_purge_diagnostic_traces(
         return json_error(str(exc), 400)
 
 
-# ---------- 归档探测与迁移前置体检 ----------
+# ---------- 归档探测、大 CSV 探查与迁移前置体检 ----------
+
+
+@router.post("/csv/browse")
+async def api_browse_csv(ctx: PlatformContext = Depends(get_platform_context)) -> Any:
+    try:
+        DataMigratorService(ctx)
+        return await asyncio.to_thread(browse_local_csv_file)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/csv/upload")
+async def api_upload_csv(
+    file: UploadFile = File(...),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        staged = await asyncio.to_thread(save_uploaded_csv_fileobj, ctx.store, file.filename or "import.csv", file.file)
+        info = await asyncio.to_thread(inspect_csv_file, ctx.store, staged["upload_token"])
+        return {"ok": True, **staged, "upload": staged, "csv": info}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/csv/inspect")
+async def api_inspect_csv(
+    payload: CsvInspectPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        info = await asyncio.to_thread(
+            inspect_csv_file,
+            ctx.store,
+            payload.file_path,
+            encoding=payload.encoding,
+            delimiter=payload.delimiter,
+            quote_char=payload.quote_char,
+            escape_char=payload.escape_char,
+            has_header=payload.has_header,
+            skip_rows=payload.skip_rows,
+            null_values=payload.null_values,
+            empty_as_null=payload.empty_as_null,
+            trim_whitespace=payload.trim_whitespace,
+            compression=payload.compression,
+        )
+        return {"ok": True, "csv": info}
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/csv/smart-match")
+def api_csv_smart_match(
+    payload: CsvSmartMatchPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return DataMigratorService(ctx).smart_match_csv_table_columns(
+            file_path=payload.file_path,
+            csv_columns=payload.csv_columns,
+            csv_options=payload.csv_options,
+            tgt_conn_id=payload.tgt_conn_id,
+            tgt_schema=payload.tgt_schema,
+            tgt_table=payload.tgt_table,
+            mode=payload.mode,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
 
 @router.post("/archive/inspect")
 def api_inspect_archive(

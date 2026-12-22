@@ -185,7 +185,13 @@ export class PlansView {
         },
       });
 
-      const subText = `${this._connName(plan.src_conn_id)} → ${
+      const srcDisplay =
+        plan.job_mode === "csv_import"
+          ? "本地 CSV"
+          : plan.job_mode === "restore"
+          ? "本地归档"
+          : this._connName(plan.src_conn_id);
+      const subText = `${srcDisplay} → ${
         plan.job_mode === "export" ? `.dogarc (${plan.archive_compression})` : this._connName(plan.tgt_conn_id)
       } · ${plan.write_mode} · ${sched?.enabled ? `下次 ${sched.next_run_at || sched.cron_expr}` : "手动触发"}`;
 
@@ -324,6 +330,7 @@ export class PlansView {
               "div",
               { className: "dm-flex-row" },
               el("span", { className: "dm-title-sm", text: plan.name }),
+              plan.job_mode === "csv_import" ? el("span", { className: "dm-tag dm-tag-info", text: "CSV 导入" }) : null,
               el("span", { className: "dm-tag dm-tag-muted tnum", text: `${plan.tables?.length || 0} 表` }),
               hasCompareTables ? el("span", { className: "dm-tag dm-tag-ok", text: "对比映射" }) : null
             ),

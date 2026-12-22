@@ -41,6 +41,15 @@ from .compare_bridge import (
     translate_filter_columns,
     try_get_table_metadata,
 )
+from .csv_import import (
+    build_csv_projections,
+    can_use_dws_zero_parse_csv,
+    inspect_csv_file,
+    resolve_csv_file_path,
+    run_builtin_csv_import_table,
+    sanitize_csv_source_label,
+    smart_match_csv_columns,
+)
 from .db_session import get_endpoint_fingerprint, get_profile_summary, open_readonly_conn, open_writable_conn
 from .diag_tracer import (
     JobDiagnosticTracer,
@@ -73,7 +82,7 @@ from .planner import (
     resolve_perf_config,
     select_adaptive_highway,
 )
-from .reconciler import reconcile_table_pair
+from .reconciler import reconcile_table_pair, reconcile_target_against_expected
 from .scheduler import LOCAL_SCHEDULER, upsert_plan_schedule
 from .sidecar_bridge import (
     SETTING_MASK_SALT,
@@ -102,6 +111,19 @@ def _now_str() -> str:
 
 def _safe_slug(text: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_]+", "_", str(text or "table")).strip("_") or "table"
+
+
+def _job_action_type(job_mode: str) -> str:
+    m = str(job_mode or "db2db").strip().lower()
+    if m == "db2db":
+        return "migration"
+    if m == "csv_import":
+        return "csv_import"
+    if m == "export":
+        return "archive_export"
+    if m == "restore":
+        return "archive_restore"
+    return m or "migration"
 
 
 _SIDECAR_NON_FALLBACK_PATTERNS = (
@@ -939,6 +961,83 @@ class DataMigratorService:
             "column_mappings": matched,
         }
 
+    def smart_match_csv_table_columns(
+        self,
+        *,
+        file_path: str = "",
+        csv_columns: Optional[Sequence[Dict[str, Any]]] = None,
+        csv_options: Optional[Dict[str, Any]] = None,
+        tgt_conn_id: str,
+        tgt_schema: str,
+        tgt_table: str,
+        mode: str = "smart",
+    ) -> Dict[str, Any]:
+        tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id)
+        tgt_dt = normalize_dialect(getattr(tgt_prof, "db_type", "SQLITE"))
+        eff_tgt_sch = tgt_schema or getattr(tgt_prof, "default_schema", "") or "main"
+
+        cols_in = list(csv_columns or [])
+        if not cols_in and file_path:
+            opts = dict(csv_options or {})
+            info = inspect_csv_file(
+                self.ctx.store,
+                file_path,
+                encoding=str(opts.get("encoding") or "auto"),
+                delimiter=str(opts.get("delimiter") or "auto"),
+                quote_char=str(opts.get("quote_char") if opts.get("quote_char") is not None else '"'),
+                escape_char=str(opts.get("escape_char") or ""),
+                has_header=opts.get("has_header"),
+                skip_rows=int(opts.get("skip_rows") or 0),
+                null_values=opts.get("null_values"),
+                empty_as_null=bool(opts.get("empty_as_null", True)),
+                trim_whitespace=bool(opts.get("trim_whitespace", False)),
+                compression=str(opts.get("compression") or "auto"),
+            )
+            cols_in = list(info.get("columns") or [])
+        if not cols_in:
+            raise ValueError("缺少 CSV 列定义，请先解析 CSV 文件")
+
+        tgt_meta = try_get_table_metadata(self.ctx, tgt_conn_id, eff_tgt_sch, tgt_table)
+        if not tgt_meta.get("exists"):
+            raise ValueError(f"目标库中未找到已存在表 `{eff_tgt_sch}.{tgt_table}`")
+
+        sample_by_lower = {
+            str(c.get("column_name") or "").lower(): list(c.get("sample_values") or [])
+            for c in cols_in
+        }
+        matched = smart_match_csv_columns(cols_in, tgt_meta["columns"], mode=mode)
+        for m in matched:
+            m["sample_values"] = sample_by_lower.get(str(m.get("source_column") or "").lower(), [])
+            if m.get("keep") and m.get("target_column"):
+                diag = diagnose_existing_target_column(
+                    m.get("source_type", ""),
+                    m.get("target_type", ""),
+                    "PGSQL",
+                    tgt_dt,
+                    src_col=m.get("source_column", ""),
+                )
+                m.update(
+                    {
+                        "diag_level": diag["diag_level"],
+                        "diag_note": diag["diag_note"],
+                        "is_financial_decimal": diag["is_financial_decimal"],
+                        "suggested_expr": "",
+                        "coercion": "",
+                    }
+                )
+        matched_cnt = sum(1 for m in matched if m.get("keep") and m.get("target_column"))
+        return {
+            "ok": True,
+            "target_exists": True,
+            "target_columns": tgt_meta["columns"],
+            "target_primary_keys": tgt_meta["primary_keys"],
+            "target_partition_keys": tgt_meta.get("partition_keys") or [],
+            "target_partition_mode": tgt_meta.get("partition_mode") or "none",
+            "matched_count": matched_cnt,
+            "total_source_columns": len(matched),
+            "column_mappings": matched,
+        }
+
     # =========================================================================
     # 2. 迁移前置体检：表结构探查、星型映射、智能分片与通道规划
     # =========================================================================
@@ -996,7 +1095,11 @@ class DataMigratorService:
         advanced = dict(req.get("advanced") or {})
         raw_tables = list(req.get("tables") or [])
 
-        src_prof = self.ctx.connection_hub.require_profile(src_conn_id) if job_mode != "restore" and src_conn_id else None
+        src_prof = (
+            self.ctx.connection_hub.require_profile(src_conn_id)
+            if job_mode not in ("restore", "csv_import") and src_conn_id
+            else None
+        )
         tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id) if job_mode != "export" and tgt_conn_id else None
         archive_info = inspect_archive(archive_path) if job_mode == "restore" and archive_path else None
 
@@ -1012,12 +1115,18 @@ class DataMigratorService:
             ]
 
         if not raw_tables:
-            raise ValueError("请至少选择 1 张需要迁移或归档的表")
+            raise ValueError(
+                "请先选择至少 1 个待导入的本地 CSV 文件" if job_mode == "csv_import" else "请至少选择 1 张需要迁移或归档的表"
+            )
 
         src_db_type = (
-            normalize_dialect(archive_info.get("source_db_type", "SQLITE"))
-            if job_mode == "restore" and archive_info
-            else normalize_dialect(getattr(src_prof, "db_type", "SQLITE"))
+            "CSV"
+            if job_mode == "csv_import"
+            else (
+                normalize_dialect(archive_info.get("source_db_type", "SQLITE"))
+                if job_mode == "restore" and archive_info
+                else normalize_dialect(getattr(src_prof, "db_type", "SQLITE"))
+            )
         )
         tgt_db_type = (
             src_db_type
@@ -1041,8 +1150,31 @@ class DataMigratorService:
             return "''"
 
         def _plan_one_table(spec: Dict[str, Any]) -> Dict[str, Any]:
-            src_schema = str(spec.get("src_schema") or (getattr(src_prof, "default_schema", "") if src_prof else "") or "main").strip()
-            src_table = str(spec.get("src_table") or "").strip()
+            csv_info: Optional[Dict[str, Any]] = None
+            raw_csv_opts = dict(spec.get("csv_options") or {})
+            csv_path = str(spec.get("csv_path") or raw_csv_opts.get("file_path") or "").strip()
+            if job_mode == "csv_import":
+                if not csv_path:
+                    raise ValueError("CSV 导入模式必须提供有效的本地 CSV 文件路径")
+                csv_info = inspect_csv_file(
+                    self.ctx.store,
+                    csv_path,
+                    encoding=str(raw_csv_opts.get("encoding") or "auto"),
+                    delimiter=str(raw_csv_opts.get("delimiter") or "auto"),
+                    quote_char=str(raw_csv_opts.get("quote_char") if raw_csv_opts.get("quote_char") is not None else '"'),
+                    escape_char=str(raw_csv_opts.get("escape_char") or ""),
+                    has_header=raw_csv_opts.get("has_header"),
+                    skip_rows=int(raw_csv_opts.get("skip_rows") or 0),
+                    null_values=raw_csv_opts.get("null_values"),
+                    empty_as_null=bool(raw_csv_opts.get("empty_as_null", True)),
+                    trim_whitespace=bool(raw_csv_opts.get("trim_whitespace", False)),
+                    compression=str(raw_csv_opts.get("compression") or "auto"),
+                )
+                src_schema = "csv"
+                src_table = str(csv_info.get("display_name") or spec.get("src_table") or "import.csv").strip()
+            else:
+                src_schema = str(spec.get("src_schema") or (getattr(src_prof, "default_schema", "") if src_prof else "") or "main").strip()
+                src_table = str(spec.get("src_table") or "").strip()
             raw_tgt_schema = str(spec.get("tgt_schema") or "").strip()
             raw_tgt_table = str(spec.get("tgt_table") or "").strip()
             eff_write_mode = str(spec.get("write_mode") or write_mode).strip().lower()
@@ -1132,6 +1264,7 @@ class DataMigratorService:
             tgt_table = (
                 (str(compare_spec.get("tgt_table") or "").strip() if (compare_spec and (not raw_tgt_table or raw_tgt_table.lower() == src_table.lower())) else raw_tgt_table)
                 or (str(compare_spec.get("tgt_table") or "").strip() if compare_spec else "")
+                or (str(csv_info.get("suggested_table_name") or "").strip() if csv_info else "")
                 or src_table
             ).strip()
 
@@ -1145,13 +1278,21 @@ class DataMigratorService:
 
             # 2) 探测源表与目标表真实元数据
             meta_t0 = time.perf_counter()
-            meta_info = self._get_source_columns(
-                job_mode=job_mode,
-                src_conn_id=src_conn_id,
-                archive_manifest=archive_info,
-                src_schema=src_schema,
-                src_table=src_table,
-            )
+            if job_mode == "csv_import" and csv_info is not None:
+                meta_info = {
+                    "columns": list(csv_info.get("columns") or []),
+                    "primary_keys": [],
+                    "distribute_keys": [],
+                    "archive_table_meta": None,
+                }
+            else:
+                meta_info = self._get_source_columns(
+                    job_mode=job_mode,
+                    src_conn_id=src_conn_id,
+                    archive_manifest=archive_info,
+                    src_schema=src_schema,
+                    src_table=src_table,
+                )
             src_cols = meta_info["columns"]
 
             tgt_meta: Dict[str, Any] = {
@@ -1208,6 +1349,11 @@ class DataMigratorService:
                 seed_col_maps = list(compare_spec["column_mappings"])
                 if not eff_mapping_source:
                     eff_mapping_source = "compare_reverse" if compare_reversed else "compare"
+            elif not seed_col_maps and job_mode == "csv_import" and use_existing_target_schema:
+                csv_match_mode = "positional" if raw_mapping_source == "csv_positional" else "smart"
+                seed_col_maps = smart_match_csv_columns(src_cols, tgt_cols_meta, mode=csv_match_mode)
+                if not eff_mapping_source:
+                    eff_mapping_source = "csv_positional" if csv_match_mode == "positional" else "csv_smart"
             elif not seed_col_maps and use_existing_target_schema and src_conn_id and tgt_conn_id:
                 seed_col_maps = smart_match_columns(
                     self.ctx,
@@ -1231,7 +1377,8 @@ class DataMigratorService:
                 if c.get("source_column")
             }
             strict_subset = bool(existing_map) and (
-                use_existing_target_schema or eff_mapping_source in ("compare", "compare_reverse", "target_smart")
+                use_existing_target_schema
+                or eff_mapping_source in ("compare", "compare_reverse", "target_smart", "csv_smart", "csv_positional")
             )
 
             mappings: List[Dict[str, Any]] = []
@@ -1283,15 +1430,15 @@ class DataMigratorService:
                         diag = diagnose_existing_target_column(
                             ctype,
                             tgt_col_type,
-                            src_db_type,
+                            "PGSQL" if src_db_type == "CSV" else src_db_type,
                             tgt_db_type,
                             src_col=cname,
                         )
                         diag_level = diag["diag_level"]
                         diag_note = diag["diag_note"]
                         is_fin_dec = bool(diag["is_financial_decimal"])
-                        suggested_expr = str(diag.get("suggested_expr") or "")
-                        coercion = "" if source_expr else str(diag.get("coercion") or "")
+                        suggested_expr = "" if job_mode == "csv_import" else str(diag.get("suggested_expr") or "")
+                        coercion = "" if (source_expr or job_mode == "csv_import") else str(diag.get("coercion") or "")
                     elif keep and tgt_col_name:
                         target_col_missing = True
                         mapped_fb = map_column_type(ctype, src_db_type, tgt_db_type)
@@ -1342,6 +1489,7 @@ class DataMigratorService:
                         "source_column": cname,
                         "source_type": ctype,
                         "source_comment": str(c.get("column_comment") or ""),
+                        "sample_values": list(c.get("sample_values") or []),
                         "target_column": tgt_col_name,
                         "target_type": tgt_col_type,
                         "is_not_null": bool(c.get("is_not_null")),
@@ -1497,6 +1645,31 @@ class DataMigratorService:
                 ]
             )
 
+            csv_zero_parse = False
+            csv_options_eff: Dict[str, Any] = {}
+            if job_mode == "csv_import" and csv_info is not None:
+                csv_projections, _ = build_csv_projections(src_cols, mappings, derived_cols, variables)
+                csv_zero_parse = can_use_dws_zero_parse_csv(
+                    tgt_db_type=tgt_db_type,
+                    csv_info=csv_info,
+                    column_mappings=mappings,
+                    projections=csv_projections,
+                )
+                csv_options_eff = {
+                    "file_path": csv_path,
+                    "encoding": csv_info["encoding"],
+                    "delimiter": csv_info["delimiter"],
+                    "quote_char": csv_info["quote_char"],
+                    "escape_char": csv_info["escape_char"],
+                    "has_header": csv_info["has_header"],
+                    "skip_rows": csv_info["skip_rows"],
+                    "null_values": csv_info["null_values"],
+                    "empty_as_null": csv_info["empty_as_null"],
+                    "trim_whitespace": csv_info["trim_whitespace"],
+                    "compression": csv_info["compression"],
+                    "multiline_quoted": csv_info["multiline_quoted"],
+                }
+
             highway = select_adaptive_highway(
                 job_mode=job_mode,
                 src_profile=src_prof,
@@ -1504,9 +1677,35 @@ class DataMigratorService:
                 column_mappings=mappings,
                 rust_sidecar_ready=bool(sidecar.get("available")),
                 archive_compression=archive_comp,
+                csv_zero_parse=csv_zero_parse,
             )
 
-            if job_mode == "restore" and meta_info.get("archive_table_meta"):
+            if job_mode == "csv_import" and csv_info is not None:
+                w_cnt = int(perf_cfg.get("writer_concurrency") or 8)
+                if tgt_db_type == "SQLITE":
+                    w_cnt = 1
+                elif tgt_db_type == "INCEPTOR":
+                    w_cnt = min(16, w_cnt)
+                else:
+                    w_cnt = min(16, w_cnt)
+                shard_label_txt = (
+                    f"零解析流式直灌 ({w_cnt} 路并发写)"
+                    if csv_zero_parse and highway.get("engine") == "rust_sidecar"
+                    else f"多核流式解析 ({w_cnt} 路并发写)"
+                )
+                shard_plan = {
+                    "strategy_used": "csv_stream",
+                    "strategy_label": shard_label_txt,
+                    "estimated_rows": int(csv_info.get("estimated_rows") or 0),
+                    "shards": [
+                        {
+                            "shard_idx": 0,
+                            "label": str(csv_info.get("display_name") or src_table),
+                            "predicate_sql": "",
+                        }
+                    ],
+                }
+            elif job_mode == "restore" and meta_info.get("archive_table_meta"):
                 arc_shards = meta_info["archive_table_meta"].get("shards") or []
                 shard_plan = {
                     "strategy_used": "archive_shards",
@@ -1617,6 +1816,10 @@ class DataMigratorService:
                 "confirm_count": confirm_cnt,
                 "mask_count": mask_cnt,
                 "expr_count": expr_cnt,
+                "csv_path": csv_path if job_mode == "csv_import" else "",
+                "csv_options": csv_options_eff if job_mode == "csv_import" else {},
+                "csv_info": csv_info if job_mode == "csv_import" else None,
+                "csv_zero_parse": csv_zero_parse if job_mode == "csv_import" else False,
             }
 
         if len(raw_tables) > 1:
@@ -1662,12 +1865,17 @@ class DataMigratorService:
             if row:
                 resumable_job_id = str(row["job_id"])
 
+        csv_source_name = (
+            ", ".join(str(t.get("src_table") or "") for t in planned_tables[:3])
+            + (f" 等 {len(planned_tables)} 文件" if len(planned_tables) > 3 else "")
+        ) if job_mode == "csv_import" else archive_path
+
         return {
             "ok": True,
             "job_mode": job_mode,
             "src_db_type": src_db_type,
             "tgt_db_type": tgt_db_type,
-            "source_summary": get_profile_summary(src_prof) if src_prof else {"name": archive_path, "db_type": src_db_type},
+            "source_summary": get_profile_summary(src_prof) if src_prof else {"name": csv_source_name, "db_type": src_db_type},
             "target_summary": get_profile_summary(tgt_prof) if tgt_prof else {"name": archive_path, "db_type": tgt_db_type},
             "target_guard": tgt_guard,
             "perf_config": perf_cfg,
@@ -1861,10 +2069,35 @@ class DataMigratorService:
         if job_mode == "export" and not archive_path:
             raise ValueError("导出本地归档模式必须指定归档目录路径")
         if job_mode != "restore" and not raw_tables:
-            raise ValueError("请至少选择 1 张需要迁移或归档的表")
+            raise ValueError(
+                "请先选择至少 1 个待导入的本地 CSV 文件" if job_mode == "csv_import" else "请至少选择 1 张需要迁移或归档的表"
+            )
 
-        src_prof = self.ctx.connection_hub.require_profile(src_conn_id) if job_mode != "restore" and src_conn_id else None
+        src_prof = (
+            self.ctx.connection_hub.require_profile(src_conn_id)
+            if job_mode not in ("restore", "csv_import") and src_conn_id
+            else None
+        )
         tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id) if job_mode != "export" and tgt_conn_id else None
+
+        if src_prof is not None:
+            src_label = str(getattr(src_prof, "name", "") or "")
+        elif job_mode == "csv_import":
+            csv_names = [
+                sanitize_csv_source_label(
+                    str(t.get("csv_path") or (t.get("csv_options") or {}).get("file_path") or t.get("src_table") or ""),
+                    str(t.get("src_table") or ""),
+                )
+                for t in raw_tables[:3]
+            ]
+            csv_names = [n for n in csv_names if n]
+            src_label = (
+                ", ".join(csv_names) + (f" 等 {len(raw_tables)} 文件" if len(raw_tables) > 3 else "")
+                if csv_names
+                else "本地 CSV"
+            )
+        else:
+            src_label = archive_path
 
         # 内核级写入安全护栏检查（纯 SQLite <5ms，未解锁目标库立即同步返回 403 并写不可篡改拦截日志）
         tgt_guard = None
@@ -1878,7 +2111,7 @@ class DataMigratorService:
                 tgt_conn_id,
                 action=f"{job_mode}:{write_mode}",
                 target_objects=target_objs,
-                source_label=getattr(src_prof, "name", "") if src_prof else archive_path,
+                source_label=src_label,
             )
 
         if src_conn_id:
@@ -1893,7 +2126,6 @@ class DataMigratorService:
         )
 
         job_id = f"JOB-{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6].upper()}"
-        src_label = getattr(src_prof, "name", "") if src_prof else archive_path
         tgt_label = getattr(tgt_prof, "name", "") if tgt_prof else archive_path
         title = str(req.get("title") or "").strip() or f"{src_label} → {tgt_label}"
         now_s = _now_str()
@@ -1970,7 +2202,11 @@ class DataMigratorService:
             )
         live.table_states = [
             {
-                "table_key": f"{t.get('src_schema') or 'main'}.{t.get('src_table') or ''}",
+                "table_key": (
+                    f"csv.{sanitize_csv_source_label(str(t.get('csv_path') or (t.get('csv_options') or {}).get('file_path') or t.get('src_table') or 'import.csv'), str(t.get('src_table') or ''))}"
+                    if job_mode == "csv_import"
+                    else f"{t.get('src_schema') or 'main'}.{t.get('src_table') or ''}"
+                ),
                 "tgt_key": f"{t.get('tgt_schema') or ''}.{t.get('tgt_table') or t.get('src_table') or ''}",
                 "status": "pending",
                 "rows_done": 0,
@@ -2070,7 +2306,11 @@ class DataMigratorService:
                         "write_mode": write_mode,
                         "perf_preset": perf_preset,
                         "diagnostic_mode": bool(tracer.enabled),
-                        "src_db_type": normalize_dialect(getattr(src_prof, "db_type", "")) if src_prof else "",
+                        "src_db_type": (
+                            "CSV"
+                            if job_mode == "csv_import"
+                            else (normalize_dialect(getattr(src_prof, "db_type", "")) if src_prof else "")
+                        ),
                         "tgt_db_type": normalize_dialect(getattr(tgt_prof, "db_type", "")) if tgt_prof else "",
                         "started_at": now_s,
                         "finished_at": finished_at,
@@ -2103,7 +2343,7 @@ class DataMigratorService:
                     )
                 rcp = record_receipt(
                     self.ctx.store,
-                    action_type="migration" if job_mode == "db2db" else f"archive_{job_mode}",
+                    action_type=_job_action_type(job_mode),
                     status="failed",
                     job_id=job_id,
                     env_tier=env_tier,
@@ -2192,7 +2432,7 @@ class DataMigratorService:
         tables = plan["tables"]
         plan_id = str(req.get("plan_id") or "")
 
-        src_adapter = get_protocol_adapter(plan["src_db_type"])
+        src_adapter = get_protocol_adapter("SQLITE" if plan["src_db_type"] == "CSV" else plan["src_db_type"])
         tgt_adapter = get_protocol_adapter(plan["tgt_db_type"])
         archive_manifest_slots: Dict[int, Dict[str, Any]] = {}
         overall_errors: List[str] = []
@@ -2297,7 +2537,7 @@ class DataMigratorService:
             assert sidecar_bin is not None
             src_ep = (
                 build_endpoint_credentials(self.ctx.connection_hub.require_profile(src_conn_id))
-                if job_mode != "restore" and src_conn_id
+                if job_mode not in ("restore", "csv_import") and src_conn_id
                 else None
             )
             tgt_ep = (
@@ -2305,6 +2545,88 @@ class DataMigratorService:
                 if job_mode != "export" and tgt_conn_id
                 else None
             )
+
+            eff_target_cols = list(target_cols)
+            eff_col_maps = [
+                c
+                for c in (tplan["column_mappings"] or [])
+                if c.get("keep", True)
+                and str(c.get("source_column") or "").strip()
+                and str(c.get("target_column") or "").strip()
+            ]
+            csv_source_payload: Optional[Dict[str, Any]] = None
+            local_secrets = worker_secrets
+            if job_mode == "csv_import":
+                csv_info = tplan.get("csv_info") or {}
+                csv_opts = dict(tplan.get("csv_options") or {})
+                csv_abs_path, _, csv_is_managed = resolve_csv_file_path(
+                    self.ctx.store,
+                    str(tplan.get("csv_path") or csv_opts.get("file_path") or ""),
+                )
+                if csv_is_managed and csv_abs_path:
+                    local_secrets = tuple(worker_secrets) + (csv_abs_path, os.path.dirname(csv_abs_path))
+                csv_cols = list(csv_info.get("columns") or [])
+                csv_projs, csv_tgt_cols = build_csv_projections(
+                    csv_cols,
+                    tplan.get("column_mappings") or [],
+                    tplan.get("derived_columns") or [],
+                    variables,
+                )
+                idx_by_exact = {
+                    str(c.get("column_name") or ""): int(c.get("index", i))
+                    for i, c in enumerate(csv_cols)
+                    if c.get("column_name")
+                }
+                idx_by_lower = {
+                    str(c.get("column_name") or "").lower(): int(c.get("index", i))
+                    for i, c in enumerate(csv_cols)
+                    if c.get("column_name")
+                }
+                eff_col_maps = [
+                    c
+                    for c in (tplan.get("column_mappings") or [])
+                    if c.get("keep", True)
+                    and str(c.get("source_column") or "").strip()
+                    and str(c.get("target_column") or "").strip()
+                    and idx_by_exact.get(
+                        str(c.get("source_column") or "").strip(),
+                        idx_by_lower.get(str(c.get("source_column") or "").strip().lower()),
+                    )
+                    is not None
+                ]
+                eff_target_cols = csv_tgt_cols
+                csv_source_payload = {
+                    "file_path": csv_abs_path,
+                    "compression": str(csv_opts.get("compression") or csv_info.get("compression") or "none"),
+                    "encoding": str(csv_opts.get("encoding") or csv_info.get("encoding") or "utf-8"),
+                    "delimiter": str(csv_opts.get("delimiter") or csv_info.get("delimiter") or ","),
+                    "quote_char": str(
+                        csv_opts.get("quote_char")
+                        if csv_opts.get("quote_char") is not None
+                        else csv_info.get("quote_char", '"')
+                    ),
+                    "escape_char": str(
+                        csv_opts.get("escape_char")
+                        if csv_opts.get("escape_char") is not None
+                        else csv_info.get("escape_char", "")
+                    ),
+                    "has_header": bool(csv_opts.get("has_header", csv_info.get("has_header", True))),
+                    "skip_rows": int(csv_opts.get("skip_rows", csv_info.get("skip_rows", 0)) or 0),
+                    "null_values": list(
+                        csv_opts.get("null_values")
+                        if csv_opts.get("null_values") is not None
+                        else (csv_info.get("null_values") or [])
+                    ),
+                    "empty_as_null": bool(csv_opts.get("empty_as_null", csv_info.get("empty_as_null", True))),
+                    "trim_whitespace": bool(csv_opts.get("trim_whitespace", csv_info.get("trim_whitespace", False))),
+                    "source_col_count": int(csv_info.get("column_count") or len(csv_cols)),
+                    "projections": csv_projs,
+                    "file_size_bytes": int(csv_info.get("file_size_bytes") or 0),
+                    "multiline_quoted": bool(
+                        csv_opts.get("multiline_quoted", csv_info.get("multiline_quoted", False))
+                    ),
+                    "zero_parse_eligible": bool(tplan.get("csv_zero_parse", False)),
+                }
 
             envelope: Dict[str, Any] = {
                 "protocol_version": 1,
@@ -2319,16 +2641,11 @@ class DataMigratorService:
                 "tgt_schema": tplan["tgt_schema"],
                 "tgt_table": tplan["tgt_table"],
                 "select_exprs": select_exprs,
-                "target_cols": target_cols,
+                "target_cols": eff_target_cols,
                 "target_partition_keys": list(tplan.get("target_partition_keys") or []),
                 "target_table_columns": list(tplan.get("target_write_columns") or []),
-                "column_mappings": [
-                    c
-                    for c in (tplan["column_mappings"] or [])
-                    if c.get("keep", True)
-                    and str(c.get("source_column") or "").strip()
-                    and str(c.get("target_column") or "").strip()
-                ],
+                "column_mappings": eff_col_maps,
+                "csv_source": csv_source_payload,
                 "mask_salt": mask_salt,
                 "write_mode": tplan["write_mode"],
                 "create_ddl": tplan["create_ddl"],
@@ -2389,7 +2706,7 @@ class DataMigratorService:
                             sql=evt_sql,
                             rows_done=int(evt.get("rows_done") or 0),
                             elapsed_ms=int(evt.get("elapsed_ms") or 0),
-                            secrets=worker_secrets,
+                            secrets=local_secrets,
                         )
                         sc_error_details.append(ed)
                         live.add_log(
@@ -2423,7 +2740,7 @@ class DataMigratorService:
                     stage="sidecar",
                     table_key=tplan["table_key"],
                     tgt_key=tgt_key,
-                    secrets=worker_secrets,
+                    secrets=local_secrets,
                 )
                 if tracer.enabled:
                     tracer.record_op(
@@ -2481,7 +2798,7 @@ class DataMigratorService:
             final_read_rows = max(int(done.get("rows_read") or 0), final_rows, slot_read_rows)
             final_read_bytes = max(int(done.get("bytes_read") or 0), final_bytes, slot_read_bytes)
             done_sql_proofs = list(done.get("sql_proofs") or [])
-            done_errors = [sanitize_diagnostic_text(e, secrets=worker_secrets) for e in (done.get("errors") or []) if str(e or "").strip()]
+            done_errors = [sanitize_diagnostic_text(e, secrets=local_secrets) for e in (done.get("errors") or []) if str(e or "").strip()]
 
             def _is_sc_err_covered(msg_txt: str, sh_label: str = "") -> bool:
                 norm_m = re.sub(r"\s+", " ", str(msg_txt or "").strip()).lower()
@@ -2502,7 +2819,7 @@ class DataMigratorService:
             for raw_det in done.get("error_details") or []:
                 if not isinstance(raw_det, dict):
                     continue
-                dmsg = sanitize_diagnostic_text(raw_det.get("message") or "", secrets=worker_secrets).strip()
+                dmsg = sanitize_diagnostic_text(raw_det.get("message") or "", secrets=local_secrets).strip()
                 if not dmsg:
                     continue
                 sh_ref = shard_by_id.get(str(raw_det.get("shard_id") or "")) or {}
@@ -2522,7 +2839,7 @@ class DataMigratorService:
                     rows_read=final_read_rows,
                     rows_done=int(raw_det.get("rows_done") if raw_det.get("rows_done") is not None else final_rows),
                     elapsed_ms=int(raw_det.get("elapsed_ms") or 0),
-                    secrets=worker_secrets,
+                    secrets=local_secrets,
                 )
                 sc_error_details.append(ed)
 
@@ -2539,7 +2856,7 @@ class DataMigratorService:
                         sql=explicit_failed_sql,
                         rows_read=final_read_rows,
                         rows_done=final_rows,
-                        secrets=worker_secrets,
+                        secrets=local_secrets,
                     )
                     sc_error_details.append(ed)
             live.finalize_table_slot(t_idx, final_rows, final_bytes)
@@ -2694,19 +3011,58 @@ class DataMigratorService:
                 table_key=tplan["table_key"],
             )
 
-            select_exprs, target_cols = build_select_expressions(
-                tplan["column_mappings"],
-                tplan["derived_columns"],
-                plan["src_db_type"],
-                lambda expr: render_sql_variables(expr, variables),
-            )
-            row_transformer = compile_row_transformer(
-                tplan["column_mappings"],
-                salt=mask_salt,
-                always_clean_nul=any(
-                    str(c.get("mask_rule") or "none") != "none" for c in tplan["column_mappings"]
-                ),
-            )
+            csv_projections: List[Dict[str, Any]] = []
+            if job_mode == "csv_import":
+                csv_info_tbl = tplan.get("csv_info") or {}
+                csv_cols_tbl = list(csv_info_tbl.get("columns") or [])
+                csv_projections, target_cols = build_csv_projections(
+                    csv_cols_tbl,
+                    tplan["column_mappings"],
+                    tplan["derived_columns"],
+                    variables,
+                )
+                select_exprs = []
+                idx_by_exact = {
+                    str(c.get("column_name") or ""): int(c.get("index", i))
+                    for i, c in enumerate(csv_cols_tbl)
+                    if c.get("column_name")
+                }
+                idx_by_lower = {
+                    str(c.get("column_name") or "").lower(): int(c.get("index", i))
+                    for i, c in enumerate(csv_cols_tbl)
+                    if c.get("column_name")
+                }
+                kept_csv_maps = [
+                    c
+                    for c in (tplan["column_mappings"] or [])
+                    if c.get("keep", True)
+                    and str(c.get("source_column") or "").strip()
+                    and str(c.get("target_column") or "").strip()
+                    and idx_by_exact.get(
+                        str(c.get("source_column") or "").strip(),
+                        idx_by_lower.get(str(c.get("source_column") or "").strip().lower()),
+                    )
+                    is not None
+                ]
+                row_transformer = compile_row_transformer(
+                    kept_csv_maps,
+                    salt=mask_salt,
+                    always_clean_nul=any(str(c.get("mask_rule") or "none") != "none" for c in kept_csv_maps),
+                )
+            else:
+                select_exprs, target_cols = build_select_expressions(
+                    tplan["column_mappings"],
+                    tplan["derived_columns"],
+                    plan["src_db_type"],
+                    lambda expr: render_sql_variables(expr, variables),
+                )
+                row_transformer = compile_row_transformer(
+                    tplan["column_mappings"],
+                    salt=mask_salt,
+                    always_clean_nul=any(
+                        str(c.get("mask_rule") or "none") != "none" for c in tplan["column_mappings"]
+                    ),
+                )
             rendered_del_where = render_sql_variables(tplan.get("delete_where_sql") or "", variables)
             use_rust = bool(sidecar_bin) and tplan["highway"].get("engine") == "rust_sidecar"
             did_fallback = False
@@ -3305,73 +3661,192 @@ class DataMigratorService:
                 live.refresh_current_table_label()
                 return
 
-            # --- 模式 C：库到库高速迁移（优先 Rust Sidecar 极速通道，否则走增强内置协议通道） ---
+            # --- 模式 B2 / C：高速 CSV 导入 或 库到库高速迁移（优先 Rust Sidecar，否则内置通道） ---
             res: Dict[str, Any] = {}
-            if use_rust:
-                live.set_phase("streaming", f"Rust 极速管道搬运 {tplan['table_key']}...")
-                res = _run_table_via_rust_sidecar(
-                    t_idx=t_idx,
-                    tplan=tplan,
-                    select_exprs=select_exprs,
-                    target_cols=target_cols,
-                    rendered_del_where=rendered_del_where,
-                )
-                if _should_fallback_to_builtin(res):
-                    fb_hw = (
-                        "Tier 3 · 内置 psycopg2 COPY 流直通 (Rust 握手降级)"
-                        if plan["src_db_type"] in ("DWS", "PGSQL", "KINGBASE")
-                        and plan["tgt_db_type"] in ("DWS", "PGSQL", "KINGBASE")
-                        and row_transformer is None
-                        else f"Tier 3 · 内置高速通道 ({plan['src_db_type']}→{plan['tgt_db_type']} · Rust 握手降级)"
+            if job_mode == "csv_import":
+                sh0 = tplan["shards"][0] if tplan.get("shards") else None
+                if is_resume and sh0 and sh0.get("status") == "done":
+                    res = {
+                        "rows_done": int(sh0.get("rows_done") or 0),
+                        "bytes_done": int(sh0.get("bytes_done") or 0),
+                        "sql_proofs": [],
+                        "errors": [],
+                        "error_details": [],
+                    }
+                else:
+                    csv_opts_run = dict(tplan.get("csv_options") or {})
+                    csv_info_run = tplan.get("csv_info") or {}
+                    csv_abs_path, _, csv_is_managed = resolve_csv_file_path(
+                        self.ctx.store,
+                        str(tplan.get("csv_path") or csv_opts_run.get("file_path") or ""),
                     )
-                    _reset_table_for_builtin_fallback(t_idx, tplan, fb_hw, res.get("errors"))
-                    use_rust = False
-                    did_fallback = True
-            if not use_rust:
-                if not did_fallback:
-                    live.set_phase("streaming", f"{tplan['highway']['highway']} · {tplan['table_key']}")
-                res = run_decoupled_db2db_table(
-                    self.ctx,
-                    src_conn_id=src_conn_id,
-                    tgt_conn_id=tgt_conn_id,
-                    src_adapter=src_adapter,
-                    tgt_adapter=tgt_adapter,
-                    src_schema=tplan["src_schema"],
-                    src_table=tplan["src_table"],
-                    tgt_schema=tplan["tgt_schema"],
-                    tgt_table=tplan["tgt_table"],
-                    select_exprs=select_exprs,
-                    target_cols=target_cols,
-                    create_ddl=tplan["create_ddl"],
-                    write_mode=tplan["write_mode"],
-                    delete_where_sql=rendered_del_where,
-                    key_cols=tplan["key_columns"],
-                    shards=tplan["shards"],
-                    perf_cfg=table_perf_cfg,
-                    row_transformer=row_transformer,
-                    cancel_token=live.cancel_token,
-                    is_resume=is_resume,
-                    auto_create=bool(tplan.get("auto_create_target", True)),
-                    target_partition_keys=tplan.get("target_partition_keys") or [],
-                    target_table_columns=tplan.get("target_write_columns") or [],
-                    on_shard_update=_on_shard_update,
-                    on_progress=lambda r, b, m, _ti=t_idx: live.add_progress(r, b, m, t_idx=_ti),
-                    on_read_progress=lambda r, b, m, _ti=t_idx: live.add_read_progress(r, b, m, t_idx=_ti),
-                    on_spill_progress=lambda sp, _ti=t_idx: live.set_spill_progress(sp, t_idx=_ti),
-                    on_log_event=lambda ev: live.add_log(
-                        str(ev.get("level") or "INFO"),
-                        str(ev.get("stage") or "unknown"),
-                        str(ev.get("message") or ""),
-                        table_key=str(ev.get("table_key") or tplan["table_key"]),
-                        shard_label=str(ev.get("shard_label") or ""),
-                        sql=str(ev.get("sql") or ""),
-                        detail=str(ev.get("detail") or ""),
-                        sqlstate=str(ev.get("sqlstate") or ""),
-                        hint=str(ev.get("hint") or ""),
-                    ),
-                    secrets=worker_secrets,
-                    diag_tracer=tracer,
-                )
+                    eff_csv_secrets = (
+                        tuple(worker_secrets) + (csv_abs_path, os.path.dirname(csv_abs_path))
+                        if (csv_is_managed and csv_abs_path)
+                        else worker_secrets
+                    )
+                    if use_rust:
+                        live.set_phase("streaming", f"Rust 极速导入 CSV · {tplan['src_table']} → {tplan['tgt_table']}...")
+                        res = _run_table_via_rust_sidecar(
+                            t_idx=t_idx,
+                            tplan=tplan,
+                            select_exprs=[],
+                            target_cols=target_cols,
+                            rendered_del_where=rendered_del_where,
+                        )
+                        if _should_fallback_to_builtin(res):
+                            fb_hw = (
+                                "Tier 2 · 内置并发 COPY CSV 导入 (Rust 握手降级)"
+                                if plan["tgt_db_type"] in ("DWS", "PGSQL", "KINGBASE")
+                                else f"Tier 3 · 内置多线程 CSV 导入 ({plan['tgt_db_type']} · Rust 握手降级)"
+                            )
+                            _reset_table_for_builtin_fallback(t_idx, tplan, fb_hw, res.get("errors"))
+                            use_rust = False
+                            did_fallback = True
+                    if not use_rust:
+                        if not did_fallback:
+                            live.set_phase("streaming", f"{tplan['highway']['highway']} · {tplan['src_table']}")
+                        t0_csv = time.perf_counter()
+                        if sh0:
+                            _on_shard_update({**sh0, "status": "running", "rows_done": 0, "bytes_done": 0})
+                        csv_spec_run = {
+                            "encoding": str(csv_opts_run.get("encoding") or csv_info_run.get("encoding") or "utf-8"),
+                            "delimiter": str(csv_opts_run.get("delimiter") or csv_info_run.get("delimiter") or ","),
+                            "quote_char": str(
+                                csv_opts_run.get("quote_char")
+                                if csv_opts_run.get("quote_char") is not None
+                                else csv_info_run.get("quote_char", '"')
+                            ),
+                            "escape_char": str(
+                                csv_opts_run.get("escape_char")
+                                if csv_opts_run.get("escape_char") is not None
+                                else csv_info_run.get("escape_char", "")
+                            ),
+                            "has_header": bool(csv_opts_run.get("has_header", csv_info_run.get("has_header", True))),
+                            "skip_rows": int(csv_opts_run.get("skip_rows", csv_info_run.get("skip_rows", 0)) or 0),
+                            "null_values": list(
+                                csv_opts_run.get("null_values")
+                                if csv_opts_run.get("null_values") is not None
+                                else (csv_info_run.get("null_values") or [])
+                            ),
+                            "empty_as_null": bool(
+                                csv_opts_run.get("empty_as_null", csv_info_run.get("empty_as_null", True))
+                            ),
+                            "trim_whitespace": bool(
+                                csv_opts_run.get("trim_whitespace", csv_info_run.get("trim_whitespace", False))
+                            ),
+                            "compression": str(
+                                csv_opts_run.get("compression") or csv_info_run.get("compression") or "none"
+                            ),
+                        }
+                        res = run_builtin_csv_import_table(
+                            self.ctx,
+                            abs_path=csv_abs_path,
+                            csv_spec=csv_spec_run,
+                            projections=csv_projections,
+                            tgt_conn_id=tgt_conn_id,
+                            tgt_adapter=tgt_adapter,
+                            tgt_schema=tplan["tgt_schema"],
+                            tgt_table=tplan["tgt_table"],
+                            target_cols=target_cols,
+                            create_ddl=tplan["create_ddl"],
+                            write_mode=tplan["write_mode"],
+                            delete_where_sql=rendered_del_where,
+                            key_cols=tplan["key_columns"],
+                            perf_cfg=table_perf_cfg,
+                            row_transformer=row_transformer,
+                            cancel_token=live.cancel_token,
+                            is_resume=is_resume,
+                            auto_create=bool(tplan.get("auto_create_target", True)),
+                            target_partition_keys=tplan.get("target_partition_keys") or [],
+                            target_table_columns=tplan.get("target_write_columns") or [],
+                            on_progress=lambda r, b, m, _ti=t_idx: live.add_progress(r, b, m, t_idx=_ti),
+                            on_read_progress=lambda r, b, m, _ti=t_idx: live.add_read_progress(r, b, m, t_idx=_ti),
+                            secrets=eff_csv_secrets,
+                        )
+                        csv_ms = int((time.perf_counter() - t0_csv) * 1000)
+                        if sh0:
+                            csv_errs = list(res.get("errors") or [])
+                            _on_shard_update(
+                                {
+                                    **sh0,
+                                    "status": (
+                                        "pending"
+                                        if live.cancel_token.abort_requested
+                                        else ("failed" if csv_errs else "done")
+                                    ),
+                                    "rows_done": int(res.get("rows_done") or 0),
+                                    "bytes_done": int(res.get("bytes_done") or 0),
+                                    "elapsed_ms": csv_ms,
+                                    "error_msg": "" if live.cancel_token.abort_requested else (csv_errs[0] if csv_errs else ""),
+                                }
+                            )
+            else:
+                if use_rust:
+                    live.set_phase("streaming", f"Rust 极速管道搬运 {tplan['table_key']}...")
+                    res = _run_table_via_rust_sidecar(
+                        t_idx=t_idx,
+                        tplan=tplan,
+                        select_exprs=select_exprs,
+                        target_cols=target_cols,
+                        rendered_del_where=rendered_del_where,
+                    )
+                    if _should_fallback_to_builtin(res):
+                        fb_hw = (
+                            "Tier 3 · 内置 psycopg2 COPY 流直通 (Rust 握手降级)"
+                            if plan["src_db_type"] in ("DWS", "PGSQL", "KINGBASE")
+                            and plan["tgt_db_type"] in ("DWS", "PGSQL", "KINGBASE")
+                            and row_transformer is None
+                            else f"Tier 3 · 内置高速通道 ({plan['src_db_type']}→{plan['tgt_db_type']} · Rust 握手降级)"
+                        )
+                        _reset_table_for_builtin_fallback(t_idx, tplan, fb_hw, res.get("errors"))
+                        use_rust = False
+                        did_fallback = True
+                if not use_rust:
+                    if not did_fallback:
+                        live.set_phase("streaming", f"{tplan['highway']['highway']} · {tplan['table_key']}")
+                    res = run_decoupled_db2db_table(
+                        self.ctx,
+                        src_conn_id=src_conn_id,
+                        tgt_conn_id=tgt_conn_id,
+                        src_adapter=src_adapter,
+                        tgt_adapter=tgt_adapter,
+                        src_schema=tplan["src_schema"],
+                        src_table=tplan["src_table"],
+                        tgt_schema=tplan["tgt_schema"],
+                        tgt_table=tplan["tgt_table"],
+                        select_exprs=select_exprs,
+                        target_cols=target_cols,
+                        create_ddl=tplan["create_ddl"],
+                        write_mode=tplan["write_mode"],
+                        delete_where_sql=rendered_del_where,
+                        key_cols=tplan["key_columns"],
+                        shards=tplan["shards"],
+                        perf_cfg=table_perf_cfg,
+                        row_transformer=row_transformer,
+                        cancel_token=live.cancel_token,
+                        is_resume=is_resume,
+                        auto_create=bool(tplan.get("auto_create_target", True)),
+                        target_partition_keys=tplan.get("target_partition_keys") or [],
+                        target_table_columns=tplan.get("target_write_columns") or [],
+                        on_shard_update=_on_shard_update,
+                        on_progress=lambda r, b, m, _ti=t_idx: live.add_progress(r, b, m, t_idx=_ti),
+                        on_read_progress=lambda r, b, m, _ti=t_idx: live.add_read_progress(r, b, m, t_idx=_ti),
+                        on_spill_progress=lambda sp, _ti=t_idx: live.set_spill_progress(sp, t_idx=_ti),
+                        on_log_event=lambda ev: live.add_log(
+                            str(ev.get("level") or "INFO"),
+                            str(ev.get("stage") or "unknown"),
+                            str(ev.get("message") or ""),
+                            table_key=str(ev.get("table_key") or tplan["table_key"]),
+                            shard_label=str(ev.get("shard_label") or ""),
+                            sql=str(ev.get("sql") or ""),
+                            detail=str(ev.get("detail") or ""),
+                            sqlstate=str(ev.get("sqlstate") or ""),
+                            hint=str(ev.get("hint") or ""),
+                        ),
+                        secrets=worker_secrets,
+                        diag_tracer=tracer,
+                    )
 
             if idx_backup_id and not res.get("errors") and not live.cancel_token.pause_requested and not live.cancel_token.abort_requested:
                 live.set_phase("indexing", f"正在恢复 {tplan['tgt_table']} 二级索引...")
@@ -3608,11 +4083,7 @@ class DataMigratorService:
                     ),
                 )
 
-            action_type = (
-                "archive_export"
-                if job_mode == "export"
-                else ("archive_restore" if job_mode == "restore" else "migration")
-            )
+            action_type = _job_action_type(job_mode)
             rcp = record_receipt(
                 self.ctx.store,
                 action_type=action_type,
@@ -3842,7 +4313,7 @@ class DataMigratorService:
                 out_live: Dict[str, Any] = {
                     "receipt_id": "",
                     "job_id": snap.get("job_id") or key,
-                    "action_type": "migration" if snap.get("job_mode") == "db2db" else f"archive_{snap.get('job_mode', 'export')}",
+                    "action_type": _job_action_type(str(snap.get("job_mode") or "db2db")),
                     "engine_used": snap.get("engine_used", ""),
                     "source_label": snap.get("src_label", ""),
                     "target_label": snap.get("tgt_label", ""),
@@ -3904,7 +4375,7 @@ class DataMigratorService:
         out_job: Dict[str, Any] = {
             "receipt_id": "",
             "job_id": detail.get("job_id") or key,
-            "action_type": "migration" if detail.get("job_mode") == "db2db" else f"archive_{detail.get('job_mode', 'export')}",
+            "action_type": _job_action_type(str(detail.get("job_mode") or "db2db")),
             "engine_used": detail.get("engine_used", ""),
             "source_label": detail.get("src_label", ""),
             "target_label": detail.get("tgt_label", ""),
@@ -3970,6 +4441,71 @@ class DataMigratorService:
             if not row:
                 raise ValueError(f"未找到任务 {job_id}")
             cfg = json.loads(row["config_json"] or "{}")
+            row_job_mode = str(row["job_mode"] or cfg.get("job_mode") or "db2db").strip().lower()
+            if row_job_mode == "csv_import":
+                tgt_conn_id = str(cfg.get("tgt_conn_id") or row["tgt_conn_id"] or "")
+                if not tgt_conn_id:
+                    raise ValueError("CSV 导入验收缺少目标数据库连接")
+                variables = dict(cfg.get("variables") or {})
+                summary = json.loads(row["summary_json"] or "{}")
+                t_states = list(summary.get("tables") or [])
+                cfg_tables = list(cfg.get("tables") or [])
+                tgt_prof = self.ctx.connection_hub.require_profile(tgt_conn_id)
+                def_sch = str(getattr(tgt_prof, "default_schema", "") or "main")
+                t0_csv_rec = time.perf_counter()
+                results = []
+                all_ok = True
+                for idx_t, ts in enumerate(t_states):
+                    t_cfg = cfg_tables[idx_t] if idx_t < len(cfg_tables) else {}
+                    tgt_key = str(ts.get("tgt_key") or "").strip()
+                    if "." in tgt_key:
+                        t_sch, t_tbl = tgt_key.split(".", 1)
+                    else:
+                        t_sch = str(t_cfg.get("tgt_schema") or def_sch)
+                        t_tbl = tgt_key or str(t_cfg.get("tgt_table") or "")
+                    wm = str(t_cfg.get("write_mode") or cfg.get("write_mode") or "append").strip().lower()
+                    tw = str(t_cfg.get("tgt_where_sql") or t_cfg.get("delete_where_sql") or "").strip()
+                    r = reconcile_target_against_expected(
+                        self.ctx,
+                        source_key=str(ts.get("table_key") or f"csv.file_{idx_t + 1}"),
+                        tgt_conn_id=tgt_conn_id,
+                        tgt_schema=t_sch,
+                        tgt_table=t_tbl,
+                        expected_rows=int(ts.get("rows_done") or 0),
+                        allow_preexisting_rows=(wm in ("append", "upsert")),
+                        tgt_where=tw,
+                        variables=variables,
+                    )
+                    if not r["matched"]:
+                        all_ok = False
+                    results.append(r)
+                elapsed_ms = int((time.perf_counter() - t0_csv_rec) * 1000)
+                reconcile_obj = {
+                    "ok": True,
+                    "matched": all_ok,
+                    "elapsed_ms": elapsed_ms,
+                    "tables": results,
+                    "checked_at": _now_str(),
+                }
+                with self.ctx.store.module_db(scope="private") as conn:
+                    conn.execute(
+                        "UPDATE plg_data_migrator_jobs SET reconcile_json = ? WHERE job_id = ?",
+                        (json.dumps(reconcile_obj, ensure_ascii=False), job_id),
+                    )
+                attach_reconcile_to_receipt(self.ctx.store, job_id, reconcile_obj)
+                record_receipt(
+                    self.ctx.store,
+                    action_type="reconcile",
+                    status="matched" if all_ok else "diff",
+                    job_id=job_id,
+                    engine_used="reconciler",
+                    source_label=str(row["src_label"] or "本地 CSV"),
+                    target_label=getattr(tgt_prof, "name", tgt_conn_id),
+                    elapsed_ms=elapsed_ms,
+                    summary={"table_count": len(results), "matched": all_ok},
+                    reconcile=reconcile_obj,
+                )
+                return reconcile_obj
             plan = self.preflight(cfg)
             src_conn_id = str(cfg.get("src_conn_id") or "")
             tgt_conn_id = str(cfg.get("tgt_conn_id") or "")
@@ -4080,6 +4616,7 @@ class DataMigratorService:
         by_plan: Dict[str, List[Dict[str, Any]]] = {}
         for tr in tables_rows:
             pid = str(tr["plan_id"])
+            csv_opts_saved = json.loads(tr.get("csv_options_json") or "{}")
             by_plan.setdefault(pid, []).append(
                 {
                     "item_id": tr["item_id"],
@@ -4104,6 +4641,8 @@ class DataMigratorService:
                     "compare_table_key": str(tr.get("compare_table_key") or ""),
                     "compare_link_id": str(tr.get("compare_link_id") or ""),
                     "compare_reversed": bool(tr.get("compare_reversed", 0)),
+                    "csv_path": str(csv_opts_saved.get("file_path") or ""),
+                    "csv_options": csv_opts_saved,
                 }
             )
 
@@ -4203,6 +4742,9 @@ class DataMigratorService:
                 item_id = f"{plan_id}_T{seq:03d}"
                 raw_ac = t.get("auto_create_target")
                 ac_int = 1 if (True if raw_ac is None else bool(raw_ac)) else 0
+                csv_opts_to_save = dict(t.get("csv_options") or {})
+                if t.get("csv_path") and not csv_opts_to_save.get("file_path"):
+                    csv_opts_to_save["file_path"] = str(t.get("csv_path"))
                 conn.execute(
                     """
                     INSERT INTO plg_data_migrator_plan_tables (
@@ -4210,8 +4752,8 @@ class DataMigratorService:
                         write_mode, where_sql, delete_where_sql, tgt_where_sql, shard_strategy, shard_column,
                         shard_count, custom_predicates_json, key_columns_json,
                         column_mappings_json, derived_columns_json, reconcile_columns_json, auto_create_target,
-                        mapping_source, compare_table_key, compare_link_id, compare_reversed
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        mapping_source, compare_table_key, compare_link_id, compare_reversed, csv_options_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         item_id,
@@ -4238,6 +4780,7 @@ class DataMigratorService:
                         str(t.get("compare_table_key") or ""),
                         str(t.get("compare_link_id") or ""),
                         1 if t.get("compare_reversed") else 0,
+                        json.dumps(csv_opts_to_save, ensure_ascii=False),
                     ),
                 )
         self.ctx.store.save_meta("data_migrator_last_plan_id", plan_id)

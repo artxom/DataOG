@@ -858,18 +858,29 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
         "security_note": "本清单物理剔除了全部数据库密码，运行时通过环境变量注入凭据。",
     }
 
+    plan_mode = str(plan.get("job_mode") or "db2db").strip().lower()
     var_flags = " ".join(f"--var {k}={v}" for k, v in (plan.get("variables") or {}).items())
     var_part = f" {var_flags}" if var_flags else ""
-    unix_cmd = (
-        f"export DATAOG_SRC_USER='...' DATAOG_SRC_PASSWORD='...'\n"
-        f"export DATAOG_TGT_USER='...' DATAOG_TGT_PASSWORD='...'\n"
-        f"data-migrator-worker run --plan ./{plan_id}.plan.json{var_part}"
-    )
-    win_cmd = (
-        f"$env:DATAOG_SRC_USER='...'; $env:DATAOG_SRC_PASSWORD='...'\n"
-        f"$env:DATAOG_TGT_USER='...'; $env:DATAOG_TGT_PASSWORD='...'\n"
-        f".\\data-migrator-worker.exe run --plan .\\{plan_id}.plan.json{var_part}"
-    )
+    if plan_mode in ("restore", "csv_import"):
+        unix_cmd = (
+            f"export DATAOG_TGT_USER='...' DATAOG_TGT_PASSWORD='...'\n"
+            f"data-migrator-worker run --plan ./{plan_id}.plan.json{var_part}"
+        )
+        win_cmd = (
+            f"$env:DATAOG_TGT_USER='...'; $env:DATAOG_TGT_PASSWORD='...'\n"
+            f".\\data-migrator-worker.exe run --plan .\\{plan_id}.plan.json{var_part}"
+        )
+    else:
+        unix_cmd = (
+            f"export DATAOG_SRC_USER='...' DATAOG_SRC_PASSWORD='...'\n"
+            f"export DATAOG_TGT_USER='...' DATAOG_TGT_PASSWORD='...'\n"
+            f"data-migrator-worker run --plan ./{plan_id}.plan.json{var_part}"
+        )
+        win_cmd = (
+            f"$env:DATAOG_SRC_USER='...'; $env:DATAOG_SRC_PASSWORD='...'\n"
+            f"$env:DATAOG_TGT_USER='...'; $env:DATAOG_TGT_PASSWORD='...'\n"
+            f".\\data-migrator-worker.exe run --plan .\\{plan_id}.plan.json{var_part}"
+        )
     return {
         "plan_id": plan_id,
         "filename": f"{plan_id}.plan.json",

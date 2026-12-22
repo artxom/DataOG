@@ -46,6 +46,31 @@ export const migratorApi = {
       method: "POST",
       body: payload,
     }),
+  browseCsv: () =>
+    requestJson(`${BASE}/csv/browse`, {
+      method: "POST",
+    }),
+  uploadCsv: (file, onUploadProgress = null) => {
+    const fd = new FormData();
+    fd.append("file", file, file?.name || "import.csv");
+    return uploadFormData(`${BASE}/csv/upload`, fd, { onUploadProgress });
+  },
+  inspectCsv: (payload, opts = {}) =>
+    requestJson(
+      `${BASE}/csv/inspect`,
+      withRequestOpts(
+        {
+          method: "POST",
+          body: payload,
+        },
+        opts
+      )
+    ),
+  smartMatchCsvColumns: (payload) =>
+    requestJson(`${BASE}/csv/smart-match`, {
+      method: "POST",
+      body: payload,
+    }),
   listGuards: () => requestJson(`${BASE}/guards`),
   updateGuard: (connectionId, payload) =>
     requestJson(`${BASE}/guards/${encodeURIComponent(connectionId)}`, {

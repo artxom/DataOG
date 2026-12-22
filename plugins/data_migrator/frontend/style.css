@@ -1094,10 +1094,143 @@
   width: 100%;
 }
 
+/* CSV 极速导入与内联列映射卡片（Apple HIG 简洁质感） */
+.dm-csv-dropzone {
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.dm-csv-dropzone.is-dragover {
+  border-color: var(--os-accent);
+  background: color-mix(in srgb, var(--os-accent) 6%, var(--os-win-bg));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--os-accent) 16%, transparent);
+}
+
+.dm-csv-meta-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--os-subtle-bg);
+  border: 1px solid var(--os-border);
+}
+
+.dm-csv-fmt-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--os-border);
+}
+
+.dm-csv-fmt-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.dm-csv-fmt-field > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dm-csv-sample-pill {
+  display: inline-block;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--os-text-secondary);
+  background: var(--os-subtle-bg);
+  border: 1px solid var(--os-border);
+}
+
+.dm-csv-preview-wrap {
+  max-height: 54vh;
+  overflow: auto;
+}
+
+.dm-csv-preview-wrap thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.dm-csv-null {
+  color: var(--os-text-tertiary);
+  font-style: italic;
+}
+
+.dm-csv-map-card {
+  overflow: hidden;
+}
+
+.dm-csv-map-hd {
+  padding: 11px 14px;
+  background: var(--os-subtle-bg);
+  border-bottom: 1px solid var(--os-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dm-csv-map-scroll {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.dm-csv-map-row {
+  display: grid;
+  grid-template-columns: 24px minmax(150px, 1.1fr) 20px minmax(175px, 1.15fr) 126px 104px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--os-border);
+  font-size: 12px;
+}
+
+.dm-csv-map-row:last-child {
+  border-bottom: none;
+}
+
+.dm-csv-map-row.is-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--os-subtle-bg);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+  padding: 7px 14px;
+}
+
+.dm-csv-map-row.is-unkept {
+  opacity: 0.5;
+}
+
+.dm-csv-map-foot {
+  padding: 10px 14px;
+  border-top: 1px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 @media (max-width: 820px) {
   .dm-pair-grid { grid-template-columns: 1fr; }
   .dm-preset-grid { grid-template-columns: 1fr; }
   .dm-kpi-grid { grid-template-columns: repeat(2, 1fr); }
   .dm-live-metrics { grid-template-columns: repeat(2, 1fr); }
   .dm-wallet-grid { grid-template-columns: 1fr; }
+  .dm-csv-map-row { grid-template-columns: 22px 1fr 16px 1fr; }
 }
