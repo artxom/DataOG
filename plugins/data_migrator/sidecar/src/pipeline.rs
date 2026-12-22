@@ -3,6 +3,9 @@
 //! and atomic crash-safe shard checkpoints.
 
 use crate::archive::{stream_archive_shard_to_pg_csv, AtomicArchiveShardWriter};
+use crate::csv_import::{
+    resolve_zero_parse_copy_opts, stream_csv_multicore_to_pg_csv, stream_csv_zero_parse,
+};
 use crate::diag::{DiagTracer, ShardMetrics};
 use crate::inceptor_wire::{
     drop_inceptor_table_if_exists, merge_inceptor_staging_to_target, prepare_inceptor_target_table,
@@ -16,8 +19,8 @@ use crate::mysql_wire::{
     stream_mysql_to_csv, write_csv_chunk_to_mysql,
 };
 use crate::pg_wire::{
-    merge_pg_staging_to_target, normalize_pg_dialect, prepare_pg_target_table, qualify_pg_table,
-    quote_pg_ident, PgConn,
+    build_pg_copy_in_sqls, merge_pg_staging_to_target, normalize_pg_dialect,
+    prepare_pg_target_table, qualify_pg_table, quote_pg_ident, CopyInOptions, PgConn,
 };
 use crate::protocol::{
     ArchiveShardSpec, CancelCoordinator, Emitter, EndpointConfig, JobEnvelope, ShardSpec, TargetColumnSpec,
@@ -736,6 +739,7 @@ pub fn execute_job_envelope(
     let result = match env.job_mode.trim().to_lowercase().as_str() {
         "export" => run_export_job(env, emitter, cancel, &telemetry, &diag),
         "restore" => run_restore_job(env, emitter, cancel, &telemetry, &diag),
+        "csv_import" => run_csv_import_job(env, emitter, cancel, &telemetry, &diag),
         _ => run_db2db_job(env, emitter, cancel, &telemetry, &diag),
     };
 
@@ -1319,6 +1323,7 @@ fn start_and_read_shard_fanout<R>(
     spill_arena: Option<&Arc<SpillArena>>,
     table_fatal_abort: Option<&Arc<AtomicBool>>,
     masker: Option<RowMasker>,
+    pg_copy_opts: Option<CopyInOptions>,
     fanout_writers: usize,
     writer_slot_base: usize,
     chunk_bytes: usize,
@@ -1490,6 +1495,7 @@ where
         let lag_ok = lag_probe_supported.clone();
         let diag_w = diag.clone();
         let sm_w = shard_metrics.clone();
+        let pg_opts_w = pg_copy_opts.clone();
         let w_slot = writer_slot_base.saturating_add(w_idx);
 
         writer_handles.push(thread::spawn(move || -> Result<(), (Option<String>, String)> {
@@ -1504,6 +1510,7 @@ where
                     &schema,
                     &tbl,
                     &cols,
+                    pg_opts_w.as_ref(),
                     commit_bytes,
                     lag_limit_ms,
                     w_slot,
@@ -1746,6 +1753,7 @@ fn run_chunk_fanout_to_target<R>(
     writer_permits: Option<&Arc<WriterPermitPool>>,
     spill_arena: Option<&Arc<SpillArena>>,
     masker: Option<RowMasker>,
+    pg_copy_opts: Option<CopyInOptions>,
     fanout_writers: usize,
     writer_slot_base: usize,
     chunk_bytes: usize,
@@ -1781,6 +1789,7 @@ where
         spill_arena,
         None,
         masker,
+        pg_copy_opts,
         fanout_writers,
         writer_slot_base,
         chunk_bytes,
@@ -1807,6 +1816,7 @@ fn pg_persistent_copy_writer(
     schema: &str,
     table: &str,
     target_cols: &[String],
+    copy_opts: Option<&CopyInOptions>,
     commit_bytes: usize,
     lag_limit_ms: u64,
     writer_slot: usize,
@@ -1913,7 +1923,11 @@ fn pg_persistent_copy_writer(
                     }
                 }
                 let b_t0 = Instant::now();
-                if let Err(e) = conn.begin_copy_in(schema, table, target_cols) {
+                let begin_res = match copy_opts {
+                    Some(opts) => conn.begin_copy_in_with_opts(schema, table, target_cols, opts),
+                    None => conn.begin_copy_in(schema, table, target_cols),
+                };
+                if let Err(e) = begin_res {
                     run_res = Err(e);
                     break;
                 }
@@ -3435,6 +3449,7 @@ fn run_db2db_job(
                         spill_c.as_ref(),
                         Some(&fatal_c),
                         masker_c.clone(),
+                        None,
                         fanout_writers,
                         w_slot_base,
                         effective_chunk_bytes,
@@ -4189,6 +4204,7 @@ fn run_restore_job(
                     None,
                     spill_c.as_ref(),
                     masker_c.clone(),
+                    None,
                     restore_fanout,
                     sh.shard_idx.saturating_mul(restore_fanout.max(1)),
                     effective_restore_chunk_bytes,
@@ -4338,6 +4354,371 @@ fn run_restore_job(
         "sql_proofs": final_proofs,
         "errors": final_errors,
         "error_details": final_err_details,
+        "archive_shards": [],
+        "elapsed_ms": telemetry.elapsed_ms(),
+    }))
+}
+
+fn run_csv_import_job(
+    env: &JobEnvelope,
+    emitter: &Emitter,
+    cancel: &CancelCoordinator,
+    telemetry: &Telemetry,
+    diag: &DiagTracer,
+) -> Result<Value, StageError> {
+    let tgt_ep = env
+        .target
+        .as_ref()
+        .ok_or_else(|| StageError::new("prepare", "", "csv_import 任务缺少目标端配置"))?;
+    let csv_spec = env
+        .csv_source
+        .as_ref()
+        .ok_or_else(|| StageError::new("prepare", "", "csv_import 任务缺少 CSV 源配置"))?;
+    if csv_spec.file_path.trim().is_empty() {
+        return Err(StageError::new("prepare", "", "csv_import 任务缺少有效的本地 CSV 路径"));
+    }
+    if csv_spec.projections.is_empty() || env.target_cols.is_empty() {
+        return Err(StageError::new("prepare", "", "csv_import 任务未配置任何有效目标列映射"));
+    }
+
+    let tgt_fam = classify_dialect(&tgt_ep.db_type).map_err(|e| StageError::new("prepare", "", e))?;
+    let masker = RowMasker::compile(&env.column_mappings, &env.mask_salt)
+        .map_err(|e| StageError::new("transform", "", e))?;
+
+    let mode = env.write_mode.trim().to_lowercase();
+    let use_staging = mode == "upsert";
+    let write_table = if use_staging {
+        make_staging_table_name()
+    } else {
+        env.tgt_table.clone()
+    };
+
+    telemetry.set_phase("preparing", "正在准备 CSV 导入目标表与高速通道...");
+    emitter.emit_phase("preparing", "正在准备 CSV 导入目标表与高速通道...");
+    let mut sql_proofs = prepare_target_and_staging(
+        tgt_ep,
+        &tgt_fam,
+        env,
+        use_staging,
+        &write_table,
+        cancel,
+        diag,
+    )?;
+
+    let chunk_bytes = env.perf.chunk_bytes_mb.clamp(1, 64) * 1024 * 1024;
+    let commit_bytes = env.perf.commit_bytes_mb.clamp(8, 256) * 1024 * 1024;
+    let mem_budget_bytes = env.perf.memory_budget_mb.clamp(64, 32768) * 1024 * 1024;
+    let spill_limit_bytes = (env.perf.disk_spill_limit_gb.clamp(1, 512) as u64) * 1024 * 1024 * 1024;
+    let csv_spill: Option<Arc<SpillArena>> = if env.perf.disk_spill_enabled {
+        Some(Arc::new(SpillArena::new()))
+    } else {
+        None
+    };
+
+    let eff_writers = match tgt_fam {
+        DialectFamily::Sqlite => 1,
+        DialectFamily::Inceptor => env.perf.writer_concurrency.clamp(1, 16),
+        _ => env.perf.writer_concurrency.clamp(1, 32),
+    };
+    let effective_chunk_bytes = if matches!(tgt_fam, DialectFamily::Inceptor) && eff_writers > 1 {
+        chunk_bytes.min(6 * 1024 * 1024)
+    } else {
+        chunk_bytes
+    };
+
+    let zero_parse_opts = resolve_zero_parse_copy_opts(
+        csv_spec,
+        matches!(tgt_fam, DialectFamily::PgDws(_)),
+        masker.is_some(),
+    );
+
+    if matches!(tgt_fam, DialectFamily::PgDws(_)) {
+        let proof_opts = zero_parse_opts.clone().unwrap_or_default();
+        let copy_sqls = build_pg_copy_in_sqls(&env.tgt_schema, &write_table, &env.target_cols, &proof_opts);
+        sql_proofs.push(copy_sqls[0].clone());
+    } else {
+        sql_proofs.push(format_target_write_sql(
+            &tgt_fam,
+            &env.tgt_schema,
+            &write_table,
+            &env.target_cols,
+            if use_staging {
+                &[]
+            } else {
+                &env.target_partition_keys
+            },
+        ));
+    }
+
+    let spill_suffix = if env.perf.disk_spill_enabled {
+        " + 硬盘中转"
+    } else {
+        ""
+    };
+    let phase_msg = if zero_parse_opts.is_some() {
+        format!(
+            "Rust CSV 零解析并发直灌 COPY ({} 路并行写 · {} MB 窗口{})",
+            eff_writers, env.perf.commit_bytes_mb, spill_suffix
+        )
+    } else if matches!(tgt_fam, DialectFamily::Inceptor) {
+        format!(
+            "Rust CSV 多核解析 + Inceptor 超向量并发直写 ({} 路并行写{})",
+            eff_writers, spill_suffix
+        )
+    } else {
+        format!(
+            "Rust CSV 多核并行解析直灌 ({} 路并行写{})",
+            eff_writers, spill_suffix
+        )
+    };
+    telemetry.set_phase("streaming", &phase_msg);
+    emitter.emit_phase("streaming", &phase_msg);
+
+    let inceptor_state: Option<Arc<InceptorTableWriteState>> =
+        if matches!(tgt_fam, DialectFamily::Inceptor) {
+            Some(Arc::new(InceptorTableWriteState::new()))
+        } else {
+            None
+        };
+    let inceptor_pool: Option<Arc<InceptorConnPool>> =
+        if matches!(tgt_fam, DialectFamily::Inceptor) {
+            Some(Arc::new(InceptorConnPool::new(
+                tgt_ep.clone(),
+                60,
+                eff_writers.clamp(1, 16),
+            )))
+        } else {
+            None
+        };
+
+    let sh = env.shards.first().cloned().unwrap_or_else(|| ShardSpec {
+        shard_id: format!("{}::csv::0", env.job_id),
+        shard_idx: 0,
+        label: env.src_table.clone(),
+        predicate_sql: String::new(),
+        partition_name: String::new(),
+        partition_names: Vec::new(),
+        table_sample_sql: String::new(),
+        status: "pending".to_string(),
+        strategy: "csv_stream".to_string(),
+        archive_shard: None,
+    });
+    let sm = ShardMetrics::from_shard(&sh);
+    emitter.emit_shard_update(&sh, "running", 0, 0, 0, "");
+    let t0 = Instant::now();
+
+    let eff_part_keys = if use_staging {
+        Vec::new()
+    } else {
+        env.target_partition_keys.clone()
+    };
+    let eff_tbl_cols = if use_staging {
+        Vec::new()
+    } else {
+        env.target_table_columns.clone()
+    };
+    let enable_warmup = should_enable_source_warmup(&tgt_fam);
+    let is_zero_parse = zero_parse_opts.is_some();
+
+    let fanout_res = run_chunk_fanout_to_target(
+        tgt_ep,
+        &tgt_fam,
+        &env.tgt_schema,
+        &write_table,
+        &env.target_cols,
+        &eff_part_keys,
+        &eff_tbl_cols,
+        inceptor_state.as_ref(),
+        inceptor_pool.as_ref(),
+        None,
+        csv_spill.as_ref(),
+        None, // Path 1 has no masker; Path 2 applies masker inline in parallel parser threads (zero double-parse)
+        zero_parse_opts,
+        eff_writers,
+        0,
+        effective_chunk_bytes,
+        commit_bytes,
+        mem_budget_bytes,
+        spill_limit_bytes,
+        env.perf.lag_limit_ms,
+        "csv_read",
+        cancel,
+        telemetry,
+        diag,
+        &sm,
+        |tx, shard_cancel, bp| {
+            let rd_t0 = Instant::now();
+            let mut emit_raw_chunk = |bytes: Vec<u8>, rows: u64| -> Result<(), String> {
+                telemetry.add_read(rows, bytes.len() as u64);
+                if diag.is_enabled() {
+                    sm.batches_read.fetch_add(1, Ordering::Relaxed);
+                    sm.rows_read.fetch_add(rows, Ordering::Relaxed);
+                    sm.bytes_read.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                }
+                bp(bytes.len())?;
+                let chunk = RawChunk::new_staged_diag(
+                    bytes,
+                    rows,
+                    telemetry,
+                    csv_spill.as_deref(),
+                    mem_budget_bytes as u64,
+                    spill_limit_bytes,
+                    Some((diag, &sm)),
+                )?;
+                tx.send(chunk).map_err(|_| "目标写入通道已关闭".to_string())
+            };
+            let stream_r = if is_zero_parse {
+                stream_csv_zero_parse(
+                    csv_spec,
+                    effective_chunk_bytes,
+                    eff_writers,
+                    enable_warmup,
+                    cancel,
+                    shard_cancel,
+                    &mut emit_raw_chunk,
+                )
+            } else {
+                stream_csv_multicore_to_pg_csv(
+                    csv_spec,
+                    masker.clone(),
+                    effective_chunk_bytes,
+                    eff_writers,
+                    enable_warmup,
+                    cancel,
+                    shard_cancel,
+                    &mut emit_raw_chunk,
+                )
+            };
+            if diag.is_enabled() {
+                sm.read_ms
+                    .fetch_add(rd_t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+            stream_r.map_err(|e| (String::new(), e))
+        },
+    );
+
+    let elapsed = t0.elapsed().as_millis() as u64;
+    let rows_done: u64;
+    let mut bytes_done = 0u64;
+    let mut done_shards = 0u64;
+    let mut failed_shards = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+    let mut error_details: Vec<Value> = Vec::new();
+
+    match fanout_res {
+        Ok((r, b)) => {
+            rows_done = r;
+            bytes_done = b;
+            done_shards = 1;
+            if diag.is_enabled() {
+                diag.record_shard_profile(sm.to_profile_json(&env.table_key, "done", r, b, elapsed, ""));
+                diag.trace_op(
+                    "INFO",
+                    "csv_read",
+                    "csv_import_done",
+                    &sh.label,
+                    elapsed,
+                    r,
+                    b,
+                    "",
+                    &format!(
+                        "CSV 导入完成 ({}): {} 行 / {:.2} MB ({} ms)",
+                        if is_zero_parse { "零解析 COPY" } else { "多核解析" },
+                        r,
+                        b as f64 / (1024.0 * 1024.0),
+                        elapsed
+                    ),
+                    json!({"zero_parse": is_zero_parse, "writers": eff_writers}),
+                    false,
+                );
+            }
+            emitter.emit_shard_update(&sh, "done", r, b, elapsed, "");
+        }
+        Err(sf) => {
+            rows_done = sf.committed_rows;
+            if cancel.is_aborted() {
+                emitter.emit_shard_update(&sh, "pending", 0, 0, elapsed, "");
+            } else {
+                failed_shards = 1;
+                errors.push(format!("{}: {}", sh.label, sf.message));
+                error_details.push(json!({
+                    "shard_id": sh.shard_id,
+                    "shard_idx": sh.shard_idx,
+                    "label": sh.label,
+                    "stage": sf.stage,
+                    "sql": sf.sql,
+                    "message": sf.message,
+                    "rows_done": sf.committed_rows,
+                    "elapsed_ms": elapsed,
+                }));
+                if diag.is_enabled() {
+                    diag.record_shard_profile(sm.to_profile_json(
+                        &env.table_key,
+                        "failed",
+                        sf.committed_rows,
+                        0,
+                        elapsed,
+                        &sf.message,
+                    ));
+                    diag.trace_op(
+                        "ERROR",
+                        &sf.stage,
+                        "csv_import_failed",
+                        &sh.label,
+                        elapsed,
+                        sf.committed_rows,
+                        0,
+                        &sf.sql,
+                        &format!("CSV 导入失败 ({} ms): {}", elapsed, sf.message),
+                        Value::Null,
+                        false,
+                    );
+                }
+                emitter.emit_shard_update_with_diag(
+                    &sh,
+                    "failed",
+                    sf.committed_rows,
+                    0,
+                    elapsed,
+                    &sf.message,
+                    &sf.stage,
+                    &sf.sql,
+                );
+            }
+        }
+    }
+
+    if use_staging {
+        let do_merge = failed_shards == 0 && !cancel.is_aborted() && !cancel.is_paused();
+        match finalize_staging_merge(tgt_ep, &tgt_fam, env, &write_table, do_merge, cancel, diag) {
+            Ok(Some(msql)) => sql_proofs.push(msql),
+            Ok(None) => {}
+            Err(e) => {
+                failed_shards += 1;
+                errors.push(e.clone());
+                error_details.push(json!({
+                    "stage": "merge",
+                    "sql": format!("MERGE INTO {}.{} USING {}", env.tgt_schema, env.tgt_table, write_table),
+                    "message": e,
+                    "rows_done": rows_done,
+                    "elapsed_ms": telemetry.elapsed_ms(),
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "event": "done",
+        "ok": errors.is_empty(),
+        "rows_done": rows_done,
+        "bytes_done": bytes_done,
+        "rows_read": telemetry.rows_read(),
+        "bytes_read": telemetry.bytes_read(),
+        "done_shards": done_shards,
+        "failed_shards": failed_shards,
+        "sql_proofs": sql_proofs,
+        "errors": errors,
+        "error_details": error_details,
         "archive_shards": [],
         "elapsed_ms": telemetry.elapsed_ms(),
     }))

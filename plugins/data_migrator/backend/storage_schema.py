@@ -162,7 +162,8 @@ def _register_all_migrator_schemas(store: Any) -> None:
             mapping_source TEXT NOT NULL DEFAULT '',
             compare_table_key TEXT NOT NULL DEFAULT '',
             compare_link_id TEXT NOT NULL DEFAULT '',
-            compare_reversed INTEGER NOT NULL DEFAULT 0
+            compare_reversed INTEGER NOT NULL DEFAULT 0,
+            csv_options_json TEXT NOT NULL DEFAULT '{}'
         );
         """,
         [
@@ -186,6 +187,7 @@ def _register_all_migrator_schemas(store: Any) -> None:
             ("compare_table_key", "TEXT NOT NULL DEFAULT ''"),
             ("compare_link_id", "TEXT NOT NULL DEFAULT ''"),
             ("compare_reversed", "INTEGER NOT NULL DEFAULT 0"),
+            ("csv_options_json", "TEXT NOT NULL DEFAULT '{}'"),
         ],
         scope="workspace",
     )

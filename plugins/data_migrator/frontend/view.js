@@ -91,8 +91,13 @@ export class PluginView {
       getDiagnostic: () => this.diagnostic,
       onOpenDiagnosticSettings: () => this._openDiagnosticSettings(),
       onStepChanged: (step) => {
-        // 渐进聚焦：第 1 步展示对象树，第 2-4 步安静收起让居中卡片独享呼吸感
-        this.sidebarVisible = step === 1;
+        // 渐进聚焦：第 1 步（库到库/归档导出）展示对象树，CSV 导入/归档还原及第 2-4 步自动收起让居中卡片独享呼吸感
+        this.sidebarVisible = step === 1 && !["csv_import", "restore"].includes(this.wizardView.jobMode);
+        this._applySidebarVisibility();
+        this.refreshHeader?.();
+      },
+      onModeChanged: (mode) => {
+        this.sidebarVisible = this.wizardView.step === 1 && !["csv_import", "restore"].includes(mode);
         this._applySidebarVisibility();
         this.refreshHeader?.();
       },
@@ -256,7 +261,8 @@ export class PluginView {
           onClick: () => {
             this.activeTab = id;
             if (id === "wizard") {
-              this.sidebarVisible = this.wizardView.step === 1;
+              this.sidebarVisible =
+                this.wizardView.step === 1 && !["csv_import", "restore"].includes(this.wizardView.jobMode);
             }
             this._mountActiveTab();
             if (id === "plans") this.plansView.load();

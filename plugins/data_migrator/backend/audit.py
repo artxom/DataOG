@@ -187,7 +187,7 @@ def attach_reconcile_to_receipt(store: Any, job_id: str, reconcile_result: Dict[
             """
             UPDATE plg_data_migrator_audit_receipts
             SET reconcile_json = ?
-            WHERE job_id = ? AND action_type IN ('migration', 'archive_restore', 'archive_export')
+            WHERE job_id = ? AND action_type IN ('migration', 'csv_import', 'archive_restore', 'archive_export')
             """,
             (json.dumps(reconcile_result, ensure_ascii=False), job_id),
         )

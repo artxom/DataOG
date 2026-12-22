@@ -77,6 +77,70 @@ fn default_none() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CsvColumnSpec {
+    #[serde(default)]
+    pub csv_index: Option<usize>,
+    #[serde(default)]
+    pub target_column: String,
+    #[serde(default)]
+    pub constant_value: Option<String>,
+    #[serde(default)]
+    pub constant_is_null: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CsvSourceSpec {
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default = "default_csv_comp")]
+    pub compression: String, // none | gzip | zstd
+    #[serde(default = "default_csv_enc")]
+    pub encoding: String, // utf-8 | utf-8-sig | gb18030 | gbk | utf-16le | utf-16be | latin1
+    #[serde(default = "default_csv_delim")]
+    pub delimiter: String,
+    #[serde(default = "default_csv_quote")]
+    pub quote_char: String,
+    #[serde(default)]
+    pub escape_char: String,
+    #[serde(default = "default_true")]
+    pub has_header: bool,
+    #[serde(default)]
+    pub skip_rows: usize,
+    #[serde(default)]
+    pub null_values: Vec<String>,
+    #[serde(default = "default_true")]
+    pub empty_as_null: bool,
+    #[serde(default)]
+    pub trim_whitespace: bool,
+    #[serde(default)]
+    pub source_col_count: usize,
+    #[serde(default)]
+    pub projections: Vec<CsvColumnSpec>,
+    #[serde(default)]
+    pub file_size_bytes: u64,
+    #[serde(default)]
+    pub multiline_quoted: bool,
+    #[serde(default)]
+    pub zero_parse_eligible: bool,
+}
+
+fn default_csv_comp() -> String {
+    "none".to_string()
+}
+
+fn default_csv_enc() -> String {
+    "utf-8".to_string()
+}
+
+fn default_csv_delim() -> String {
+    ",".to_string()
+}
+
+fn default_csv_quote() -> String {
+    "\"".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ArchiveShardSpec {
     #[serde(default)]
     pub shard_idx: usize,
@@ -217,6 +281,8 @@ pub struct JobEnvelope {
     pub target_table_columns: Vec<TargetColumnSpec>,
     #[serde(default)]
     pub column_mappings: Vec<ColumnMappingSpec>,
+    #[serde(default)]
+    pub csv_source: Option<CsvSourceSpec>,
     #[serde(default = "default_salt")]
     pub mask_salt: String,
     #[serde(default = "default_write_mode")]

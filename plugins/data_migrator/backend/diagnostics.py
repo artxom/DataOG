@@ -32,6 +32,7 @@ STAGE_LABELS: Dict[str, str] = {
     "merge": "临时表合并",
     "archive_write": "归档写入",
     "archive_read": "归档读取",
+    "csv_read": "CSV 读取/解析",
     "sidecar": "Rust 引擎",
     "fallback": "通道降级",
     "index_restore": "恢复二级索引",

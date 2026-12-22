@@ -10,6 +10,7 @@
 //!                        and injecting credentials via DATAOG_SRC_* / DATAOG_TGT_* env vars
 
 mod archive;
+mod csv_import;
 mod diag;
 mod inceptor_wire;
 mod masking;
@@ -27,8 +28,8 @@ use crate::mysql_wire::open_mysql_conn;
 use crate::pg_wire::PgConn;
 use crate::pipeline::execute_job_envelope;
 use crate::protocol::{
-    CancelCoordinator, ColumnMappingSpec, Emitter, EndpointConfig, JobEnvelope, PerfConfig,
-    ShardSpec, PROTOCOL_VERSION, SIDECAR_VERSION,
+    CancelCoordinator, ColumnMappingSpec, CsvColumnSpec, CsvSourceSpec, Emitter, EndpointConfig,
+    JobEnvelope, PerfConfig, ShardSpec, PROTOCOL_VERSION, SIDECAR_VERSION,
 };
 use crate::sqlite_engine::open_sqlite_readonly;
 use serde_json::{json, Value};
@@ -95,7 +96,9 @@ fn main() {
                     "dogarc_multithread_zstd_atomic",
                     "sqlite_wal_bundled",
                     "connection_handshake_probe",
-                    "diagnostic_trace_v1"
+                    "diagnostic_trace_v1",
+                    "csv_zero_parse_dws_copy",
+                    "csv_multicore_transcode_import"
                 ]
             });
             println!("{}", payload);
@@ -739,6 +742,126 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             }]
         };
 
+        let csv_source: Option<CsvSourceSpec> = if job_mode == "csv_import" {
+            let csv_opts = tbl.get("csv_options").and_then(|v| v.as_object());
+            let fpath = tbl
+                .get("csv_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    csv_opts
+                        .and_then(|o| o.get("file_path"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("")
+                .to_string();
+            let mut projs: Vec<CsvColumnSpec> = Vec::new();
+            for (mi, c) in mappings.iter().enumerate() {
+                if !c.keep || c.source_column.trim().is_empty() {
+                    continue;
+                }
+                let tc = if c.target_column.trim().is_empty() {
+                    c.source_column.trim()
+                } else {
+                    c.target_column.trim()
+                };
+                projs.push(CsvColumnSpec {
+                    csv_index: Some(mi),
+                    target_column: tc.to_string(),
+                    constant_value: None,
+                    constant_is_null: false,
+                });
+            }
+            if let Some(dcols) = tbl.get("derived_columns").and_then(|v| v.as_array()) {
+                for dc in dcols {
+                    if !dc.get("keep").and_then(|v| v.as_bool()).unwrap_or(true) {
+                        continue;
+                    }
+                    let expr = render_vars(
+                        dc.get("expr").and_then(|v| v.as_str()).unwrap_or("").trim(),
+                        &vars,
+                    );
+                    let tc = dc
+                        .get("target_column")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !tc.is_empty() {
+                        let trimmed = expr.trim();
+                        let is_null = trimmed.is_empty() || trimmed.eq_ignore_ascii_case("NULL");
+                        let cval = if is_null {
+                            None
+                        } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+                            Some(trimmed[1..trimmed.len() - 1].replace("''", "'"))
+                        } else {
+                            Some(trimmed.to_string())
+                        };
+                        projs.push(CsvColumnSpec {
+                            csv_index: None,
+                            target_column: tc.to_string(),
+                            constant_value: cval,
+                            constant_is_null: is_null,
+                        });
+                    }
+                }
+            }
+            Some(CsvSourceSpec {
+                file_path: fpath,
+                compression: csv_opts
+                    .and_then(|o| o.get("compression"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto")
+                    .to_string(),
+                encoding: csv_opts
+                    .and_then(|o| o.get("encoding"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("utf-8")
+                    .to_string(),
+                delimiter: csv_opts
+                    .and_then(|o| o.get("delimiter"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(",")
+                    .to_string(),
+                quote_char: csv_opts
+                    .and_then(|o| o.get("quote_char"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("\"")
+                    .to_string(),
+                escape_char: csv_opts
+                    .and_then(|o| o.get("escape_char"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                has_header: csv_opts
+                    .and_then(|o| o.get("has_header"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                skip_rows: csv_opts
+                    .and_then(|o| o.get("skip_rows"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize,
+                null_values: csv_opts
+                    .and_then(|o| o.get("null_values"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default(),
+                empty_as_null: csv_opts
+                    .and_then(|o| o.get("empty_as_null"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                trim_whitespace: csv_opts
+                    .and_then(|o| o.get("trim_whitespace"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                source_col_count: mappings.len(),
+                projections: projs,
+                file_size_bytes: 0,
+                multiline_quoted: false,
+                zero_parse_eligible: false,
+            })
+        } else {
+            None
+        };
+
         let env_job = JobEnvelope {
             protocol_version: 1,
             job_id: format!("CLI-T{}", idx + 1),
@@ -762,6 +885,7 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default(),
             column_mappings: mappings,
+            csv_source,
             mask_salt: env::var("DATAOG_MASK_SALT").unwrap_or_else(|_| "dataog-migrator".to_string()),
             write_mode,
             create_ddl: tbl

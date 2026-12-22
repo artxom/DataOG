@@ -58,9 +58,9 @@ def _get_plugin_version() -> str:
         )
         with open(manifest_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        _PLUGIN_VERSION_CACHE = str(data.get("version") or "1.6.1")
+        _PLUGIN_VERSION_CACHE = str(data.get("version") or "1.7.0")
     except Exception:
-        _PLUGIN_VERSION_CACHE = "1.6.1"
+        _PLUGIN_VERSION_CACHE = "1.7.0"
     return _PLUGIN_VERSION_CACHE
 
 

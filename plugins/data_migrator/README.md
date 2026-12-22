@@ -2,7 +2,9 @@
 
 基于 **Data.O.G 4.0 Plugin SDK (`v5.1.0` / ABI `v4.0`)** 构建的官方外置可拼插应用插件：**高性能异构数据库迁移、极速摆渡归档与轧差验收工作台**。
 
-## 核心能力 (`v1.6.1`)
+## 核心能力 (`v1.7.0`)
+
+- **大 CSV 极速导入与智能列映射（华为 DWS & 星环 Inceptor 专属加速）**：支持本机零拷贝直读（`.csv` / `.tsv` / `.txt` / `.csv.gz`，免二次上传拷贝）与流式安全暂存双通道；256 KB 快速探查自动识别 `UTF-8`/`GB18030`/`GBK`/`UTF-16` 编码、分隔符、多行引号与压缩格式，内置前导零保字符串及金融 `DECIMAL` 精度守护；提供智能列映射（支持中文字段名→目标表英文列注释语义配对、按列序一键匹配、样本胶囊预览、目标侧流式脱敏、固定常量/`${biz_date}` 补齐与缺失分区键一键填充）及无目标表时一键自动建表。底层由 Rust Sidecar 双通道驱动：**华为 DWS / PG / openGauss** 在满足零解析条件时直走 `memchr` SIMD 原始字节切块 + 多路并发持久化 `COPY FROM STDIN (FORMAT csv)`，需转码/列裁剪/脱敏时走多核并行 `encoding_rs` 转码重投影并行 `COPY`；**星环 Inceptor / ArgoDB** 走多核 CSV 流式解析 + 16 路相位错峰温连接池 + `30,000 行 / 8 MB` 超向量 `LATERAL VIEW explode` 并发写入 + Stargate `20014` 自动 `ADD PARTITION` 自愈，同时覆盖 MySQL/Doris/SQLite 及内置 Python 并行兜底通道，导入完成后自动行数核对并生成可审计回执。
 
 - **深度复用「数据对比」映射与自由异构同步（双轨融合）**：零耦合只读读取工作区 `cmp_links` / `cross_table_bindings` / `cross_column_bindings`，支持第 1 步「从数据对比导入」（按链路分组勾选与一键反向 `目标 → 来源` 翻转）及手动选表静默自动命中；自动继承异名表/列、目标侧翻译后的合并主键 (`STAGE_UPSERT`) 与双端过滤条件 (`where_sql` / `tgt_where_sql`，贯通 `DELETE_INSERT` 与轧差核对)，安全跳过多源副表字段并将 `transform_expr` 保留为参考提示由用户按需一键开启源端 SQL 表达式下推；目标表已存在时主动探测真实结构（默认跳过建表、仅写已映射列、逐列严检截断/精度与未映射 `NOT NULL` 无默认值列护栏并可一键补常量）；未命中对比映射时内置目标表检索选择器与本地零延迟智能配对（`field_standard_bindings.std_code` 同标准 > 同名 > 归一化与注释相似度），并支持方案集编辑回填与一键从数据对比刷新最新映射。
 
@@ -29,6 +31,6 @@ python3 tools/ci_plugin_runner.py verify data_migrator
 python3 app.py --dev-plugin plugins/data_migrator
 
 # 4. 触发 GitHub Actions 独立插件签名打包与 Windows x64 Rust Sidecar (.exe) Release 发布
-git tag -a plugin/data_migrator/v1.6.1 -m "Release plugin data_migrator v1.6.1"
-git push origin plugin/data_migrator/v1.6.1
+git tag -a plugin/data_migrator/v1.7.0 -m "Release plugin data_migrator v1.7.0"
+git push origin plugin/data_migrator/v1.7.0
 ```

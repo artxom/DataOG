@@ -142,3 +142,36 @@ def reconcile_table_pair(
         "matched": all_matched,
         "elapsed_ms": elapsed_ms,
     }
+
+
+def reconcile_target_against_expected(
+    ctx: Any,
+    *,
+    source_key: str,
+    tgt_conn_id: str,
+    tgt_schema: str,
+    tgt_table: str,
+    expected_rows: int,
+    allow_preexisting_rows: bool = False,
+    tgt_where: str = "",
+    variables: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """核对 CSV 导入或归档还原后的目标表行数（支持全量精确核对与追加模式下限核对）."""
+    w_tgt = render_sql_variables(tgt_where, variables)
+    t0 = time.perf_counter()
+    tgt_res = _query_side_metrics(ctx, tgt_conn_id, tgt_schema, tgt_table, [], w_tgt)
+    tgt_rows = int(tgt_res["row_count"])
+    exp = max(0, int(expected_rows))
+    row_diff = tgt_rows - exp
+    matched = (tgt_rows >= exp) if (allow_preexisting_rows and not w_tgt) else (row_diff == 0)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    return {
+        "table_key": source_key,
+        "target_key": f"{tgt_schema}.{tgt_table}" if tgt_schema else tgt_table,
+        "source_rows": exp,
+        "target_rows": tgt_rows,
+        "row_diff": row_diff,
+        "columns": [],
+        "matched": matched,
+        "elapsed_ms": elapsed_ms,
+    }

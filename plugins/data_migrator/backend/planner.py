@@ -234,6 +234,7 @@ def select_adaptive_highway(
     column_mappings: Sequence[Dict[str, Any]],
     rust_sidecar_ready: bool,
     archive_compression: str = "gzip",
+    csv_zero_parse: bool = False,
 ) -> Dict[str, Any]:
     """根据两端指纹、方言家族、脱敏配置与 Rust Sidecar 就绪态自动择优决定数据通道."""
     mode = str(job_mode or "db2db").lower()
@@ -244,6 +245,70 @@ def select_adaptive_highway(
     masking_on = has_active_masking(column_mappings)
     coercion_on = has_active_coercion(column_mappings)
     row_transform_on = masking_on or coercion_on
+
+    if mode == "csv_import":
+        if rust_sidecar_ready and tgt_rust_ok:
+            if tgt_dt in ("DWS", "PGSQL", "KINGBASE"):
+                if csv_zero_parse and not masking_on:
+                    return {
+                        "tier": 1,
+                        "engine": "rust_sidecar",
+                        "highway": f"Tier 1 · Rust CSV 零解析并行 COPY ({tgt_dt})",
+                        "zero_parse": True,
+                    }
+                return {
+                    "tier": 1,
+                    "engine": "rust_sidecar",
+                    "highway": f"Tier 1 · Rust CSV 多核解析并行 COPY ({tgt_dt})",
+                    "zero_parse": False,
+                }
+            if tgt_dt == "INCEPTOR":
+                return {
+                    "tier": 1,
+                    "engine": "rust_sidecar",
+                    "highway": "Tier 1 · Rust CSV 多核解析 + 超向量并发写 (INCEPTOR)",
+                    "zero_parse": False,
+                }
+            if tgt_dt in ("DORIS", "STARROCKS"):
+                return {
+                    "tier": 1,
+                    "engine": "rust_sidecar",
+                    "highway": f"Tier 1 · Rust CSV 并发 Stream Load ({tgt_dt})",
+                    "zero_parse": False,
+                }
+            return {
+                "tier": 2,
+                "engine": "rust_sidecar",
+                "highway": f"Tier 2 · Rust CSV 并发导入 ({tgt_dt})",
+                "zero_parse": False,
+            }
+        if tgt_dt in ("DWS", "PGSQL", "KINGBASE"):
+            return {
+                "tier": 3,
+                "engine": "builtin",
+                "highway": f"Tier 3 · 内置多连接 COPY FROM STDIN ({tgt_dt})",
+                "zero_parse": False,
+            }
+        if tgt_dt == "INCEPTOR":
+            return {
+                "tier": 3,
+                "engine": "builtin",
+                "highway": "Tier 3 · 内置 Inceptor 多连接超向量导入",
+                "zero_parse": False,
+            }
+        if tgt_dt in ("DM8", "ORACLE", "DB2", "CUSTOM_JDBC"):
+            return {
+                "tier": 3,
+                "engine": "builtin",
+                "highway": f"Tier 3 · 内置 JDBC Batch CSV 导入 ({tgt_dt})",
+                "zero_parse": False,
+            }
+        return {
+            "tier": 3,
+            "engine": "builtin",
+            "highway": f"Tier 3 · 内置 CSV 并发批量导入 ({tgt_dt})",
+            "zero_parse": False,
+        }
 
     if mode == "export":
         if rust_sidecar_ready and src_rust_ok:
@@ -2385,6 +2450,11 @@ def compute_job_fingerprint(
                 "src": f"{t.get('src_schema', '')}.{t.get('src_table', '')}",
                 "tgt": f"{t.get('tgt_schema', '')}.{t.get('tgt_table', '')}",
                 "shards": [_shard_sig(s) for s in (t.get("shards") or [])],
+                **(
+                    {"csv_path": str(t.get("csv_path") or ""), "csv_size": int((t.get("csv_info") or {}).get("file_size_bytes") or 0)}
+                    if str(job_mode or "").lower() == "csv_import"
+                    else {}
+                ),
                 **(
                     {"delete_where": str(t.get("delete_where_sql") or "")}
                     if str(t.get("delete_where_sql") or "").strip()

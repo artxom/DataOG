@@ -55,9 +55,33 @@ class DerivedColumnItem(BaseModel):
     keep: bool = True
 
 
+class CsvInspectPayload(BaseModel):
+    file_path: str = Field(..., min_length=1, max_length=2000)
+    encoding: str = "auto"
+    delimiter: str = "auto"
+    quote_char: str = '"'
+    escape_char: str = ""
+    has_header: Optional[bool] = None
+    skip_rows: int = Field(default=0, ge=0, le=10000)
+    null_values: Optional[List[str]] = None
+    empty_as_null: bool = True
+    trim_whitespace: bool = False
+    compression: str = "auto"
+
+
+class CsvSmartMatchPayload(BaseModel):
+    file_path: str = ""
+    csv_columns: List[Dict[str, Any]] = Field(default_factory=list)
+    csv_options: Dict[str, Any] = Field(default_factory=dict)
+    tgt_conn_id: str = Field(..., min_length=1)
+    tgt_schema: str = ""
+    tgt_table: str = Field(..., min_length=1)
+    mode: str = "smart"  # smart | positional
+
+
 class TableSpecPayload(BaseModel):
     src_schema: str = ""
-    src_table: str
+    src_table: str = ""
     tgt_schema: str = ""
     tgt_table: str = ""
     write_mode: str = ""
@@ -73,10 +97,12 @@ class TableSpecPayload(BaseModel):
     derived_columns: List[DerivedColumnItem] = Field(default_factory=list)
     reconcile_columns: List[str] = Field(default_factory=list)
     auto_create_target: Optional[bool] = None
-    mapping_source: str = ""  # "" | compare | compare_reverse | target_smart | manual
+    mapping_source: str = ""  # "" | compare | compare_reverse | target_smart | csv_smart | csv_positional | manual
     compare_table_key: str = ""
     compare_link_id: str = ""
     compare_reversed: bool = False
+    csv_path: str = ""
+    csv_options: Dict[str, Any] = Field(default_factory=dict)
 
 
 class CompareImportPayload(BaseModel):
@@ -95,7 +121,7 @@ class SmartMatchPayload(BaseModel):
 
 
 class PreflightPayload(BaseModel):
-    job_mode: str = "db2db"  # db2db | export | restore
+    job_mode: str = "db2db"  # db2db | csv_import | export | restore
     src_conn_id: str = ""
     tgt_conn_id: str = ""
     archive_path: str = ""

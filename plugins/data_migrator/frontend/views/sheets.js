@@ -977,6 +977,104 @@ export function openCompareImportSheet({ onImport }) {
   });
 }
 
+export function openCsvPreviewSheet({ csvInfo }) {
+  if (!csvInfo) return;
+  const cols = Array.isArray(csvInfo.columns) ? csvInfo.columns : [];
+  const rows = Array.isArray(csvInfo.sample_rows)
+    ? csvInfo.sample_rows
+    : Array.isArray(csvInfo.preview_rows)
+    ? csvInfo.preview_rows
+    : [];
+
+  const metaPills = el(
+    "div",
+    { className: "dm-flex-row" },
+    el("span", { className: "dm-tag dm-tag-info tnum", text: `${cols.length} 列` }),
+    el("span", {
+      className: "dm-tag dm-tag-muted tnum",
+      text: `约 ${Number(csvInfo.estimated_rows || 0).toLocaleString()} 行`,
+    }),
+    el("span", { className: "dm-tag dm-tag-muted mono", text: String(csvInfo.encoding || "utf-8").toUpperCase() }),
+    el("span", { className: "dm-tag dm-tag-muted", text: csvInfo.delimiter_label || csvInfo.delimiter || "," }),
+    csvInfo.compression && csvInfo.compression !== "none"
+      ? el("span", { className: "dm-tag dm-tag-ok mono", text: String(csvInfo.compression).toUpperCase() })
+      : null
+  );
+
+  const theadRow = el(
+    "tr",
+    {},
+    el("th", { className: "num", text: "#" }),
+    ...cols.map((c) =>
+      el(
+        "th",
+        {},
+        el("div", { className: "mono", style: { fontWeight: "600", color: "var(--os-text)" }, text: c.column_name || "" }),
+        el("div", { className: "mono", style: { fontSize: "10.5px", fontWeight: "400" }, text: c.data_type || "TEXT" })
+      )
+    )
+  );
+
+  const tbody = el("tbody");
+  if (!rows.length) {
+    tbody.appendChild(
+      el(
+        "tr",
+        {},
+        el("td", {
+          colSpan: String(cols.length + 1),
+          className: "dm-muted",
+          style: { textAlign: "center", padding: "24px" },
+          text: "无数据样本行",
+        })
+      )
+    );
+  } else {
+    rows.forEach((r, idx) => {
+      const cells = [el("td", { className: "num dm-muted", text: String(idx + 1) })];
+      for (let i = 0; i < cols.length; i += 1) {
+        const v = Array.isArray(r) ? r[i] : null;
+        if (v === null || v === undefined) {
+          cells.push(el("td", { className: "mono dm-csv-null", text: "NULL" }));
+        } else {
+          const s = String(v);
+          cells.push(
+            el("td", {
+              className: "mono",
+              title: s.length > 48 ? s : "",
+              text: s.length > 48 ? `${s.slice(0, 48)}…` : s,
+            })
+          );
+        }
+      }
+      tbody.appendChild(el("tr", {}, ...cells));
+    });
+  }
+
+  const tableWrap = el(
+    "div",
+    { className: "dm-card dm-csv-preview-wrap" },
+    el("table", { className: "dm-diag-table" }, el("thead", {}, theadRow), tbody)
+  );
+
+  Modal.open({
+    title: `数据样本预览 · ${csvInfo.display_name || "CSV"}`,
+    width: "min(900px, 95vw)",
+    body: el(
+      "div",
+      { style: { display: "flex", flexDirection: "column", gap: "12px" } },
+      el(
+        "div",
+        { className: "dm-flex-between" },
+        metaPills,
+        el("span", { className: "dm-muted tnum", text: `展示前 ${rows.length} 行样本` })
+      ),
+      tableWrap
+    ),
+    footer: [el("button", { type: "button", className: "mac-btn mac-btn-primary", text: "关闭", onClick: () => Modal.close("ok") })],
+  });
+}
+
 export function openMappingSheet({
   tablePlan,
   srcConnId = "",
@@ -999,6 +1097,7 @@ export function openMappingSheet({
   let targetTable = String(tablePlan.tgt_table || tablePlan.src_table || "");
   let targetColumns = Array.isArray(tablePlan.target_columns) ? [...tablePlan.target_columns] : [];
   let targetPrimaryKeys = Array.isArray(tablePlan.target_primary_keys) ? [...tablePlan.target_primary_keys] : [];
+  let targetPartitionKeys = Array.isArray(tablePlan.target_partition_keys) ? [...tablePlan.target_partition_keys] : [];
   let mappingSource = String(tablePlan.mapping_source || "");
   let compareTableKey = String(tablePlan.compare_table_key || "");
   let compareLinkId = String(tablePlan.compare_link_id || "");
@@ -1045,6 +1144,8 @@ export function openMappingSheet({
       compare: ["对比映射", "dm-tag dm-tag-ok"],
       compare_reverse: ["对比反向映射", "dm-tag dm-tag-info"],
       target_smart: ["智能配对", "dm-tag dm-tag-info"],
+      csv_smart: ["智能配对", "dm-tag dm-tag-info"],
+      csv_positional: ["按列序映射", "dm-tag dm-tag-info"],
       manual: ["手工映射", "dm-tag dm-tag-muted"],
     };
     const [lbl, cls] = srcLabels[mappingSource] || ["自动同名", "dm-tag dm-tag-muted"];
@@ -1101,14 +1202,17 @@ export function openMappingSheet({
       }
     }
     const missing = [];
+    const reqPartSet = new Set(targetPartitionKeys.map((k) => String(k || "").trim().toLowerCase()).filter(Boolean));
     for (const tc of targetColumns) {
       const cn = String(tc.column_name || "").trim();
       if (!cn || covered.has(cn.toLowerCase())) continue;
+      const isPart = reqPartSet.has(cn.toLowerCase());
       const hasDef = tc.column_default !== undefined && tc.column_default !== null && String(tc.column_default).trim() !== "";
-      if (tc.is_not_null && !hasDef) {
+      if (isPart || (tc.is_not_null && !hasDef)) {
         missing.push({
           column_name: cn,
           data_type: String(tc.data_type || "TEXT"),
+          is_partition_key: isPart,
           suggested_expr: _suggestRequiredExpr(cn, tc.data_type),
         });
       }
@@ -1250,23 +1354,37 @@ export function openMappingSheet({
     }
   };
 
-  const applySmartMatchForTarget = async (sch, tbl) => {
-    if (!canPickTarget || !srcConnId || !tbl || busyMatch) return;
+  const applySmartMatchForTarget = async (sch, tbl, matchMode = "smart") => {
+    const isCsv = jobMode === "csv_import";
+    if (!canPickTarget || (!isCsv && !srcConnId) || !tbl || busyMatch) return;
     busyMatch = true;
     renderTargetPicker();
     try {
-      const res = await migratorApi.smartMatchColumns({
-        src_conn_id: srcConnId,
-        src_schema: tablePlan.src_schema || "",
-        src_table: tablePlan.src_table,
-        tgt_conn_id: tgtConnId,
-        tgt_schema: sch,
-        tgt_table: tbl,
-      });
+      const res = isCsv
+        ? await migratorApi.smartMatchCsvColumns({
+            file_path: tablePlan.csv_path || "",
+            csv_columns: tablePlan.csv_info?.columns || [],
+            csv_options: tablePlan.csv_options || {},
+            tgt_conn_id: tgtConnId,
+            tgt_schema: sch,
+            tgt_table: tbl,
+            mode: matchMode,
+          })
+        : await migratorApi.smartMatchColumns({
+            src_conn_id: srcConnId,
+            src_schema: tablePlan.src_schema || "",
+            src_table: tablePlan.src_table,
+            tgt_conn_id: tgtConnId,
+            tgt_schema: sch,
+            tgt_table: tbl,
+          });
       targetExists = Boolean(res.target_exists);
       targetColumns = res.target_columns || [];
       targetPrimaryKeys = res.target_primary_keys || [];
-      mappingSource = "target_smart";
+      if (Array.isArray(res.target_partition_keys)) {
+        targetPartitionKeys = res.target_partition_keys;
+      }
+      mappingSource = isCsv ? (matchMode === "positional" ? "csv_positional" : "csv_smart") : "target_smart";
       compareTableKey = "";
       compareLinkId = "";
       compareReversed = false;
@@ -1277,7 +1395,7 @@ export function openMappingSheet({
         return {
           ...m,
           mask_rule: old?.mask_rule || m.mask_rule || "none",
-          source_expr: old?.source_expr || m.source_expr || "",
+          source_expr: isCsv ? "" : old?.source_expr || m.source_expr || "",
         };
       });
       selectedKeys.clear();
@@ -1286,9 +1404,11 @@ export function openMappingSheet({
       renderCols();
       renderAlerts();
       renderKeyPills();
-      Toast.success(`已为目标表 ${tbl} 智能配对 ${res.matched_count}/${res.total_source_columns} 列`);
+      Toast.success(
+        `已为目标表 ${tbl} ${matchMode === "positional" ? "按列序映射" : "智能配对"} ${res.matched_count}/${res.total_source_columns} 列`
+      );
     } catch (err) {
-      Toast.error(err.message || "目标表智能配对失败");
+      Toast.error(err.message || "目标表配对失败");
     } finally {
       busyMatch = false;
       renderTargetPicker();
@@ -1481,10 +1601,22 @@ export function openMappingSheet({
       disabled: busyMatch || !targetTable,
       style: { padding: "4px 10px", fontSize: "12px" },
       text: busyMatch ? "配对中..." : "⚡ 智能配对",
-      onClick: () => applySmartMatchForTarget(targetSchema, targetTable),
+      onClick: () => applySmartMatchForTarget(targetSchema, targetTable, "smart"),
     });
 
-    tgtPickerBody.append(schSel, filterInp, tblSel, smartBtn);
+    if (jobMode === "csv_import") {
+      const posBtn = el("button", {
+        type: "button",
+        className: "mac-btn",
+        disabled: busyMatch || !targetTable,
+        style: { padding: "4px 9px", fontSize: "12px" },
+        text: "按列序",
+        onClick: () => applySmartMatchForTarget(targetSchema, targetTable, "positional"),
+      });
+      tgtPickerBody.append(schSel, filterInp, tblSel, smartBtn, posBtn);
+    } else {
+      tgtPickerBody.append(schSel, filterInp, tblSel, smartBtn);
+    }
     if (wasFilterFocused && typeof filterInp.focus === "function") {
       filterInp.focus();
       if (typeof prevSelStart === "number" && typeof filterInp.setSelectionRange === "function") {
@@ -1736,6 +1868,10 @@ export function openMappingSheet({
         nameBadges.push(el("span", { className: "dm-muted", style: { fontSize: "11px" }, text: col.match_reason }));
       }
 
+      const sampleFirst =
+        jobMode === "csv_import" && Array.isArray(col.sample_values) && col.sample_values.length
+          ? String(col.sample_values[0])
+          : "";
       const wrap = el("div", { className: `dm-col-row-wrap ${isKept ? "" : "is-unkept"}`.trim() });
       wrap.appendChild(
         el(
@@ -1749,10 +1885,29 @@ export function openMappingSheet({
               "div",
               {},
               el("div", { className: "dm-flex-row", style: { gap: "5px" } }, el("span", { className: "mono dm-title-sm", text: col.source_column }), ...nameBadges),
-              el("div", { className: "mono dm-muted", text: col.source_type })
+              el(
+                "div",
+                { className: "dm-flex-row", style: { gap: "6px" } },
+                el("span", { className: "mono dm-muted", text: col.source_type }),
+                sampleFirst
+                  ? el("span", {
+                      className: "dm-csv-sample-pill mono",
+                      title: sampleFirst,
+                      text: sampleFirst.length > 20 ? `${sampleFirst.slice(0, 20)}…` : sampleFirst,
+                    })
+                  : null
+              )
             )
           ),
-          el("div", { className: "dm-flex-row", style: { gap: "6px" } }, diagTag, tgtColControl, tgtTypeControl, maskSel, fxBtn)
+          el(
+            "div",
+            { className: "dm-flex-row", style: { gap: "6px" } },
+            diagTag,
+            tgtColControl,
+            tgtTypeControl,
+            maskSel,
+            jobMode === "csv_import" ? null : fxBtn
+          )
         )
       );
 
@@ -1955,17 +2110,19 @@ export function openMappingSheet({
   const filterKeyCard = el(
     "div",
     { className: "dm-card dm-list" },
-    el(
-      "div",
-      { className: "dm-row", style: { padding: "9px 14px" } },
-      el("span", { className: "dm-muted", style: { minWidth: "82px" }, text: "源端过滤" }),
-      whereInput
-    ),
+    jobMode !== "csv_import"
+      ? el(
+          "div",
+          { className: "dm-row", style: { padding: "9px 14px" } },
+          el("span", { className: "dm-muted", style: { minWidth: "82px" }, text: "源端过滤" }),
+          whereInput
+        )
+      : null,
     jobMode !== "export"
       ? el(
           "div",
           { className: "dm-row", style: { padding: "9px 14px" } },
-          el("span", { className: "dm-muted", style: { minWidth: "82px" }, text: "目标清理/轧差" }),
+          el("span", { className: "dm-muted", style: { minWidth: "82px" }, text: "目标清理条件" }),
           tgtWhereInput
         )
       : null,
@@ -1985,7 +2142,7 @@ export function openMappingSheet({
     targetCard,
     alertsHost,
     filterKeyCard,
-    shardCard,
+    jobMode === "csv_import" ? null : shardCard,
     listEl,
     el(
       "div",
@@ -2028,7 +2185,10 @@ export function openMappingSheet({
   );
 
   Modal.open({
-    title: `映射、切片与脱敏 · ${tablePlan.src_schema ? `${tablePlan.src_schema}.` : ""}${tablePlan.src_table}`,
+    title:
+      jobMode === "csv_import"
+        ? `列映射与脱敏 · ${tablePlan.src_table}`
+        : `映射、切片与脱敏 · ${tablePlan.src_schema ? `${tablePlan.src_schema}.` : ""}${tablePlan.src_table}`,
     width: "min(840px, 95vw)",
     body,
     footer: [
