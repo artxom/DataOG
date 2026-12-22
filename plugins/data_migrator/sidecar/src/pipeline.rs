@@ -1342,7 +1342,7 @@ where
 {
     let effective_writers = match tgt_fam {
         DialectFamily::Sqlite => 1,
-        DialectFamily::Inceptor => fanout_writers.clamp(1, 12),
+        DialectFamily::Inceptor => fanout_writers.clamp(1, 16),
         _ => fanout_writers.clamp(1, 32),
     };
     let mem_budget_u64 = global_mem_budget_bytes as u64;
@@ -2541,6 +2541,14 @@ fn sqlite_batch_writer(
     res
 }
 
+#[inline]
+fn should_enable_source_warmup(tgt_fam: &DialectFamily) -> bool {
+    // Inceptor writers coalesce into multi-MB SQL batches (up to 8 MB); shredding the first
+    // 24..32 chunks into 768 KB warmup puddles only scatters tiny fragments across fanout writers.
+    // PG/DWS COPY and other streaming targets benefit from fast small warmup chunks.
+    !matches!(tgt_fam, DialectFamily::Inceptor)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_source_shard(
     src_ep: &EndpointConfig,
@@ -2553,6 +2561,7 @@ fn stream_source_shard(
     batch_size: usize,
     chunk_bytes: usize,
     fanout_writers: usize,
+    enable_warmup: bool,
     slot_idx: usize,
     cancel: &CancelCoordinator,
     shard_cancel: &CancelCoordinator,
@@ -2591,13 +2600,17 @@ fn stream_source_shard(
             }
             let hook_id = conn.register_cancel(cancel);
             let shard_hook_id = conn.register_cancel(shard_cancel);
-            let warmup_bytes = (chunk_bytes / 8).clamp(256 * 1024, 1024 * 1024);
-            let warmup_chunks = if fanout_writers > 1 {
-                (fanout_writers * 2).min(32)
+            let mut splitter = if enable_warmup {
+                let warmup_bytes = (chunk_bytes / 8).clamp(256 * 1024, 1024 * 1024);
+                let warmup_chunks = if fanout_writers > 1 {
+                    (fanout_writers * 2).min(32)
+                } else {
+                    2
+                };
+                CsvChunkSplitter::new_with_warmup(chunk_bytes, warmup_bytes, warmup_chunks)
             } else {
-                2
+                CsvChunkSplitter::new(chunk_bytes)
             };
-            let mut splitter = CsvChunkSplitter::new_with_warmup(chunk_bytes, warmup_bytes, warmup_chunks);
             let mut stream_res: Result<(), (String, String)> = Ok(());
             let mut last_sql = first_sql;
             for sel_sql in select_sqls {
@@ -2816,6 +2829,7 @@ fn stream_source_shard(
                             batch_size,
                             chunk_bytes,
                             fanout_writers,
+                            enable_warmup,
                             cancel,
                             |bytes, rows| {
                                 telemetry.add_read(rows, bytes.len() as u64);
@@ -2971,17 +2985,24 @@ fn run_db2db_job(
         .min(pending.len().max(1));
     let eff_writers = match tgt_fam {
         DialectFamily::Sqlite => 1,
-        DialectFamily::Inceptor => env.perf.writer_concurrency.clamp(1, 12),
+        DialectFamily::Inceptor => env.perf.writer_concurrency.clamp(1, 16),
         _ => env.perf.writer_concurrency.clamp(1, 32),
     };
     let fanout_writers = if pending.len() <= 1 {
         eff_writers
     } else if matches!(tgt_fam, DialectFamily::Inceptor) && pending.len() > 2 {
         // Partitioned multi-shard writes to Inceptor perform best with 1 dedicated coalescing writer per active
-        // partition shard (up to 6 concurrent warm sessions via InceptorConnPool) to eliminate intra-partition ZK lock clashes.
+        // partition shard (up to 16 concurrent warm sessions via InceptorConnPool) to eliminate intra-partition ZK lock clashes.
         1
     } else {
         (eff_writers / eff_readers).max(1)
+    };
+    // Align fanout chunk size to Inceptor's 8 MB single-batch SQL budget (~5-6 MB CSV -> 1 full clean batch per writer)
+    // so concurrent writers stay evenly fed from page 1 without end-of-stream tail fragmentation.
+    let effective_chunk_bytes = if matches!(tgt_fam, DialectFamily::Inceptor) && fanout_writers > 1 {
+        chunk_bytes.min(6 * 1024 * 1024)
+    } else {
+        chunk_bytes
     };
 
     let spill_suffix = if env.perf.disk_spill_enabled {
@@ -3052,7 +3073,7 @@ fn run_db2db_job(
             Some(Arc::new(InceptorConnPool::new_with_abort(
                 tgt_ep.clone(),
                 60,
-                eff_writers.clamp(1, 12),
+                eff_writers.clamp(1, 16),
                 Some(table_fatal_abort.clone()),
             )))
         } else {
@@ -3086,7 +3107,7 @@ fn run_db2db_job(
             0,
             "",
             &format!(
-                "Rust 管道启动: {} -> {}, 待跑分片 {}, 读 {} 路, 写 {} 路 (每片扇出 {}), 块 {} MB, 提交 {} MB, 内存配额 {} MB, 盘中转={}, 异步排空={}, 脱敏={}",
+                "Rust 管道启动: {} -> {}, 待跑分片 {}, 读 {} 路, 写 {} 路 (每片扇出 {}), 块 {} MB (生效 {} MB), 提交 {} MB, 内存配额 {} MB, 盘中转={}, 异步排空={}, 脱敏={}",
                 src_ep.db_type,
                 tgt_ep.db_type,
                 pending.len(),
@@ -3094,6 +3115,7 @@ fn run_db2db_job(
                 eff_writers,
                 fanout_writers,
                 env.perf.chunk_bytes_mb,
+                effective_chunk_bytes / (1024 * 1024),
                 env.perf.commit_bytes_mb,
                 env.perf.memory_budget_mb,
                 env.perf.disk_spill_enabled,
@@ -3108,6 +3130,7 @@ fn run_db2db_job(
                 "eff_writers": eff_writers,
                 "fanout_writers": fanout_writers,
                 "chunk_bytes_mb": env.perf.chunk_bytes_mb,
+                "effective_chunk_bytes_mb": effective_chunk_bytes / (1024 * 1024),
                 "commit_bytes_mb": env.perf.commit_bytes_mb,
                 "memory_budget_mb": env.perf.memory_budget_mb,
                 "disk_spill_enabled": env.perf.disk_spill_enabled,
@@ -3144,6 +3167,12 @@ fn run_db2db_job(
                 if diag_ref.is_enabled() {
                     let prof = sm_ref.to_profile_json(tkey, "done", r, b, elapsed, "");
                     diag_ref.record_shard_profile(prof);
+                    let decode_ms = sm_ref.decode_ms.load(Ordering::Relaxed);
+                    let decode_seg = if decode_ms > 0 {
+                        format!(" / 解码 {} ms", decode_ms)
+                    } else {
+                        String::new()
+                    };
                     diag_ref.trace_op(
                         "INFO",
                         "finish",
@@ -3154,18 +3183,19 @@ fn run_db2db_job(
                         b,
                         "",
                         &format!(
-                            "分片完成: {} 行 / {:.2} MB, 总耗时 {} ms (读 {} ms / 写 {} ms / 提交 {} ms / 反压 {} ms / 锁等 {} ms / 连接 {} ms)",
+                            "分片完成: {} 行 / {:.2} MB, 总耗时 {} ms (读 {} ms{} / 写 {} ms / 提交 {} ms / 反压 {} ms / 锁等 {} ms / 连接 {} ms)",
                             r,
                             b as f64 / (1024.0 * 1024.0),
                             elapsed,
                             sm_ref.read_ms.load(Ordering::Relaxed),
+                            decode_seg,
                             sm_ref.write_ms.load(Ordering::Relaxed),
                             sm_ref.commit_ms.load(Ordering::Relaxed),
                             sm_ref.backpressure_wait_ms.load(Ordering::Relaxed),
                             sm_ref.lock_wait_ms.load(Ordering::Relaxed),
                             sm_ref.connect_ms.load(Ordering::Relaxed),
                         ),
-                        json!({"shard_idx": sh.shard_idx, "retries": sm_ref.retries.load(Ordering::Relaxed)}),
+                        json!({"shard_idx": sh.shard_idx, "retries": sm_ref.retries.load(Ordering::Relaxed), "decode_ms": decode_ms}),
                         false,
                     );
                 }
@@ -3243,7 +3273,7 @@ fn run_db2db_job(
             .clamp(12, 32)
             .min(pending.len().max(1));
         let (ftx, frx) = bounded::<(ShardSpec, Instant, ShardDrainHandle)>(drain_q_cap);
-        let finisher_workers = eff_writers.clamp(2, 12).min(pending.len().max(1));
+        let finisher_workers = eff_writers.clamp(2, 16).min(pending.len().max(1));
         let mut f_handles = Vec::with_capacity(finisher_workers);
         for _ in 0..finisher_workers {
             let frx_c = frx.clone();
@@ -3407,7 +3437,7 @@ fn run_db2db_job(
                         masker_c.clone(),
                         fanout_writers,
                         w_slot_base,
-                        chunk_bytes,
+                        effective_chunk_bytes,
                         commit_bytes,
                         mem_budget_bytes,
                         spill_limit_bytes,
@@ -3427,8 +3457,9 @@ fn run_db2db_job(
                                 spill_limit_bytes,
                                 &sel_sqls,
                                 batch_size,
-                                chunk_bytes,
+                                effective_chunk_bytes,
                                 fanout_writers,
+                                should_enable_source_warmup(&tgt_fam_c),
                                 slot,
                                 &cancel_c,
                                 shard_cancel,
@@ -3534,6 +3565,9 @@ fn run_db2db_job(
     for h in worker_handles {
         let _ = h.join();
     }
+    // Release source Inceptor sessions immediately once all readers finish so their CloseSession RPCs
+    // overlap with target draining / merge instead of stacking serially after `inceptor_tgt_pool::drop`.
+    drop(inceptor_src_pool);
     for fh in finisher_handles {
         let _ = fh.join();
     }
@@ -3777,6 +3811,7 @@ fn run_export_job(
                             batch_size,
                             chunk_bytes,
                             1,
+                            true,
                             slot_r,
                             &cancel_r,
                             &shard_cancel_r,
@@ -4010,7 +4045,7 @@ fn run_restore_job(
     };
     let eff_writers = match tgt_fam {
         DialectFamily::Sqlite => 1,
-        DialectFamily::Inceptor => env.perf.writer_concurrency.clamp(1, 12),
+        DialectFamily::Inceptor => env.perf.writer_concurrency.clamp(1, 16),
         _ => env.perf.writer_concurrency.clamp(1, 32),
     };
     let restore_parallel = if matches!(tgt_fam, DialectFamily::Sqlite) {
@@ -4018,7 +4053,7 @@ fn run_restore_job(
     } else {
         env.perf
             .reader_concurrency
-            .clamp(1, 12)
+            .clamp(1, 16)
             .min(pending.len().max(1))
     };
     let restore_fanout = if pending.len() <= 1 {
@@ -4027,6 +4062,11 @@ fn run_restore_job(
         1
     } else {
         (eff_writers / restore_parallel).max(1)
+    };
+    let effective_restore_chunk_bytes = if matches!(tgt_fam, DialectFamily::Inceptor) && restore_fanout > 1 {
+        chunk_bytes.min(6 * 1024 * 1024)
+    } else {
+        chunk_bytes
     };
 
     telemetry.set_phase("streaming", "Rust 归档并行直灌目标库中...");
@@ -4049,7 +4089,7 @@ fn run_restore_job(
             Some(Arc::new(InceptorConnPool::new(
                 tgt_ep.clone(),
                 60,
-                eff_writers.clamp(1, 12),
+                eff_writers.clamp(1, 16),
             )))
         } else {
             None
@@ -4151,7 +4191,7 @@ fn run_restore_job(
                     masker_c.clone(),
                     restore_fanout,
                     sh.shard_idx.saturating_mul(restore_fanout.max(1)),
-                    chunk_bytes,
+                    effective_restore_chunk_bytes,
                     commit_bytes,
                     mem_budget_bytes,
                     spill_limit_bytes,
@@ -4167,7 +4207,7 @@ fn run_restore_job(
                             &arc_path,
                             &arc_sh,
                             &src_cols,
-                            chunk_bytes,
+                            effective_restore_chunk_bytes,
                             &cancel_c,
                             |bytes, rows| {
                                 tele_c.add_read(rows, bytes.len() as u64);
@@ -4565,5 +4605,36 @@ mod tests {
             shard_metrics: ShardMetrics::from_shard(&dummy_sh),
         };
         assert_eq!(h_empty.join_and_finalize().unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn test_source_warmup_policy_by_target_dialect() {
+        assert!(!should_enable_source_warmup(&DialectFamily::Inceptor));
+        assert!(should_enable_source_warmup(&DialectFamily::PgDws("DWS".to_string())));
+        assert!(should_enable_source_warmup(&DialectFamily::PgDws("PGSQL".to_string())));
+        assert!(should_enable_source_warmup(&DialectFamily::Mysql));
+        assert!(should_enable_source_warmup(&DialectFamily::Doris));
+        assert!(should_enable_source_warmup(&DialectFamily::Sqlite));
+
+        // Verify CsvChunkSplitter emits full chunk_bytes directly when warmup is disabled (Inceptor target)
+        // vs small warmup chunks when warmup is enabled (PG/DWS COPY target).
+        let row = format!("1,{}\n", "A".repeat(1020)); // 1023 B/row
+        let mut raw = Vec::with_capacity(row.len() * 1200);
+        for _ in 0..1200 {
+            raw.extend_from_slice(row.as_bytes());
+        }
+        let target_chunk = 512 * 1024;
+        let mut no_wu = CsvChunkSplitter::new(target_chunk);
+        let mut no_wu_sizes = Vec::new();
+        no_wu.push(&raw, |b, _| { no_wu_sizes.push(b.len()); Ok(()) }).unwrap();
+        no_wu.finish(|b, _| { no_wu_sizes.push(b.len()); Ok(()) }).unwrap();
+        assert_eq!(no_wu_sizes.len(), 3, "expected 2 full 512KB chunks + 1 tail, got {:?}", no_wu_sizes);
+        assert!(no_wu_sizes[0] >= target_chunk && no_wu_sizes[1] >= target_chunk);
+
+        let mut with_wu = CsvChunkSplitter::new_with_warmup(target_chunk, 128 * 1024, 16);
+        let mut with_wu_sizes = Vec::new();
+        with_wu.push(&raw, |b, _| { with_wu_sizes.push(b.len()); Ok(()) }).unwrap();
+        with_wu.finish(|b, _| { with_wu_sizes.push(b.len()); Ok(()) }).unwrap();
+        assert!(with_wu_sizes.len() >= 8 && with_wu_sizes[0] < 200 * 1024);
     }
 }

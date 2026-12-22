@@ -7747,6 +7747,385 @@ class TestDataMigratorPlugin(unittest.TestCase):
                     src_js = fh.read()
                 self.assertIn(must_have, src_js)
 
+    def test_41_p0_p3_inceptor_boost_planner_index_guard_bridge_and_diag(self) -> None:
+        """验证 P0-P3 性能与诊断闭环：宽表 2000 行探查+DDL 分桶兜底、IndexGuard 方言跳过、IPC done 瞬时收口、并发归一化瓶颈判定与 Sidecar 能力."""
+        import contextlib
+        import io
+        import threading
+        import time
+        import types
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            ctx = app.state.platform_ctx
+            base_prof = ctx.connection_hub.require_profile("conn_demo_sqlite")
+            for cid_inc in ("conn_inc_wide", "conn_inc_ddl"):
+                ctx.connection_hub._profiles[cid_inc] = type(base_prof)(
+                    connection_id=cid_inc,
+                    name=f"Mock {cid_inc}",
+                    db_type="INCEPTOR",
+                    driver_track="NATIVE",
+                    host="127.0.0.1",
+                    port=10000,
+                    dbname="ods",
+                    default_schema="ods",
+                    user="hive",
+                    password="",
+                )
+
+            # 1) P2: 450 列宽表 DESCRIBE FORMATTED 必须传 max_rows=2000 且不截断末尾 numRows / Num Buckets
+            from dataog_plugins.data_migrator.planner import (
+                _parse_inceptor_buckets_from_ddl,
+                probe_source_table_stats,
+            )
+
+            seen_calls: list[tuple[str, int]] = []
+
+            class _WideInceptorConn:
+                def execute_query(self, sql: str, max_rows: int = 100):
+                    seen_calls.append((sql, max_rows))
+                    if sql.upper().startswith("DESCRIBE FORMATTED"):
+                        rows = [["# col_name", "data_type", "comment"]]
+                        for i in range(450):
+                            rows.append([f"col_{i:03d}", "string", ""])
+                        rows.extend([
+                            ["# Detailed Table Information", "", ""],
+                            ["Table Parameters:", "", ""],
+                            ["", "numRows", "367432"],
+                            ["# Storage Information", "", ""],
+                            ["Num Buckets:", "32", ""],
+                        ])
+                        return rows[:max_rows]
+                    return []
+
+            @contextlib.contextmanager
+            def _fake_ro_wide(_ctx, _cid, timeout_sec=12):
+                _ = timeout_sec
+                yield _WideInceptorConn()
+
+            with mock.patch("dataog_plugins.data_migrator.planner.open_readonly_conn", _fake_ro_wide):
+                st_wide = probe_source_table_stats(
+                    ctx, "conn_inc_wide", "ods", "t_wide_450", columns=[]
+                )
+            self.assertEqual(st_wide["inceptor_num_buckets"], 32)
+            self.assertEqual(st_wide["estimated_rows"], 367432)
+            desc_call = next(c for c in seen_calls if c[0].upper().startswith("DESCRIBE FORMATTED"))
+            self.assertGreaterEqual(desc_call[1], 2000)
+
+            # 2) P2: DESCRIBE 未返回分桶时，SHOW CREATE TABLE 兜底解析分桶，且忽略注释/字符串里的干扰字面量
+            self.assertEqual(
+                _parse_inceptor_buckets_from_ddl(
+                    "CREATE TABLE ods.t (\n"
+                    "  note STRING COMMENT 'CLUSTERED BY (x) INTO 8 BUCKETS',\n"
+                    "  -- CLUSTERED BY (y) INTO 64 BUCKETS\n"
+                    "  cust_id STRING\n"
+                    ") CLUSTERED BY (cust_id) INTO 16 BUCKETS STORED AS ORC"
+                ),
+                16,
+            )
+            self.assertEqual(
+                _parse_inceptor_buckets_from_ddl(
+                    "CREATE TABLE ods.t_no_bkt (\n"
+                    "  note STRING COMMENT 'it\\'s CLUSTERED BY (x) INTO 8 BUCKETS',\n"
+                    '  note2 STRING COMMENT "CLUSTERED BY (y) INTO 16 BUCKETS",\n'
+                    "  /* CLUSTERED BY (z) INTO 32 BUCKETS */\n"
+                    "  id STRING\n"
+                    ") STORED AS ORC"
+                ),
+                0,
+            )
+            self.assertEqual(
+                _parse_inceptor_buckets_from_ddl(
+                    "CREATE TABLE ods.t_esc (\n"
+                    "  note STRING COMMENT 'a''b CLUSTERED BY (x) INTO 8 BUCKETS'\n"
+                    ") /* INTO 99 BUCKETS */ CLUSTERED BY (`id`) INTO 24 BUCKETS STORED AS ORC"
+                ),
+                24,
+            )
+            from dataog_plugins.data_migrator.planner import _parse_inceptor_describe_formatted_with_types
+            nb_sp, _, _ = _parse_inceptor_describe_formatted_with_types([["Num Buckets :", "16", ""]])
+            self.assertEqual(nb_sp, 16)
+
+            seen_ddl_calls: list[tuple[str, int]] = []
+
+            class _DdlBucketInceptorConn:
+                def execute_query(self, sql: str, max_rows: int = 100):
+                    seen_ddl_calls.append((sql, max_rows))
+                    if sql.upper().startswith("DESCRIBE FORMATTED"):
+                        return [["# col_name", "data_type", "comment"], ["cust_id", "string", ""]]
+                    if sql.upper().startswith("SHOW CREATE TABLE"):
+                        return [
+                            ["CREATE TABLE `ods`.`t_bkt_ddl` ("],
+                            ["  `cust_id` string COMMENT 'INTO 99 BUCKETS'"],
+                            [") CLUSTERED BY (`cust_id`) INTO 12 BUCKETS STORED AS HOLODESK"],
+                        ]
+                    return []
+
+            @contextlib.contextmanager
+            def _fake_ro_ddl(_ctx, _cid, timeout_sec=12):
+                _ = timeout_sec
+                yield _DdlBucketInceptorConn()
+
+            with mock.patch("dataog_plugins.data_migrator.planner.open_readonly_conn", _fake_ro_ddl):
+                st_ddl = probe_source_table_stats(
+                    ctx, "conn_inc_ddl", "ods", "t_bkt_ddl", columns=[]
+                )
+            self.assertEqual(st_ddl["inceptor_num_buckets"], 12)
+            sct_call = next(c for c in seen_ddl_calls if c[0].upper().startswith("SHOW CREATE TABLE"))
+            self.assertGreaterEqual(sct_call[1], 2000)
+
+            # 3) P3: index_guard 对 INCEPTOR / DORIS / STARROCKS 与无 cursor 客户端零建连、零异常跳过
+            from dataog_plugins.data_migrator.index_guard import (
+                backup_and_drop_secondary_indexes,
+                inspect_secondary_indexes,
+            )
+
+            self.assertEqual(inspect_secondary_indexes(object(), "INCEPTOR", "ods", "t1"), [])
+            self.assertEqual(inspect_secondary_indexes(object(), "PGSQL", "public", "t1"), [])
+
+            for unsup_dt in ("INCEPTOR", "DORIS", "STARROCKS"):
+                fake_ctx = types.SimpleNamespace(
+                    connection_hub=types.SimpleNamespace(
+                        require_profile=lambda _cid, _dt=unsup_dt: types.SimpleNamespace(db_type=_dt)
+                    ),
+                    store=ctx.store,
+                )
+                with mock.patch(
+                    "dataog_plugins.data_migrator.index_guard.open_writable_conn",
+                    side_effect=AssertionError("unsupported dialect must not open writable conn"),
+                ):
+                    bk = backup_and_drop_secondary_indexes(
+                        fake_ctx,
+                        connection_id="cid_unsup",
+                        schema_name="ods",
+                        table_name="t_unsup",
+                        job_id="JOB-1",
+                    )
+                self.assertTrue(bk.get("skipped"))
+                self.assertEqual(bk.get("backup_id"), "")
+                self.assertEqual(bk.get("dropped_now"), [])
+                self.assertIn(unsup_dt, bk.get("skip_reason") or "")
+
+            # 4) P3: diag_tracer 并发归一化瓶颈分析 + decode_ms 追踪（复现生产日志场景不再误报 WRITER_BOUND）
+            from dataog_plugins.data_migrator.diag_tracer import JobDiagnosticTracer
+            from dataog_plugins.data_migrator.diagnostics import format_diagnostic_report_text
+
+            tr_prod = JobDiagnosticTracer("JOB-PROD-REPLAY", enabled=True, slow_threshold_ms=1000)
+            tr_prod.ingest_rust_trace_event(
+                {
+                    "level": "INFO",
+                    "stage": "prepare",
+                    "op": "rust_job_config",
+                    "duration_ms": 0,
+                    "message": "config",
+                    "meta": {"pending_shards": 1, "eff_readers": 1, "eff_writers": 12, "fanout_writers": 12},
+                },
+                table_key="ods.t_big",
+            )
+            tr_prod.ingest_rust_telemetry_sample(
+                {"active_readers": 1, "active_writers": 12, "queue_depth": 0, "buffer_mb": 28.4, "rss_mb": 1615.9, "spill_mb": 0.0}
+            )
+            tr_prod.ingest_rust_diag_summary(
+                {
+                    "peak_rss_mb": 1615.9,
+                    "peak_buffer_mb": 28.4,
+                    "peak_spill_mb": 0.0,
+                    "total_spilled_bytes": 0,
+                    "total_spill_chunks": 0,
+                    "op_stats": [
+                        {"stage": "extract", "op": "inceptor_fetch_page", "count": 19, "total_ms": 65413, "max_ms": 4800, "p95_ms": 4500, "rows": 367432, "bytes": 258285000},
+                        {"stage": "write", "op": "inceptor_explode_batch", "count": 46, "total_ms": 289872, "max_ms": 11000, "p95_ms": 9200, "rows": 367432, "bytes": 249790000},
+                    ],
+                    "shard_profiles": [
+                        {
+                            "shard_idx": 0,
+                            "label": "单流全表",
+                            "status": "done",
+                            "elapsed_ms": 214413,
+                            "read_ms": 65413,
+                            "decode_ms": 0,
+                            "write_ms": 289872,
+                            "commit_ms": 0,
+                            "backpressure_wait_ms": 0,
+                            "lock_wait_ms": 0,
+                            "rows_done": 367432,
+                        }
+                    ],
+                },
+                table_key="ods.t_big",
+            )
+            comp_prod = tr_prod.build_compact_summary(total_elapsed_ms=214413)
+            self.assertNotEqual(comp_prod["primary_code"], "WRITER_BOUND")
+            self.assertEqual(comp_prod["primary_code"], "READER_BOUND")
+
+            # 4b) 真正 WRITER_BOUND（存在反压或溢出）必须仍精准识别
+            tr_wb = JobDiagnosticTracer("JOB-WB", enabled=True, slow_threshold_ms=1000)
+            tr_wb.ingest_rust_trace_event(
+                {
+                    "level": "INFO",
+                    "stage": "prepare",
+                    "op": "rust_job_config",
+                    "duration_ms": 0,
+                    "meta": {"pending_shards": 1, "eff_readers": 1, "eff_writers": 8, "fanout_writers": 8},
+                }
+            )
+            tr_wb.ingest_rust_diag_summary(
+                {
+                    "total_spill_chunks": 6,
+                    "total_spilled_bytes": 96 * 1024 * 1024,
+                    "shard_profiles": [
+                        {"shard_idx": 0, "status": "done", "elapsed_ms": 50000, "read_ms": 8000, "write_ms": 240000, "backpressure_wait_ms": 18000, "rows_done": 100000}
+                    ],
+                }
+            )
+            comp_wb = tr_wb.build_compact_summary(total_elapsed_ms=50000)
+            self.assertEqual(comp_wb["primary_code"], "WRITER_BOUND")
+
+            # 4c) DECODE_CPU_BOUND 与文本/Markdown 报告展示 decode_ms
+            tr_dec = JobDiagnosticTracer("JOB-DEC", enabled=True, slow_threshold_ms=1000)
+            tr_dec.ingest_rust_diag_summary(
+                {
+                    "shard_profiles": [
+                        {
+                            "shard_idx": 0,
+                            "table_key": "ods.t_v5",
+                            "label": "分片0",
+                            "status": "done",
+                            "elapsed_ms": 200000,
+                            "read_ms": 175000,
+                            "decode_ms": 118000,
+                            "write_ms": 25000,
+                            "rows_done": 367432,
+                        }
+                    ]
+                },
+                table_key="ods.t_v5",
+            )
+            comp_dec = tr_dec.build_compact_summary(total_elapsed_ms=200000)
+            self.assertEqual(comp_dec["phase_ms"]["decode_ms"], 118000)
+            self.assertIn("DECODE_CPU_BOUND", [f["code"] for f in comp_dec["findings"]])
+            txt_rep = format_diagnostic_report_text(
+                {"job_id": "JOB-DEC", "status": "done", "summary": {"diagnostic_summary": comp_dec}},
+                format_kind="log",
+            )
+            md_rep = format_diagnostic_report_text(
+                {"job_id": "JOB-DEC", "status": "done", "summary": {"diagnostic_summary": comp_dec}},
+                format_kind="md",
+            )
+            self.assertIn("decode=118000ms", txt_rep)
+            self.assertIn("解码 118,000", md_rep)
+
+            # 4d) 多读并发下 DECODE_CPU_BOUND 必须按 eff_r_conc 归一化，避免 8 路 × 400ms=3200ms 在 10s 作业中误报或输出 >100%
+            tr_dec_multi = JobDiagnosticTracer("JOB-DEC-MULTI", enabled=True, slow_threshold_ms=1000)
+            tr_dec_multi.ingest_rust_trace_event(
+                {
+                    "level": "INFO",
+                    "stage": "prepare",
+                    "op": "rust_job_config",
+                    "duration_ms": 0,
+                    "meta": {"pending_shards": 8, "eff_readers": 8, "eff_writers": 8, "fanout_writers": 1},
+                }
+            )
+            tr_dec_multi.ingest_rust_diag_summary(
+                {
+                    "shard_profiles": [
+                        {"shard_idx": i, "status": "done", "elapsed_ms": 10000, "read_ms": 9000, "decode_ms": 400, "write_ms": 3000, "rows_done": 10000}
+                        for i in range(8)
+                    ]
+                }
+            )
+            comp_dec_multi = tr_dec_multi.build_compact_summary(total_elapsed_ms=10000)
+            self.assertNotIn("DECODE_CPU_BOUND", [f["code"] for f in comp_dec_multi["findings"]])
+
+            # 4e) 4 分片 fanout=1 (eff_writers=16) 实际最大写并发为 4 而非 16，真正写瓶颈不被误稀释
+            tr_4sh = JobDiagnosticTracer("JOB-4SH", enabled=True, slow_threshold_ms=1000)
+            tr_4sh.ingest_rust_trace_event(
+                {
+                    "level": "INFO",
+                    "stage": "prepare",
+                    "op": "rust_job_config",
+                    "duration_ms": 0,
+                    "meta": {"pending_shards": 4, "eff_readers": 4, "eff_writers": 16, "fanout_writers": 1},
+                }
+            )
+            tr_4sh.ingest_rust_diag_summary(
+                {
+                    "shard_profiles": [
+                        {"shard_idx": i, "status": "done", "elapsed_ms": 10000, "read_ms": 2000, "write_ms": 8000, "rows_done": 5000}
+                        for i in range(4)
+                    ]
+                }
+            )
+            comp_4sh = tr_4sh.build_compact_summary(total_elapsed_ms=10000)
+            self.assertEqual(comp_4sh["primary_code"], "WRITER_BOUND")
+
+            # 5) P1-B: sidecar_bridge 收到 done 后立刻关闭 proc.stdin 并 break，不阻塞等待僵死管道
+            from dataog_plugins.data_migrator.sidecar_bridge import run_sidecar_ipc_job
+
+            class _FakeStdin:
+                def __init__(self, on_close_evt):
+                    self.closed = False
+                    self._evt = on_close_evt
+
+                def write(self, _s: str) -> int:
+                    return len(_s)
+
+                def flush(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    self.closed = True
+                    self._evt.set()
+
+            class _SlowAfterDoneStdout:
+                def __init__(self):
+                    self.closed = False
+                    self._yielded = False
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self) -> str:
+                    if not self._yielded:
+                        self._yielded = True
+                        return '{"event":"done","ok":true,"rows_done":42}\n'
+                    # 若 bridge 未在收到 done 后立刻 break，这里会休眠 5 秒导致测试失败！
+                    time.sleep(5.0)
+                    raise StopIteration
+
+                def close(self) -> None:
+                    self.closed = True
+
+            stdin_closed_evt = threading.Event()
+            fake_proc = types.SimpleNamespace(
+                stdin=_FakeStdin(stdin_closed_evt),
+                stdout=_SlowAfterDoneStdout(),
+                stderr=io.StringIO(""),
+                poll=lambda: 0 if stdin_closed_evt.is_set() else None,
+                wait=lambda timeout=None: (stdin_closed_evt.wait(timeout=timeout), 0)[1],
+                terminate=lambda: stdin_closed_evt.set(),
+                kill=lambda: stdin_closed_evt.set(),
+            )
+            t0_ipc = time.perf_counter()
+            with mock.patch("dataog_plugins.data_migrator.sidecar_bridge.subprocess.Popen", return_value=fake_proc):
+                res_ipc = run_sidecar_ipc_job("/fake/sidecar", {"job_id": "J1"})
+            dt_ipc = time.perf_counter() - t0_ipc
+            self.assertTrue(res_ipc.get("ok"))
+            self.assertEqual(res_ipc.get("rows_done"), 42)
+            self.assertTrue(stdin_closed_evt.is_set())
+            self.assertLess(dt_ipc, 1.5, f"sidecar_bridge should break & close stdin immediately on done, took {dt_ipc:.2f}s")
+
+            # 6) 若本机已编译 Rust Sidecar，校验新能力标记与旧契约并存
+            from dataog_plugins.data_migrator.sidecar_bridge import probe_sidecar_status
+
+            sc_st = probe_sidecar_status(ctx.store, force_refresh=True)
+            if sc_st.get("available"):
+                feats = set((sc_st.get("capabilities") or {}).get("features") or [])
+                self.assertIn("inceptor_zero_ast_legacy_rows_fetch", feats)
+                self.assertIn("inceptor_v16_parallel_pool", feats)
+                self.assertIn("inceptor_v12_staggered_partition_guard", feats)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,11 @@ from .db_session import open_writable_conn
 from .type_mapper import normalize_dialect, qualify_table, quote_ident
 
 
+_INDEX_GUARD_SUPPORTED_DIALECTS = frozenset(
+    {"SQLITE", "PGSQL", "DWS", "KINGBASE", "MYSQL", "OCEANBASE", "TIDB", "GBASE"}
+)
+
+
 def _now_str() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -24,6 +29,8 @@ def _now_str() -> str:
 def inspect_secondary_indexes(raw_conn: Any, db_type: str, schema_name: str, table_name: str) -> List[Dict[str, str]]:
     """探测目标表上的非主键二级索引定义（返回 name / create_sql / drop_sql）."""
     dt = normalize_dialect(db_type)
+    if dt not in _INDEX_GUARD_SUPPORTED_DIALECTS or not hasattr(raw_conn, "cursor"):
+        return []
     indexes: List[Dict[str, str]] = []
     cur = raw_conn.cursor()
     try:
@@ -197,8 +204,32 @@ def backup_and_drop_secondary_indexes(
     """导入前合并备份并临时卸载目标表二级索引."""
     prof = ctx.connection_hub.require_profile(connection_id)
     dt = normalize_dialect(getattr(prof, "db_type", ""))
+    if dt not in _INDEX_GUARD_SUPPORTED_DIALECTS:
+        return {
+            "backup_id": "",
+            "connection_id": connection_id,
+            "schema_name": schema_name,
+            "table_name": table_name,
+            "indexes": [],
+            "merged_from_existing": False,
+            "dropped_now": [],
+            "skipped": True,
+            "skip_reason": f"{dt or '当前'} 方言无需/不支持二级索引临时卸载，已跳过",
+        }
     dropped: List[str] = []
     with open_writable_conn(ctx, connection_id, timeout_sec=60) as raw_conn:
+        if not hasattr(raw_conn, "cursor"):
+            return {
+                "backup_id": "",
+                "connection_id": connection_id,
+                "schema_name": schema_name,
+                "table_name": table_name,
+                "indexes": [],
+                "merged_from_existing": False,
+                "dropped_now": [],
+                "skipped": True,
+                "skip_reason": f"{dt} 连接驱动无标准 DB-API cursor，已跳过二级索引临时卸载",
+            }
         discovered = inspect_secondary_indexes(raw_conn, dt, schema_name, table_name)
         backup = merge_and_save_index_backup(
             ctx.store,
@@ -208,16 +239,17 @@ def backup_and_drop_secondary_indexes(
             job_id=job_id,
             discovered_indexes=discovered,
         )
-        cur = raw_conn.cursor()
-        try:
-            for item in discovered:
-                if item.get("drop_sql"):
-                    cur.execute(item["drop_sql"])
-                    dropped.append(item["name"])
-            if hasattr(raw_conn, "commit"):
-                raw_conn.commit()
-        finally:
-            cur.close()
+        if discovered:
+            cur = raw_conn.cursor()
+            try:
+                for item in discovered:
+                    if item.get("drop_sql"):
+                        cur.execute(item["drop_sql"])
+                        dropped.append(item["name"])
+                if hasattr(raw_conn, "commit"):
+                    raw_conn.commit()
+            finally:
+                cur.close()
     backup["dropped_now"] = dropped
     return backup
 

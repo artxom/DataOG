@@ -713,6 +713,14 @@ def run_sidecar_ipc_job(
                 on_event(evt)
             if evt.get("event") == "done":
                 final_result = evt
+                done_evt.set()
+                with stdin_lock:
+                    try:
+                        if proc.stdin and not proc.stdin.closed:
+                            proc.stdin.close()
+                    except Exception:
+                        pass
+                break
     except BaseException as exc:
         active_exc = exc
         raise

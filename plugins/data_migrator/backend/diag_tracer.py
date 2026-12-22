@@ -58,9 +58,9 @@ def _get_plugin_version() -> str:
         )
         with open(manifest_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        _PLUGIN_VERSION_CACHE = str(data.get("version") or "1.6.0")
+        _PLUGIN_VERSION_CACHE = str(data.get("version") or "1.6.1")
     except Exception:
-        _PLUGIN_VERSION_CACHE = "1.6.0"
+        _PLUGIN_VERSION_CACHE = "1.6.1"
     return _PLUGIN_VERSION_CACHE
 
 
@@ -346,6 +346,10 @@ class JobDiagnosticTracer:
         self._peak_rss_mb = 0.0
         self._peak_buffer_mb = 0.0
         self._peak_spill_mb = 0.0
+        self._peak_active_readers = 0
+        self._peak_active_writers = 0
+        self._peak_queue_depth = 0
+        self._telemetry_seen = 0
         self._total_spilled_bytes = 0
         self._total_spill_chunks = 0
         self._slow_event_count = 0
@@ -613,6 +617,10 @@ class JobDiagnosticTracer:
             self._append_telemetry_locked(sample)
 
     def _append_telemetry_locked(self, sample: Dict[str, Any]) -> None:
+        self._telemetry_seen += 1
+        self._peak_active_readers = max(self._peak_active_readers, int(sample.get("active_readers") or 0))
+        self._peak_active_writers = max(self._peak_active_writers, int(sample.get("active_writers") or 0))
+        self._peak_queue_depth = max(self._peak_queue_depth, int(sample.get("queue_depth") or 0))
         if len(self._telemetry) >= MAX_TELEMETRY_SAMPLES:
             # Downsample older half by 2x to keep full job time span covered
             half = len(self._telemetry) // 2
@@ -746,6 +754,7 @@ class JobDiagnosticTracer:
             "prepare_ms": 0,
             "index_ms": 0,
             "extract_ms": 0,
+            "decode_ms": 0,
             "transform_ms": 0,
             "write_ms": 0,
             "commit_ms": 0,
@@ -785,6 +794,12 @@ class JobDiagnosticTracer:
 
         # Supplement from shard profiles if any low-level counters were accumulated atomically without per-batch events
         sh_read_ms = sum(int(s.get("read_ms") or 0) for s in self._shard_profiles)
+        sh_decode_ms = sum(int(s.get("decode_ms") or 0) for s in self._shard_profiles)
+        ev_decode_ms = sum(
+            int((e.get("meta") or {}).get("decode_ms") or 0)
+            for e in self._events
+            if e.get("op") == "inceptor_fetch_page" and isinstance(e.get("meta"), dict)
+        )
         sh_write_ms = sum(int(s.get("write_ms") or 0) for s in self._shard_profiles)
         sh_commit_ms = sum(int(s.get("commit_ms") or 0) for s in self._shard_profiles)
         sh_bp_ms = sum(int(s.get("backpressure_wait_ms") or 0) for s in self._shard_profiles)
@@ -792,6 +807,7 @@ class JobDiagnosticTracer:
         sh_conn_ms = sum(int(s.get("connect_ms") or 0) + int(s.get("pool_wait_ms") or 0) for s in self._shard_profiles)
         sh_spill_ms = sum(int(s.get("spill_write_ms") or 0) + int(s.get("spill_read_ms") or 0) for s in self._shard_profiles)
         phase_ms["extract_ms"] = max(phase_ms["extract_ms"], sh_read_ms)
+        phase_ms["decode_ms"] = max(phase_ms["decode_ms"], sh_decode_ms, ev_decode_ms)
         phase_ms["write_ms"] = max(phase_ms["write_ms"], sh_write_ms)
         phase_ms["commit_ms"] = max(phase_ms["commit_ms"], sh_commit_ms)
         phase_ms["backpressure_wait_ms"] = max(phase_ms["backpressure_wait_ms"], sh_bp_ms)
@@ -811,11 +827,58 @@ class JobDiagnosticTracer:
             key=lambda x: -int(x["total_ms"]),
         )
 
-        # Bottleneck findings
+        # Bottleneck findings (concurrency-normalized so N parallel writers' cumulative ms
+        # never falsely trigger WRITER_BOUND when backpressure/spill/queue are all zero!)
         findings: List[Dict[str, Any]] = []
-        io_sum = max(1, phase_ms["extract_ms"] + phase_ms["write_ms"] + phase_ms["commit_ms"])
-        write_share = (phase_ms["write_ms"] + phase_ms["commit_ms"]) / io_sum
-        read_share = phase_ms["extract_ms"] / io_sum
+        cfg_r = 0
+        cfg_w = 0
+        for ev in self._events:
+            if ev.get("op") == "rust_job_config" and isinstance(ev.get("meta"), dict):
+                m = ev["meta"]
+                cfg_r = max(cfg_r, int(m.get("eff_readers") or 0))
+                p_sh = max(1, int(m.get("pending_shards") or 1))
+                ew = int(m.get("eff_writers") or 0)
+                fw = int(m.get("fanout_writers") or 0)
+                if p_sh <= 1:
+                    w_cand = fw or ew
+                elif fw > 0 and ew > 0:
+                    w_cand = min(ew, p_sh * fw)
+                else:
+                    w_cand = ew or fw
+                cfg_w = max(cfg_w, w_cand)
+        max_act_r = max(
+            self._peak_active_readers,
+            max((int(t.get("active_readers") or 0) for t in self._telemetry), default=0),
+        )
+        max_act_w = max(
+            self._peak_active_writers,
+            max((int(t.get("active_writers") or 0) for t in self._telemetry), default=0),
+        )
+        max_q_depth = max(
+            self._peak_queue_depth,
+            max((int(t.get("queue_depth") or 0) for t in self._telemetry), default=0),
+        )
+        if self._telemetry_seen >= 3 and max_act_r > 0:
+            eff_r_conc = max_act_r
+        else:
+            eff_r_conc = max(1, max_act_r, cfg_r)
+        if self._telemetry_seen >= 3 and max_act_w > 0:
+            eff_w_conc = max_act_w
+        else:
+            eff_w_conc = max(1, max_act_w, cfg_w)
+
+        raw_write_total = phase_ms["write_ms"] + phase_ms["commit_ms"]
+        norm_extract_ms = phase_ms["extract_ms"] / eff_r_conc
+        norm_decode_ms = phase_ms["decode_ms"] / eff_r_conc
+        norm_write_ms = raw_write_total / eff_w_conc
+        norm_io_sum = max(1.0, norm_extract_ms + norm_write_ms)
+        norm_write_share = norm_write_ms / norm_io_sum
+        norm_read_share = norm_extract_ms / norm_io_sum
+        writer_busy_ratio = norm_write_ms / wall_ms
+        has_bp = phase_ms["backpressure_wait_ms"] >= max(500, int(wall_ms * 0.10))
+        has_spill = self._total_spill_chunks > 0
+        has_queue_buildup = max_q_depth >= max(4, eff_w_conc)
+        downstream_pressured = has_bp or has_spill or has_queue_buildup
 
         if self._fallback_count > 0:
             findings.append(
@@ -850,12 +913,56 @@ class JobDiagnosticTracer:
                 }
             )
 
-        if (write_share >= 0.60 and (phase_ms["write_ms"] + phase_ms["commit_ms"]) >= 1000) or phase_ms["backpressure_wait_ms"] >= max(500, int(wall_ms * 0.15)) or self._total_spill_chunks > 0:
-            ev_parts = [f"写+提交累计 {phase_ms['write_ms'] + phase_ms['commit_ms']:,} ms (占读写 {write_share * 100:.0f}%)"]
+        decode_wall_ratio = norm_decode_ms / wall_ms
+        decode_extract_ratio = (phase_ms["decode_ms"] / phase_ms["extract_ms"]) if phase_ms["extract_ms"] > 0 else 0.0
+        if phase_ms["decode_ms"] >= 2000 and norm_decode_ms >= 1000 and (
+            decode_wall_ratio >= 0.25 or decode_extract_ratio >= 0.45
+        ):
+            dec_conc_note = (
+                f"（{eff_r_conc} 路等效单路 {int(round(norm_decode_ms)):,} ms，占总耗时 {decode_wall_ratio * 100:.0f}%，"
+                if eff_r_conc > 1
+                else f"（占总耗时 {decode_wall_ratio * 100:.0f}%，"
+            )
+            findings.append(
+                {
+                    "code": "DECODE_CPU_BOUND",
+                    "severity": "high" if decode_wall_ratio >= 0.40 else "medium",
+                    "title": f"协议解码/反序列化 CPU 耗时偏高 ({phase_ms['decode_ms']:,} ms)",
+                    "evidence": (
+                        f"客户端协议解码累计 {phase_ms['decode_ms']:,} ms"
+                        f"{dec_conc_note}"
+                        f"占读取阶段 {decode_extract_ratio * 100:.0f}%）。"
+                    ),
+                    "suggestion": "建议确认源库 Thrift 协议是否协商至列存 HS2-V6+ (TRowSet.columns)，并按分区/分桶切片提高并行读流数。",
+                }
+            )
+
+        is_writer_bound = (
+            has_bp
+            or has_spill
+            or (
+                norm_write_share >= 0.60
+                and raw_write_total >= 1000
+                and (eff_w_conc <= 1 or downstream_pressured or writer_busy_ratio >= 0.45)
+            )
+        )
+        is_reader_bound = (
+            not downstream_pressured
+            and phase_ms["extract_ms"] >= 1000
+            and norm_read_share >= 0.62
+            and phase_ms["backpressure_wait_ms"] < max(200, int(wall_ms * 0.05))
+        )
+
+        if is_writer_bound:
+            ev_parts = [
+                f"写+提交累计 {raw_write_total:,} ms ({eff_w_conc} 路等效单路 {int(round(norm_write_ms)):,} ms，占等效读写 {norm_write_share * 100:.0f}%)"
+            ]
             if phase_ms["backpressure_wait_ms"] > 0:
                 ev_parts.append(f"源端反压等待 {phase_ms['backpressure_wait_ms']:,} ms")
             if self._total_spill_chunks > 0:
                 ev_parts.append(f"硬盘中转溢出 {self._total_spill_chunks} 块 ({self._total_spilled_bytes / (1024 * 1024):.1f} MB)")
+            if has_queue_buildup:
+                ev_parts.append(f"峰值队列积压 {max_q_depth} 块")
             findings.append(
                 {
                     "code": "WRITER_BOUND",
@@ -865,14 +972,17 @@ class JobDiagnosticTracer:
                     "suggestion": "建议确认是否开启「卸载二级索引」、适当增大提交窗口 (commit_bytes_mb) 或提升目标写入并发；若为星环表，请检查是否降级到了 UNION ALL 或单分区锁争用。",
                 }
             )
-        elif read_share >= 0.68 and phase_ms["extract_ms"] >= 1000 and phase_ms["backpressure_wait_ms"] < max(200, int(wall_ms * 0.05)):
+        elif is_reader_bound:
             findings.append(
                 {
                     "code": "READER_BOUND",
                     "severity": "medium",
                     "title": "源端查询/抽取为主要瓶颈 (Reader-Bound)",
-                    "evidence": f"源端读取累计 {phase_ms['extract_ms']:,} ms (占读写 {read_share * 100:.0f}%)，下游写入反压极低。",
-                    "suggestion": "建议在「映射与切片」中检查分片策略（避免单流全表扫描）、核对 WHERE 条件是否命中源表分区/索引，或提高读并发 (R)。",
+                    "evidence": (
+                        f"源端读取累计 {phase_ms['extract_ms']:,} ms ({eff_r_conc} 路等效单路 {int(round(norm_extract_ms)):,} ms，"
+                        f"占等效读写 {norm_read_share * 100:.0f}%)，下游 {eff_w_conc} 路写入平均利用率 {writer_busy_ratio * 100:.0f}% 且反压/积压极低。"
+                    ),
+                    "suggestion": "建议在「映射与切片」中检查分片策略（避免单流全表扫描）、核对 WHERE 条件是否命中源表分区/分桶/索引，或提高读并发 (R)。",
                 }
             )
 

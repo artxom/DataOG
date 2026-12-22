@@ -2970,14 +2970,24 @@ class DataMigratorService:
                     with live.lock:
                         live.table_states[t_idx]["index_backup_id"] = idx_backup_id
                     if tracer.enabled:
-                        tracer.record_op(
-                            "INFO",
-                            "index_drop",
-                            "drop_secondary_indexes",
-                            f"二级索引卸载完成 (backup_id={idx_backup_id or 'none'})",
-                            table_key=tplan["table_key"],
-                            duration_ms=int((time.perf_counter() - idx_drop_t0) * 1000),
-                        )
+                        if bk.get("skipped"):
+                            tracer.record_op(
+                                "DEBUG",
+                                "index_drop",
+                                "drop_secondary_indexes",
+                                str(bk.get("skip_reason") or "当前目标方言跳过二级索引卸载"),
+                                table_key=tplan["table_key"],
+                                duration_ms=int((time.perf_counter() - idx_drop_t0) * 1000),
+                            )
+                        else:
+                            tracer.record_op(
+                                "INFO",
+                                "index_drop",
+                                "drop_secondary_indexes",
+                                f"二级索引卸载完成 (backup_id={idx_backup_id or 'none'})",
+                                table_key=tplan["table_key"],
+                                duration_ms=int((time.perf_counter() - idx_drop_t0) * 1000),
+                            )
                     if idx_backup_id:
                         live.add_log(
                             "INFO",

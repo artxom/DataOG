@@ -810,22 +810,26 @@ def format_diagnostic_report_text(
         if shown_shards:
             _sec(f"最慢/异常分片画像 Top {len(shown_shards)} (Shard Profiles)")
             if is_md:
-                lines.append("| 表 / 分片 | 状态 | 总耗时(ms) | 建连/池 | 源读 | 写批 | 提交 | 反压 | 锁等 | 盘中转 | 重试 | 行数 |")
+                lines.append("| 表 / 分片 | 状态 | 总耗时(ms) | 建连/池 | 源读(含解码) | 写批 | 提交 | 反压 | 锁等 | 盘中转 | 重试 | 行数 |")
                 lines.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
                 for sp in shown_shards:
                     t_lbl = f"{sp.get('table_key') or '-'} / {sp.get('label') or ('#' + str(sp.get('shard_idx', '')))}"
                     conn_ms = int(sp.get("connect_ms") or 0) + int(sp.get("pool_wait_ms") or 0)
                     spill_ms = int(sp.get("spill_write_ms") or 0) + int(sp.get("spill_read_ms") or 0)
+                    dec_ms = int(sp.get("decode_ms") or 0)
+                    read_cell = f"{int(sp.get('read_ms') or 0):,}" + (f" (解码 {dec_ms:,})" if dec_ms > 0 else "")
                     lines.append(
-                        f"| `{t_lbl}` | {sp.get('status') or '-'} | {int(sp.get('elapsed_ms') or 0):,} | {conn_ms:,} | {int(sp.get('read_ms') or 0):,} | {int(sp.get('write_ms') or 0):,} | {int(sp.get('commit_ms') or 0):,} | {int(sp.get('backpressure_wait_ms') or 0):,} | {int(sp.get('lock_wait_ms') or 0):,} | {spill_ms:,} | {int(sp.get('retries') or 0)} | {int(sp.get('rows_done') or 0):,} |"
+                        f"| `{t_lbl}` | {sp.get('status') or '-'} | {int(sp.get('elapsed_ms') or 0):,} | {conn_ms:,} | {read_cell} | {int(sp.get('write_ms') or 0):,} | {int(sp.get('commit_ms') or 0):,} | {int(sp.get('backpressure_wait_ms') or 0):,} | {int(sp.get('lock_wait_ms') or 0):,} | {spill_ms:,} | {int(sp.get('retries') or 0)} | {int(sp.get('rows_done') or 0):,} |"
                     )
             else:
                 for sp in shown_shards:
                     t_lbl = f"{sp.get('table_key') or '-'} / {sp.get('label') or ('#' + str(sp.get('shard_idx', '')))}"
                     conn_ms = int(sp.get("connect_ms") or 0) + int(sp.get("pool_wait_ms") or 0)
                     spill_ms = int(sp.get("spill_write_ms") or 0) + int(sp.get("spill_read_ms") or 0)
+                    dec_ms = int(sp.get("decode_ms") or 0)
+                    dec_seg = f" decode={dec_ms}ms" if dec_ms > 0 else ""
                     lines.append(
-                        f"- [{t_lbl}] status={sp.get('status') or '-'} total={int(sp.get('elapsed_ms') or 0)}ms (conn={conn_ms}ms read={int(sp.get('read_ms') or 0)}ms write={int(sp.get('write_ms') or 0)}ms commit={int(sp.get('commit_ms') or 0)}ms bp={int(sp.get('backpressure_wait_ms') or 0)}ms lock={int(sp.get('lock_wait_ms') or 0)}ms spill={spill_ms}ms) retries={int(sp.get('retries') or 0)} rows={int(sp.get('rows_done') or 0):,}"
+                        f"- [{t_lbl}] status={sp.get('status') or '-'} total={int(sp.get('elapsed_ms') or 0)}ms (conn={conn_ms}ms read={int(sp.get('read_ms') or 0)}ms{dec_seg} write={int(sp.get('write_ms') or 0)}ms commit={int(sp.get('commit_ms') or 0)}ms bp={int(sp.get('backpressure_wait_ms') or 0)}ms lock={int(sp.get('lock_wait_ms') or 0)}ms spill={spill_ms}ms) retries={int(sp.get('retries') or 0)} rows={int(sp.get('rows_done') or 0):,}"
                     )
                     if sp.get("error_msg"):
                         lines.append(f"  错误: {sp['error_msg']}")

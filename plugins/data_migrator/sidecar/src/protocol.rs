@@ -304,6 +304,16 @@ impl Emitter {
         }
     }
 
+    pub fn flush(&self) {
+        if self.quiet {
+            return;
+        }
+        if let Ok(mut w) = self.out.lock() {
+            let _ = w.flush();
+        }
+        let _ = io::stdout().flush();
+    }
+
     pub fn emit_phase(&self, phase: &str, detail: &str) {
         self.emit(&json!({
             "event": "phase",

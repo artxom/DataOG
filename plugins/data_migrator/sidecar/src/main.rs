@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::process;
 use std::time::Instant;
 
@@ -81,9 +81,11 @@ fn main() {
                     "pg_dws_multi_cn_round_robin_and_partition_groups",
                     "inceptor_thrift_paginated_streaming",
                     "inceptor_zero_ast_columnar_fetch",
+                    "inceptor_zero_ast_legacy_rows_fetch",
                     "inceptor_vector_explode_bulk",
                     "inceptor_hyper_vector_sparse_8mb",
                     "inceptor_v12_staggered_partition_guard",
+                    "inceptor_v16_parallel_pool",
                     "inceptor_warm_session_pool",
                     "inceptor_tablesample_bucket_parallel",
                     "hybrid_ram_disk_spill",
@@ -351,11 +353,17 @@ fn run_serve_ipc() -> Result<(), String> {
 
     let done_evt = execute_job_envelope(&envelope, &emitter, &cancel);
     emitter.emit(&done_evt);
+    emitter.flush();
 
-    if !done_evt.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) && !cancel.is_aborted() {
-        return Err("迁移作业存在失败分片".to_string());
+    let ok = done_evt.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !ok && !cancel.is_aborted() {
+        eprintln!("迁移作业存在失败分片");
+        let _ = io::stderr().flush();
+        process::exit(1);
     }
-    Ok(())
+    let _ = io::stderr().flush();
+    // Explicit immediate exit prevents detached stdin watcher thread from delaying Windows process teardown.
+    process::exit(0);
 }
 
 fn render_vars(raw: &str, vars: &HashMap<String, String>) -> String {

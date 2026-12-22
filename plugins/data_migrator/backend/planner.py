@@ -1009,8 +1009,8 @@ def _parse_inceptor_describe_formatted_with_types(
         if not any(cells):
             continue
         c0 = cells[0]
-        k0 = c0.lower().rstrip(":")
-        k1 = cells[1].lower().rstrip(":") if len(cells) > 1 else ""
+        k0 = c0.lower().rstrip(":").strip()
+        k1 = cells[1].lower().rstrip(":").strip() if len(cells) > 1 else ""
         v1 = cells[1] if len(cells) > 1 else ""
         v2 = cells[2] if len(cells) > 2 else ""
         if c0.startswith("#"):
@@ -1024,14 +1024,14 @@ def _parse_inceptor_describe_formatted_with_types(
             clean_c = c0.strip("`\" ")
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_$]*", clean_c):
                 col_types.setdefault(clean_c.lower(), v1)
-        if k0 == "num buckets" and v1:
+        if k0 in ("num buckets", "num_buckets") and v1:
             try:
                 val = int(v1)
                 if val >= 2:
                     num_buckets = val
             except ValueError:
                 pass
-        elif k1 == "num buckets" and v2:
+        elif k1 in ("num buckets", "num_buckets") and v2:
             try:
                 val = int(v2)
                 if val >= 2:
@@ -1055,6 +1055,55 @@ def _parse_inceptor_describe_formatted(rows: Sequence[Sequence[Any]]) -> Tuple[i
     """从 Inceptor `DESCRIBE FORMATTED` 输出提取 (num_buckets, estimated_rows)."""
     nb, est, _ = _parse_inceptor_describe_formatted_with_types(rows)
     return nb, est
+
+
+def _parse_inceptor_buckets_from_ddl(ddl_text: str) -> int:
+    """从 `SHOW CREATE TABLE` DDL 兜底提取 CLUSTERED BY ... INTO N BUCKETS 分桶数（忽略引号字面量与行/块注释）."""
+    txt = str(ddl_text or "")
+    if not txt:
+        return 0
+    # 剥离单/双引号字符串与行/块注释，防止列 COMMENT 中含 'INTO 8 BUCKETS' 或 /* ... */ 误命中
+    cleaned_parts: List[str] = []
+    i = 0
+    n = len(txt)
+    while i < n:
+        ch = txt[i]
+        if ch in ("'", '"'):
+            quote = ch
+            cleaned_parts.append(" ")
+            i += 1
+            while i < n:
+                if txt[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if txt[i] == quote:
+                    if i + 1 < n and txt[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+        elif ch == "-" and i + 1 < n and txt[i + 1] == "-":
+            while i < n and txt[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and txt[i + 1] == "*":
+            cleaned_parts.append(" ")
+            i += 2
+            while i + 1 < n and not (txt[i] == "*" and txt[i + 1] == "/"):
+                i += 1
+            i = i + 2 if i + 1 < n else n
+        else:
+            cleaned_parts.append(ch)
+            i += 1
+    scrubbed = "".join(cleaned_parts)
+    m = re.search(r"\bCLUSTERED\s+BY\b[\s\S]*?\bINTO\s+(\d+)\s+BUCKETS\b", scrubbed, re.IGNORECASE)
+    if not m:
+        return 0
+    try:
+        val = int(m.group(1))
+        return val if val >= 2 else 0
+    except ValueError:
+        return 0
 
 
 def _parse_inceptor_range_or_list_ddl(
@@ -1211,8 +1260,11 @@ def probe_source_table_stats(
             if dt == "INCEPTOR":
                 if hasattr(conn, "execute_query"):
                     # 先轻量读取 DESCRIBE FORMATTED 获取分桶数、统计行数与分区键真实数据类型（DATE / INT / STRING）
+                    # 放宽至 max_rows=2000，确保数百列超宽表也能完整读到底部的 Detailed Table / Storage Information
+                    desc_rows_count = 0
                     try:
-                        drows = conn.execute_query(f"DESCRIBE FORMATTED {fq}", max_rows=400) or []
+                        drows = conn.execute_query(f"DESCRIBE FORMATTED {fq}", max_rows=2000) or []
+                        desc_rows_count = len(drows)
                         nb, est_r, desc_types = _parse_inceptor_describe_formatted_with_types(drows)
                         if nb >= 2:
                             stats["inceptor_num_buckets"] = nb
@@ -1297,17 +1349,27 @@ def probe_source_table_stats(
                     except Exception:
                         pass
 
-                    # 若非单值分区（如星环 ArgoDB Holodesk / Stargate RANGE 或 LIST 分区表），零扫表读取 SHOW CREATE TABLE 切片
-                    if not stats["inceptor_partitions"]:
+                    # 若非单值分区（如星环 ArgoDB Holodesk / Stargate RANGE 或 LIST 分区表，或宽表分桶未命中），
+                    # 零扫表读取 SHOW CREATE TABLE 提取 RANGE/LIST 分区与 CLUSTERED BY ... INTO N BUCKETS 兜底
+                    need_ddl_probe = (not stats["inceptor_partitions"]) or (
+                        stats["inceptor_num_buckets"] < 2 and desc_rows_count >= 2000
+                    )
+                    if need_ddl_probe:
                         try:
-                            crows = conn.execute_query(f"SHOW CREATE TABLE {fq}", max_rows=500) or []
+                            crows = conn.execute_query(f"SHOW CREATE TABLE {fq}", max_rows=2000) or []
                             ddl_lines = [str(r[0]) for r in crows if r and r[0] is not None]
                             if ddl_lines:
-                                rng_info, lst_info = _parse_inceptor_range_or_list_ddl("\n".join(ddl_lines), col_types_low)
-                                if rng_info:
-                                    stats["inceptor_range_info"] = rng_info
-                                elif lst_info:
-                                    stats["inceptor_list_info"] = lst_info
+                                ddl_full = "\n".join(ddl_lines)
+                                if not stats["inceptor_partitions"]:
+                                    rng_info, lst_info = _parse_inceptor_range_or_list_ddl(ddl_full, col_types_low)
+                                    if rng_info:
+                                        stats["inceptor_range_info"] = rng_info
+                                    elif lst_info:
+                                        stats["inceptor_list_info"] = lst_info
+                                if stats["inceptor_num_buckets"] < 2:
+                                    ddl_nb = _parse_inceptor_buckets_from_ddl(ddl_full)
+                                    if ddl_nb >= 2:
+                                        stats["inceptor_num_buckets"] = ddl_nb
                         except Exception:
                             pass
                 return stats
