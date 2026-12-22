@@ -250,6 +250,112 @@ where
     Ok(())
 }
 
+/// Zero-allocation-per-cell RFC-4180 PostgreSQL `COPY (FORMAT csv, NULL '\N')` parser.
+/// Reuses a single flat UTF-8 scratch buffer and cell-span vector across all rows, passing
+/// `&[Option<&str>]` to `on_row` with 100% parity to `for_each_pg_csv_row`.
+pub fn for_each_pg_csv_row_borrowed<F>(data: &[u8], mut on_row: F) -> Result<(), String>
+where
+    F: FnMut(&[Option<&str>]) -> Result<(), String>,
+{
+    let n = data.len();
+    let mut i = 0usize;
+    let mut row_scratch: Vec<u8> = Vec::with_capacity(4096);
+    let mut cell_spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(64);
+
+    while i < n {
+        if data[i] == b'\n' || data[i] == b'\r' {
+            if data[i] == b'\r' && i + 1 < n && data[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        row_scratch.clear();
+        cell_spans.clear();
+        loop {
+            let start = row_scratch.len();
+            let was_quoted = if i < n && data[i] == b'"' {
+                i += 1;
+                while i < n {
+                    if data[i] == b'"' {
+                        if i + 1 < n && data[i + 1] == b'"' {
+                            row_scratch.push(b'"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        row_scratch.push(data[i]);
+                        i += 1;
+                    }
+                }
+                true
+            } else {
+                let raw_start = i;
+                while i < n && data[i] != b',' && data[i] != b'\n' && data[i] != b'\r' {
+                    i += 1;
+                }
+                row_scratch.extend_from_slice(&data[raw_start..i]);
+                false
+            };
+
+            let end = row_scratch.len();
+            if !was_quoted && &row_scratch[start..end] == b"\\N" {
+                row_scratch.truncate(start);
+                cell_spans.push(None);
+            } else {
+                if std::str::from_utf8(&row_scratch[start..end]).is_err() {
+                    let lossy = String::from_utf8_lossy(&row_scratch[start..end]).into_owned();
+                    row_scratch.truncate(start);
+                    row_scratch.extend_from_slice(lossy.as_bytes());
+                }
+                let final_end = row_scratch.len();
+                cell_spans.push(Some((start, final_end)));
+            }
+
+            if i < n && data[i] == b',' {
+                i += 1;
+                continue;
+            }
+            if i < n && data[i] == b'\r' {
+                i += 1;
+                if i < n && data[i] == b'\n' {
+                    i += 1;
+                }
+            } else if i < n && data[i] == b'\n' {
+                i += 1;
+            }
+            break;
+        }
+
+        // Every non-NULL cell span in `row_scratch` is guaranteed valid UTF-8 on char boundaries.
+        let row_str = std::str::from_utf8(&row_scratch).unwrap_or("");
+        if cell_spans.len() <= 512 {
+            let mut stack_refs: [Option<&str>; 512] = [None; 512];
+            for (idx, span) in cell_spans.iter().enumerate() {
+                if let Some((s, e)) = *span {
+                    stack_refs[idx] = Some(row_str.get(s..e).unwrap_or(""));
+                }
+            }
+            on_row(&stack_refs[..cell_spans.len()])?;
+        } else {
+            let mut dyn_refs: Vec<Option<&str>> = Vec::with_capacity(cell_spans.len());
+            for span in &cell_spans {
+                match *span {
+                    None => dyn_refs.push(None),
+                    Some((s, e)) => {
+                        dyn_refs.push(Some(row_str.get(s..e).unwrap_or("")));
+                    }
+                }
+            }
+            on_row(&dyn_refs)?;
+        }
+    }
+    Ok(())
+}
+
 /// High-speed RFC-4180 quote-aware CSV byte accumulator & splitter.
 /// Guarantees chunk splits happen strictly on unquoted `\n` boundaries and counts rows accurately
 /// even when quoted text columns contain embedded newlines or escaped `""` quotes.
@@ -543,5 +649,47 @@ mod tests {
         })
         .unwrap();
         assert_eq!(parsed, vec![vec![Some(String::new())], vec![None]]);
+    }
+
+    #[test]
+    fn test_for_each_pg_csv_row_borrowed_parity_and_wide_table() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"1,\\N,\"\\N\",\"a\"\"b,c\nd\",,plain_utf8_\xE4\xB8\xAD\xE6\x96\x87\r\n");
+        raw.extend_from_slice(b"\"\"\n");
+        raw.extend_from_slice(b"\\N\n");
+        raw.extend_from_slice(b"bad_utf8_\xff\xfe,ok\n");
+        // Wide 300-column row (zero-alloc stack fast path <= 512 cols)
+        let wide_line = (0..300)
+            .map(|i| if i % 7 == 0 { "\\N".to_string() } else { format!("c{}", i) })
+            .collect::<Vec<_>>()
+            .join(",");
+        raw.extend_from_slice(wide_line.as_bytes());
+        raw.push(b'\n');
+        // Ultra-wide >512-column row (600 cols) exercising dynamic Vec fallback path
+        let ultra_wide_line = (0..600)
+            .map(|i| if i % 11 == 0 { "\\N".to_string() } else { format!("u{}", i) })
+            .collect::<Vec<_>>()
+            .join(",");
+        raw.extend_from_slice(ultra_wide_line.as_bytes());
+        raw.push(b'\n');
+
+        let mut owned_rows: Vec<Vec<Option<String>>> = Vec::new();
+        for_each_pg_csv_row(&raw, |r| {
+            owned_rows.push(r);
+            Ok(())
+        })
+        .unwrap();
+
+        let mut borrowed_rows: Vec<Vec<Option<String>>> = Vec::new();
+        for_each_pg_csv_row_borrowed(&raw, |r| {
+            borrowed_rows.push(r.iter().map(|c| c.map(|s| s.to_string())).collect());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(borrowed_rows, owned_rows);
+        assert_eq!(borrowed_rows.len(), 6);
+        assert_eq!(borrowed_rows[4].len(), 300);
+        assert_eq!(borrowed_rows[5].len(), 600);
     }
 }

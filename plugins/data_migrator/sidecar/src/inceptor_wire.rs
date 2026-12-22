@@ -2,20 +2,19 @@
 //!
 //! Features:
 //! - Full transport auto-negotiation: SASL PLAIN / NOSASL UNFRAMED / NOSASL FRAMED
-//! - Protocol version auto-negotiation: V5 -> V6 -> V4 -> V3 -> V1 -> V7 -> V8
-//! - True paginated streaming `FetchResults` loop (zero 5M/single-page truncation, O(1) memory)
-//! - Columnar `TRowSet` decoding with exact `TColumn.nulls` bitmask handling (NULLs never become 0 or "")
-//! - Row-based `TRowSet` compatibility for older Hive/Inceptor servers
-//! - Multi-host failover + TCP Keepalive + instant `CancelOperation` / socket shutdown on `force_abort`
-//! - Batched `INSERT INTO ... VALUES` writer with byte-bounded SQL packet sizing & `MERGE INTO` staging upsert
+//! - Protocol version auto-negotiation: V6 -> V7 -> V8 -> V5 -> V4 -> V3 -> V1 (prefers columnar V6+)
+//! - True paginated streaming `FetchResults` loop (up to 50k rows/page, reused recv_buf, O(1) memory)
+//! - Zero-AST single-pass decoding for BOTH columnar `TRowSet.columns` (exact `nulls` bitmask) AND legacy row-oriented `TRowSet.rows`
+//! - Multi-host failover + TCP Keepalive + instant `CancelOperation` / socket shutdown on `force_abort` + parallel fast `CloseSession`
+//! - Zero-copy vectored RPC send + CompactRows arena + 8MB Hyper-Vector `LATERAL VIEW explode` writer with `MERGE INTO` staging upsert
 
 use crate::diag::{DiagTracer, ShardMetrics};
-use crate::masking::{for_each_pg_csv_row, write_pg_csv_cell_bytes, write_pg_csv_row};
+use crate::masking::{for_each_pg_csv_row_borrowed, write_pg_csv_cell_bytes};
 use crate::pg_wire::parse_host_port_candidates;
 use crate::protocol::{CancelCoordinator, EndpointConfig, TargetColumnSpec};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::json;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -357,6 +356,7 @@ pub struct InceptorConn {
     failed_set_notes: Vec<String>,
     local_table_state: Arc<InceptorTableWriteState>,
     diag: Option<(DiagTracer, Arc<ShardMetrics>)>,
+    recv_buf: Vec<u8>,
 }
 
 struct PoolInner {
@@ -525,6 +525,30 @@ impl InceptorConnPool {
             ));
         }
 
+        // Lightweight cold-connect startup jitter (0..225ms) prevents 16-way SASL/OpenSession stampedes
+        // without shredding initial batch sizes. Warm pool hits pay 0ms.
+        if slot > 0 && self.max_permits > 1 {
+            let jitter_ms = ((slot % 16) as u64) * 15;
+            let deadline = Instant::now() + Duration::from_millis(jitter_ms);
+            while Instant::now() < deadline {
+                if cancel.is_aborted() {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.active_checked_out = g.active_checked_out.saturating_sub(1);
+                        self.cv.notify_one();
+                    }
+                    return Err("任务已强行中止".to_string());
+                }
+                if self.is_fatal() {
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.active_checked_out = g.active_checked_out.saturating_sub(1);
+                        self.cv.notify_one();
+                    }
+                    return Err("__PEER_FATAL_ABORT__".to_string());
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+
         let conn_t0 = Instant::now();
         let hint = self.negotiated_hint.lock().ok().and_then(|g| *g);
         match InceptorConn::connect_with_slot_and_hint(&self.ep, self.timeout_sec, slot, hint) {
@@ -553,6 +577,33 @@ impl InceptorConnPool {
                 }
                 Err(e)
             }
+        }
+    }
+}
+
+impl Drop for InceptorConnPool {
+    fn drop(&mut self) {
+        let conns: Vec<InceptorConn> = match self.inner.lock() {
+            Ok(mut g) => std::mem::take(&mut g.idle),
+            Err(p) => std::mem::take(&mut p.into_inner().idle),
+        };
+        if conns.is_empty() {
+            return;
+        }
+        if conns.len() == 1 {
+            for mut c in conns {
+                c.close_session_fast(Duration::from_millis(400));
+            }
+            return;
+        }
+        let mut handles = Vec::with_capacity(conns.len());
+        for mut c in conns {
+            handles.push(thread::spawn(move || {
+                c.close_session_fast(Duration::from_millis(400));
+            }));
+        }
+        for h in handles {
+            let _ = h.join();
         }
     }
 }
@@ -674,7 +725,9 @@ impl InceptorConn {
                 framing_candidates.push(f);
             }
         }
-        let default_protos: [i32; 7] = [4, 5, 3, 2, 0, 6, 7];
+        // Prefer HS2 V6+ (5=V6, 6=V7, 7=V8) for compact columnar TRowSet.columns;
+        // seamlessly fall back to legacy row-oriented V5/V4/V3/V1 (4, 3, 2, 0) on older clusters.
+        let default_protos: [i32; 7] = [5, 6, 7, 4, 3, 2, 0];
         let mut proto_candidates: Vec<i32> = Vec::with_capacity(7);
         if let Some((_, hp)) = hint {
             proto_candidates.push(hp);
@@ -725,6 +778,7 @@ impl InceptorConn {
                         failed_set_notes: Vec::new(),
                         local_table_state: Arc::new(InceptorTableWriteState::new()),
                         diag: None,
+                        recv_buf: Vec::new(),
                     };
 
                     if framing == FramingMode::Sasl {
@@ -786,10 +840,10 @@ impl InceptorConn {
         }))
     }
 
-    fn recv_exact(&mut self, n: usize) -> Result<Vec<u8>, String> {
-        let mut buf = vec![0u8; n];
+    fn recv_exact_fixed<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let mut buf = [0u8; N];
         let mut pos = 0usize;
-        while pos < n {
+        while pos < N {
             match self.sock.read(&mut buf[pos..]) {
                 Ok(0) => {
                     self.transport_broken = true;
@@ -806,26 +860,52 @@ impl InceptorConn {
         Ok(buf)
     }
 
+    /// Reuses `self.recv_buf` across RPC frames to eliminate multi-MB zero-page allocation & VirtualAlloc thrash.
+    fn recv_exact_into_buf(&mut self, n: usize) -> Result<(), String> {
+        // Reclaim oversized buffer only if a freak >64MB page was followed by a small control response.
+        if self.recv_buf.capacity() > 64 * 1024 * 1024 && n <= 4 * 1024 * 1024 {
+            self.recv_buf = Vec::with_capacity(n.max(256 * 1024));
+        }
+        self.recv_buf.resize(n, 0);
+        let mut pos = 0usize;
+        while pos < n {
+            match self.sock.read(&mut self.recv_buf[pos..n]) {
+                Ok(0) => {
+                    self.transport_broken = true;
+                    return Err("星环 Inceptor 读取断开: unexpected eof".to_string());
+                }
+                Ok(k) => pos += k,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.transport_broken = true;
+                    return Err(format!("星环 Inceptor 读取断开: {}", e));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn send_sasl_msg(&mut self, status: u8, payload: &[u8]) -> Result<(), String> {
-        let mut frame = Vec::with_capacity(5 + payload.len());
-        frame.push(status);
-        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        frame.extend_from_slice(payload);
-        self.sock
-            .write_all(&frame)
-            .and_then(|_| self.sock.flush())
+        let mut hdr = [0u8; 5];
+        hdr[0] = status;
+        hdr[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        write_all_slices(&mut self.sock, &[&hdr, payload])
             .map_err(|e| format!("发送星环 Inceptor SASL 帧失败: {}", e))
     }
 
     fn recv_sasl_msg(&mut self) -> Result<(u8, Vec<u8>), String> {
-        let hdr = self.recv_exact(5)?;
+        let hdr = self.recv_exact_fixed::<5>()?;
         let status = hdr[0];
         let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
         if len > 16 * 1024 * 1024 {
             return Err(format!("星环 Inceptor SASL 响应帧过大: {}", len));
         }
-        let payload = if len > 0 { self.recv_exact(len)? } else { Vec::new() };
-        Ok((status, payload))
+        if len > 0 {
+            self.recv_exact_into_buf(len)?;
+            Ok((status, self.recv_buf.clone()))
+        } else {
+            Ok((status, Vec::new()))
+        }
     }
 
     fn perform_sasl_plain_handshake(&mut self, user: &str, pwd: &str) -> Result<(), String> {
@@ -854,31 +934,95 @@ impl InceptorConn {
         }
     }
 
-    fn send_rpc(&mut self, method_name: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+    /// Zero-copy vectored Thrift RPC send + reused `self.recv_buf` response reader.
+    /// Eliminates 3x multi-MB send buffer clones on 8MB `LATERAL VIEW explode` SQLs and reuses
+    /// a warm receive buffer across `FetchResults` pages.
+    fn send_rpc_slices_into(&mut self, method_name: &str, body_parts: &[&[u8]]) -> Result<(), String> {
         self.seq_id = self.seq_id.wrapping_add(1);
         let name_b = method_name.as_bytes();
-        let mut msg = Vec::with_capacity(16 + name_b.len() + body.len());
-        msg.extend_from_slice(&THRIFT_CALL_VERSION_1.to_be_bytes());
-        msg.extend_from_slice(&(name_b.len() as u32).to_be_bytes());
-        msg.extend_from_slice(name_b);
-        msg.extend_from_slice(&self.seq_id.to_be_bytes());
-        msg.extend_from_slice(body);
-        msg.push(T_STOP);
+        let body_len: usize = body_parts.iter().map(|p| p.len()).sum();
+        let msg_len = 12usize
+            .saturating_add(name_b.len())
+            .saturating_add(body_len)
+            .saturating_add(1);
+
+        let is_framed = matches!(self.framing, FramingMode::Sasl | FramingMode::Framed);
+        // Coalesce small RPCs (<= 8 KB: OpenSession, FetchResults, CloseOperation, CloseSession) into
+        // a single write_all buffer so Windows TcpStream (where write_vectored defaults to 1 slice per
+        // syscall) never fragments a small RPC into 3-5 TCP_NODELAY micro-packets.
+        if msg_len <= 8192 {
+            let mut single = Vec::with_capacity((if is_framed { 4 } else { 0 }) + msg_len);
+            if is_framed {
+                single.extend_from_slice(&(msg_len as u32).to_be_bytes());
+            }
+            single.extend_from_slice(&THRIFT_CALL_VERSION_1.to_be_bytes());
+            single.extend_from_slice(&(name_b.len() as u32).to_be_bytes());
+            single.extend_from_slice(name_b);
+            single.extend_from_slice(&self.seq_id.to_be_bytes());
+            for &p in body_parts {
+                single.extend_from_slice(p);
+            }
+            single.push(T_STOP);
+            self.sock
+                .write_all(&single)
+                .and_then(|_| self.sock.flush())
+                .map_err(|e| {
+                    self.transport_broken = true;
+                    format!("发送星环 Inceptor RPC ({}) 失败: {}", method_name, e)
+                })?;
+        } else {
+            // Large RPC (e.g. 6-8 MB ExecuteStatement SQL): fold tiny leading/trailing framing parts
+            // into `hdr` / `tail` while transmitting the multi-MB payload slice zero-copy.
+            let mut first_large = 0usize;
+            let mut lead_extra = 0usize;
+            while first_large < body_parts.len() && body_parts[first_large].len() <= 4096 {
+                lead_extra += body_parts[first_large].len();
+                first_large += 1;
+            }
+            let mut last_large_end = body_parts.len();
+            let mut tail_extra = 0usize;
+            while last_large_end > first_large && body_parts[last_large_end - 1].len() <= 4096 {
+                last_large_end -= 1;
+                tail_extra += body_parts[last_large_end].len();
+            }
+
+            let mut hdr = Vec::with_capacity(20 + name_b.len() + lead_extra);
+            if is_framed {
+                hdr.extend_from_slice(&(msg_len as u32).to_be_bytes());
+            }
+            hdr.extend_from_slice(&THRIFT_CALL_VERSION_1.to_be_bytes());
+            hdr.extend_from_slice(&(name_b.len() as u32).to_be_bytes());
+            hdr.extend_from_slice(name_b);
+            hdr.extend_from_slice(&self.seq_id.to_be_bytes());
+            for &p in &body_parts[..first_large] {
+                hdr.extend_from_slice(p);
+            }
+
+            let mut tail = Vec::with_capacity(tail_extra + 1);
+            for &p in &body_parts[last_large_end..] {
+                tail.extend_from_slice(p);
+            }
+            tail.push(T_STOP);
+
+            let mut all_parts: Vec<&[u8]> = Vec::with_capacity((last_large_end - first_large) + 2);
+            all_parts.push(&hdr);
+            for &p in &body_parts[first_large..last_large_end] {
+                if !p.is_empty() {
+                    all_parts.push(p);
+                }
+            }
+            all_parts.push(&tail);
+
+            write_all_slices(&mut self.sock, &all_parts).map_err(|e| {
+                self.transport_broken = true;
+                format!("发送星环 Inceptor RPC ({}) 失败: {}", method_name, e)
+            })?;
+        }
 
         match self.framing {
             FramingMode::Sasl | FramingMode::Framed => {
-                let mut framed = Vec::with_capacity(4 + msg.len());
-                framed.extend_from_slice(&(msg.len() as u32).to_be_bytes());
-                framed.extend_from_slice(&msg);
-                self.sock
-                    .write_all(&framed)
-                    .and_then(|_| self.sock.flush())
-                    .map_err(|e| {
-                        self.transport_broken = true;
-                        format!("发送星环 Inceptor RPC ({}) 失败: {}", method_name, e)
-                    })?;
-                let len_b = self.recv_exact(4)?;
-                let frame_len = u32::from_be_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]) as usize;
+                let len_b = self.recv_exact_fixed::<4>()?;
+                let frame_len = u32::from_be_bytes(len_b) as usize;
                 if frame_len == 0 || frame_len > 256 * 1024 * 1024 {
                     self.transport_broken = true;
                     return Err(format!(
@@ -886,31 +1030,27 @@ impl InceptorConn {
                         method_name, frame_len
                     ));
                 }
-                self.recv_exact(frame_len)
+                self.recv_exact_into_buf(frame_len)
             }
             FramingMode::Unframed => {
-                self.sock
-                    .write_all(&msg)
-                    .and_then(|_| self.sock.flush())
-                    .map_err(|e| {
-                        self.transport_broken = true;
-                        format!("发送星环 Inceptor RPC ({}) 失败: {}", method_name, e)
-                    })?;
-                let mut buf = Vec::with_capacity(64 * 1024);
+                self.recv_buf.clear();
+                if self.recv_buf.capacity() < 64 * 1024 {
+                    self.recv_buf.reserve(64 * 1024);
+                }
                 let mut tmp = [0u8; 65536];
                 loop {
                     match self.sock.read(&mut tmp) {
                         Ok(0) => {
                             self.transport_broken = true;
-                            if buf.is_empty() {
+                            if self.recv_buf.is_empty() {
                                 return Err(format!("星环 Inceptor 执行 {} 时连接断开", method_name));
                             }
-                            return Ok(buf);
+                            return Ok(());
                         }
                         Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            if probe_complete_thrift_message(&buf) {
-                                return Ok(buf);
+                            self.recv_buf.extend_from_slice(&tmp[..n]);
+                            if probe_complete_thrift_message(&self.recv_buf) {
+                                return Ok(());
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -936,8 +1076,8 @@ impl InceptorConn {
         write_binary(&mut req, password.as_bytes());
         req.push(T_STOP);
 
-        let resp = self.send_rpc("OpenSession", &req)?;
-        let parsed = parse_thrift_message(&resp)?;
+        self.send_rpc_slices_into("OpenSession", &[&req])?;
+        let parsed = parse_thrift_message(&self.recv_buf)?;
         let res_struct = parsed
             .get(&0)
             .and_then(|v| v.as_struct())
@@ -971,22 +1111,22 @@ impl InceptorConn {
         if self.session_guid.is_empty() {
             return Err("星环 Inceptor 会话尚未初始化".to_string());
         }
-        let mut req = Vec::with_capacity(64 + sql.len());
+        let sql_b = sql.as_bytes();
+        // Zero-copy vectored ExecuteStatement: transmit `sql_b` directly without cloning up to 8MB SQL into req/msg/framed!
+        let mut prefix = Vec::with_capacity(48 + self.session_guid.len() + self.session_secret.len());
         // field 1: TExecuteStatementReq struct
-        write_field_hdr(&mut req, T_STRUCT, 1);
+        write_field_hdr(&mut prefix, T_STRUCT, 1);
         // req.sessionHandle (field 1)
-        write_field_hdr(&mut req, T_STRUCT, 1);
-        write_handle_struct(&mut req, &self.session_guid, &self.session_secret);
-        // req.statement (field 2)
-        write_field_hdr(&mut req, T_STRING, 2);
-        write_binary(&mut req, sql.as_bytes());
-        // req.runAsync (field 4 = false)
-        write_field_hdr(&mut req, T_BOOL, 4);
-        req.push(0);
-        req.push(T_STOP);
+        write_field_hdr(&mut prefix, T_STRUCT, 1);
+        write_handle_struct(&mut prefix, &self.session_guid, &self.session_secret);
+        // req.statement (field 2) header + byte length
+        write_field_hdr(&mut prefix, T_STRING, 2);
+        prefix.extend_from_slice(&(sql_b.len() as u32).to_be_bytes());
+        // req.runAsync (field 4 = false) + T_STOP for TExecuteStatementReq
+        let suffix: [u8; 5] = [T_BOOL, 0, 4, 0, T_STOP];
 
-        let resp = self.send_rpc("ExecuteStatement", &req)?;
-        let parsed = parse_thrift_message(&resp)?;
+        self.send_rpc_slices_into("ExecuteStatement", &[&prefix, sql_b, &suffix])?;
+        let parsed = parse_thrift_message(&self.recv_buf)?;
         let res_struct = parsed
             .get(&0)
             .and_then(|v| v.as_struct())
@@ -1021,7 +1161,22 @@ impl InceptorConn {
         write_field_hdr(&mut req, T_STRUCT, 1);
         req.extend_from_slice(encoded_op);
         req.push(T_STOP);
-        let _ = self.send_rpc("CloseOperation", &req);
+        let _ = self.send_rpc_slices_into("CloseOperation", &[&req]);
+    }
+
+    fn close_session_fast(&mut self, timeout: Duration) {
+        if !self.session_guid.is_empty() && !self.transport_broken {
+            let _ = self.sock.set_read_timeout(Some(timeout));
+            let _ = self.sock.set_write_timeout(Some(timeout));
+            let mut req = Vec::with_capacity(64 + self.session_guid.len() + self.session_secret.len());
+            write_field_hdr(&mut req, T_STRUCT, 1);
+            write_field_hdr(&mut req, T_STRUCT, 1);
+            write_handle_struct(&mut req, &self.session_guid, &self.session_secret);
+            req.push(T_STOP);
+            let _ = self.send_rpc_slices_into("CloseSession", &[&req]);
+        }
+        self.session_guid.clear();
+        let _ = self.sock.shutdown(Shutdown::Both);
     }
 
     pub fn execute_statement_no_result(&mut self, sql: &str) -> Result<(), String> {
@@ -1153,10 +1308,9 @@ impl InceptorConn {
         req.extend_from_slice(&max_rows.max(1).to_be_bytes());
         req.push(T_STOP);
 
-        let resp = self
-            .send_rpc("FetchResults", &req)
+        self.send_rpc_slices_into("FetchResults", &[&req])
             .map_err(|e| format!("Inceptor FetchResults 流读取中断: {}", e))?;
-        let parsed = parse_thrift_message(&resp)?;
+        let parsed = parse_thrift_message(&self.recv_buf)?;
         let res_struct = parsed
             .get(&0)
             .and_then(|v| v.as_struct())
@@ -1170,16 +1324,17 @@ impl InceptorConn {
         Ok(extract_rows_from_rowset(rowset))
     }
 
-    /// Zero-AST direct columnar `FetchResults` -> PG-compatible CSV streaming loop.
-    /// Decodes HiveServer2 `TRowSet` columnar primitives & string slices directly from the Thrift frame
-    /// into `buf` without building per-cell `ThriftVal` or `Vec<Vec<Option<String>>>` heap trees
-    /// (~35x lower peak RSS across concurrent readers and smooth sub-second page pacing).
+    /// Zero-AST single-pass direct `FetchResults` -> PG-compatible CSV streaming loop.
+    /// Decodes BOTH HiveServer2 columnar `TRowSet.columns` (V6+) AND legacy row-oriented `TRowSet.rows` (V5-)
+    /// directly from reused `self.recv_buf` into `buf` with zero per-cell `ThriftVal`/`String` heap trees.
+    #[allow(clippy::too_many_arguments)]
     pub fn stream_query_to_csv<F>(
         &mut self,
         select_sql: &str,
         batch_size: usize,
         chunk_bytes: usize,
         fanout_writers: usize,
+        enable_warmup: bool,
         cancel: &CancelCoordinator,
         mut on_chunk: F,
     ) -> Result<(), String>
@@ -1205,8 +1360,15 @@ impl InceptorConn {
                         0,
                         0,
                         clean_sql,
-                        &format!("Inceptor ExecuteStatement 响应完成 ({} ms, has_result_set={})", exec_ms, v.1),
-                        json!({"has_result_set": v.1}),
+                        &format!(
+                            "Inceptor ExecuteStatement 响应完成 ({} ms, has_result_set={}, {}/{})",
+                            exec_ms, v.1, self.transport_used, self.protocol_used
+                        ),
+                        json!({
+                            "has_result_set": v.1,
+                            "protocol_used": self.protocol_used,
+                            "transport_used": self.transport_used,
+                        }),
                         false,
                     );
                 }
@@ -1226,7 +1388,7 @@ impl InceptorConn {
                         0,
                         clean_sql,
                         &format!("Inceptor ExecuteStatement 失败 ({} ms): {}", exec_ms, e),
-                        Value::Null,
+                        json!({"protocol_used": self.protocol_used, "transport_used": self.transport_used}),
                         false,
                     );
                 }
@@ -1238,13 +1400,15 @@ impl InceptorConn {
             return Ok(());
         }
 
-        // Cap steady FetchResults page size to 25,000 rows (with 2,500-row first-page warmup) to cut RPC RTTs by 40%
-        // while keeping Thrift frames well under 16MB without 50k-row wide-table GC pauses.
-        let steady_limit = (batch_size.clamp(2_000, 25_000)) as i64;
-        let first_page_limit = steady_limit.min(2_500);
+        // Align steady FetchResults page size with batch_size (up to 50,000 rows) now that V6+ columnar
+        // negotiation + zero-AST single-pass decode + reused recv_buf eliminate memory spikes and CPU stalls.
+        let steady_limit = (batch_size.clamp(2_000, 50_000)) as i64;
+        let first_page_limit = steady_limit.min(5_000);
         let target_bytes = chunk_bytes.max(256 * 1024);
         let warmup_bytes = (target_bytes / 8).clamp(128 * 1024, 1024 * 1024);
-        let mut warmup_left = if fanout_writers > 1 {
+        let mut warmup_left = if !enable_warmup {
+            0
+        } else if fanout_writers > 1 {
             (fanout_writers * 2).min(24)
         } else {
             2
@@ -1253,6 +1417,7 @@ impl InceptorConn {
         let mut buf: Vec<u8> = Vec::with_capacity(target_bytes + 64 * 1024);
         let mut rows_in_buf: u64 = 0;
         let mut page_idx: usize = 0;
+        let mut logged_rowset_mode = false;
 
         let loop_res: Result<(), String> = (|| {
             loop {
@@ -1273,8 +1438,7 @@ impl InceptorConn {
                 req.push(T_STOP);
 
                 let fetch_t0 = Instant::now();
-                let resp = self
-                    .send_rpc("FetchResults", &req)
+                self.send_rpc_slices_into("FetchResults", &[&req])
                     .map_err(|e| {
                         let f_ms = fetch_t0.elapsed().as_millis() as u64;
                         if let Some((ref d, ref sm)) = self.diag {
@@ -1288,17 +1452,18 @@ impl InceptorConn {
                                 0,
                                 "",
                                 &format!("FetchResults 第 {} 页读取中断 ({} ms): {}", page_idx, f_ms, e),
-                                json!({"page": page_idx, "req_rows": req_rows}),
+                                json!({"page": page_idx, "req_rows": req_rows, "protocol_used": self.protocol_used}),
                                 false,
                             );
                         }
                         format!("Inceptor FetchResults 流读取中断: {}", e)
                     })?;
                 let rpc_ms = fetch_t0.elapsed().as_millis() as u64;
-                let resp_bytes = resp.len() as u64;
+                let resp_bytes = self.recv_buf.len() as u64;
 
-                let page_rows = decode_fetch_results_direct_to_csv(
-                    &resp,
+                let dec_t0 = Instant::now();
+                let (page_rows, rowset_mode, push_ms) = decode_fetch_results_direct_to_csv(
+                    &self.recv_buf,
                     &mut buf,
                     &mut rows_in_buf,
                     &mut warmup_left,
@@ -1306,9 +1471,17 @@ impl InceptorConn {
                     target_bytes,
                     &mut on_chunk,
                 )?;
+                let dec_and_push_ms = dec_t0.elapsed().as_millis() as u64;
+                let decode_ms = dec_and_push_ms.saturating_sub(push_ms);
                 if let Some((ref d, ref sm)) = self.diag {
                     let total_page_ms = fetch_t0.elapsed().as_millis() as u64;
-                    sm.read_ms.fetch_add(rpc_ms, Ordering::Relaxed);
+                    let active_read_ms = rpc_ms.saturating_add(decode_ms);
+                    if !logged_rowset_mode && page_rows > 0 {
+                        logged_rowset_mode = true;
+                        sm.add_note(format!("源解码: {}/{}", self.protocol_used, rowset_mode));
+                    }
+                    sm.read_ms.fetch_add(active_read_ms, Ordering::Relaxed);
+                    sm.decode_ms.fetch_add(decode_ms, Ordering::Relaxed);
                     sm.batches_read.fetch_add(1, Ordering::Relaxed);
                     sm.rows_read.fetch_add(page_rows, Ordering::Relaxed);
                     sm.bytes_read.fetch_add(resp_bytes, Ordering::Relaxed);
@@ -1317,19 +1490,31 @@ impl InceptorConn {
                         "extract",
                         "inceptor_fetch_page",
                         &sm.label,
-                        rpc_ms,
+                        active_read_ms,
                         page_rows,
                         resp_bytes,
                         "",
                         &format!(
-                            "FetchResults 第 {} 页返回 {} 行 ({:.2} MB, RPC {} ms / 含下推 {} ms)",
+                            "FetchResults 第 {} 页返回 {} 行 ({:.2} MB, {}/{}, RPC {} ms / 解码 {} ms / 含下推 {} ms)",
                             page_idx,
                             page_rows,
                             resp_bytes as f64 / (1024.0 * 1024.0),
+                            self.protocol_used,
+                            rowset_mode,
                             rpc_ms,
+                            decode_ms,
                             total_page_ms
                         ),
-                        json!({"page": page_idx, "req_rows": req_rows, "total_page_ms": total_page_ms}),
+                        json!({
+                            "page": page_idx,
+                            "req_rows": req_rows,
+                            "rpc_ms": rpc_ms,
+                            "decode_ms": decode_ms,
+                            "push_ms": push_ms,
+                            "total_page_ms": total_page_ms,
+                            "protocol_used": self.protocol_used,
+                            "rowset_mode": rowset_mode,
+                        }),
                         true,
                     );
                 }
@@ -1351,17 +1536,65 @@ impl InceptorConn {
 
 impl Drop for InceptorConn {
     fn drop(&mut self) {
-        if !self.session_guid.is_empty() && !self.transport_broken {
-            let _ = self.sock.set_read_timeout(Some(Duration::from_secs(2)));
-            let _ = self.sock.set_write_timeout(Some(Duration::from_secs(2)));
-            let mut req = Vec::with_capacity(64 + self.session_guid.len() + self.session_secret.len());
-            write_field_hdr(&mut req, T_STRUCT, 1);
-            write_field_hdr(&mut req, T_STRUCT, 1);
-            write_handle_struct(&mut req, &self.session_guid, &self.session_secret);
-            req.push(T_STOP);
-            let _ = self.send_rpc("CloseSession", &req);
+        self.close_session_fast(Duration::from_millis(500));
+    }
+}
+
+fn write_all_slices<W: Write>(w: &mut W, slices: &[&[u8]]) -> io::Result<()> {
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    while idx < slices.len() {
+        if off >= slices[idx].len() {
+            idx += 1;
+            off = 0;
+            continue;
+        }
+        let mut io_bufs: [io::IoSlice<'_>; 8] = [
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+            io::IoSlice::new(&[]),
+        ];
+        io_bufs[0] = io::IoSlice::new(&slices[idx][off..]);
+        let mut n_bufs = 1usize;
+        for &s in &slices[idx + 1..] {
+            if n_bufs >= io_bufs.len() {
+                break;
+            }
+            if !s.is_empty() {
+                io_bufs[n_bufs] = io::IoSlice::new(s);
+                n_bufs += 1;
+            }
+        }
+        match w.write_vectored(&io_bufs[..n_bufs]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole vectored buffer",
+                ));
+            }
+            Ok(mut written) => {
+                while written > 0 && idx < slices.len() {
+                    let rem = slices[idx].len() - off;
+                    if written >= rem {
+                        written -= rem;
+                        idx += 1;
+                        off = 0;
+                    } else {
+                        off += written;
+                        written = 0;
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
+    w.flush()
 }
 
 pub fn quote_inceptor_ident(ident: &str) -> String {
@@ -1537,11 +1770,90 @@ fn is_plain_float_num(s: &str) -> bool {
     false
 }
 
+fn is_canonical_plain_decimal(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let start = if b[0] == b'-' { 1 } else { 0 };
+    if start >= b.len() || !b[start].is_ascii_digit() {
+        return false;
+    }
+    let mut i = start;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == b.len() {
+        return true;
+    }
+    if b[i] != b'.' || i + 1 >= b.len() {
+        return false;
+    }
+    b[i + 1..].iter().all(|c| c.is_ascii_digit())
+}
+
+#[inline]
+fn is_canonical_iso_date_bytes(b: &[u8]) -> bool {
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !(b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[5].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[8].is_ascii_digit()
+        && b[9].is_ascii_digit())
+    {
+        return false;
+    }
+    let mo = (b[5] - b'0') * 10 + (b[6] - b'0');
+    let dy = (b[8] - b'0') * 10 + (b[9] - b'0');
+    (1..=12).contains(&mo) && (1..=31).contains(&dy)
+}
+
+fn is_canonical_iso_date(s: &str) -> bool {
+    is_canonical_iso_date_bytes(s.as_bytes())
+}
+
+fn is_canonical_iso_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 19 || b.len() > 29 {
+        return false;
+    }
+    // Check raw bytes (never slice `&s[..10]`, which panics on non-ASCII UTF-8 strings of len 19..=29!).
+    if !is_canonical_iso_date_bytes(&b[..10]) || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    if !(b[11].is_ascii_digit()
+        && b[12].is_ascii_digit()
+        && b[14].is_ascii_digit()
+        && b[15].is_ascii_digit()
+        && b[17].is_ascii_digit()
+        && b[18].is_ascii_digit())
+    {
+        return false;
+    }
+    if b.len() == 19 {
+        return true;
+    }
+    b[19] == b'.' && b.len() >= 21 && b[20..].iter().all(|c| c.is_ascii_digit())
+}
+
 fn is_nan_or_inf_str(s: &str) -> bool {
-    matches!(
-        s.to_lowercase().as_str(),
-        "nan" | "+nan" | "-nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
-    )
+    if s.len() < 3 || s.len() > 9 {
+        return false;
+    }
+    s.eq_ignore_ascii_case("nan")
+        || s.eq_ignore_ascii_case("+nan")
+        || s.eq_ignore_ascii_case("-nan")
+        || s.eq_ignore_ascii_case("inf")
+        || s.eq_ignore_ascii_case("+inf")
+        || s.eq_ignore_ascii_case("-inf")
+        || s.eq_ignore_ascii_case("infinity")
+        || s.eq_ignore_ascii_case("+infinity")
+        || s.eq_ignore_ascii_case("-infinity")
 }
 
 fn normalize_plain_num_str(s: &str) -> String {
@@ -1894,6 +2206,13 @@ fn format_inceptor_partition_literal(cell_opt: Option<&str>, kind: &InceptorColK
         return None;
     }
     if matches!(kind, InceptorColKind::Date) {
+        if is_canonical_iso_date(trimmed) {
+            let mut out = String::with_capacity(12);
+            out.push('\'');
+            out.push_str(trimmed);
+            out.push('\'');
+            return Some(out);
+        }
         let norm = normalize_inceptor_date(trimmed);
         return if norm.is_empty() {
             None
@@ -1902,6 +2221,13 @@ fn format_inceptor_partition_literal(cell_opt: Option<&str>, kind: &InceptorColK
         };
     }
     if matches!(kind, InceptorColKind::Timestamp) {
+        if is_canonical_iso_timestamp(trimmed) {
+            let mut out = String::with_capacity(trimmed.len() + 2);
+            out.push('\'');
+            out.push_str(trimmed);
+            out.push('\'');
+            return Some(out);
+        }
         let norm = normalize_inceptor_timestamp(trimmed);
         return if norm.is_empty() {
             None
@@ -1910,13 +2236,28 @@ fn format_inceptor_partition_literal(cell_opt: Option<&str>, kind: &InceptorColK
         };
     }
     if matches!(kind, InceptorColKind::Boolean) {
-        return match trimmed.to_lowercase().as_str() {
-            "true" | "t" | "1" | "yes" | "y" => Some("true".to_string()),
-            "false" | "f" | "0" | "no" | "n" => Some("false".to_string()),
-            _ => Some(escape_inceptor_sql_literal(trimmed)),
-        };
+        if trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("t")
+            || trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("yes")
+            || trimmed.eq_ignore_ascii_case("y")
+        {
+            return Some("true".to_string());
+        }
+        if trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("f")
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("no")
+            || trimmed.eq_ignore_ascii_case("n")
+        {
+            return Some("false".to_string());
+        }
+        return Some(escape_inceptor_sql_literal(trimmed));
     }
     if kind.is_integer() {
+        if is_plain_int(trimmed) {
+            return Some(trimmed.to_string());
+        }
         let expanded = expand_scientific_decimal(trimmed)?;
         let clean = strip_zero_fraction(&expanded);
         if is_plain_int(clean) {
@@ -1925,12 +2266,26 @@ fn format_inceptor_partition_literal(cell_opt: Option<&str>, kind: &InceptorColK
         return Some(escape_inceptor_sql_literal(clean));
     }
     if matches!(kind, InceptorColKind::Decimal(_)) {
+        if is_canonical_plain_decimal(trimmed) {
+            let mut out = String::with_capacity(trimmed.len() + 2);
+            out.push('\'');
+            out.push_str(trimmed);
+            out.push('\'');
+            return Some(out);
+        }
         let expanded = expand_scientific_decimal(trimmed)?;
         return Some(escape_inceptor_sql_literal(&expanded));
     }
     if matches!(kind, InceptorColKind::Float | InceptorColKind::Double) {
         if is_nan_or_inf_str(trimmed) {
             return None;
+        }
+        if is_canonical_plain_decimal(trimmed) {
+            let mut out = String::with_capacity(trimmed.len() + 2);
+            out.push('\'');
+            out.push_str(trimmed);
+            out.push('\'');
+            return Some(out);
         }
         let norm = normalize_plain_num_str(trimmed);
         return Some(escape_inceptor_sql_literal(&norm));
@@ -3021,18 +3376,48 @@ fn encode_inceptor_vector_cell(cell_opt: Option<&str>, kind: &InceptorColKind, d
                 dst.push('@');
                 return (true, false);
             }
-            match trimmed.to_lowercase().as_str() {
-                "true" | "t" | "1" | "yes" | "y" => {
-                    dst.push_str("true");
-                    (false, false)
+            if trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("t")
+                || trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("yes")
+                || trimmed.eq_ignore_ascii_case("y")
+            {
+                dst.push_str("true");
+                (false, false)
+            } else if trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("f")
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("no")
+                || trimmed.eq_ignore_ascii_case("n")
+            {
+                dst.push_str("false");
+                (false, false)
+            } else if is_safe_vector_plain_token(trimmed) {
+                dst.push_str(trimmed);
+                (false, false)
+            } else {
+                dst.push('@');
+                (true, false)
+            }
+        }
+        InceptorColKind::TinyInt
+        | InceptorColKind::SmallInt
+        | InceptorColKind::Int
+        | InceptorColKind::BigInt => {
+            let trimmed = cell.trim();
+            if is_plain_int(trimmed) {
+                dst.push_str(trimmed);
+                return (false, false);
+            }
+            match expand_scientific_decimal(cell) {
+                None => {
+                    dst.push('@');
+                    (true, false)
                 }
-                "false" | "f" | "0" | "no" | "n" => {
-                    dst.push_str("false");
-                    (false, false)
-                }
-                _ => {
-                    if is_safe_vector_plain_token(trimmed) {
-                        dst.push_str(trimmed);
+                Some(expanded) => {
+                    let clean = strip_zero_fraction(&expanded);
+                    if is_plain_decimal_num(clean) || is_safe_vector_plain_token(clean) {
+                        dst.push_str(clean);
                         (false, false)
                     } else {
                         dst.push('@');
@@ -3041,30 +3426,15 @@ fn encode_inceptor_vector_cell(cell_opt: Option<&str>, kind: &InceptorColKind, d
                 }
             }
         }
-        InceptorColKind::TinyInt
-        | InceptorColKind::SmallInt
-        | InceptorColKind::Int
-        | InceptorColKind::BigInt => match expand_scientific_decimal(cell) {
-            None => {
-                dst.push('@');
-                (true, false)
-            }
-            Some(expanded) => {
-                let clean = strip_zero_fraction(&expanded);
-                if is_plain_decimal_num(clean) || is_safe_vector_plain_token(clean) {
-                    dst.push_str(clean);
-                    (false, false)
-                } else {
-                    dst.push('@');
-                    (true, false)
-                }
-            }
-        },
         InceptorColKind::Float | InceptorColKind::Double => {
             let trimmed = cell.trim();
             if trimmed.is_empty() || is_nan_or_inf_str(trimmed) {
                 dst.push('@');
                 return (true, false);
+            }
+            if is_canonical_plain_decimal(trimmed) {
+                dst.push_str(trimmed);
+                return (false, false);
             }
             let norm = normalize_plain_num_str(trimmed);
             if is_plain_float_num(&norm) || is_safe_vector_plain_token(&norm) {
@@ -3075,21 +3445,31 @@ fn encode_inceptor_vector_cell(cell_opt: Option<&str>, kind: &InceptorColKind, d
                 (true, false)
             }
         }
-        InceptorColKind::Decimal(_) => match expand_scientific_decimal(cell) {
-            Some(expanded) if is_safe_vector_plain_token(&expanded) => {
-                dst.push_str(&expanded);
-                (false, false)
+        InceptorColKind::Decimal(_) => {
+            let trimmed = cell.trim();
+            if is_canonical_plain_decimal(trimmed) {
+                dst.push_str(trimmed);
+                return (false, false);
             }
-            _ => {
-                dst.push('@');
-                (true, false)
+            match expand_scientific_decimal(cell) {
+                Some(expanded) if is_safe_vector_plain_token(&expanded) => {
+                    dst.push_str(&expanded);
+                    (false, false)
+                }
+                _ => {
+                    dst.push('@');
+                    (true, false)
+                }
             }
-        },
+        }
         InceptorColKind::Date => {
             let trimmed = cell.trim();
             if trimmed.is_empty() {
                 dst.push('@');
                 (true, false)
+            } else if is_canonical_iso_date(trimmed) {
+                dst.push_str(trimmed);
+                (false, false)
             } else {
                 let norm = normalize_inceptor_date(trimmed);
                 if is_safe_vector_plain_token(&norm) {
@@ -3106,6 +3486,9 @@ fn encode_inceptor_vector_cell(cell_opt: Option<&str>, kind: &InceptorColKind, d
             if trimmed.is_empty() {
                 dst.push('@');
                 (true, false)
+            } else if is_canonical_iso_timestamp(trimmed) {
+                dst.push_str(trimmed);
+                (false, false)
             } else {
                 let norm = normalize_inceptor_timestamp(trimmed);
                 if is_safe_vector_plain_token(&norm) {
@@ -3183,18 +3566,179 @@ fn build_inceptor_vector_col_proj(col_idx: usize, kind: &InceptorColKind, has_nu
     }
 }
 
+/// Flat arena storing parsed rows without per-cell `String` heap allocations.
+const COMPACT_NULL_LEN: u32 = u32::MAX;
+
+struct CompactRows {
+    data: String,
+    cells: Vec<(u32, u32)>,
+    row_starts: Vec<u32>,
+}
+
+impl CompactRows {
+    fn new() -> Self {
+        Self {
+            data: String::new(),
+            cells: Vec::new(),
+            row_starts: vec![0],
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.row_starts.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn push_borrowed_row(&mut self, row: &[Option<&str>]) -> Result<(), String> {
+        let base_off = u32::try_from(self.data.len()).map_err(|_| "CompactRows 数据缓冲超出 4GB".to_string())?;
+        let next_start = self
+            .cells
+            .len()
+            .checked_add(row.len())
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| "CompactRows 单元格数溢出".to_string())?;
+        // Pre-validate all cell lengths and cumulative byte offset before mutating arena (atomic on error).
+        let mut check_off = base_off;
+        let mut add_bytes = 0usize;
+        for s in row.iter().flatten() {
+            let slen = u32::try_from(s.len()).map_err(|_| "CompactRows 单列长度溢出".to_string())?;
+            if slen == COMPACT_NULL_LEN {
+                return Err("CompactRows 单列长度超出上限".to_string());
+            }
+            check_off = check_off
+                .checked_add(slen)
+                .ok_or_else(|| "CompactRows 数据偏移量溢出".to_string())?;
+            add_bytes += s.len();
+        }
+        self.data.reserve(add_bytes);
+        self.cells.reserve(row.len());
+        let mut cur_off = base_off;
+        for cell in row {
+            match cell {
+                None => self.cells.push((0, COMPACT_NULL_LEN)),
+                Some(s) => {
+                    let slen = s.len() as u32;
+                    self.data.push_str(s);
+                    self.cells.push((cur_off, slen));
+                    cur_off += slen;
+                }
+            }
+        }
+        self.row_starts.push(next_start);
+        Ok(())
+    }
+
+    #[inline]
+    fn as_slice(&self) -> CompactRowsSlice<'_> {
+        CompactRowsSlice {
+            arena: self,
+            start_row: 0,
+            end_row: self.len(),
+        }
+    }
+
+    #[inline]
+    fn get_cell(&self, row_idx: usize, col_idx: usize) -> Option<&str> {
+        let s = self.row_starts[row_idx] as usize;
+        let e = self.row_starts[row_idx + 1] as usize;
+        let cell_pos = s.saturating_add(col_idx);
+        if cell_pos >= e {
+            return None;
+        }
+        let (off, len) = self.cells[cell_pos];
+        if len == COMPACT_NULL_LEN {
+            return None;
+        }
+        let start = off as usize;
+        let end = start + (len as usize);
+        Some(&self.data[start..end])
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CompactRowsSlice<'a> {
+    arena: &'a CompactRows,
+    start_row: usize,
+    end_row: usize,
+}
+
+impl<'a> CompactRowsSlice<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.end_row.saturating_sub(self.start_row)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn slice(&self, from: usize, to: usize) -> Self {
+        let s = (self.start_row + from).min(self.end_row);
+        let e = (self.start_row + to).min(self.end_row);
+        Self {
+            arena: self.arena,
+            start_row: s,
+            end_row: e.max(s),
+        }
+    }
+
+    #[inline]
+    fn get_cell(&self, rel_row_idx: usize, col_idx: usize) -> Option<&'a str> {
+        self.arena.get_cell(self.start_row + rel_row_idx, col_idx)
+    }
+}
+
+trait InceptorRowSource {
+    fn row_count(&self) -> usize;
+    fn cell_at(&self, row_idx: usize, col_idx: usize) -> Option<&str>;
+}
+
+impl InceptorRowSource for CompactRowsSlice<'_> {
+    #[inline]
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn cell_at(&self, row_idx: usize, col_idx: usize) -> Option<&str> {
+        self.get_cell(row_idx, col_idx)
+    }
+}
+
+impl InceptorRowSource for [Vec<Option<String>>] {
+    #[inline]
+    fn row_count(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn cell_at(&self, row_idx: usize, col_idx: usize) -> Option<&str> {
+        self.get(row_idx)
+            .and_then(|r| r.get(col_idx))
+            .and_then(|c| c.as_deref())
+    }
+}
+
 /// Build single-job Hyper-Vector `LATERAL VIEW explode(array('blk1', 'blk2', ...))` SQL for 32..30,000 rows (up to 8 MB).
 /// Uses OpenJDK `String.split` 1-char fast-path delimiters (`\`` field, `~` row) so commas, semicolons, JSON, and UTF-8
 /// text stay 100% zero-Base64 plain text, and emits per-column sparse projections to cut Catalyst/Janino cost by ~80%.
-fn build_inceptor_vector_explode_sql(
+fn build_inceptor_vector_explode_sql_from<R: InceptorRowSource + ?Sized>(
     fq_table: &str,
     part_clause: &str,
-    rows: &[Vec<Option<String>>],
+    rows: &R,
     plan: &InceptorWritePlan,
     include_part_cols: bool,
     use_dual: bool,
 ) -> Option<String> {
-    if rows.is_empty() {
+    let row_cnt = rows.row_count();
+    if row_cnt == 0 {
         return None;
     }
     let mut col_kinds: Vec<(Option<usize>, &InceptorColKind)> =
@@ -3212,16 +3756,16 @@ fn build_inceptor_vector_explode_sql(
     let mut col_has_null = vec![false; num_cols];
     let mut col_has_b64 = vec![false; num_cols];
     let mut blocks: Vec<String> = Vec::new();
-    let mut cur_block = String::with_capacity(MAX_VECTOR_BLOCK_BYTES.min(rows.len() * 64 + 64));
+    let mut cur_block = String::with_capacity(MAX_VECTOR_BLOCK_BYTES.min(row_cnt * 64 + 64));
     let mut line_buf = String::with_capacity(num_cols * 16 + 8);
 
-    for row in rows {
+    for r_idx in 0..row_cnt {
         line_buf.clear();
         for (c_idx, (src_idx_opt, kind)) in col_kinds.iter().enumerate() {
             if c_idx > 0 {
                 line_buf.push('`');
             }
-            let cell = src_idx_opt.and_then(|idx| row.get(idx).and_then(|c| c.as_deref()));
+            let cell = src_idx_opt.and_then(|idx| rows.cell_at(r_idx, idx));
             let (is_n, is_b) = encode_inceptor_vector_cell(cell, kind, &mut line_buf);
             if is_n {
                 col_has_null[c_idx] = true;
@@ -3285,8 +3829,21 @@ fn build_inceptor_vector_explode_sql(
     Some(sql)
 }
 
-fn format_row_for_union_select(
-    row: &[Option<String>],
+#[allow(dead_code)]
+fn build_inceptor_vector_explode_sql(
+    fq_table: &str,
+    part_clause: &str,
+    rows: &[Vec<Option<String>>],
+    plan: &InceptorWritePlan,
+    include_part_cols: bool,
+    use_dual: bool,
+) -> Option<String> {
+    build_inceptor_vector_explode_sql_from(fq_table, part_clause, rows, plan, include_part_cols, use_dual)
+}
+
+fn format_row_for_union_select_from<R: InceptorRowSource + ?Sized>(
+    rows: &R,
+    row_idx: usize,
     plan: &InceptorWritePlan,
     include_part_cols: bool,
 ) -> String {
@@ -3295,13 +3852,13 @@ fn format_row_for_union_select(
     );
     let mut col_out_idx = 0usize;
     for (src_idx_opt, kind) in &plan.non_part_slots {
-        let cell = src_idx_opt.and_then(|idx| row.get(idx).and_then(|c| c.as_deref()));
+        let cell = src_idx_opt.and_then(|idx| rows.cell_at(row_idx, idx));
         exprs.push(format!("{} AS `c{}`", format_inceptor_typed_expr(cell, kind), col_out_idx));
         col_out_idx += 1;
     }
     if include_part_cols {
         for (_pk, src_idx, kind) in &plan.part_slots {
-            let cell = row.get(*src_idx).and_then(|c| c.as_deref());
+            let cell = rows.cell_at(row_idx, *src_idx);
             exprs.push(format!("{} AS `c{}`", format_inceptor_typed_expr(cell, kind), col_out_idx));
             col_out_idx += 1;
         }
@@ -3550,7 +4107,7 @@ fn exec_inceptor_rows_batch(
     conn: &mut InceptorConn,
     fq: &str,
     part_clause: &str,
-    rows: &[Vec<Option<String>>],
+    rows: CompactRowsSlice<'_>,
     plan: &InceptorWritePlan,
     base_union_max_rows: usize,
     is_dynamic: bool,
@@ -3565,12 +4122,15 @@ fn exec_inceptor_rows_batch(
     if rows.len() >= VECTOR_EXPLODE_MIN_ROWS && !state.is_vector_explode_disabled() {
         let (eff_vec_rows, eff_vec_bytes) = state.effective_vector_limits();
         if rows.len() > eff_vec_rows && rows.len() >= VECTOR_EXPLODE_MIN_ROWS * 2 {
-            for sub in rows.chunks(eff_vec_rows) {
+            let step = eff_vec_rows.max(1);
+            let mut off = 0usize;
+            while off < rows.len() {
+                let end = (off + step).min(rows.len());
                 exec_inceptor_rows_batch(
                     conn,
                     fq,
                     part_clause,
-                    sub,
+                    rows.slice(off, end),
                     plan,
                     base_union_max_rows,
                     is_dynamic,
@@ -3578,11 +4138,12 @@ fn exec_inceptor_rows_batch(
                     state,
                     cancel,
                 )?;
+                off = end;
             }
             return Ok(());
         }
         if let Some(vec_sql) =
-            build_inceptor_vector_explode_sql(fq, part_clause, rows, plan, is_dynamic, conn.use_system_dual)
+            build_inceptor_vector_explode_sql_from(fq, part_clause, &rows, plan, is_dynamic, conn.use_system_dual)
         {
             if vec_sql.len() > eff_vec_bytes && rows.len() >= VECTOR_EXPLODE_MIN_ROWS * 2 {
                 let mid = rows.len() / 2;
@@ -3590,7 +4151,7 @@ fn exec_inceptor_rows_batch(
                     conn,
                     fq,
                     part_clause,
-                    &rows[..mid],
+                    rows.slice(0, mid),
                     plan,
                     base_union_max_rows,
                     is_dynamic,
@@ -3602,7 +4163,7 @@ fn exec_inceptor_rows_batch(
                     conn,
                     fq,
                     part_clause,
-                    &rows[mid..],
+                    rows.slice(mid, rows.len()),
                     plan,
                     base_union_max_rows,
                     is_dynamic,
@@ -3772,7 +4333,7 @@ fn exec_inceptor_rows_batch(
                             conn,
                             fq,
                             part_clause,
-                            &rows[..mid],
+                            rows.slice(0, mid),
                             plan,
                             base_union_max_rows,
                             is_dynamic,
@@ -3784,7 +4345,7 @@ fn exec_inceptor_rows_batch(
                             conn,
                             fq,
                             part_clause,
-                            &rows[mid..],
+                            rows.slice(mid, rows.len()),
                             plan,
                             base_union_max_rows,
                             is_dynamic,
@@ -3817,12 +4378,15 @@ fn exec_inceptor_rows_batch(
         }
     }
 
-    let union_cap = state.effective_max_rows(base_union_max_rows);
-    for slice in rows.chunks(union_cap.max(1)) {
-        let select_rows: Vec<String> = slice
-            .iter()
-            .map(|r| format_row_for_union_select(r, plan, is_dynamic))
-            .collect();
+    let union_cap = state.effective_max_rows(base_union_max_rows).max(1);
+    let mut off = 0usize;
+    while off < rows.len() {
+        let end = (off + union_cap).min(rows.len());
+        let slice = rows.slice(off, end);
+        let mut select_rows: Vec<String> = Vec::with_capacity(slice.len());
+        for i in 0..slice.len() {
+            select_rows.push(format_row_for_union_select_from(&slice, i, plan, is_dynamic));
+        }
         exec_inceptor_select_batch(
             conn,
             fq,
@@ -3833,12 +4397,13 @@ fn exec_inceptor_rows_batch(
             state,
             cancel,
         )?;
+        off = end;
     }
     Ok(())
 }
 
 struct PartitionRowBuffer {
-    rows: Vec<Vec<Option<String>>>,
+    rows: CompactRows,
     approx_bytes: usize,
     held_tracked_bytes: u64,
 }
@@ -3947,9 +4512,11 @@ impl InceptorBufferedWriter {
         };
         if !self.initial_stagger_done && self.total_writers > 1 {
             let w = self.total_writers;
-            let phase = (self.writer_slot % w) + 1;
-            let s_rows = ((base_rows.saturating_mul(phase)) / w).clamp(1_500.min(base_rows), base_rows);
-            let s_bytes = ((base_bytes.saturating_mul(phase)) / w).clamp((512 * 1024).min(base_bytes), base_bytes);
+            let idx = self.writer_slot % w;
+            // Gentle 75%..100% ramp avoids lockstep HMS commits without shredding slot 0 into micro-batches.
+            let pct = 75usize + (25usize * idx) / (w - 1).max(1);
+            let s_rows = ((base_rows.saturating_mul(pct)) / 100).clamp(1_500.min(base_rows), base_rows);
+            let s_bytes = ((base_bytes.saturating_mul(pct)) / 100).clamp((512 * 1024).min(base_bytes), base_bytes);
             (s_rows, s_bytes)
         } else {
             (base_rows, base_bytes)
@@ -3960,7 +4527,7 @@ impl InceptorBufferedWriter {
         &self,
         conn: &mut InceptorConn,
         group_key: &Option<Vec<String>>,
-        rows: &[Vec<Option<String>>],
+        rows: CompactRowsSlice<'_>,
         cancel: Option<&CancelCoordinator>,
     ) -> Result<(), (String, String)> {
         if rows.is_empty() {
@@ -4230,12 +4797,12 @@ impl InceptorBufferedWriter {
         self.total_approx_bytes = self.total_approx_bytes.saturating_sub(buf.approx_bytes);
         let row_cnt = buf.rows.len() as u64;
         let held = buf.held_tracked_bytes;
-        if let Err(e) = self.flush_group_rows(conn, key, &buf.rows, cancel) {
+        if let Err(e) = self.flush_group_rows(conn, key, buf.rows.as_slice(), cancel) {
             // Re-record held bytes so caller's error cleanup releases exact in-flight memory!
             self.buffers.insert(
                 key.clone(),
                 PartitionRowBuffer {
-                    rows: Vec::new(),
+                    rows: CompactRows::new(),
                     approx_bytes: 0,
                     held_tracked_bytes: held,
                 },
@@ -4244,6 +4811,24 @@ impl InceptorBufferedWriter {
         }
         on_flushed(row_cnt, held);
         Ok(())
+    }
+
+    fn preserve_uncommitted_credit(&mut self, credit: u64) {
+        if credit == 0 {
+            return;
+        }
+        if let Some(first_buf) = self.buffers.values_mut().next() {
+            first_buf.held_tracked_bytes = first_buf.held_tracked_bytes.saturating_add(credit);
+        } else {
+            self.buffers.insert(
+                None,
+                PartitionRowBuffer {
+                    rows: CompactRows::new(),
+                    approx_bytes: 0,
+                    held_tracked_bytes: credit,
+                },
+            );
+        }
     }
 
     pub fn push_csv_chunk<F>(
@@ -4267,39 +4852,56 @@ impl InceptorBufferedWriter {
         let mut remaining_credit = chunk_tracked_bytes;
         let mut force_dyn_conn = conn.force_dynamic_partition || self.state.prefers_dynamic_partition();
         let mut row_err: Option<(String, String)> = None;
+        let mut cached_raw_parts: Vec<Option<String>> = Vec::new();
+        let mut cached_group_key: Option<Vec<String>> = None;
+        let mut has_part_cache = false;
+        let none_key: Option<Vec<String>> = None;
 
-        let parse_res = for_each_pg_csv_row(csv_bytes, |row| {
-            let mut is_dynamic_row = force_dyn_conn && !self.plan.part_slots.is_empty();
-            let group_key: Option<Vec<String>> = if !self.plan.part_slots.is_empty() && !is_dynamic_row {
-                let mut lits = Vec::with_capacity(self.plan.part_slots.len());
-                for (_pk, src_idx, kind) in &self.plan.part_slots {
-                    let cell = row.get(*src_idx).and_then(|c| c.as_deref());
-                    match format_inceptor_partition_literal(cell, kind) {
-                        Some(lit) => lits.push(lit),
-                        None => {
-                            is_dynamic_row = true;
-                            break;
+        let parse_res = for_each_pg_csv_row_borrowed(csv_bytes, |row| {
+            let is_dynamic_row = force_dyn_conn && !self.plan.part_slots.is_empty();
+            let group_key_ref: &Option<Vec<String>> = if !self.plan.part_slots.is_empty() && !is_dynamic_row {
+                let cache_hit = has_part_cache
+                    && cached_raw_parts.len() == self.plan.part_slots.len()
+                    && self.plan.part_slots.iter().enumerate().all(|(i, (_pk, src_idx, _kind))| {
+                        let cell = row.get(*src_idx).and_then(|c| *c);
+                        cell == cached_raw_parts[i].as_deref()
+                    });
+                if !cache_hit {
+                    cached_raw_parts.clear();
+                    let mut lits = Vec::with_capacity(self.plan.part_slots.len());
+                    let mut failed_part = false;
+                    for (_pk, src_idx, kind) in &self.plan.part_slots {
+                        let cell = row.get(*src_idx).and_then(|c| *c);
+                        cached_raw_parts.push(cell.map(|s| s.to_string()));
+                        if !failed_part {
+                            match format_inceptor_partition_literal(cell, kind) {
+                                Some(lit) => lits.push(lit),
+                                None => {
+                                    failed_part = true;
+                                }
+                            }
                         }
                     }
+                    cached_group_key = if failed_part { None } else { Some(lits) };
+                    has_part_cache = true;
                 }
-                if is_dynamic_row {
-                    None
-                } else {
-                    Some(lits)
-                }
+                &cached_group_key
             } else {
-                None
+                &none_key
             };
 
-            let raw_row_bytes: usize = row
+            let base_row_bytes: usize = row
                 .iter()
-                .map(|c| c.as_ref().map(|s| s.len()).unwrap_or(2) + 2)
+                .map(|c| c.map(|s| s.len()).unwrap_or(1) + 1)
                 .sum::<usize>()
-                + 8;
-            let row_credit = (raw_row_bytes as u64).min(remaining_credit);
-            remaining_credit = remaining_credit.saturating_sub(row_credit);
+                + 3;
+            let raw_row_bytes: usize = if !self.state.is_vector_explode_disabled() {
+                base_row_bytes + (base_row_bytes >> 5)
+            } else {
+                base_row_bytes + row.len().saturating_mul(16)
+            };
 
-            if (!self.buffers.contains_key(&group_key) && self.buffers.len() >= MAX_OPEN_PART_BUFFERS)
+            if (!self.buffers.contains_key(group_key_ref) && self.buffers.len() >= MAX_OPEN_PART_BUFFERS)
                 || (self.total_approx_bytes + raw_row_bytes > self.max_total_coalesce_bytes && !self.buffers.is_empty())
             {
                 if let Some(largest_k) = self
@@ -4309,13 +4911,9 @@ impl InceptorBufferedWriter {
                     .map(|(k, _)| k.clone())
                 {
                     if let Err(e) = self.evict_and_flush_key(conn, &largest_k, cancel, &mut on_flushed) {
-                        // Preserve unallocated remaining_credit for caller's failure cleanup
-                        if remaining_credit > 0 {
-                            if let Some(first_buf) = self.buffers.values_mut().next() {
-                                first_buf.held_tracked_bytes += remaining_credit;
-                                remaining_credit = 0;
-                            }
-                        }
+                        // `remaining_credit` has not been deducted for the current row yet; preserve it in full!
+                        self.preserve_uncommitted_credit(remaining_credit);
+                        remaining_credit = 0;
                         row_err = Some(e);
                         return Err("inceptor_write_err".to_string());
                     }
@@ -4326,27 +4924,45 @@ impl InceptorBufferedWriter {
             }
 
             let (max_rows, max_sql_bytes) = self.current_flush_limits();
-            let should_flush = {
-                let entry = self.buffers.entry(group_key.clone()).or_insert_with(|| PartitionRowBuffer {
-                    rows: Vec::new(),
-                    approx_bytes: 0,
-                    held_tracked_bytes: 0,
-                });
-                entry.rows.push(row);
+            let should_flush = if let Some(entry) = self.buffers.get_mut(group_key_ref) {
+                if let Err(e) = entry.rows.push_borrowed_row(row) {
+                    self.preserve_uncommitted_credit(remaining_credit);
+                    remaining_credit = 0;
+                    row_err = Some((String::new(), e));
+                    return Err("inceptor_write_err".to_string());
+                }
+                let row_credit = (raw_row_bytes as u64).min(remaining_credit);
+                remaining_credit = remaining_credit.saturating_sub(row_credit);
                 entry.approx_bytes += raw_row_bytes;
                 entry.held_tracked_bytes += row_credit;
                 self.total_approx_bytes += raw_row_bytes;
                 entry.rows.len() >= max_rows || entry.approx_bytes >= max_sql_bytes
+            } else {
+                let mut entry = PartitionRowBuffer {
+                    rows: CompactRows::new(),
+                    approx_bytes: 0,
+                    held_tracked_bytes: 0,
+                };
+                if let Err(e) = entry.rows.push_borrowed_row(row) {
+                    self.preserve_uncommitted_credit(remaining_credit);
+                    remaining_credit = 0;
+                    row_err = Some((String::new(), e));
+                    return Err("inceptor_write_err".to_string());
+                }
+                let row_credit = (raw_row_bytes as u64).min(remaining_credit);
+                remaining_credit = remaining_credit.saturating_sub(row_credit);
+                entry.approx_bytes += raw_row_bytes;
+                entry.held_tracked_bytes += row_credit;
+                self.total_approx_bytes += raw_row_bytes;
+                let flush_now = entry.rows.len() >= max_rows || entry.approx_bytes >= max_sql_bytes;
+                self.buffers.insert(group_key_ref.clone(), entry);
+                flush_now
             };
 
             if should_flush {
-                if let Err(e) = self.evict_and_flush_key(conn, &group_key, cancel, &mut on_flushed) {
-                    if remaining_credit > 0 {
-                        if let Some(first_buf) = self.buffers.values_mut().next() {
-                            first_buf.held_tracked_bytes += remaining_credit;
-                            remaining_credit = 0;
-                        }
-                    }
+                if let Err(e) = self.evict_and_flush_key(conn, group_key_ref, cancel, &mut on_flushed) {
+                    self.preserve_uncommitted_credit(remaining_credit);
+                    remaining_credit = 0;
                     row_err = Some(e);
                     return Err("inceptor_write_err".to_string());
                 }
@@ -4357,6 +4973,15 @@ impl InceptorBufferedWriter {
             Ok(())
         });
 
+        if let Some(e) = row_err {
+            self.preserve_uncommitted_credit(remaining_credit);
+            return Err(e);
+        }
+        if let Err(e) = parse_res {
+            self.preserve_uncommitted_credit(remaining_credit);
+            return Err((String::new(), e));
+        }
+
         if remaining_credit > 0 {
             if let Some(first_buf) = self.buffers.values_mut().next() {
                 first_buf.held_tracked_bytes += remaining_credit;
@@ -4365,11 +4990,26 @@ impl InceptorBufferedWriter {
             }
         }
 
-        if let Some(e) = row_err {
-            return Err(e);
-        }
-        if let Err(e) = parse_res {
-            return Err((String::new(), e));
+        // For non-partitioned tables, immediately flush a solid buffered batch (>= 65% of
+        // max_sql_bytes or max_rows, e.g. ~5.2 MB for an 8 MB cap) at chunk end so concurrent
+        // fanout writers commit right away instead of hoarding ~6 MB chunks until EOF.
+        // Small chunks (< 65%, e.g. tiny tables / small remainders) stay buffered until `finish()`,
+        // and partitioned tables (`has_part_slots == true`) keep coalescing per partition.
+        if !self.has_part_slots {
+            let (max_rows, max_sql_bytes) = self.current_flush_limits();
+            let flush_row_floor = ((max_rows.saturating_mul(65)) / 100).max(1);
+            let flush_byte_floor = ((max_sql_bytes.saturating_mul(65)) / 100).max(1);
+            let ready_to_flush = self
+                .buffers
+                .get(&none_key)
+                .map(|b| {
+                    !b.rows.is_empty()
+                        && (b.approx_bytes >= flush_byte_floor || b.rows.len() >= flush_row_floor)
+                })
+                .unwrap_or(false);
+            if ready_to_flush {
+                self.evict_and_flush_key(conn, &none_key, cancel, &mut on_flushed)?;
+            }
         }
         Ok(())
     }
@@ -4685,7 +5325,7 @@ fn probe_complete_thrift_message(data: &[u8]) -> bool {
     if offset >= data.len() {
         return false;
     }
-    read_struct(data, offset).is_ok()
+    skip_thrift_value(data, offset, T_STRUCT).is_ok()
 }
 
 fn parse_thrift_message(data: &[u8]) -> Result<HashMap<i16, ThriftVal>, String> {
@@ -4877,7 +5517,7 @@ fn skip_thrift_value(data: &[u8], mut offset: usize, ftype: u8) -> Result<usize,
             }
             let len = u32::from_be_bytes([data[offset], data[offset + 1], data[offset + 2], data[offset + 3]]) as usize;
             offset += 4;
-            if offset + len > data.len() {
+            if len > data.len().saturating_sub(offset) {
                 return Err("Thrift string 内容越界".to_string());
             }
             Ok(offset + len)
@@ -4915,7 +5555,7 @@ fn skip_thrift_value(data: &[u8], mut offset: usize, ftype: u8) -> Result<usize,
             };
             if let Some(sz) = fixed_sz {
                 let bytes = count.checked_mul(sz).ok_or_else(|| "Thrift list 长度溢出".to_string())?;
-                if offset + bytes > data.len() {
+                if bytes > data.len().saturating_sub(offset) {
                     return Err("Thrift list 定长数组越界".to_string());
                 }
                 return Ok(offset + bytes);
@@ -4941,6 +5581,28 @@ fn skip_thrift_value(data: &[u8], mut offset: usize, ftype: u8) -> Result<usize,
         }
         other => Err(format!("未知 Thrift 字段类型: {}", other)),
     }
+}
+
+#[inline]
+fn push_i64_ascii(out: &mut Vec<u8>, v: i64) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    let neg = v < 0;
+    let mut n: u64 = if neg { v.wrapping_neg() as u64 } else { v as u64 };
+    while n > 0 {
+        pos -= 1;
+        tmp[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if neg {
+        pos -= 1;
+        tmp[pos] = b'-';
+    }
+    out.extend_from_slice(&tmp[pos..]);
 }
 
 enum BorrowedCol<'a> {
@@ -5001,7 +5663,7 @@ impl<'a> BorrowedCol<'a> {
                 if r_idx >= *count || is_null_bit(nulls, r_idx) {
                     out.extend_from_slice(br"\N");
                 } else {
-                    let _ = write!(out, "{}", data[r_idx] as i8);
+                    push_i64_ascii(out, (data[r_idx] as i8) as i64);
                 }
             }
             BorrowedCol::I16 { data, count, nulls } => {
@@ -5013,7 +5675,7 @@ impl<'a> BorrowedCol<'a> {
                 } else {
                     let p = r_idx * 2;
                     let v = i16::from_be_bytes([data[p], data[p + 1]]);
-                    let _ = write!(out, "{}", v);
+                    push_i64_ascii(out, v as i64);
                 }
             }
             BorrowedCol::I32 { data, count, nulls } => {
@@ -5025,7 +5687,7 @@ impl<'a> BorrowedCol<'a> {
                 } else {
                     let p = r_idx * 4;
                     let v = i32::from_be_bytes([data[p], data[p + 1], data[p + 2], data[p + 3]]);
-                    let _ = write!(out, "{}", v);
+                    push_i64_ascii(out, v as i64);
                 }
             }
             BorrowedCol::I64 { data, count, nulls } => {
@@ -5046,7 +5708,7 @@ impl<'a> BorrowedCol<'a> {
                         data[p + 6],
                         data[p + 7],
                     ]);
-                    let _ = write!(out, "{}", v);
+                    push_i64_ascii(out, v);
                 }
             }
             BorrowedCol::Double { data, count, nulls } => {
@@ -5278,6 +5940,292 @@ fn scan_tcolumn_borrowed(data: &[u8], mut offset: usize) -> Result<(BorrowedCol<
     Ok((col, offset))
 }
 
+/// Zero-AST single-pass decoder for one legacy `TColumnValue` union cell directly into PG CSV bytes.
+#[inline]
+fn decode_tcolumn_value_cell(
+    data: &[u8],
+    mut offset: usize,
+    is_first: bool,
+    num_cols: usize,
+    out: &mut Vec<u8>,
+) -> Result<usize, String> {
+    let mut wrote_cell = false;
+    loop {
+        if offset >= data.len() {
+            return Err("Thrift TColumnValue 提前结束".to_string());
+        }
+        let ftype = data[offset];
+        offset += 1;
+        if ftype == T_STOP {
+            break;
+        }
+        if offset + 2 > data.len() {
+            return Err("Thrift TColumnValue 字段 ID 越界".to_string());
+        }
+        let fid = i16::from_be_bytes([data[offset], data[offset + 1]]);
+        offset += 2;
+        if ftype == T_STRUCT && (1..=8).contains(&fid) && !wrote_cell {
+            loop {
+                if offset >= data.len() {
+                    return Err("Thrift T*Value 提前结束".to_string());
+                }
+                let sub_t = data[offset];
+                offset += 1;
+                if sub_t == T_STOP {
+                    break;
+                }
+                if offset + 2 > data.len() {
+                    return Err("Thrift T*Value 字段 ID 越界".to_string());
+                }
+                let sub_fid = i16::from_be_bytes([data[offset], data[offset + 1]]);
+                offset += 2;
+                if sub_fid == 1 && !wrote_cell {
+                    match (fid, sub_t) {
+                        (1, T_BOOL) => {
+                            if offset >= data.len() {
+                                return Err("Thrift TBoolValue 越界".to_string());
+                            }
+                            if !is_first {
+                                out.push(b',');
+                            }
+                            if data[offset] != 0 {
+                                out.extend_from_slice(b"true");
+                            } else {
+                                out.extend_from_slice(b"false");
+                            }
+                            offset += 1;
+                            wrote_cell = true;
+                        }
+                        (2, T_BYTE) => {
+                            if offset >= data.len() {
+                                return Err("Thrift TByteValue 越界".to_string());
+                            }
+                            if !is_first {
+                                out.push(b',');
+                            }
+                            push_i64_ascii(out, (data[offset] as i8) as i64);
+                            offset += 1;
+                            wrote_cell = true;
+                        }
+                        (3, T_I16) => {
+                            if offset + 2 > data.len() {
+                                return Err("Thrift TI16Value 越界".to_string());
+                            }
+                            let v = i16::from_be_bytes([data[offset], data[offset + 1]]);
+                            if !is_first {
+                                out.push(b',');
+                            }
+                            push_i64_ascii(out, v as i64);
+                            offset += 2;
+                            wrote_cell = true;
+                        }
+                        (4, T_I32) => {
+                            if offset + 4 > data.len() {
+                                return Err("Thrift TI32Value 越界".to_string());
+                            }
+                            let v = i32::from_be_bytes([
+                                data[offset],
+                                data[offset + 1],
+                                data[offset + 2],
+                                data[offset + 3],
+                            ]);
+                            if !is_first {
+                                out.push(b',');
+                            }
+                            push_i64_ascii(out, v as i64);
+                            offset += 4;
+                            wrote_cell = true;
+                        }
+                        (5, T_I64) => {
+                            if offset + 8 > data.len() {
+                                return Err("Thrift TI64Value 越界".to_string());
+                            }
+                            let v = i64::from_be_bytes([
+                                data[offset],
+                                data[offset + 1],
+                                data[offset + 2],
+                                data[offset + 3],
+                                data[offset + 4],
+                                data[offset + 5],
+                                data[offset + 6],
+                                data[offset + 7],
+                            ]);
+                            if !is_first {
+                                out.push(b',');
+                            }
+                            push_i64_ascii(out, v);
+                            offset += 8;
+                            wrote_cell = true;
+                        }
+                        (6, T_DOUBLE) => {
+                            if offset + 8 > data.len() {
+                                return Err("Thrift TDoubleValue 越界".to_string());
+                            }
+                            let v = f64::from_be_bytes([
+                                data[offset],
+                                data[offset + 1],
+                                data[offset + 2],
+                                data[offset + 3],
+                                data[offset + 4],
+                                data[offset + 5],
+                                data[offset + 6],
+                                data[offset + 7],
+                            ]);
+                            if !is_first {
+                                out.push(b',');
+                            }
+                            if v.is_nan() || v.is_infinite() {
+                                out.extend_from_slice(br"\N");
+                            } else {
+                                let _ = write!(out, "{}", v);
+                            }
+                            offset += 8;
+                            wrote_cell = true;
+                        }
+                        (7, T_STRING) => {
+                            if offset + 4 > data.len() {
+                                return Err("Thrift TStringValue 长度越界".to_string());
+                            }
+                            let slen = u32::from_be_bytes([
+                                data[offset],
+                                data[offset + 1],
+                                data[offset + 2],
+                                data[offset + 3],
+                            ]) as usize;
+                            offset += 4;
+                            if slen > data.len().saturating_sub(offset) {
+                                return Err("Thrift TStringValue 内容越界".to_string());
+                            }
+                            write_pg_csv_cell_bytes(out, is_first, num_cols, Some(&data[offset..offset + slen]));
+                            offset += slen;
+                            wrote_cell = true;
+                        }
+                        (8, T_STRING) => {
+                            if offset + 4 > data.len() {
+                                return Err("Thrift TBinaryValue 长度越界".to_string());
+                            }
+                            let slen = u32::from_be_bytes([
+                                data[offset],
+                                data[offset + 1],
+                                data[offset + 2],
+                                data[offset + 3],
+                            ]) as usize;
+                            offset += 4;
+                            if slen > data.len().saturating_sub(offset) {
+                                return Err("Thrift TBinaryValue 内容越界".to_string());
+                            }
+                            let raw = &data[offset..offset + slen];
+                            if raw.is_empty() {
+                                write_pg_csv_cell_bytes(out, is_first, num_cols, Some(b""));
+                            } else {
+                                const HEX: &[u8; 16] = b"0123456789abcdef";
+                                if !is_first {
+                                    out.push(b',');
+                                }
+                                out.extend_from_slice(br"\x");
+                                for &b in raw {
+                                    out.push(HEX[(b >> 4) as usize]);
+                                    out.push(HEX[(b & 0x0f) as usize]);
+                                }
+                            }
+                            offset += slen;
+                            wrote_cell = true;
+                        }
+                        _ => {
+                            offset = skip_thrift_value(data, offset, sub_t)?;
+                        }
+                    }
+                } else {
+                    offset = skip_thrift_value(data, offset, sub_t)?;
+                }
+            }
+        } else {
+            offset = skip_thrift_value(data, offset, ftype)?;
+        }
+    }
+    if !wrote_cell {
+        write_pg_csv_cell_bytes(out, is_first, num_cols, None);
+    }
+    Ok(offset)
+}
+
+/// Zero-AST streaming decoder for legacy HS2 V1..V5 row-oriented `TRowSet.rows` (`list<TRow>`).
+#[allow(clippy::too_many_arguments)]
+fn decode_legacy_rows_direct_to_csv<F>(
+    resp: &[u8],
+    mut offset: usize,
+    row_cnt: usize,
+    buf: &mut Vec<u8>,
+    rows_in_buf: &mut u64,
+    warmup_left: &mut usize,
+    warmup_bytes: usize,
+    target_bytes: usize,
+    on_chunk: &mut F,
+) -> Result<(u64, u64), String>
+where
+    F: FnMut(Vec<u8>, u64) -> Result<(), String>,
+{
+    let mut push_dur = Duration::ZERO;
+    for _ in 0..row_cnt {
+        loop {
+            if offset >= resp.len() {
+                return Err("Thrift TRow 提前结束".to_string());
+            }
+            let ftype = resp[offset];
+            offset += 1;
+            if ftype == T_STOP {
+                break;
+            }
+            if offset + 2 > resp.len() {
+                return Err("Thrift TRow 字段 ID 越界".to_string());
+            }
+            let fid = i16::from_be_bytes([resp[offset], resp[offset + 1]]);
+            offset += 2;
+            if fid == 1 && ftype == T_LIST {
+                if offset + 5 > resp.len() {
+                    return Err("Thrift TRow.colVals 头越界".to_string());
+                }
+                let elem_t = resp[offset];
+                let col_cnt = u32::from_be_bytes([
+                    resp[offset + 1],
+                    resp[offset + 2],
+                    resp[offset + 3],
+                    resp[offset + 4],
+                ]) as usize;
+                offset += 5;
+                if elem_t == T_STRUCT {
+                    for c_idx in 0..col_cnt {
+                        offset = decode_tcolumn_value_cell(resp, offset, c_idx == 0, col_cnt, buf)?;
+                    }
+                } else {
+                    for _ in 0..col_cnt {
+                        offset = skip_thrift_value(resp, offset, elem_t)?;
+                    }
+                }
+            } else {
+                offset = skip_thrift_value(resp, offset, ftype)?;
+            }
+        }
+        buf.push(b'\n');
+        *rows_in_buf += 1;
+        let threshold = if *warmup_left > 0 { warmup_bytes } else { target_bytes };
+        if buf.len() >= threshold {
+            let out = std::mem::replace(buf, Vec::with_capacity(target_bytes + 64 * 1024));
+            let rcnt = *rows_in_buf;
+            *rows_in_buf = 0;
+            *warmup_left = warmup_left.saturating_sub(1);
+            let p0 = Instant::now();
+            on_chunk(out, rcnt)?;
+            push_dur += p0.elapsed();
+        }
+    }
+    Ok((row_cnt as u64, push_dur.as_millis() as u64))
+}
+
+/// Single-pass zero-AST Thrift `FetchResults` decoder directly emitting PG CSV chunks.
+/// Supports BOTH V6+ columnar `TRowSet.columns` (`"columns"`) AND legacy V1..V5 row-oriented `TRowSet.rows` (`"rows"`),
+/// with ZERO full-frame `skip_thrift_value` passes and ZERO intermediate AST/String allocations.
+/// Returns `(decoded_rows, rowset_mode, downstream_push_ms)`.
 #[allow(clippy::too_many_arguments)]
 fn decode_fetch_results_direct_to_csv<F>(
     resp: &[u8],
@@ -5287,7 +6235,7 @@ fn decode_fetch_results_direct_to_csv<F>(
     warmup_bytes: usize,
     target_bytes: usize,
     on_chunk: &mut F,
-) -> Result<u64, String>
+) -> Result<(u64, &'static str, u64), String>
 where
     F: FnMut(Vec<u8>, u64) -> Result<(), String>,
 {
@@ -5305,6 +6253,7 @@ where
         return Err("星环 Inceptor Thrift RPC 异常".to_string());
     }
 
+    // Pass 0 (single-step): locate outer fid=0 (TFetchResultsResp) and break immediately without skipping its body!
     let mut success_off: Option<usize> = None;
     loop {
         if offset >= resp.len() {
@@ -5322,6 +6271,7 @@ where
         offset += 2;
         if fid == 0 && ftype == T_STRUCT {
             success_off = Some(offset);
+            break;
         }
         offset = skip_thrift_value(resp, offset, ftype)?;
     }
@@ -5329,6 +6279,7 @@ where
     let mut status_checked = false;
     let mut rowset_off: Option<usize> = None;
 
+    // Locate TStatus (fid=1) and TRowSet (fid=3). Once status is verified and fid=3 is found, break immediately!
     loop {
         if s_off >= resp.len() {
             return Err("FetchResults 结构提前结束".to_string());
@@ -5350,6 +6301,9 @@ where
             s_off = next_off;
         } else if fid == 3 && ftype == T_STRUCT {
             rowset_off = Some(s_off);
+            if status_checked {
+                break;
+            }
             s_off = skip_thrift_value(resp, s_off, T_STRUCT)?;
         } else {
             s_off = skip_thrift_value(resp, s_off, ftype)?;
@@ -5359,11 +6313,11 @@ where
         check_tstatus(None)?;
     }
     let Some(mut rs_off) = rowset_off else {
-        return Ok(0);
+        return Ok((0, "empty", 0));
     };
 
-    let mut cols_list_off: Option<usize> = None;
-    let mut has_legacy_rows = false;
+    // Single-pass TRowSet scan: decode columns (fid=3) or legacy rows (fid=2) immediately on encounter!
+    let mut saw_columns_field = false;
     loop {
         if rs_off >= resp.len() {
             return Err("TRowSet 提前结束".to_string());
@@ -5379,78 +6333,93 @@ where
         let fid = i16::from_be_bytes([resp[rs_off], resp[rs_off + 1]]);
         rs_off += 2;
         if fid == 3 && ftype == T_LIST {
-            cols_list_off = Some(rs_off);
+            if rs_off + 5 > resp.len() {
+                return Err("TRowSet.columns 头越界".to_string());
+            }
+            let elem_t = resp[rs_off];
+            let col_cnt = u32::from_be_bytes([
+                resp[rs_off + 1],
+                resp[rs_off + 2],
+                resp[rs_off + 3],
+                resp[rs_off + 4],
+            ]) as usize;
+            let list_hdr_off = rs_off;
+            rs_off += 5;
+            if col_cnt == 0 {
+                saw_columns_field = true;
+                continue;
+            }
+            if elem_t == T_STRUCT {
+                let mut cols = Vec::with_capacity(col_cnt.min(2048));
+                for _ in 0..col_cnt {
+                    let (bcol, next_off) = scan_tcolumn_borrowed(resp, rs_off)?;
+                    rs_off = next_off;
+                    cols.push(bcol);
+                }
+                let num_rows = cols.iter().map(|c| c.len()).max().unwrap_or(0);
+                if num_rows == 0 {
+                    return Ok((0, "columns", 0));
+                }
+                let num_cols = cols.len();
+                let mut push_dur = Duration::ZERO;
+                for r_idx in 0..num_rows {
+                    for (c_idx, col) in cols.iter().enumerate() {
+                        col.write_cell(resp, r_idx, c_idx == 0, num_cols, buf);
+                    }
+                    buf.push(b'\n');
+                    *rows_in_buf += 1;
+                    let threshold = if *warmup_left > 0 { warmup_bytes } else { target_bytes };
+                    if buf.len() >= threshold {
+                        let out = std::mem::replace(buf, Vec::with_capacity(target_bytes + 64 * 1024));
+                        let rcnt = *rows_in_buf;
+                        *rows_in_buf = 0;
+                        *warmup_left = warmup_left.saturating_sub(1);
+                        let p0 = Instant::now();
+                        on_chunk(out, rcnt)?;
+                        push_dur += p0.elapsed();
+                    }
+                }
+                return Ok((num_rows as u64, "columns", push_dur.as_millis() as u64));
+            }
+            rs_off = skip_thrift_value(resp, list_hdr_off, T_LIST)?;
         } else if fid == 2 && ftype == T_LIST {
-            has_legacy_rows = true;
-        }
-        rs_off = skip_thrift_value(resp, rs_off, ftype)?;
-    }
-
-    if let Some(mut c_off) = cols_list_off {
-        if c_off + 5 > resp.len() {
-            return Err("TRowSet.columns 头越界".to_string());
-        }
-        let elem_t = resp[c_off];
-        let col_cnt = u32::from_be_bytes([resp[c_off + 1], resp[c_off + 2], resp[c_off + 3], resp[c_off + 4]]) as usize;
-        c_off += 5;
-        if elem_t == T_STRUCT && col_cnt > 0 {
-            let mut cols = Vec::with_capacity(col_cnt.min(2048));
-            for _ in 0..col_cnt {
-                let (bcol, next_off) = scan_tcolumn_borrowed(resp, c_off)?;
-                c_off = next_off;
-                cols.push(bcol);
+            if rs_off + 5 > resp.len() {
+                return Err("TRowSet.rows 头越界".to_string());
             }
-            let num_rows = cols.iter().map(|c| c.len()).max().unwrap_or(0);
-            if num_rows == 0 {
-                return Ok(0);
+            let elem_t = resp[rs_off];
+            let row_cnt = u32::from_be_bytes([
+                resp[rs_off + 1],
+                resp[rs_off + 2],
+                resp[rs_off + 3],
+                resp[rs_off + 4],
+            ]) as usize;
+            let list_hdr_off = rs_off;
+            rs_off += 5;
+            if row_cnt == 0 {
+                // HS2 V6+ always serializes empty required `rows` list (count=0) right before `columns` (fid=3).
+                continue;
             }
-            let num_cols = cols.len();
-            for r_idx in 0..num_rows {
-                for (c_idx, col) in cols.iter().enumerate() {
-                    col.write_cell(resp, r_idx, c_idx == 0, num_cols, buf);
-                }
-                buf.push(b'\n');
-                *rows_in_buf += 1;
-                let threshold = if *warmup_left > 0 { warmup_bytes } else { target_bytes };
-                if buf.len() >= threshold {
-                    let out = std::mem::replace(buf, Vec::with_capacity(target_bytes + 64 * 1024));
-                    let rcnt = *rows_in_buf;
-                    *rows_in_buf = 0;
-                    *warmup_left = warmup_left.saturating_sub(1);
-                    on_chunk(out, rcnt)?;
-                }
+            if elem_t == T_STRUCT {
+                let (decoded, push_ms) = decode_legacy_rows_direct_to_csv(
+                    resp,
+                    rs_off,
+                    row_cnt,
+                    buf,
+                    rows_in_buf,
+                    warmup_left,
+                    warmup_bytes,
+                    target_bytes,
+                    on_chunk,
+                )?;
+                return Ok((decoded, "rows", push_ms));
             }
-            return Ok(num_rows as u64);
+            rs_off = skip_thrift_value(resp, list_hdr_off, T_LIST)?;
+        } else {
+            rs_off = skip_thrift_value(resp, rs_off, ftype)?;
         }
     }
 
-    if has_legacy_rows {
-        let parsed = parse_thrift_message(resp)?;
-        if let Some(rowset) = parsed
-            .get(&0)
-            .and_then(|v| v.as_struct())
-            .and_then(|s| s.get(&3))
-            .and_then(|v| v.as_struct())
-        {
-            let rows = extract_rows_from_rowset(rowset);
-            let cnt = rows.len() as u64;
-            for row in &rows {
-                write_pg_csv_row(buf, row);
-                *rows_in_buf += 1;
-                let threshold = if *warmup_left > 0 { warmup_bytes } else { target_bytes };
-                if buf.len() >= threshold {
-                    let out = std::mem::replace(buf, Vec::with_capacity(target_bytes + 64 * 1024));
-                    let rcnt = *rows_in_buf;
-                    *rows_in_buf = 0;
-                    *warmup_left = warmup_left.saturating_sub(1);
-                    on_chunk(out, rcnt)?;
-                }
-            }
-            return Ok(cnt);
-        }
-    }
-
-    Ok(0)
+    Ok((0, if saw_columns_field { "columns" } else { "empty" }, 0))
 }
 
 /// Extract rows from HiveServer2 `TRowSet`, supporting BOTH columnar `columns` (field 3) with exact
@@ -5764,6 +6733,7 @@ mod tests {
             2000,
             256 * 1024,
             1,
+            true,
             &cancel,
             |bytes, r| {
                 csv_all.extend_from_slice(&bytes);
@@ -6720,7 +7690,7 @@ mod tests {
         let mut rows_in_buf = 0u64;
         let mut warmup_left = 0usize;
         let mut out_chunks = Vec::new();
-        let page_rows = decode_fetch_results_direct_to_csv(
+        let (page_rows, mode, _push_ms) = decode_fetch_results_direct_to_csv(
             &framed,
             &mut buf,
             &mut rows_in_buf,
@@ -6734,6 +7704,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(page_rows, 3);
+        assert_eq!(mode, "columns");
         assert_eq!(String::from_utf8(buf).unwrap(), "\\xdead00beef\n\"\"\n\\N\n");
 
         // 2) Gear 1 (>= 32 rows) static partition containing `${` disables hive.variable.substitute BEFORE INSERT
@@ -6874,5 +7845,993 @@ mod tests {
         assert!(shrunk_rows <= 80, "expected adaptive vector row cap <= 80, got {}", shrunk_rows);
         drop(conn_bi);
         let _ = srv_bi.join();
+    }
+
+    fn accept_mock_sasl(s: &mut TcpStream) {
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).unwrap();
+        let l1 = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut mech = vec![0u8; l1];
+        s.read_exact(&mut mech).unwrap();
+        s.read_exact(&mut hdr).unwrap();
+        let l2 = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut creds = vec![0u8; l2];
+        s.read_exact(&mut creds).unwrap();
+        s.write_all(&[SASL_COMPLETE, 0, 0, 0, 0]).unwrap();
+        s.flush().unwrap();
+    }
+
+    #[test]
+    fn test_inceptor_v6_protocol_preference_and_v5_fallback() {
+        // 1) Server accepts V6 (proto=5): connect negotiates HS2-V6 on first attempt
+        let listener_v6 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_v6 = listener_v6.local_addr().unwrap().port();
+        let srv_v6 = thread::spawn(move || {
+            let (mut s, _) = listener_v6.accept().unwrap();
+            accept_mock_sasl(&mut s);
+            let (method, seq, fields) = read_framed_rpc(&mut s);
+            assert_eq!(method, "OpenSession");
+            let req_proto = fields
+                .get(&1)
+                .and_then(|v| v.as_struct())
+                .and_then(|m| m.get(&1))
+                .and_then(|v| v.as_i32())
+                .unwrap();
+            let mut body = Vec::new();
+            write_field_hdr(&mut body, T_STRUCT, 0);
+            write_ok_tstatus(&mut body);
+            write_field_hdr(&mut body, T_I32, 2);
+            body.extend_from_slice(&req_proto.to_be_bytes());
+            write_field_hdr(&mut body, T_STRUCT, 3);
+            write_field_hdr(&mut body, T_STRUCT, 1);
+            write_field_hdr(&mut body, T_STRING, 1);
+            write_binary(&mut body, b"g");
+            write_field_hdr(&mut body, T_STRING, 2);
+            write_binary(&mut body, b"s");
+            body.push(T_STOP);
+            body.push(T_STOP);
+            body.push(T_STOP);
+            s.write_all(&pack_thrift_reply("OpenSession", seq, &body, true)).unwrap();
+            // Consume CloseSession gracefully
+            let mut lb = [0u8; 4];
+            if s.read_exact(&mut lb).is_ok() {
+                let len = u32::from_be_bytes(lb) as usize;
+                let mut tmp = vec![0u8; len];
+                let _ = s.read_exact(&mut tmp);
+            }
+            req_proto
+        });
+        let ep_v6 = make_test_inceptor_ep(port_v6);
+        let conn_v6 = InceptorConn::connect(&ep_v6, 5).unwrap();
+        assert_eq!(conn_v6.protocol_used, "HS2-V6");
+        drop(conn_v6);
+        assert_eq!(srv_v6.join().unwrap(), 5);
+
+        // 2) Server rejects proto >= 5 (V6+) and accepts proto == 4 (V5): automatic fallback to HS2-V5
+        let listener_v5 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_v5 = listener_v5.local_addr().unwrap().port();
+        let srv_v5 = thread::spawn(move || {
+            let mut seen_protos = Vec::new();
+            loop {
+                let (mut s, _) = listener_v5.accept().unwrap();
+                accept_mock_sasl(&mut s);
+                let (method, seq, fields) = read_framed_rpc(&mut s);
+                assert_eq!(method, "OpenSession");
+                let req_proto = fields
+                    .get(&1)
+                    .and_then(|v| v.as_struct())
+                    .and_then(|m| m.get(&1))
+                    .and_then(|v| v.as_i32())
+                    .unwrap();
+                seen_protos.push(req_proto);
+                let mut body = Vec::new();
+                write_field_hdr(&mut body, T_STRUCT, 0);
+                if req_proto >= 5 {
+                    write_err_tstatus(&mut body, "08S01", 10000, "Unsupported protocol version");
+                    body.push(T_STOP);
+                    let _ = s.write_all(&pack_thrift_reply("OpenSession", seq, &body, true));
+                    continue;
+                }
+                write_ok_tstatus(&mut body);
+                write_field_hdr(&mut body, T_I32, 2);
+                body.extend_from_slice(&req_proto.to_be_bytes());
+                write_field_hdr(&mut body, T_STRUCT, 3);
+                write_field_hdr(&mut body, T_STRUCT, 1);
+                write_field_hdr(&mut body, T_STRING, 1);
+                write_binary(&mut body, b"g");
+                write_field_hdr(&mut body, T_STRING, 2);
+                write_binary(&mut body, b"s");
+                body.push(T_STOP);
+                body.push(T_STOP);
+                body.push(T_STOP);
+                s.write_all(&pack_thrift_reply("OpenSession", seq, &body, true)).unwrap();
+                let mut lb = [0u8; 4];
+                if s.read_exact(&mut lb).is_ok() {
+                    let len = u32::from_be_bytes(lb) as usize;
+                    let mut tmp = vec![0u8; len];
+                    let _ = s.read_exact(&mut tmp);
+                }
+                return seen_protos;
+            }
+        });
+        let ep_v5 = make_test_inceptor_ep(port_v5);
+        let conn_v5 = InceptorConn::connect(&ep_v5, 5).unwrap();
+        assert_eq!(conn_v5.protocol_used, "HS2-V5");
+        drop(conn_v5);
+        let seen = srv_v5.join().unwrap();
+        assert_eq!(seen, vec![5, 6, 7, 4]);
+    }
+
+    #[test]
+    fn test_inceptor_zero_ast_legacy_rows_and_v6_empty_rows_prefix() {
+        // 1) HS2 V6+ TRowSet with required empty `rows` (fid=2, count=0) right before `columns` (fid=3)
+        let mut resp_v6 = Vec::new();
+        write_field_hdr(&mut resp_v6, T_STRUCT, 0);
+        write_ok_tstatus(&mut resp_v6);
+        write_field_hdr(&mut resp_v6, T_STRUCT, 3); // TRowSet
+        write_field_hdr(&mut resp_v6, T_I64, 1);
+        resp_v6.extend_from_slice(&0i64.to_be_bytes());
+        write_field_hdr(&mut resp_v6, T_LIST, 2); // empty required `rows`
+        resp_v6.push(T_STRUCT);
+        resp_v6.extend_from_slice(&0u32.to_be_bytes());
+        write_field_hdr(&mut resp_v6, T_LIST, 3); // non-empty `columns`
+        resp_v6.push(T_STRUCT);
+        resp_v6.extend_from_slice(&2u32.to_be_bytes());
+        // col 0: i64Val (fid=5) with i64::MIN & NULL
+        write_field_hdr(&mut resp_v6, T_STRUCT, 5);
+        write_field_hdr(&mut resp_v6, T_LIST, 1);
+        resp_v6.push(T_I64);
+        resp_v6.extend_from_slice(&2u32.to_be_bytes());
+        resp_v6.extend_from_slice(&i64::MIN.to_be_bytes());
+        resp_v6.extend_from_slice(&42i64.to_be_bytes());
+        write_field_hdr(&mut resp_v6, T_STRING, 2);
+        write_binary(&mut resp_v6, &[0x02]); // row 1 is NULL
+        resp_v6.push(T_STOP);
+        resp_v6.push(T_STOP);
+        // col 1: stringVal (fid=7)
+        write_field_hdr(&mut resp_v6, T_STRUCT, 7);
+        write_field_hdr(&mut resp_v6, T_LIST, 1);
+        resp_v6.push(T_STRING);
+        resp_v6.extend_from_slice(&2u32.to_be_bytes());
+        write_binary(&mut resp_v6, b"alpha,beta");
+        write_binary(&mut resp_v6, b"ok");
+        write_field_hdr(&mut resp_v6, T_STRING, 2);
+        write_binary(&mut resp_v6, &[0x00]);
+        resp_v6.push(T_STOP);
+        resp_v6.push(T_STOP);
+        resp_v6.push(T_STOP); // TRowSet
+        resp_v6.push(T_STOP); // TFetchResultsResp
+        let framed_v6 = pack_thrift_reply("FetchResults", 1, &resp_v6, false);
+
+        let mut buf_v6 = Vec::new();
+        let mut r_in_buf = 0u64;
+        let mut wu = 0usize;
+        let (cnt_v6, mode_v6, _) = decode_fetch_results_direct_to_csv(
+            &framed_v6,
+            &mut buf_v6,
+            &mut r_in_buf,
+            &mut wu,
+            1024,
+            65536,
+            &mut |_c, _r| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(cnt_v6, 2);
+        assert_eq!(mode_v6, "columns");
+        assert_eq!(
+            String::from_utf8(buf_v6).unwrap(),
+            "-9223372036854775808,\"alpha,beta\"\n\\N,ok\n"
+        );
+
+        // 2) Legacy V5 row-oriented TRowSet.rows covering all 8 TColumnValue union types + NULLs + multi-chunk flush
+        let mut resp_v5 = Vec::new();
+        write_field_hdr(&mut resp_v5, T_STRUCT, 0);
+        write_ok_tstatus(&mut resp_v5);
+        write_field_hdr(&mut resp_v5, T_STRUCT, 3); // TRowSet
+        write_field_hdr(&mut resp_v5, T_I64, 1);
+        resp_v5.extend_from_slice(&0i64.to_be_bytes());
+        write_field_hdr(&mut resp_v5, T_LIST, 2); // rows list<TRow> (3 rows)
+        resp_v5.push(T_STRUCT);
+        resp_v5.extend_from_slice(&3u32.to_be_bytes());
+
+        // Row 0: [true, -12, 32000, -99999, i64::MIN, 3.5, "a,\"b\"\n中文", 0xdead00]
+        write_field_hdr(&mut resp_v5, T_LIST, 1);
+        resp_v5.push(T_STRUCT);
+        resp_v5.extend_from_slice(&8u32.to_be_bytes());
+        // col 0: boolVal (fid=1)
+        write_field_hdr(&mut resp_v5, T_STRUCT, 1);
+        write_field_hdr(&mut resp_v5, T_BOOL, 1);
+        resp_v5.push(1);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        // col 1: byteVal (fid=2)
+        write_field_hdr(&mut resp_v5, T_STRUCT, 2);
+        write_field_hdr(&mut resp_v5, T_BYTE, 1);
+        resp_v5.push((-12i8) as u8);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        // col 2: i16Val (fid=3)
+        write_field_hdr(&mut resp_v5, T_STRUCT, 3);
+        write_field_hdr(&mut resp_v5, T_I16, 1);
+        resp_v5.extend_from_slice(&32000i16.to_be_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        // col 3: i32Val (fid=4)
+        write_field_hdr(&mut resp_v5, T_STRUCT, 4);
+        write_field_hdr(&mut resp_v5, T_I32, 1);
+        resp_v5.extend_from_slice(&(-99999i32).to_be_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        // col 4: i64Val (fid=5)
+        write_field_hdr(&mut resp_v5, T_STRUCT, 5);
+        write_field_hdr(&mut resp_v5, T_I64, 1);
+        resp_v5.extend_from_slice(&i64::MIN.to_be_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        // col 5: doubleVal (fid=6)
+        write_field_hdr(&mut resp_v5, T_STRUCT, 6);
+        write_field_hdr(&mut resp_v5, T_DOUBLE, 1);
+        resp_v5.extend_from_slice(&3.5f64.to_be_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        // col 6: stringVal (fid=7)
+        write_field_hdr(&mut resp_v5, T_STRUCT, 7);
+        write_field_hdr(&mut resp_v5, T_STRING, 1);
+        write_binary(&mut resp_v5, "a,\"b\"\n中文".as_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        // col 7: binaryVal (fid=8)
+        write_field_hdr(&mut resp_v5, T_STRUCT, 8);
+        write_field_hdr(&mut resp_v5, T_STRING, 1);
+        write_binary(&mut resp_v5, &[0xDE, 0xAD, 0x00]);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP); // end Row 0
+
+        // Row 1: [false, NULL (empty TByteValue), NULL (empty TColumnValue), 0, 0, NaN->NULL, "\\N" literal, empty bin]
+        write_field_hdr(&mut resp_v5, T_LIST, 1);
+        resp_v5.push(T_STRUCT);
+        resp_v5.extend_from_slice(&8u32.to_be_bytes());
+        write_field_hdr(&mut resp_v5, T_STRUCT, 1);
+        write_field_hdr(&mut resp_v5, T_BOOL, 1);
+        resp_v5.push(0);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        write_field_hdr(&mut resp_v5, T_STRUCT, 2);
+        resp_v5.push(T_STOP); // TByteValue without fid=1 -> NULL
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP); // completely empty TColumnValue -> NULL
+        write_field_hdr(&mut resp_v5, T_STRUCT, 4);
+        write_field_hdr(&mut resp_v5, T_I32, 1);
+        resp_v5.extend_from_slice(&0i32.to_be_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        write_field_hdr(&mut resp_v5, T_STRUCT, 5);
+        write_field_hdr(&mut resp_v5, T_I64, 1);
+        resp_v5.extend_from_slice(&0i64.to_be_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        write_field_hdr(&mut resp_v5, T_STRUCT, 6);
+        write_field_hdr(&mut resp_v5, T_DOUBLE, 1);
+        resp_v5.extend_from_slice(&f64::NAN.to_be_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        write_field_hdr(&mut resp_v5, T_STRUCT, 7);
+        write_field_hdr(&mut resp_v5, T_STRING, 1);
+        write_binary(&mut resp_v5, br"\N");
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        write_field_hdr(&mut resp_v5, T_STRUCT, 8);
+        write_field_hdr(&mut resp_v5, T_STRING, 1);
+        write_binary(&mut resp_v5, &[]);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP); // end Row 1
+
+        // Row 2: [NULL, NULL, NULL, NULL, NULL, +Inf->NULL, "", NULL]
+        write_field_hdr(&mut resp_v5, T_LIST, 1);
+        resp_v5.push(T_STRUCT);
+        resp_v5.extend_from_slice(&8u32.to_be_bytes());
+        for fid in 1..=5 {
+            write_field_hdr(&mut resp_v5, T_STRUCT, fid);
+            resp_v5.push(T_STOP);
+            resp_v5.push(T_STOP);
+        }
+        write_field_hdr(&mut resp_v5, T_STRUCT, 6);
+        write_field_hdr(&mut resp_v5, T_DOUBLE, 1);
+        resp_v5.extend_from_slice(&f64::INFINITY.to_be_bytes());
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        write_field_hdr(&mut resp_v5, T_STRUCT, 7);
+        write_field_hdr(&mut resp_v5, T_STRING, 1);
+        write_binary(&mut resp_v5, b"");
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        write_field_hdr(&mut resp_v5, T_STRUCT, 8);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP);
+        resp_v5.push(T_STOP); // end Row 2
+
+        resp_v5.push(T_STOP); // end TRowSet
+        resp_v5.push(T_STOP); // end TFetchResultsResp
+        let framed_v5 = pack_thrift_reply("FetchResults", 1, &resp_v5, false);
+
+        let mut buf_v5 = Vec::new();
+        let mut r_in_buf5 = 0u64;
+        let mut wu5 = 0usize;
+        let mut chunks_v5: Vec<Vec<u8>> = Vec::new();
+        let mut chunk_rows_total = 0u64;
+        let (cnt_v5, mode_v5, _) = decode_fetch_results_direct_to_csv(
+            &framed_v5,
+            &mut buf_v5,
+            &mut r_in_buf5,
+            &mut wu5,
+            16,
+            24,
+            &mut |c, r| {
+                chunks_v5.push(c);
+                chunk_rows_total += r;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(cnt_v5, 3);
+        assert_eq!(mode_v5, "rows");
+        assert!(chunks_v5.len() >= 2, "small target_bytes must stream flush mid-page");
+        let mut combined = Vec::new();
+        for c in chunks_v5 {
+            combined.extend_from_slice(&c);
+        }
+        combined.extend_from_slice(&buf_v5);
+        assert_eq!(chunk_rows_total + r_in_buf5, 3);
+        assert_eq!(
+            String::from_utf8(combined).unwrap(),
+            "true,-12,32000,-99999,-9223372036854775808,3.5,\"a,\"\"b\"\"\n中文\",\\xdead00\nfalse,\\N,\\N,0,0,\\N,\"\\N\",\n\\N,\\N,\\N,\\N,\\N,\\N,,\\N\n"
+        );
+
+        // 3) Out-of-order TFetchResultsResp (TRowSet fid=3 before error TStatus fid=1) must still fail on error status
+        let mut resp_err = Vec::new();
+        write_field_hdr(&mut resp_err, T_STRUCT, 0);
+        write_field_hdr(&mut resp_err, T_STRUCT, 3);
+        write_field_hdr(&mut resp_err, T_I64, 1);
+        resp_err.extend_from_slice(&0i64.to_be_bytes());
+        resp_err.push(T_STOP);
+        write_err_tstatus(&mut resp_err, "HY000", 10001, "Fetch failed out of order");
+        resp_err.push(T_STOP);
+        let framed_err = pack_thrift_reply("FetchResults", 1, &resp_err, false);
+        let mut buf_err = Vec::new();
+        let mut r_err = 0u64;
+        let mut wu_err = 0usize;
+        let err_res = decode_fetch_results_direct_to_csv(
+            &framed_err,
+            &mut buf_err,
+            &mut r_err,
+            &mut wu_err,
+            1024,
+            65536,
+            &mut |_, _| Ok(()),
+        );
+        assert!(err_res.is_err());
+        assert!(err_res.unwrap_err().contains("Fetch failed out of order"));
+    }
+
+    #[test]
+    fn test_inceptor_pool_parallel_drop_and_gentle_stagger_and_row_sizing() {
+        // 1) Parallel CloseSession on InceptorConnPool drop: 4 idle connections each sleeping 140ms must finish < 420ms
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let mut hs = Vec::new();
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().unwrap();
+                hs.push(thread::spawn(move || {
+                    accept_mock_sasl(&mut s);
+                    loop {
+                        let mut lb = [0u8; 4];
+                        if s.read_exact(&mut lb).is_err() {
+                            break;
+                        }
+                        let len = u32::from_be_bytes(lb) as usize;
+                        let mut buf = vec![0u8; len];
+                        if s.read_exact(&mut buf).is_err() {
+                            break;
+                        }
+                        let nlen = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+                        let method = String::from_utf8(buf[8..8 + nlen].to_vec()).unwrap();
+                        let seq = i32::from_be_bytes([buf[8 + nlen], buf[9 + nlen], buf[10 + nlen], buf[11 + nlen]]);
+                        let mut body = Vec::new();
+                        write_field_hdr(&mut body, T_STRUCT, 0);
+                        write_ok_tstatus(&mut body);
+                        if method == "OpenSession" {
+                            write_field_hdr(&mut body, T_I32, 2);
+                            body.extend_from_slice(&5i32.to_be_bytes());
+                            write_field_hdr(&mut body, T_STRUCT, 3);
+                            write_field_hdr(&mut body, T_STRUCT, 1);
+                            write_field_hdr(&mut body, T_STRING, 1);
+                            write_binary(&mut body, b"g");
+                            write_field_hdr(&mut body, T_STRING, 2);
+                            write_binary(&mut body, b"s");
+                            body.push(T_STOP);
+                            body.push(T_STOP);
+                        } else if method == "CloseSession" {
+                            thread::sleep(Duration::from_millis(140));
+                        }
+                        body.push(T_STOP);
+                        let _ = s.write_all(&pack_thrift_reply(&method, seq, &body, true));
+                        if method == "CloseSession" {
+                            break;
+                        }
+                    }
+                }));
+            }
+            for h in hs {
+                let _ = h.join();
+            }
+        });
+
+        let pool = Arc::new(InceptorConnPool::new(make_test_inceptor_ep(port), 5, 4));
+        let cancel = CancelCoordinator::new();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(pool.checkout(&cancel).unwrap());
+        }
+        drop(held); // All 4 connections are now idle inside `pool`
+        let drop_t0 = Instant::now();
+        drop(pool);
+        let drop_ms = drop_t0.elapsed().as_millis();
+        srv.join().unwrap();
+        assert!(
+            drop_ms < 450,
+            "parallel pool drop for 4x140ms CloseSession should be <450ms (serial >=560ms), got {}ms",
+            drop_ms
+        );
+
+        // 2) Gentle 75%..100% first-batch stagger avoids shredding slot 0 to 682 KB
+        let cols = vec!["id".to_string(), "payload".to_string()];
+        let tcols = vec![
+            TargetColumnSpec { column_name: "id".to_string(), data_type: "INT".to_string() },
+            TargetColumnSpec { column_name: "payload".to_string(), data_type: "STRING".to_string() },
+        ];
+        let st = Arc::new(InceptorTableWriteState::new());
+        let w0 = InceptorBufferedWriter::new_staggered("ods", "t", &cols, &[], &tcols, Some(st.clone()), 64 * 1024 * 1024, 0, 16).unwrap();
+        let w15 = InceptorBufferedWriter::new_staggered("ods", "t", &cols, &[], &tcols, Some(st), 64 * 1024 * 1024, 15, 16).unwrap();
+        let (r0, b0) = w0.current_flush_limits();
+        let (r15, b15) = w15.current_flush_limits();
+        assert_eq!(r0, (MAX_VECTOR_ROWS_PER_STMT * 75) / 100);
+        assert_eq!(b0, (MAX_VECTOR_SQL_BYTES * 75) / 100);
+        assert_eq!(r15, MAX_VECTOR_ROWS_PER_STMT);
+        assert_eq!(b15, MAX_VECTOR_SQL_BYTES);
+
+        // 3) CompactRows arena round-trip + zero-alloc cell encoding parity
+        let mut arena = CompactRows::new();
+        arena.push_borrowed_row(&[Some("101"), Some("2026-03-24"), None, Some("12.34")]).unwrap();
+        arena.push_borrowed_row(&[Some("-5"), Some("2026-03-24 12:34:56.789"), Some("true"), Some("0E-8")]).unwrap();
+        let sl = arena.as_slice();
+        assert_eq!(sl.len(), 2);
+        assert_eq!(sl.get_cell(0, 0), Some("101"));
+        assert_eq!(sl.get_cell(0, 2), None);
+        assert_eq!(sl.slice(1, 2).get_cell(0, 1), Some("2026-03-24 12:34:56.789"));
+        assert!(is_canonical_plain_decimal("12.34"));
+        assert!(is_canonical_plain_decimal("-0.5"));
+        assert!(!is_canonical_plain_decimal(".5"));
+        assert!(!is_canonical_plain_decimal("12."));
+        assert!(!is_canonical_plain_decimal("+12"));
+        assert!(is_canonical_iso_date("2026-03-24"));
+        assert!(!is_canonical_iso_date("2026-3-4"));
+        assert!(is_canonical_iso_timestamp("2026-03-24 12:34:56.123456"));
+        assert!(!is_canonical_iso_timestamp("2026-03-24T12:34:56Z"));
+    }
+
+    #[test]
+    fn test_inceptor_utf8_ts_no_panic_credit_accounting_legacy_edges_and_large_rpc() {
+        // 1) Non-ASCII UTF-8 strings of byte length 19..=29 where byte 10 is NOT a char boundary must never panic!
+        let utf8_21 = "二零二六年三月"; // 7 * 3 = 21 bytes; byte 10 falls inside '六' (bytes 9..12)
+        assert_eq!(utf8_21.len(), 21);
+        assert!(!is_canonical_iso_timestamp(utf8_21));
+        assert!(!is_canonical_iso_timestamp("时间：二零二六年三")); // 27 bytes
+        let part_lit = format_inceptor_partition_literal(Some(utf8_21), &InceptorColKind::Timestamp);
+        assert_eq!(part_lit.as_deref(), Some("'二零二六年三月'"));
+        let mut vec_cell = String::new();
+        let (is_n, is_b) = encode_inceptor_vector_cell(Some(utf8_21), &InceptorColKind::Timestamp, &mut vec_cell);
+        assert!(!is_n && !is_b);
+        assert_eq!(vec_cell, utf8_21);
+
+        // 2) Mid-chunk pre-eviction failure in InceptorBufferedWriter::push_csv_chunk must preserve 100% of
+        // `chunk_tracked_bytes` in `uncommitted_tracked_bytes()` with ZERO row_credit leak and ZERO false `on_flushed`!
+        let fail_after = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fail_after_srv = fail_after.clone();
+        let (port_acc, srv_acc) = spawn_mock_stargate_server(move |sql, _parts, _flags| {
+            if sql.contains("INSERT INTO") {
+                let n = fail_after_srv.fetch_add(1, Ordering::SeqCst);
+                if n >= 1 {
+                    return Err(("HY000", 10099, "Simulated mid-chunk write failure".to_string()));
+                }
+            }
+            Ok(())
+        });
+        let mut conn_acc = InceptorConn::connect(&make_test_inceptor_ep(port_acc), 5).unwrap();
+        let cols_acc = vec!["id".to_string(), "p_dt".to_string(), "val".to_string()];
+        let pks_acc = vec!["p_dt".to_string()];
+        let tcols_acc = vec![
+            TargetColumnSpec { column_name: "id".to_string(), data_type: "INT".to_string() },
+            TargetColumnSpec { column_name: "p_dt".to_string(), data_type: "STRING".to_string() },
+            TargetColumnSpec { column_name: "val".to_string(), data_type: "STRING".to_string() },
+        ];
+        let mut writer = InceptorBufferedWriter::new_staggered(
+            "ods",
+            "t_acc",
+            &cols_acc,
+            &pks_acc,
+            &tcols_acc,
+            None,
+            64 * 1024 * 1024,
+            0,
+            1,
+        )
+        .unwrap();
+        let mut chunk_csv = Vec::new();
+        // Push MAX_OPEN_PART_BUFFERS + 2 distinct partitions:
+        // - partitions 0..MAX_OPEN_PART_BUFFERS fill the open buffer table
+        // - partition #MAX_OPEN_PART_BUFFERS triggers 1st pre-eviction -> succeeds (flushes 1 row)
+        // - partition #(MAX_OPEN_PART_BUFFERS+1) triggers 2nd pre-eviction -> FAILS BEFORE row is pushed!
+        for p_idx in 0..(MAX_OPEN_PART_BUFFERS + 2) {
+            chunk_csv.extend_from_slice(format!("{},2026{:04},payload_{:04}\n", p_idx, p_idx, p_idx).as_bytes());
+        }
+        let total_credit: u64 = 50_000;
+        let mut flushed_bytes_sum: u64 = 0;
+        let mut flushed_rows_sum: u64 = 0;
+        let push_res = writer.push_csv_chunk(&mut conn_acc, &chunk_csv, total_credit, None, |r, b| {
+            flushed_rows_sum += r;
+            flushed_bytes_sum += b;
+        });
+        assert!(push_res.is_err(), "second pre-eviction must fail");
+        assert_eq!(flushed_rows_sum, 1, "only first evicted partition (1 row) succeeded before second failed");
+        let uncommitted = writer.uncommitted_tracked_bytes();
+        assert_eq!(
+            flushed_bytes_sum + uncommitted,
+            total_credit,
+            "zero byte leak: flushed ({}) + uncommitted ({}) must equal total_credit ({})",
+            flushed_bytes_sum,
+            uncommitted,
+            total_credit
+        );
+        drop(conn_acc);
+        let _ = srv_acc.join();
+
+        // 3) Legacy V5 TRowSet.rows edge cases:
+        //    - unknown extra fields in TRow, TColumnValue, and TStringValue (before & after fid=1)
+        //    - 1-column empty string "" -> "\"\"\n" vs NULL -> "\\N\n"
+        //    - truncated TStringValue returns clean Err
+        let mut resp_1col = Vec::new();
+        write_field_hdr(&mut resp_1col, T_STRUCT, 0);
+        write_ok_tstatus(&mut resp_1col);
+        write_field_hdr(&mut resp_1col, T_STRUCT, 3); // TRowSet
+        write_field_hdr(&mut resp_1col, T_LIST, 2); // rows (2 rows)
+        resp_1col.push(T_STRUCT);
+        resp_1col.extend_from_slice(&2u32.to_be_bytes());
+        // Row 0: extra unknown TRow field fid=99 + colVals (1 col: empty string with extra unknown fields)
+        write_field_hdr(&mut resp_1col, T_I32, 99);
+        resp_1col.extend_from_slice(&777i32.to_be_bytes());
+        write_field_hdr(&mut resp_1col, T_LIST, 1);
+        resp_1col.push(T_STRUCT);
+        resp_1col.extend_from_slice(&1u32.to_be_bytes());
+        // TColumnValue with unknown fid=50 before stringVal(fid=7) and unknown fid=51 after
+        write_field_hdr(&mut resp_1col, T_BOOL, 50);
+        resp_1col.push(1);
+        write_field_hdr(&mut resp_1col, T_STRUCT, 7);
+        write_field_hdr(&mut resp_1col, T_I16, 42); // unknown sub-field before fid=1
+        resp_1col.extend_from_slice(&12i16.to_be_bytes());
+        write_field_hdr(&mut resp_1col, T_STRING, 1);
+        write_binary(&mut resp_1col, b""); // 1-col empty string -> ""
+        write_field_hdr(&mut resp_1col, T_BOOL, 43); // unknown sub-field after fid=1
+        resp_1col.push(0);
+        resp_1col.push(T_STOP); // end TStringValue
+        write_field_hdr(&mut resp_1col, T_I32, 51);
+        resp_1col.extend_from_slice(&9i32.to_be_bytes());
+        resp_1col.push(T_STOP); // end TColumnValue
+        resp_1col.push(T_STOP); // end Row 0
+        // Row 1: 1 col NULL (TStringValue without fid=1)
+        write_field_hdr(&mut resp_1col, T_LIST, 1);
+        resp_1col.push(T_STRUCT);
+        resp_1col.extend_from_slice(&1u32.to_be_bytes());
+        write_field_hdr(&mut resp_1col, T_STRUCT, 7);
+        resp_1col.push(T_STOP);
+        resp_1col.push(T_STOP);
+        resp_1col.push(T_STOP); // end Row 1
+        resp_1col.push(T_STOP); // end TRowSet
+        resp_1col.push(T_STOP); // end TFetchResultsResp
+        let framed_1col = pack_thrift_reply("FetchResults", 1, &resp_1col, false);
+
+        let mut buf_1col = Vec::new();
+        let mut r_1col = 0u64;
+        let mut wu_1col = 0usize;
+        let (cnt_1col, mode_1col, _) = decode_fetch_results_direct_to_csv(
+            &framed_1col,
+            &mut buf_1col,
+            &mut r_1col,
+            &mut wu_1col,
+            1024,
+            65536,
+            &mut |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(cnt_1col, 2);
+        assert_eq!(mode_1col, "rows");
+        assert_eq!(String::from_utf8(buf_1col).unwrap(), "\"\"\n\\N\n");
+
+        // Truncated TStringValue (declared len = 5000, buffer ends early) must return Err cleanly
+        let mut resp_trunc = Vec::new();
+        write_field_hdr(&mut resp_trunc, T_STRUCT, 0);
+        write_ok_tstatus(&mut resp_trunc);
+        write_field_hdr(&mut resp_trunc, T_STRUCT, 3);
+        write_field_hdr(&mut resp_trunc, T_LIST, 2);
+        resp_trunc.push(T_STRUCT);
+        resp_trunc.extend_from_slice(&1u32.to_be_bytes());
+        write_field_hdr(&mut resp_trunc, T_LIST, 1);
+        resp_trunc.push(T_STRUCT);
+        resp_trunc.extend_from_slice(&1u32.to_be_bytes());
+        write_field_hdr(&mut resp_trunc, T_STRUCT, 7);
+        write_field_hdr(&mut resp_trunc, T_STRING, 1);
+        resp_trunc.extend_from_slice(&5000u32.to_be_bytes());
+        resp_trunc.extend_from_slice(b"short");
+        let framed_trunc = pack_thrift_reply("FetchResults", 1, &resp_trunc, false);
+        let mut buf_tr = Vec::new();
+        let mut r_tr = 0u64;
+        let mut wu_tr = 0usize;
+        assert!(decode_fetch_results_direct_to_csv(
+            &framed_trunc,
+            &mut buf_tr,
+            &mut r_tr,
+            &mut wu_tr,
+            1024,
+            65536,
+            &mut |_, _| Ok(()),
+        )
+        .is_err());
+
+        // 4) Large (> 8 KB) ExecuteStatement vectored send + small (<= 8 KB) coalesced RPC round-trip
+        let (port_big, srv_big) = spawn_mock_stargate_server(|_sql, _parts, _flags| Ok(()));
+        let mut conn_big = InceptorConn::connect(&make_test_inceptor_ep(port_big), 5).unwrap();
+        let large_sql = format!("SELECT '{}'", "A".repeat(20_000));
+        conn_big.execute_statement_no_result(&large_sql).unwrap();
+        drop(conn_big);
+        let got_sqls = srv_big.join().unwrap();
+        assert!(got_sqls.iter().any(|s| s == &large_sql), "large >8KB vectored RPC SQL must arrive byte-for-byte intact");
+    }
+
+    #[test]
+    fn test_inceptor_non_partitioned_chunk_end_flush_and_warmup_suppression() {
+        let payload_1k = "X".repeat(1024);
+
+        // 1) Non-partitioned ~6 MB chunk (slot 15/16 -> full 8 MB / 30k-row limit) MUST flush immediately
+        //    at chunk end inside `push_csv_chunk`, leaving 0 uncommitted bytes and making `finish()` a no-op.
+        let (port_np, srv_np) = spawn_mock_stargate_server(|_sql, _parts, _flags| Ok(()));
+        let mut conn_np = InceptorConn::connect(&make_test_inceptor_ep(port_np), 5).unwrap();
+        let cols_np = vec!["id".to_string(), "payload".to_string()];
+        let tcols_np = vec![
+            TargetColumnSpec { column_name: "id".to_string(), data_type: "INT".to_string() },
+            TargetColumnSpec { column_name: "payload".to_string(), data_type: "STRING".to_string() },
+        ];
+        let mut w_np = InceptorBufferedWriter::new_staggered(
+            "ods",
+            "t_nopart_6m",
+            &cols_np,
+            &[],
+            &tcols_np,
+            None,
+            64 * 1024 * 1024,
+            15,
+            16,
+        )
+        .unwrap();
+        // ~6,000 rows * ~1,032 B ≈ 6.19 MB (>= 65% of 8 MB = 5.2 MB, < 8 MB so mid-chunk flush does NOT fire)
+        let mut csv_6m = Vec::with_capacity(6_300_000);
+        for i in 0..6_000usize {
+            csv_6m.extend_from_slice(format!("{},{}\n", i + 1, payload_1k).as_bytes());
+        }
+        let credit_6m = csv_6m.len() as u64 + 1234; // extra credit to verify remaining_credit attaches BEFORE flush
+        let mut flushed_rows = 0u64;
+        let mut flushed_bytes = 0u64;
+        let mut flush_calls = 0usize;
+        w_np.push_csv_chunk(&mut conn_np, &csv_6m, credit_6m, None, |r, b| {
+            flushed_rows += r;
+            flushed_bytes += b;
+            flush_calls += 1;
+        })
+        .unwrap();
+        assert_eq!(flush_calls, 1, "6 MB non-partitioned chunk must flush immediately in 1 batch at chunk end");
+        assert_eq!(flushed_rows, 6_000);
+        assert_eq!(flushed_bytes, credit_6m);
+        assert_eq!(w_np.uncommitted_tracked_bytes(), 0);
+        // finish() must be a no-op since chunk already flushed completely
+        w_np.finish(&mut conn_np, None, |r, b| {
+            flushed_rows += r;
+            flushed_bytes += b;
+            flush_calls += 1;
+        })
+        .unwrap();
+        assert_eq!(flush_calls, 1, "finish() after immediate chunk-end flush must emit zero extra batches");
+
+        // 2) Non-partitioned small chunks (< 65%, e.g. 3 x ~40 KB) MUST stay buffered until `finish()`
+        //    and coalesce into a single SQL statement.
+        let mut w_small = InceptorBufferedWriter::new_staggered(
+            "ods",
+            "t_nopart_small",
+            &cols_np,
+            &[],
+            &tcols_np,
+            None,
+            64 * 1024 * 1024,
+            15,
+            16,
+        )
+        .unwrap();
+        let mut csv_small = Vec::new();
+        for i in 0..40usize {
+            csv_small.extend_from_slice(format!("{},{}\n", i + 1, payload_1k).as_bytes());
+        }
+        let small_credit = csv_small.len() as u64;
+        let mut s_rows = 0u64;
+        let mut s_bytes = 0u64;
+        let mut s_calls = 0usize;
+        for _ in 0..3 {
+            w_small
+                .push_csv_chunk(&mut conn_np, &csv_small, small_credit, None, |r, b| {
+                    s_rows += r;
+                    s_bytes += b;
+                    s_calls += 1;
+                })
+                .unwrap();
+        }
+        assert_eq!(s_calls, 0, "small chunks (<65%) must remain buffered until finish()");
+        assert_eq!(s_rows, 0);
+        assert_eq!(w_small.uncommitted_tracked_bytes(), small_credit * 3);
+        w_small
+            .finish(&mut conn_np, None, |r, b| {
+                s_rows += r;
+                s_bytes += b;
+                s_calls += 1;
+            })
+            .unwrap();
+        assert_eq!(s_calls, 1, "finish() must flush all 3 small coalesced chunks as 1 batch");
+        assert_eq!(s_rows, 120);
+        assert_eq!(s_bytes, small_credit * 3);
+        assert_eq!(w_small.uncommitted_tracked_bytes(), 0);
+        drop(conn_np);
+        let sqls_np = srv_np.join().unwrap();
+        let insert_cnt_np = sqls_np.iter().filter(|s| s.contains("INSERT INTO")).count();
+        assert_eq!(insert_cnt_np, 2, "expected exactly 2 INSERTs (1 immediate 6 MB + 1 coalesced small finish)");
+
+        // 3) Non-partitioned chunk-end flush error MUST preserve 100% of tracked bytes (zero credit leak)
+        let (port_err, srv_err) = spawn_mock_stargate_server(|sql, _parts, _flags| {
+            if sql.contains("INSERT INTO") {
+                return Err(("HY000", 10099, "Simulated chunk-end flush failure".to_string()));
+            }
+            Ok(())
+        });
+        let mut conn_err = InceptorConn::connect(&make_test_inceptor_ep(port_err), 5).unwrap();
+        let mut w_err = InceptorBufferedWriter::new_staggered(
+            "ods",
+            "t_nopart_err",
+            &cols_np,
+            &[],
+            &tcols_np,
+            None,
+            64 * 1024 * 1024,
+            15,
+            16,
+        )
+        .unwrap();
+        let mut err_flushed = 0u64;
+        let err_res = w_err.push_csv_chunk(&mut conn_err, &csv_6m, credit_6m, None, |_r, b| {
+            err_flushed += b;
+        });
+        assert!(err_res.is_err(), "chunk-end flush error must propagate");
+        assert_eq!(err_flushed, 0);
+        assert_eq!(
+            w_err.uncommitted_tracked_bytes(),
+            credit_6m,
+            "failed chunk-end flush must preserve 100% of chunk_tracked_bytes including remaining_credit"
+        );
+        drop(conn_err);
+        let _ = srv_err.join();
+
+        // 4) Partitioned table (`has_part_slots == true`) MUST keep coalescing a ~6 MB single-partition
+        //    chunk across chunks up to full `max_sql_bytes` (8 MB) instead of flushing at 65%.
+        let (port_pt, srv_pt) = spawn_mock_stargate_server(|_sql, _parts, _flags| Ok(()));
+        let mut conn_pt = InceptorConn::connect(&make_test_inceptor_ep(port_pt), 5).unwrap();
+        let cols_pt = vec!["id".to_string(), "payload".to_string(), "p_dt".to_string()];
+        let pks_pt = vec!["p_dt".to_string()];
+        let tcols_pt = vec![
+            TargetColumnSpec { column_name: "id".to_string(), data_type: "INT".to_string() },
+            TargetColumnSpec { column_name: "payload".to_string(), data_type: "STRING".to_string() },
+            TargetColumnSpec { column_name: "p_dt".to_string(), data_type: "STRING".to_string() },
+        ];
+        let mut w_pt = InceptorBufferedWriter::new_staggered(
+            "ods",
+            "t_part_coalesce",
+            &cols_pt,
+            &pks_pt,
+            &tcols_pt,
+            None,
+            64 * 1024 * 1024,
+            15,
+            16,
+        )
+        .unwrap();
+        let mut csv_pt_6m = Vec::with_capacity(6_400_000);
+        for i in 0..6_000usize {
+            csv_pt_6m.extend_from_slice(format!("{},{},2026-03-24\n", i + 1, payload_1k).as_bytes());
+        }
+        let mut csv_pt_3m = Vec::with_capacity(3_200_000);
+        for i in 6_000..9_000usize {
+            csv_pt_3m.extend_from_slice(format!("{},{},2026-03-24\n", i + 1, payload_1k).as_bytes());
+        }
+        let pt_c1 = csv_pt_6m.len() as u64;
+        let pt_c2 = csv_pt_3m.len() as u64;
+        let mut pt_rows = 0u64;
+        let mut pt_bytes = 0u64;
+        let mut pt_calls = 0usize;
+        w_pt.push_csv_chunk(&mut conn_pt, &csv_pt_6m, pt_c1, None, |r, b| {
+            pt_rows += r;
+            pt_bytes += b;
+            pt_calls += 1;
+        })
+        .unwrap();
+        assert_eq!(
+            pt_calls, 0,
+            "partitioned table must keep coalescing 6 MB chunk per partition until 8 MB or finish()"
+        );
+        assert_eq!(pt_rows, 0);
+        assert_eq!(w_pt.uncommitted_tracked_bytes(), pt_c1);
+
+        // Second 3 MB chunk for same partition pushes total past 8 MB -> mid-chunk coalesced flush fires
+        w_pt.push_csv_chunk(&mut conn_pt, &csv_pt_3m, pt_c2, None, |r, b| {
+            pt_rows += r;
+            pt_bytes += b;
+            pt_calls += 1;
+        })
+        .unwrap();
+        assert_eq!(pt_calls, 1, "coalesced 6 MB + 3 MB partitioned stream must flush 1 full ~8 MB batch");
+        assert!(pt_rows > 7_000 && pt_rows < 9_000, "mid-chunk 8 MB flush should commit ~7.5-8k rows, got {}", pt_rows);
+        assert!(w_pt.uncommitted_tracked_bytes() > 0, "tail ~1 MB should stay buffered until finish()");
+
+        w_pt.finish(&mut conn_pt, None, |r, b| {
+            pt_rows += r;
+            pt_bytes += b;
+            pt_calls += 1;
+        })
+        .unwrap();
+        assert_eq!(pt_calls, 2);
+        assert_eq!(pt_rows, 9_000);
+        assert_eq!(pt_bytes, pt_c1 + pt_c2);
+        assert_eq!(w_pt.uncommitted_tracked_bytes(), 0);
+        drop(conn_pt);
+        let _ = srv_pt.join();
+
+        // 5) `stream_query_to_csv` warmup suppression (`enable_warmup = false` emits full `chunk_bytes`
+        //    chunks directly instead of shredding into tiny 128 KB warmup puddles when `fanout_writers = 16`).
+        let run_stream_case = |enable_warmup: bool| -> Vec<usize> {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let payload_srv = "W".repeat(512);
+            let srv = thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 5];
+                s.read_exact(&mut hdr).unwrap();
+                let l1 = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut mech = vec![0u8; l1];
+                s.read_exact(&mut mech).unwrap();
+                s.read_exact(&mut hdr).unwrap();
+                let l2 = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut creds = vec![0u8; l2];
+                s.read_exact(&mut creds).unwrap();
+                s.write_all(&[SASL_COMPLETE, 0, 0, 0, 0]).unwrap();
+                s.flush().unwrap();
+
+                let mut fetch_page = 0usize;
+                loop {
+                    let (method, seq, _fields) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        read_framed_rpc(&mut s)
+                    })) {
+                        Ok(v) => v,
+                        Err(_) => break,
+                    };
+                    match method.as_str() {
+                        "OpenSession" => {
+                            let mut body = Vec::new();
+                            write_field_hdr(&mut body, T_STRUCT, 0);
+                            write_ok_tstatus(&mut body);
+                            write_field_hdr(&mut body, T_I32, 2);
+                            body.extend_from_slice(&5i32.to_be_bytes());
+                            write_field_hdr(&mut body, T_STRUCT, 3);
+                            write_handle_struct(&mut body, b"0123456789abcdef", b"fedcba9876543210");
+                            body.push(T_STOP);
+                            s.write_all(&pack_thrift_reply("OpenSession", seq, &body, true)).unwrap();
+                        }
+                        "ExecuteStatement" => {
+                            let mut body = Vec::new();
+                            write_field_hdr(&mut body, T_STRUCT, 0);
+                            write_ok_tstatus(&mut body);
+                            write_field_hdr(&mut body, T_STRUCT, 2);
+                            write_field_hdr(&mut body, T_STRUCT, 1);
+                            write_handle_id(&mut body, b"opguid1234567890", b"opsec_1234567890");
+                            write_field_hdr(&mut body, T_I32, 2);
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            write_field_hdr(&mut body, T_BOOL, 3);
+                            body.push(1);
+                            body.push(T_STOP);
+                            body.push(T_STOP);
+                            s.write_all(&pack_thrift_reply("ExecuteStatement", seq, &body, true)).unwrap();
+                        }
+                        "FetchResults" => {
+                            fetch_page += 1;
+                            let body = if fetch_page == 1 {
+                                // 2,400 rows * ~520 B ≈ 1.25 MB total
+                                let ids: Vec<i32> = (1..=2400).collect();
+                                let names: Vec<&str> = vec![payload_srv.as_str(); 2400];
+                                build_columnar_fetch_resp(&ids, &[], &names, &[])
+                            } else {
+                                build_columnar_fetch_resp(&[], &[], &[], &[])
+                            };
+                            s.write_all(&pack_thrift_reply("FetchResults", seq, &body, true)).unwrap();
+                        }
+                        "CloseOperation" | "CloseSession" => {
+                            let mut body = Vec::new();
+                            write_field_hdr(&mut body, T_STRUCT, 0);
+                            write_ok_tstatus(&mut body);
+                            body.push(T_STOP);
+                            s.write_all(&pack_thrift_reply(&method, seq, &body, true)).unwrap();
+                            if method == "CloseSession" {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                    s.flush().unwrap();
+                }
+            });
+            let mut conn = InceptorConn::connect(&make_test_inceptor_ep(port), 5).unwrap();
+            let cancel = CancelCoordinator::new();
+            let mut sizes = Vec::new();
+            conn.stream_query_to_csv(
+                "SELECT id, val FROM `ods`.`t_wu`",
+                5000,
+                512 * 1024,
+                16,
+                enable_warmup,
+                &cancel,
+                |bytes, _rows| {
+                    sizes.push(bytes.len());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            drop(conn);
+            srv.join().unwrap();
+            sizes
+        };
+
+        let no_warmup_sizes = run_stream_case(false);
+        assert_eq!(
+            no_warmup_sizes.len(),
+            3,
+            "1.25 MB at 512 KB chunk_bytes without warmup must produce 2 full >=512 KB chunks + 1 tail, got {:?}",
+            no_warmup_sizes
+        );
+        assert!(no_warmup_sizes[0] >= 512 * 1024, "chunk 0 must be full >=512 KB, got {}", no_warmup_sizes[0]);
+        assert!(no_warmup_sizes[1] >= 512 * 1024, "chunk 1 must be full >=512 KB, got {}", no_warmup_sizes[1]);
+
+        let with_warmup_sizes = run_stream_case(true);
+        assert!(
+            with_warmup_sizes.len() >= 8,
+            "1.25 MB with warmup enabled (128 KB warmup_bytes) should emit >=8 warmup chunks, got {:?}",
+            with_warmup_sizes
+        );
+        assert!(
+            with_warmup_sizes[0] < 200 * 1024,
+            "warmup chunk 0 should stay near 128 KB, got {}",
+            with_warmup_sizes[0]
+        );
     }
 }

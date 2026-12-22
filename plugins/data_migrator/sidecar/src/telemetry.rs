@@ -5,7 +5,7 @@ use crate::protocol::Emitter;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,7 @@ pub struct Telemetry {
     peak_buffer_x10: Arc<AtomicU64>,
     peak_spill_x10: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
+    stop_signal: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Telemetry {
@@ -48,6 +49,7 @@ impl Telemetry {
             peak_buffer_x10: Arc::new(AtomicU64::new(0)),
             peak_spill_x10: Arc::new(AtomicU64::new(0)),
             stopped: Arc::new(AtomicBool::new(false)),
+            stop_signal: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
 
@@ -220,6 +222,11 @@ impl Telemetry {
 
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        let (mtx, cv) = &*self.stop_signal;
+        if let Ok(mut flag) = mtx.lock() {
+            *flag = true;
+            cv.notify_all();
+        }
     }
 
     /// Spawn a dedicated 200ms telemetry emitter thread that NEVER stalls even during commits/waits.
@@ -282,11 +289,7 @@ impl Telemetry {
                 (0.0, 0.0)
             };
 
-            while !t.stopped.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(200));
-                if t.stopped.load(Ordering::Relaxed) {
-                    break;
-                }
+            let mut emit_tick = |force_diag: bool| {
                 let now = Instant::now();
                 let r_written = t.rows_written.load(Ordering::Relaxed);
                 let b_written = t.bytes_written.load(Ordering::Relaxed);
@@ -348,7 +351,7 @@ impl Telemetry {
                     "phase_detail": phase_detail,
                 }));
 
-                if diag_enabled && now.duration_since(last_diag_sample) >= sample_every {
+                if diag_enabled && (force_diag || now.duration_since(last_diag_sample) >= sample_every) {
                     last_diag_sample = now;
                     emitter.emit(&json!({
                         "event": "diag_telemetry",
@@ -370,7 +373,33 @@ impl Telemetry {
                         "spill_mb": spill_r,
                     }));
                 }
+            };
+
+            let (mtx, cv) = &*t.stop_signal;
+            while !t.stopped.load(Ordering::Relaxed) {
+                let stop_now = match mtx.lock() {
+                    Ok(guard) => {
+                        if *guard {
+                            true
+                        } else {
+                            let (ng, _) = cv
+                                .wait_timeout(guard, Duration::from_millis(200))
+                                .unwrap_or_else(|e| e.into_inner());
+                            *ng
+                        }
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(200));
+                        t.stopped.load(Ordering::Relaxed)
+                    }
+                };
+                if stop_now || t.stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                emit_tick(false);
             }
+            // Final accurate flush before ticker exits so UI/diagnostics see exact completed rows & R0/W0/buf=0.
+            emit_tick(true);
         })
     }
 }
@@ -473,5 +502,27 @@ pub fn current_process_rss_mb() -> f64 {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_telemetry_stop_wakes_immediately() {
+        let tele = Telemetry::new();
+        let emitter = Emitter::new(true);
+        let handle = tele.spawn_emitter_with_diag(emitter, false, 1000, "t_wake");
+        thread::sleep(Duration::from_millis(20));
+        let t0 = Instant::now();
+        tele.stop();
+        handle.join().unwrap();
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 120,
+            "telemetry stop() should wake condvar immediately (<120ms), took {}ms",
+            elapsed_ms
+        );
     }
 }
