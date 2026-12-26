@@ -19,6 +19,47 @@ import { buildReceiptCard, formatDurationCompact, openBackupCleanupModal } from 
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const TOOL_ID = "ddl_extract_restore";
+const CONCURRENCY_PRESETS = [1, 2, 4, 8];
+const DEFAULT_CONCURRENCY = 4;
+const MIN_CONCURRENCY = 1;
+const MAX_CONCURRENCY = 16;
+const MAX_WORKER_CHIPS = 6;
+
+function normalizeConcurrency(raw, fallback = DEFAULT_CONCURRENCY) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(MIN_CONCURRENCY, Math.min(MAX_CONCURRENCY, Math.round(n)));
+}
+
+function shortTableName(fq) {
+  const raw = String(fq || "").trim();
+  if (!raw) return "";
+  const dot = raw.lastIndexOf(".");
+  return dot >= 0 && dot < raw.length - 1 ? raw.slice(dot + 1) : raw;
+}
+
+function describeConcurrencyMeta(effective, { requested = null, note = "" } = {}) {
+  const eff = normalizeConcurrency(effective, 1);
+  const req = requested !== null && requested !== undefined ? normalizeConcurrency(requested, eff) : eff;
+  const cleanNote = String(note || "").trim();
+  const downgraded = Boolean(cleanNote) && eff < req;
+  const text = eff > 1 ? `${eff} 线程并行` : cleanNote ? "1 线程 ⓘ" : "单线程";
+  const title = cleanNote || (eff > 1 ? `并行执行（${eff} 线程）` : "单线程顺序执行");
+  const badgeClass = cleanNote
+    ? "tk-conc-meta-badge is-warning tabular-nums"
+    : eff <= 1
+    ? "tk-conc-meta-badge is-neutral tabular-nums"
+    : "tk-conc-meta-badge tabular-nums";
+  return { eff, req, text, title, note: cleanNote, downgraded, badgeClass };
+}
+
+function setNodeVisible(node, visible) {
+  if (!node) return;
+  const show = Boolean(visible);
+  node.hidden = !show;
+  const nextDisplay = show ? "" : "none";
+  if (node.style.display !== nextDisplay) node.style.display = nextDisplay;
+}
 
 function svgEl(tag, attrs = {}, ...children) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -49,6 +90,7 @@ function defaultDdlOptions() {
     existing_table_policy: "backup_rebuild", // backup_rebuild | skip_existing | rebuild_no_data
     on_restore_error: "rollback", // rollback | keep_backup
     lock_timeout_sec: 5,
+    concurrency: DEFAULT_CONCURRENCY,
     target_schema_override: "",
     include_indexes: true,
     include_comments: true,
@@ -386,7 +428,11 @@ export class DdlSyncPanel {
       this.form.tablePatterns = String(p.table_patterns || "");
       this.form.parentRunId = "";
     }
-    this.form.options = { ...defaultDdlOptions(), ...opts };
+    this.form.options = {
+      ...defaultDdlOptions(),
+      ...opts,
+      concurrency: normalizeConcurrency(opts.concurrency, DEFAULT_CONCURRENCY),
+    };
     if (p.source_connection_id && mode !== "restore_snapshot") {
       this.onSyncTreeSelection(p.source_connection_id, this.form.selectedTables);
     }
@@ -440,7 +486,10 @@ export class DdlSyncPanel {
       inline_items: [],
       confirm_restore: Boolean(confirmRestore),
       parent_run_id: this.form.parentRunId || "",
-      options: { ...this.form.options },
+      options: {
+        ...this.form.options,
+        concurrency: normalizeConcurrency(this.form.options.concurrency),
+      },
     };
   }
 
@@ -559,6 +608,19 @@ export class DdlSyncPanel {
     this._activeAbortCtrl = new AbortController();
     this.busyExec = true;
 
+    const reqConc = normalizeConcurrency(this.form.options.concurrency);
+    const planMatchesConc =
+      this.planResult?.requested_concurrency === undefined ||
+      Number(this.planResult.requested_concurrency) === reqConc;
+    const planEffRaw = planMatchesConc ? this.planResult?.effective_concurrency : null;
+    const initConc = normalizeConcurrency(
+      planEffRaw !== undefined && planEffRaw !== null
+        ? Math.min(Number(planEffRaw), Math.max(1, pickedTables.length))
+        : Math.min(reqConc, Math.max(1, pickedTables.length)),
+      1
+    );
+    const initConcNote = planMatchesConc ? String(this.planResult?.concurrency_note || "").trim() : "";
+
     const phases = isExtract ? ["提取结构", "保存快照"] : ["备份原表", "重建结构", "回插数据", "延迟外键"];
     this.liveProgress = {
       task_id: taskId,
@@ -567,6 +629,11 @@ export class DdlSyncPanel {
       percent: 6,
       total_steps: pickedTables.length,
       done_steps: 0,
+      requested_concurrency: reqConc,
+      concurrency: initConc,
+      concurrency_note: initConcNote,
+      active_workers: 0,
+      active_tables: [],
       active_table: pickedTables[0]?.target_fq_name || pickedTables[0]?.fq_name || "",
       active_stage: phases[0],
       phases,
@@ -577,6 +644,7 @@ export class DdlSyncPanel {
       tables: pickedTables.map((t) => ({
         fq_name: t.target_fq_name || t.fq_name,
         status: "PENDING",
+        stage: "",
         action_kind: "",
         backup_name: "",
         restored_rows: 0,
@@ -963,13 +1031,36 @@ export class DdlSyncPanel {
       type: "number",
       min: "1",
       max: "300",
-      className: "mac-input tk-sheet-num",
+      className: "mac-input tk-sheet-num tabular-nums",
       value: String(opts.lock_timeout_sec || 5),
       onBlur: (e) => {
         opts.lock_timeout_sec = Math.max(1, Math.min(300, Math.round(Number(e.target.value) || 5)));
         e.target.value = String(opts.lock_timeout_sec);
         this.render();
       },
+    });
+
+    const syncConcurrencyInput = (raw, clampInput = false) => {
+      const parsed = Number(String(raw ?? "").trim());
+      if (!clampInput && (!String(raw ?? "").trim() || !Number.isFinite(parsed))) return;
+      if (!clampInput && (parsed < MIN_CONCURRENCY || parsed > MAX_CONCURRENCY)) return;
+      const next = normalizeConcurrency(parsed, DEFAULT_CONCURRENCY);
+      opts.concurrency = next;
+      if (clampInput) concurrencyInput.value = String(next);
+      this.render();
+    };
+
+    const concurrencyInput = el("input", {
+      type: "number",
+      min: String(MIN_CONCURRENCY),
+      max: String(MAX_CONCURRENCY),
+      step: "1",
+      className: "mac-input tk-sheet-num tabular-nums",
+      "aria-label": "并发线程数",
+      value: String(normalizeConcurrency(opts.concurrency)),
+      onInput: (e) => syncConcurrencyInput(e.target.value, false),
+      onChange: (e) => syncConcurrencyInput(e.target.value, true),
+      onBlur: (e) => syncConcurrencyInput(e.target.value, true),
     });
 
     const schemaMapInput = el("input", {
@@ -994,6 +1085,12 @@ export class DdlSyncPanel {
         ["rollback", "整表原子回滚，原表零损（推荐）"],
         ["keep_backup", "保留新建表与 _bak_ 备份表"],
       ]),
+      el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: "并发线程数" }),
+        concurrencyInput
+      ),
       el(
         "div",
         { className: "tk-inset-row tk-sheet-row" },
@@ -1039,7 +1136,10 @@ export class DdlSyncPanel {
           type: "button",
           className: "mac-btn mac-btn-primary",
           text: "完成",
-          onClick: () => Modal.close("done"),
+          onClick: () => {
+            syncConcurrencyInput(concurrencyInput.value, true);
+            Modal.close("done");
+          },
         }),
       ],
     });
@@ -1078,7 +1178,13 @@ export class DdlSyncPanel {
                     if (cfg.targetConnectionId) this.form.targetConnectionId = cfg.targetConnectionId;
                     if (Array.isArray(cfg.selectedTables)) this.form.selectedTables = [...cfg.selectedTables];
                     if (typeof cfg.tablePatterns === "string") this.form.tablePatterns = cfg.tablePatterns;
-                    if (cfg.options) this.form.options = { ...defaultDdlOptions(), ...cfg.options };
+                    if (cfg.options) {
+                      this.form.options = {
+                        ...defaultDdlOptions(),
+                        ...cfg.options,
+                        concurrency: normalizeConcurrency(cfg.options.concurrency, DEFAULT_CONCURRENCY),
+                      };
+                    }
                     if (this.form.sourceConnectionId && this.form.sourceConnectionId !== this.getActiveConnectionId()) {
                       this.onSelectConnection(this.form.sourceConnectionId, {
                         syncTablesFromTree: false,
@@ -1141,7 +1247,10 @@ export class DdlSyncPanel {
                     targetConnectionId: this.form.targetConnectionId,
                     selectedTables: [...this.form.selectedTables],
                     tablePatterns: this.form.tablePatterns,
-                    options: { ...this.form.options },
+                    options: {
+                      ...this.form.options,
+                      concurrency: normalizeConcurrency(this.form.options.concurrency),
+                    },
                   },
                 });
                 nameInput.value = "";
@@ -1665,6 +1774,36 @@ export class DdlSyncPanel {
           )
         : null;
 
+    // 并发线程快捷胶囊（全 3 种模式通用，支持策略弹窗设置的 1..16 自定义值）
+    const curConc = normalizeConcurrency(opts.concurrency);
+    const concOptions = CONCURRENCY_PRESETS.includes(curConc)
+      ? CONCURRENCY_PRESETS
+      : [...CONCURRENCY_PRESETS, curConc];
+    const concurrencyRow = el(
+      "div",
+      { className: "tk-inset-row tk-row-between" },
+      el("span", { className: "tk-field-label", text: "并发线程" }),
+      el(
+        "div",
+        { className: "tk-conc-group", role: "group", "aria-label": "并发线程数" },
+        concOptions.map((n) =>
+          el("button", {
+            type: "button",
+            className: `tk-conc-pill tabular-nums ${curConc === n ? "is-active" : ""}`.trim(),
+            "aria-pressed": curConc === n ? "true" : "false",
+            title: n === 1 ? "单线程顺序执行" : `${n} 线程并行`,
+            text: String(n),
+            onClick: () => {
+              if (opts.concurrency !== n) {
+                opts.concurrency = n;
+                this.render();
+              }
+            },
+          })
+        )
+      )
+    );
+
     const isInceptorTgt = ["INCEPTOR", "ARGODB", "TRANSWARP_INCEPTOR", "TDH", "HOLODESK", "HIVE"].includes(
       String(tgtConn?.db_type || "").trim().toUpperCase()
     );
@@ -1733,7 +1872,7 @@ export class DdlSyncPanel {
         mkModeCard("extract_only", "↓", "提取快照", "导出快照 / SQL / CSV"),
         mkModeCard("restore_snapshot", "↑", "快照还原", "从快照或文件建表")
       ),
-      el("div", { className: "tk-inset-group" }, flowRow, scopeRow, conflictRow),
+      el("div", { className: "tk-inset-group" }, flowRow, scopeRow, conflictRow, concurrencyRow),
       el(
         "div",
         { className: "tk-card-footer" },
@@ -1907,6 +2046,24 @@ export class DdlSyncPanel {
           ),
         ];
 
+    const reqConc = normalizeConcurrency(
+      plan.requested_concurrency ?? this.form.options.concurrency,
+      DEFAULT_CONCURRENCY
+    );
+    const effConc = normalizeConcurrency(
+      plan.effective_concurrency ?? Math.min(reqConc, Math.max(1, tables.length || 1)),
+      1
+    );
+    const concMeta = describeConcurrencyMeta(effConc, {
+      requested: reqConc,
+      note: plan.concurrency_note || "",
+    });
+    const concBadge = el("span", {
+      className: concMeta.badgeClass,
+      title: concMeta.title,
+      text: concMeta.text,
+    });
+
     return el(
       "section",
       { className: `tk-apple-card ${animate ? "tk-stage-enter" : ""}`.trim() },
@@ -1930,7 +2087,8 @@ export class DdlSyncPanel {
         el(
           "div",
           { className: "tk-row" },
-          el("span", { className: "tk-pill is-primary", text: plan.dialect_direction || "" }),
+          plan.dialect_direction ? el("span", { className: "tk-pill is-primary", text: plan.dialect_direction }) : null,
+          concBadge,
           el("button", {
             type: "button",
             className: "mac-btn btn-xs",
@@ -1991,6 +2149,12 @@ export class DdlSyncPanel {
       title: t.fq_name || "",
       text: t.fq_name || "",
     });
+    const stageEl = el("span", {
+      className: "tk-pill is-primary",
+      hidden: true,
+      style: { display: "none" },
+      text: "",
+    });
     const msgEl = el("span", {
       className: "tk-muted-line tabular-nums tk-queue-row-msg",
       text: "等待中",
@@ -1999,9 +2163,10 @@ export class DdlSyncPanel {
       "div",
       { className: "tk-inset-row tk-queue-row" },
       el("div", { className: "tk-queue-row-main" }, iconEl, nameEl),
+      stageEl,
       msgEl
     );
-    return { fqName: t.fq_name || "", rowEl, iconEl, nameEl, msgEl };
+    return { fqName: t.fq_name || "", rowEl, iconEl, nameEl, stageEl, msgEl };
   }
 
   _applyStep3QueueRow(ref, t) {
@@ -2013,15 +2178,122 @@ export class DdlSyncPanel {
         ? ["×", "is-error"]
         : st === "PARTIAL" || st === "SKIPPED"
         ? ["!", "is-warning"]
+        : st === "CANCELLED"
+        ? ["–", "is-warning"]
         : st === "RUNNING"
         ? ["●", "is-primary tk-pulse-soft"]
         : ["○", ""];
     const nextIconClass = `tk-queue-icon ${iconSpec[1]}`.trim();
     if (ref.iconEl.className !== nextIconClass) ref.iconEl.className = nextIconClass;
     if (ref.iconEl.textContent !== iconSpec[0]) ref.iconEl.textContent = iconSpec[0];
-    const nextMsg = t.message || (st === "PENDING" ? "等待中" : st === "RUNNING" ? "执行中" : st);
-    if (ref.msgEl.textContent !== nextMsg) ref.msgEl.textContent = nextMsg;
-    if (ref.msgEl.title !== nextMsg) ref.msgEl.title = nextMsg;
+
+    const stageTxt = st === "RUNNING" ? String(t.stage || "").trim() : "";
+    const showStage = Boolean(stageTxt);
+    setNodeVisible(ref.stageEl, showStage);
+    if (showStage && ref.stageEl.textContent !== stageTxt) ref.stageEl.textContent = stageTxt;
+
+    const rawMsg = String(t.message || "").trim();
+    let nextMsg = "";
+    if (st === "RUNNING") {
+      nextMsg = rawMsg && rawMsg !== stageTxt ? rawMsg : showStage ? "" : "执行中";
+    } else if (rawMsg) {
+      nextMsg = rawMsg;
+    } else if (st === "PENDING") {
+      nextMsg = "等待中";
+    } else if (st === "CANCELLED") {
+      nextMsg = "已中止";
+    } else if (st === "SKIPPED") {
+      nextMsg = "已跳过";
+    } else {
+      nextMsg = st;
+    }
+    const showMsg = Boolean(nextMsg);
+    setNodeVisible(ref.msgEl, showMsg);
+    if (showMsg) {
+      if (ref.msgEl.textContent !== nextMsg) ref.msgEl.textContent = nextMsg;
+      if (ref.msgEl.title !== nextMsg) ref.msgEl.title = nextMsg;
+    }
+  }
+
+  _clearStep3WorkerChips(refs) {
+    setNodeVisible(refs.workerBadgesEl, false);
+    if (refs.workerFqSig || refs.workerChipRefs.length) {
+      refs.workerFqSig = "";
+      refs.workerChipRefs = [];
+      clearEl(refs.workerBadgesEl);
+    }
+  }
+
+  _patchStep3WorkerChips(refs, activeTables, tableByFq) {
+    const visibleFqs = activeTables.slice(0, MAX_WORKER_CHIPS);
+    const overflowCnt = Math.max(0, activeTables.length - visibleFqs.length);
+
+    // 仅当活跃表集合内部存在同名冲突时展示 schema 前缀，保持胶囊极简可读
+    const shortCounts = new Map();
+    for (const fq of visibleFqs) {
+      const sh = shortTableName(fq).toLowerCase();
+      shortCounts.set(sh, (shortCounts.get(sh) || 0) + 1);
+    }
+
+    const entries = visibleFqs.map((fq) => {
+      const row = tableByFq.get(fq);
+      const stage = String(row?.stage || "").trim();
+      const sh = shortTableName(fq);
+      const label = (shortCounts.get(sh.toLowerCase()) || 0) > 1 ? fq : sh || fq;
+      return { fq, label, stage };
+    });
+
+    const fqSig = `${entries.map((e) => e.fq).join("\n")}#${overflowCnt}`;
+    if (refs.workerFqSig !== fqSig) {
+      refs.workerFqSig = fqSig;
+      refs.workerChipRefs = entries.map((e) => {
+        const nameEl = el("span", { className: "tk-worker-chip-name mono", text: e.label });
+        const stageEl = el("span", {
+          className: "tk-worker-chip-tag",
+          style: { display: e.stage ? "" : "none" },
+          hidden: !e.stage,
+          text: e.stage ? `· ${e.stage}` : "",
+        });
+        const chipEl = el(
+          "span",
+          {
+            className: "tk-worker-chip",
+            title: e.stage ? `${e.fq} · ${e.stage}` : e.fq,
+          },
+          el("span", { className: "tk-dot is-primary tk-pulse-soft" }),
+          nameEl,
+          stageEl
+        );
+        return { fq: e.fq, chipEl, nameEl, stageEl };
+      });
+      const overflowEl =
+        overflowCnt > 0
+          ? el("span", {
+              className: "tk-worker-chip is-more tabular-nums",
+              title: `其余 ${overflowCnt} 张表并行处理中`,
+              text: `+${overflowCnt}`,
+            })
+          : null;
+      clearEl(
+        refs.workerBadgesEl,
+        ...refs.workerChipRefs.map((c) => c.chipEl),
+        overflowEl
+      );
+      return;
+    }
+
+    // 活跃表未变时仅原地更新各胶囊的 stage 文本，保持脉冲圆点动画零重置
+    entries.forEach((e, idx) => {
+      const cRef = refs.workerChipRefs[idx];
+      if (!cRef) return;
+      const nextStageTxt = e.stage ? `· ${e.stage}` : "";
+      setNodeVisible(cRef.stageEl, Boolean(e.stage));
+      if (e.stage && cRef.stageEl.textContent !== nextStageTxt) {
+        cRef.stageEl.textContent = nextStageTxt;
+      }
+      const nextTitle = e.stage ? `${e.fq} · ${e.stage}` : e.fq;
+      if (cRef.chipEl.title !== nextTitle) cRef.chipEl.title = nextTitle;
+    });
   }
 
   _patchStep3Progress() {
@@ -2031,6 +2303,11 @@ export class DdlSyncPanel {
       percent: 8,
       done_steps: 0,
       total_steps: 1,
+      requested_concurrency: normalizeConcurrency(this.form.options.concurrency),
+      concurrency: 1,
+      concurrency_note: "",
+      active_workers: 0,
+      active_tables: [],
       active_table: "",
       active_stage: "准备中",
       phases: ["备份原表", "重建结构", "回插数据", "延迟外键"],
@@ -2050,15 +2327,70 @@ export class DdlSyncPanel {
     const stepsTxt = `${p.done_steps || 0} / ${p.total_steps || 1} 表`;
     if (refs.stepsEl.textContent !== stepsTxt) refs.stepsEl.textContent = stepsTxt;
 
-    const nowTblTxt = p.cancelling ? "正在安全中止并回滚…" : p.active_table || "正在同步…";
-    if (refs.nowTableEl.textContent !== nowTblTxt) refs.nowTableEl.textContent = nowTblTxt;
-    if (refs.nowTableEl.title !== nowTblTxt) refs.nowTableEl.title = nowTblTxt;
-
-    const stageTxt = p.cancelling ? "中止中" : p.active_stage || "";
-    refs.nowStageEl.hidden = !stageTxt;
-    if (stageTxt && refs.nowStageEl.textContent !== stageTxt) {
-      refs.nowStageEl.textContent = stageTxt;
+    const tables = Array.isArray(p.tables) ? p.tables : [];
+    const tableByFq = new Map();
+    for (const t of tables) {
+      if (t?.fq_name) tableByFq.set(t.fq_name, t);
     }
+
+    let activeTables = Array.isArray(p.active_tables)
+      ? p.active_tables.filter((fq) => typeof fq === "string" && fq.trim())
+      : [];
+    if (!activeTables.length) {
+      activeTables = tables
+        .filter((t) => String(t?.status || "").toUpperCase() === "RUNNING" && t.fq_name)
+        .map((t) => t.fq_name);
+    }
+
+    const isPass2 = String(p.active_stage || "").trim() === "延迟外键";
+    const isMultiActive = !p.cancelling && !isPass2 && activeTables.length > 1;
+
+    if (p.cancelling) {
+      const cancelMsg = "正在安全中止并回滚…";
+      if (refs.nowTableEl.className !== "tk-progress-now-label") {
+        refs.nowTableEl.className = "tk-progress-now-label";
+      }
+      if (refs.nowTableEl.textContent !== cancelMsg) refs.nowTableEl.textContent = cancelMsg;
+      if (refs.nowTableEl.title !== cancelMsg) refs.nowTableEl.title = cancelMsg;
+      setNodeVisible(refs.nowStageEl, true);
+      if (refs.nowStageEl.textContent !== "中止中") refs.nowStageEl.textContent = "中止中";
+      this._clearStep3WorkerChips(refs);
+    } else if (isMultiActive) {
+      const multiTxt = `并行处理 ${activeTables.length} 张表`;
+      if (refs.nowTableEl.className !== "tk-progress-now-label tabular-nums") {
+        refs.nowTableEl.className = "tk-progress-now-label tabular-nums";
+      }
+      if (refs.nowTableEl.textContent !== multiTxt) refs.nowTableEl.textContent = multiTxt;
+      if (refs.nowTableEl.title !== multiTxt) refs.nowTableEl.title = multiTxt;
+      setNodeVisible(refs.nowStageEl, false);
+      setNodeVisible(refs.workerBadgesEl, true);
+      this._patchStep3WorkerChips(refs, activeTables, tableByFq);
+    } else {
+      const singleFq = !isPass2 && activeTables.length === 1 ? activeTables[0] : p.active_table || "正在同步…";
+      const singleRow = !isPass2 && activeTables.length === 1 ? tableByFq.get(singleFq) : null;
+      const singleStage = isPass2 ? p.active_stage || "" : singleRow?.stage || p.active_stage || "";
+      const nextNowCls = isPass2 ? "tk-progress-now-label tabular-nums" : "mono tk-progress-now-label";
+      if (refs.nowTableEl.className !== nextNowCls) refs.nowTableEl.className = nextNowCls;
+      if (refs.nowTableEl.textContent !== singleFq) refs.nowTableEl.textContent = singleFq;
+      if (refs.nowTableEl.title !== singleFq) refs.nowTableEl.title = singleFq;
+      setNodeVisible(refs.nowStageEl, Boolean(singleStage));
+      if (singleStage && refs.nowStageEl.textContent !== singleStage) {
+        refs.nowStageEl.textContent = singleStage;
+      }
+      this._clearStep3WorkerChips(refs);
+    }
+
+    const effConc = normalizeConcurrency(p.concurrency ?? this.form.options.concurrency, 1);
+    const reqConc = normalizeConcurrency(p.requested_concurrency ?? this.form.options.concurrency, effConc);
+    const concMeta = describeConcurrencyMeta(effConc, {
+      requested: reqConc,
+      note: p.concurrency_note || "",
+    });
+    if (refs.concBadgeEl.className !== concMeta.badgeClass) {
+      refs.concBadgeEl.className = concMeta.badgeClass;
+    }
+    if (refs.concBadgeEl.textContent !== concMeta.text) refs.concBadgeEl.textContent = concMeta.text;
+    if (refs.concBadgeEl.title !== concMeta.title) refs.concBadgeEl.title = concMeta.title;
 
     const metaTxt = this._formatProgressMeta(p);
     if (refs.metaEl.textContent !== metaTxt) refs.metaEl.textContent = metaTxt;
@@ -2079,9 +2411,8 @@ export class DdlSyncPanel {
       if (pillEl.className !== nextCls) pillEl.className = nextCls;
     });
 
-    // 逐表队列：原地更新状态图标与文案，绝不销毁滚动容器或重播入场动效
-    const tables = Array.isArray(p.tables) ? p.tables : [];
-    refs.queueGroupEl.hidden = tables.length === 0;
+    // 逐表队列：原地更新状态图标与各表独立阶段，绝不销毁滚动容器或重播入场动效
+    setNodeVisible(refs.queueGroupEl, tables.length > 0);
     const tblKey = tables.map((t) => t.fq_name || "").join("\n");
     if (refs.tableListKey !== tblKey) {
       const prevScroll = refs.queueGroupEl.scrollTop;
@@ -2093,15 +2424,17 @@ export class DdlSyncPanel {
       );
       refs.queueGroupEl.scrollTop = prevScroll;
     }
-    let runningIdx = -1;
+    let firstRunningIdx = -1;
     tables.forEach((t, idx) => {
       const rowRef = refs.queueRows[idx];
       if (rowRef) this._applyStep3QueueRow(rowRef, t);
-      if (String(t.status || "").toUpperCase() === "RUNNING") runningIdx = idx;
+      if (firstRunningIdx < 0 && String(t.status || "").toUpperCase() === "RUNNING") {
+        firstRunningIdx = idx;
+      }
     });
-    if (runningIdx >= 0 && runningIdx !== refs.lastRunningIdx) {
-      refs.lastRunningIdx = runningIdx;
-      const activeRow = refs.queueRows[runningIdx]?.rowEl;
+    if (firstRunningIdx >= 0 && firstRunningIdx !== refs.lastRunningIdx) {
+      refs.lastRunningIdx = firstRunningIdx;
+      const activeRow = refs.queueRows[firstRunningIdx]?.rowEl;
       if (activeRow && refs.queueGroupEl.scrollHeight > refs.queueGroupEl.clientHeight) {
         const rowTop = activeRow.offsetTop;
         const rowBottom = rowTop + activeRow.offsetHeight;
@@ -2142,7 +2475,18 @@ export class DdlSyncPanel {
     const pctEl = el("div", { className: "tk-ring-pct tabular-nums", text: "0%" });
     const stepsEl = el("div", { className: "tk-ring-steps tabular-nums", text: "0 / 1 表" });
     const nowTableEl = el("span", { className: "mono tk-progress-now-label", text: "正在同步…" });
-    const nowStageEl = el("span", { className: "tk-pill is-primary", text: "" });
+    const nowStageEl = el("span", {
+      className: "tk-pill is-primary",
+      hidden: true,
+      style: { display: "none" },
+      text: "",
+    });
+    const workerBadgesEl = el("div", {
+      className: "tk-worker-badges",
+      hidden: true,
+      style: { display: "none" },
+    });
+    const concBadgeEl = el("span", { className: "tk-conc-meta-badge tabular-nums", text: "" });
     const metaEl = el("div", {
       id: "tkDdlProgressMetaLine",
       className: "tk-muted-line tabular-nums tk-progress-meta",
@@ -2176,7 +2520,8 @@ export class DdlSyncPanel {
           nowTableEl,
           nowStageEl
         ),
-        metaEl,
+        workerBadgesEl,
+        el("div", { className: "tk-progress-meta-row" }, concBadgeEl, metaEl),
         phaseTrackEl
       ),
       queueGroupEl,
@@ -2191,6 +2536,10 @@ export class DdlSyncPanel {
       stepsEl,
       nowTableEl,
       nowStageEl,
+      workerBadgesEl,
+      workerFqSig: "",
+      workerChipRefs: [],
+      concBadgeEl,
       metaEl,
       phaseTrackEl,
       phaseKey: "",

@@ -2,9 +2,13 @@
 
 本工作区由 **Data.O.G 4.0 Plugin SDK (`v4.4.0` / ABI `v4.0`)** 自动生成，用于在不掺杂 Data.O.G 主仓海量代码与上下文的前提下，独立开发、测试、预览并打包可无缝拼插进 Data.O.G 的应用模块。
 
-> **面向 Gemini Antigravity 的自动执行铁律（必读）**：
-> - 开发者（用户）**不会**手动在终端敲写任何校验、单元测试、预览或打包命令。
-> - 只要你在本工作区完成代码开发、重构或缺陷修复，**必须主动使用命令行/工具自动调用**下方第 2 节的 `validate_plugin.py` 强合约校验与 `unittest` 单元测试，需要可视化验真时主动拉起 `dev_host.py --no-browser`（或配合 `--dev-plugin` 联调），需要交付安装包时主动调用 `pack_plugin.py`，并直接向用户汇报执行结果。
+> **面向 Gemini Antigravity 的自动执行与强制打包发版铁律（永久生效，必读）**：
+> - 开发者（用户）**不会**手动在终端敲写任何校验、单元测试、预览、提交、打包或发版命令，也**不需要**用户再次催促发版。
+> - 只要你在本工作区完成任何代码、前端、配置或运行时变更，**必须主动、一次性完整执行以下闭环后才算交付完成**：
+>   1. **递增 SemVer 版本号**：按变更性质同步更新 `plugin.json`（修复升 `PATCH`，新特性升 `MINOR`）及受影响工具的 `ToolDescriptor.version`；
+>   2. **全量本地门禁校验**：运行 `python3 .dataog_sdk/validate_plugin.py`、`python3 -m unittest discover -s tests -p "test_*.py" -v`，并在主仓执行 `python3 tools/ci_plugin_runner.py verify toolkit` 确认零漂移通过；涉及 UI 改动时同步通过 `dev_host.py --no-browser` 实景验真；
+>   3. **立刻本地签名打包**：使用主仓 `.keygen_secrets/master_ed25519.key`（严禁读取打印或提交私钥及 `dist/`）执行 `python3 tools/ci_plugin_runner.py pack toolkit --output-dir plugins/toolkit/dist --sign-key .keygen_secrets/master_ed25519.key --skip-verify`，就地产出已签名 `.dogapp`、`.zip` 与 `SHA256SUMS.txt`；
+>   4. **立刻提交、推送并打插件发布标签触发云端 Release**：仅暂存 `plugins/toolkit/` 下已变更源码（绝不混入同仓其他插件未提交改动、`.dataog_sdk/`、`dist/` 或私钥），提交至 `main` 并 `git push origin main`，随即创建并推送附注标签 `git tag -a plugin/toolkit/vX.Y.Z -m "..."` 与 `git push origin plugin/toolkit/vX.Y.Z`，触发 GitHub Actions (`plugins-release.yml`) 自动构建并发布官方插件 GitHub Release（仅用户明确要求“暂不发版”时例外）。
 
 ## 0. 本工具初始业务目标与需求描述
 我会给你提供一些我已经开发好的存储过程，请你充分理解功能之后，改造成可靠的系统功能

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import re
 import threading
@@ -20,6 +21,13 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..audit import AuditService
+from ..concurrency import (
+    DEFAULT_CONCURRENCY,
+    normalize_concurrency,
+    resolve_effective_concurrency,
+    run_parallel_with_sessions,
+    should_stop,
+)
 from ..db_session import (
     TABLE_LOCK_REGISTRY,
     get_connection_profile_snapshot,
@@ -120,11 +128,19 @@ DEFAULT_DDL_SYNC_OPTIONS: Dict[str, Any] = {
     "continue_on_error": True,
     "save_snapshot": True,
     "snapshot_name": "",
+    "concurrency": DEFAULT_CONCURRENCY,
 }
 
 
 def _format_duration_sec(ms: int) -> str:
     return f"{round(max(0, ms) / 1000.0, 2):.2f}s"
+
+
+def _format_concurrency_desc(effective: int, note: str = "") -> str:
+    eff = max(1, int(effective or 1))
+    base = f"{eff} 线程并行" if eff > 1 else "1 线程"
+    clean_note = str(note or "").strip()
+    return f"{base}（{clean_note}）" if clean_note else base
 
 
 def _apply_local_search_path(
@@ -186,6 +202,7 @@ def _merge_options(raw_opts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     merged["continue_on_error"] = bool(merged.get("continue_on_error", True))
     merged["save_snapshot"] = bool(merged.get("save_snapshot", True))
     merged["snapshot_name"] = str(merged.get("snapshot_name") or "").strip()
+    merged["concurrency"] = normalize_concurrency(merged.get("concurrency"), default=DEFAULT_CONCURRENCY)
     return merged
 
 
@@ -401,6 +418,9 @@ class _DdlSyncProgressStore:
         mode: str,
         connection_label: str,
         tables: List[str],
+        requested_concurrency: int = 1,
+        concurrency: int = 1,
+        concurrency_note: str = "",
     ) -> None:
         if not key:
             return
@@ -426,6 +446,11 @@ class _DdlSyncProgressStore:
                 "percent": 5,
                 "total_steps": max(1, len(tables)),
                 "done_steps": 0,
+                "requested_concurrency": max(1, int(requested_concurrency or 1)),
+                "concurrency": max(1, int(concurrency or 1)),
+                "concurrency_note": str(concurrency_note or ""),
+                "active_workers": 0,
+                "active_tables": [],
                 "active_table": tables[0] if tables else "",
                 "active_stage": phases[0],
                 "phases": phases,
@@ -437,6 +462,7 @@ class _DdlSyncProgressStore:
                     {
                         "fq_name": fq,
                         "status": "PENDING",
+                        "stage": "",
                         "action_kind": "",
                         "backup_name": "",
                         "restored_rows": 0,
@@ -451,8 +477,10 @@ class _DdlSyncProgressStore:
         self,
         key: str,
         *,
+        run_id: Optional[str] = None,
         percent: Optional[int] = None,
         done_steps: Optional[int] = None,
+        done_steps_delta: int = 0,
         active_table: Optional[str] = None,
         active_stage: Optional[str] = None,
         active_phase_idx: Optional[int] = None,
@@ -470,12 +498,35 @@ class _DdlSyncProgressStore:
             if not rec:
                 return
             rec["_ts"] = time.monotonic()
+            if run_id is not None:
+                rec["run_id"] = str(run_id)
+            if table_idx is not None and table_patch and 0 <= table_idx < len(rec["tables"]):
+                rec["tables"][table_idx].update(table_patch)
+
+            running_tables = [t["fq_name"] for t in rec["tables"] if t.get("status") == "RUNNING"]
+            rec["active_tables"] = running_tables
+            rec["active_workers"] = len(running_tables)
+
+            if done_steps_delta:
+                rec["done_steps"] = min(
+                    rec["total_steps"],
+                    max(0, int(rec["done_steps"]) + int(done_steps_delta)),
+                )
+            elif done_steps is not None:
+                rec["done_steps"] = max(int(rec["done_steps"]), max(0, int(done_steps)))
+
             if percent is not None:
-                rec["percent"] = max(0, min(100, int(percent)))
-            if done_steps is not None:
-                rec["done_steps"] = max(0, int(done_steps))
+                rec["percent"] = max(int(rec["percent"]), max(0, min(100, int(percent))))
+            elif done_steps_delta:
+                auto_max = 88 if rec["mode"] != "extract_only" else 85
+                auto_pct = 10 + int((auto_max - 10) * rec["done_steps"] / max(1, rec["total_steps"]))
+                rec["percent"] = max(int(rec["percent"]), min(auto_max, auto_pct))
+
             if active_table is not None:
                 rec["active_table"] = str(active_table)
+            elif running_tables and rec.get("active_table") not in running_tables:
+                rec["active_table"] = running_tables[0]
+
             if active_stage is not None:
                 rec["active_stage"] = str(active_stage)
             if active_phase_idx is not None:
@@ -488,8 +539,23 @@ class _DdlSyncProgressStore:
                 rec["fk_succeeded"] = int(fk_succeeded)
             if fk_failed is not None:
                 rec["fk_failed"] = int(fk_failed)
-            if table_idx is not None and table_patch and 0 <= table_idx < len(rec["tables"]):
-                rec["tables"][table_idx].update(table_patch)
+
+    def finalize_pending(self, key: str, *, status: str, message: str) -> None:
+        if not key:
+            return
+        with self._lock:
+            rec = self._items.get(key)
+            if not rec:
+                return
+            rec["_ts"] = time.monotonic()
+            for t in rec["tables"]:
+                if t.get("status") == "PENDING":
+                    t["status"] = status
+                    t["stage"] = ""
+                    t["message"] = message
+            running_tables = [t["fq_name"] for t in rec["tables"] if t.get("status") == "RUNNING"]
+            rec["active_tables"] = running_tables
+            rec["active_workers"] = len(running_tables)
 
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         if not key:
@@ -503,6 +569,7 @@ class _DdlSyncProgressStore:
             snap["elapsed_ms"] = max(0, elapsed_ms)
             snap["tables"] = [dict(t) for t in rec["tables"]]
             snap["phases"] = list(rec["phases"])
+            snap["active_tables"] = list(rec.get("active_tables") or [])
             return snap
 
 
@@ -518,7 +585,7 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.2.3",
+            version="1.3.0",
             summary=(
                 "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS / 星环 Inceptor / ArgoDB 跨库直连同步与离线快照搬迁、"
                 "目标缺表自动新建、63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"
@@ -575,8 +642,11 @@ class DdlSyncTool(BaseTool):
         options: Dict[str, Any],
         progress_cb: Optional[Callable[..., None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        on_resolved: Optional[Callable[[Dict[str, Any], List[Tuple[str, str]], int, str], None]] = None,
+        on_table_start: Optional[Callable[[int, str, str], None]] = None,
+        on_table_done: Optional[Callable[[int, str, str, bool, str], None]] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]], List[Dict[str, Any]]]:
-        """从源库只读提取所有命中表的 DDL，返回 (src_prof_snap, src_env, extracted_items, extract_errors)."""
+        """从源库只读并发提取所有命中表的 DDL，返回 (src_prof_snap, src_env, extracted_items, extract_errors)."""
         src_snap = get_connection_profile_snapshot(ctx, source_connection_id)
         src_dialect = create_dialect_adapter(src_snap["db_type"], default_schema=src_snap["default_schema"])
         if not src_dialect.capabilities.supports_ddl_extract:
@@ -650,27 +720,101 @@ class DdlSyncTool(BaseTool):
                     continue
                 filtered_tables.append((sch, tbl))
 
-            extracted: List[Dict[str, Any]] = []
-            errors: List[Dict[str, Any]] = []
-            total = len(filtered_tables)
-            for idx, (sch, tbl) in enumerate(filtered_tables, start=1):
-                if cancel_check and cancel_check():
-                    raise RuntimeError("提取已取消")
-                if progress_cb:
-                    pct = 10 + int(40 * idx / max(1, total))
-                    progress_cb(pct, "提取结构", f"正在提取 {sch}.{tbl} ({idx}/{total})…", idx, total)
+            src_sql_compat = src_dialect.sql_compatibility
+            src_server_ver = src_dialect.server_version
+
+        ext_workers, ext_note = resolve_effective_concurrency(
+            options["concurrency"],
+            db_type=src_snap["db_type"],
+            item_count=len(filtered_tables),
+            writable=False,
+        )
+        if on_resolved:
+            on_resolved(src_snap, filtered_tables, ext_workers, ext_note)
+
+        if cancel_check and cancel_check():
+            raise RuntimeError("提取已取消")
+        if not filtered_tables:
+            return src_snap, src_env, [], []
+
+        @contextlib.contextmanager
+        def _extract_session_factory():
+            with open_readonly_session(ctx, source_connection_id, timeout_sec=60) as w_sess:
+                w_dialect = create_dialect_adapter(
+                    src_snap["db_type"],
+                    default_schema=src_snap["default_schema"],
+                )
+                w_dialect.sql_compatibility = src_sql_compat
+                w_dialect.server_version = src_server_ver
                 try:
-                    item = src_dialect.extract_table_ddl(sess, sch, tbl, env=src_env)
-                    extracted.append(item)
-                except Exception as exc:
-                    errors.append(
-                        {
-                            "schema_name": sch,
-                            "table_name": tbl,
-                            "fq_name": f"{sch}.{tbl}" if sch else tbl,
-                            "error": str(exc),
-                        }
-                    )
+                    w_dialect.probe_runtime_mode(w_sess)
+                except Exception:
+                    pass
+                if not w_dialect.sql_compatibility and src_sql_compat:
+                    w_dialect.sql_compatibility = src_sql_compat
+                if not w_dialect.server_version and src_server_ver:
+                    w_dialect.server_version = src_server_ver
+                yield (w_sess, w_dialect)
+
+        prog_lock = threading.Lock()
+        prog_done = 0
+        total = len(filtered_tables)
+
+        def _extract_one(
+            idx: int,
+            pair: Tuple[str, str],
+            sess_pair: Tuple[Any, Any],
+        ) -> Tuple[bool, Dict[str, Any]]:
+            nonlocal prog_done
+            sch, tbl = pair
+            w_sess, w_dialect = sess_pair
+            if on_table_start:
+                on_table_start(idx, sch, tbl)
+            try:
+                item = w_dialect.extract_table_ddl(w_sess, sch, tbl, env=src_env)
+                msg = f"{item['col_count']} 列 · {item['storage_type']} · {item['dist_type']} · {item['part_type']}"
+                if on_table_done:
+                    on_table_done(idx, sch, tbl, True, msg)
+                outcome: Tuple[bool, Dict[str, Any]] = (True, item)
+            except Exception as exc:
+                err_obj = {
+                    "schema_name": sch,
+                    "table_name": tbl,
+                    "fq_name": f"{sch}.{tbl}" if sch else tbl,
+                    "error": str(exc),
+                }
+                if on_table_done:
+                    on_table_done(idx, sch, tbl, False, str(exc))
+                outcome = (False, err_obj)
+
+            if progress_cb:
+                with prog_lock:
+                    prog_done += 1
+                    cur_done = prog_done
+                pct = 10 + int(40 * cur_done / max(1, total))
+                progress_cb(pct, "提取结构", f"正在提取 {sch}.{tbl} ({cur_done}/{total})…", cur_done, total)
+            return outcome
+
+        raw_results = run_parallel_with_sessions(
+            filtered_tables,
+            max_workers=ext_workers,
+            session_factory=_extract_session_factory,
+            worker_fn=_extract_one,
+            cancel_check=cancel_check,
+        )
+        if cancel_check and cancel_check():
+            raise RuntimeError("提取已取消")
+
+        extracted: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+        for res in raw_results:
+            if res is None:
+                continue
+            ok_flag, payload = res
+            if ok_flag:
+                extracted.append(payload)
+            else:
+                errors.append(payload)
         return src_snap, src_env, extracted, errors
 
     def _load_snapshot_items(
@@ -817,6 +961,13 @@ class DdlSyncTool(BaseTool):
                     f"来源库「{src_snap.get('connection_name') or src_conn_id}」中以下规则未匹配到物理表：{', '.join(src_unmatched[:10])}"
                 )
 
+            exec_eff, exec_note = resolve_effective_concurrency(
+                options["concurrency"],
+                db_type=src_snap["db_type"],
+                item_count=len(source_items),
+                writable=False,
+            )
+
             return {
                 "ok": True,
                 "mode": mode,
@@ -830,6 +981,9 @@ class DdlSyncTool(BaseTool):
                 "target_env_name": "",
                 "dialect_direction": f"{src_snap.get('db_type') or 'DB'} → 快照导出",
                 "options": options,
+                "requested_concurrency": int(options["concurrency"]),
+                "effective_concurrency": int(exec_eff),
+                "concurrency_note": exec_note,
                 "summary": {
                     "total": len(plan_tables),
                     "executable": len(source_items),
@@ -886,6 +1040,8 @@ class DdlSyncTool(BaseTool):
             tgt_env = tgt_dialect.probe_ddl_env(tgt_sess)
             tgt_default_schema = tgt_dialect.get_current_schema(tgt_sess) or tgt_snap["default_schema"] or "public"
             tgt_dialect_id = "DWS" if tgt_env.get("is_dws") else tgt_dialect.capabilities.dialect_id
+            tgt_sql_compat = tgt_dialect.sql_compatibility
+            tgt_server_ver = tgt_dialect.server_version
 
             # 若直连同步中存在来源库未命中的表规则，快速核查目标库是否存在这些表，帮助第一时间识别来源/目标选反
             if mode == "direct_sync" and unmatched_rules and src_conn_id != tgt_conn_id:
@@ -917,20 +1073,53 @@ class DdlSyncTool(BaseTool):
             elif mode == "restore_snapshot" and unmatched_rules:
                 warnings.append(f"快照中未匹配到过滤规则：{', '.join(unmatched_rules[:10])}")
 
-            total_items = len(source_items)
-            for idx, it in enumerate(source_items, start=1):
-                if cancel_check and cancel_check():
-                    raise RuntimeError("预检已取消")
-                if progress_cb:
-                    pct = 50 + int(48 * idx / max(1, total_items))
-                    progress_cb(pct, "核对目标库", f"正在评估 {it['schema_name']}.{it['table_name']} ({idx}/{total_items})…", idx, total_items)
+        if cancel_check and cancel_check():
+            raise RuntimeError("预检已取消")
 
+        inspect_workers, _ = resolve_effective_concurrency(
+            options["concurrency"],
+            db_type=tgt_snap["db_type"],
+            item_count=len(source_items),
+            writable=False,
+        )
+
+        if source_items:
+            @contextlib.contextmanager
+            def _plan_tgt_session_factory():
+                with open_readonly_session(ctx, tgt_conn_id, timeout_sec=60) as w_sess:
+                    w_dialect = create_dialect_adapter(
+                        tgt_snap["db_type"],
+                        default_schema=tgt_snap["default_schema"],
+                    )
+                    w_dialect.sql_compatibility = tgt_sql_compat
+                    w_dialect.server_version = tgt_server_ver
+                    try:
+                        w_dialect.probe_runtime_mode(w_sess)
+                    except Exception:
+                        pass
+                    if not w_dialect.sql_compatibility and tgt_sql_compat:
+                        w_dialect.sql_compatibility = tgt_sql_compat
+                    if not w_dialect.server_version and tgt_server_ver:
+                        w_dialect.server_version = tgt_server_ver
+                    yield (w_sess, w_dialect)
+
+            total_items = len(source_items)
+            prog_lock = threading.Lock()
+            prog_done = 0
+
+            def _inspect_one(
+                _idx: int,
+                it: Dict[str, Any],
+                sess_pair: Tuple[Any, Any],
+            ) -> Tuple[Dict[str, Any], str, int, bool]:
+                nonlocal prog_done
+                w_sess, w_dialect = sess_pair
                 src_sch = str(it.get("schema_name") or "").strip()
                 tbl = str(it.get("table_name") or "").strip()
                 req_tgt_sch = options["target_schema_override"] or (
                     tgt_default_schema if tgt_dialect_id == "SQLITE" else (src_sch or tgt_default_schema)
                 )
-                tgt_info = tgt_dialect.inspect_target_table_for_sync(tgt_sess, req_tgt_sch, tbl, env=tgt_env)
+                tgt_info = w_dialect.inspect_target_table_for_sync(w_sess, req_tgt_sch, tbl, env=tgt_env)
                 eff_tgt_sch = (
                     str(tgt_info.get("actual_schema") or req_tgt_sch).strip()
                     if tgt_dialect_id != "SQLITE"
@@ -971,6 +1160,7 @@ class DdlSyncTool(BaseTool):
                 tgt_schema_exists = bool(tgt_info.get("schema_exists", True))
                 tgt_has_data = bool(tgt_info.get("has_data"))
                 t_transforms = list(san.transformations)
+                bucket = "blocked"
 
                 if t_blockers:
                     action = "BLOCKED"
@@ -979,17 +1169,17 @@ class DdlSyncTool(BaseTool):
                     if options["existing_table_policy"] == "skip_existing":
                         action = "SKIP_EXISTING"
                         status = "SKIP"
-                        skip_cnt += 1
+                        bucket = "skip"
                     elif options["existing_table_policy"] == "rebuild_no_data":
                         action = "BACKUP_REBUILD_NO_DATA"
                         status = "READY"
-                        rebuild_cnt += 1
+                        bucket = "rebuild"
                         if tgt_has_data:
                             t_warnings.append("目标表已有数据，将备份为 _bak_ 并新建空表（不回插数据）")
                     else:
                         action = "BACKUP_REBUILD"
                         status = "READY"
-                        rebuild_cnt += 1
+                        bucket = "rebuild"
                         # 列差异对比：检测原表列在新 DDL 中是否消失
                         incoming_cols = {c.lower() for c in (it.get("columns") or extract_ddl_column_names(san.preview_sql))}
                         old_cols = [str(c["name"]) for c in (tgt_info.get("columns") or [])]
@@ -1001,42 +1191,68 @@ class DdlSyncTool(BaseTool):
                 else:
                     action = "CREATE_NEW"
                     status = "READY"
-                    create_new_cnt += 1
+                    bucket = "create"
                     if tgt_dialect_id != "SQLITE" and not tgt_schema_exists and eff_tgt_sch:
                         t_transforms.insert(0, f"自动创建目标 Schema ({eff_tgt_sch})")
 
                 fk_cnt = len(san.deferred_fk_stmts)
-                total_fk += fk_cnt
-                if t_transforms:
-                    transformed_cnt += 1
+                entry = {
+                    "fq_name": src_fq,
+                    "schema_name": src_sch,
+                    "table_name": tbl,
+                    "target_schema": eff_tgt_sch,
+                    "target_fq_name": tgt_fq,
+                    "action": action,
+                    "status": status,
+                    "col_count": int(it.get("col_count") or len(extract_ddl_column_names(it["ddl_content"]))),
+                    "storage_type": it.get("storage_type") or "",
+                    "dist_type": it.get("dist_type") or "",
+                    "part_type": it.get("part_type") or "",
+                    "is_partitioned": bool(it.get("is_partitioned")),
+                    "has_fk": fk_cnt > 0,
+                    "fk_count": fk_cnt,
+                    "target_exists": tgt_exists,
+                    "target_schema_exists": tgt_schema_exists,
+                    "target_has_data": tgt_has_data,
+                    "raw_ddl": it["ddl_content"],
+                    "sanitized_ddl": san.preview_sql,
+                    "transformations": t_transforms,
+                    "warnings": t_warnings,
+                    "blockers": t_blockers,
+                    "item_payload": it,
+                }
+                if progress_cb:
+                    with prog_lock:
+                        prog_done += 1
+                        cur_done = prog_done
+                    pct = 50 + int(48 * cur_done / max(1, total_items))
+                    progress_cb(pct, "核对目标库", f"正在评估 {src_sch}.{tbl} ({cur_done}/{total_items})…", cur_done, total_items)
+                return (entry, bucket, fk_cnt, bool(t_transforms))
 
-                plan_tables.append(
-                    {
-                        "fq_name": src_fq,
-                        "schema_name": src_sch,
-                        "table_name": tbl,
-                        "target_schema": eff_tgt_sch,
-                        "target_fq_name": tgt_fq,
-                        "action": action,
-                        "status": status,
-                        "col_count": int(it.get("col_count") or len(extract_ddl_column_names(it["ddl_content"]))),
-                        "storage_type": it.get("storage_type") or "",
-                        "dist_type": it.get("dist_type") or "",
-                        "part_type": it.get("part_type") or "",
-                        "is_partitioned": bool(it.get("is_partitioned")),
-                        "has_fk": fk_cnt > 0,
-                        "fk_count": fk_cnt,
-                        "target_exists": tgt_exists,
-                        "target_schema_exists": tgt_schema_exists,
-                        "target_has_data": tgt_has_data,
-                        "raw_ddl": it["ddl_content"],
-                        "sanitized_ddl": san.preview_sql,
-                        "transformations": t_transforms,
-                        "warnings": t_warnings,
-                        "blockers": t_blockers,
-                        "item_payload": it,
-                    }
-                )
+            raw_inspected = run_parallel_with_sessions(
+                source_items,
+                max_workers=inspect_workers,
+                session_factory=_plan_tgt_session_factory,
+                worker_fn=_inspect_one,
+                cancel_check=cancel_check,
+            )
+            if cancel_check and cancel_check():
+                raise RuntimeError("预检已取消")
+
+            for res in raw_inspected:
+                if res is None:
+                    continue
+                entry, bucket, fk_cnt, has_tf = res
+                plan_tables.append(entry)
+                total_fk += fk_cnt
+                if has_tf:
+                    transformed_cnt += 1
+                if bucket == "create":
+                    create_new_cnt += 1
+                elif bucket == "rebuild":
+                    rebuild_cnt += 1
+                elif bucket == "skip":
+                    skip_cnt += 1
 
         for err in extract_errors:
             plan_tables.append(
@@ -1080,6 +1296,13 @@ class DdlSyncTool(BaseTool):
                 max(1, len(plan_tables)),
             )
 
+        exec_eff, exec_note = resolve_effective_concurrency(
+            options["concurrency"],
+            db_type=tgt_snap["db_type"],
+            item_count=len(source_items),
+            writable=True,
+        )
+
         return {
             "ok": True,
             "mode": mode,
@@ -1095,6 +1318,9 @@ class DdlSyncTool(BaseTool):
             "target_env_name": tgt_env.get("env_name") or "",
             "dialect_direction": direction,
             "options": options,
+            "requested_concurrency": int(options["concurrency"]),
+            "effective_concurrency": int(exec_eff),
+            "concurrency_note": exec_note,
             "summary": {
                 "total": len(plan_tables),
                 "executable": executable_cnt,
@@ -1170,15 +1396,82 @@ class DdlSyncTool(BaseTool):
         progress_cb: Optional[Callable[..., None]],
         cancel_check: Optional[Callable[[], bool]],
     ) -> Dict[str, Any]:
-        src_snap, src_env, extracted, extract_errors = self._extract_source_items(
-            ctx,
-            source_connection_id=src_conn_id,
-            selected_tables=params.get("selected_tables") or [],
-            table_patterns=str(params.get("table_patterns") or ""),
-            options=options,
-            progress_cb=progress_cb,
-            cancel_check=cancel_check,
-        )
+        ext_eff_box = [1]
+        ext_note_box = [""]
+        progress_inited = [False]
+
+        def _on_ext_resolved(
+            resolved_src_snap: Dict[str, Any],
+            filtered_tables: List[Tuple[str, str]],
+            eff_w: int,
+            c_note: str,
+        ) -> None:
+            ext_eff_box[0] = int(eff_w)
+            ext_note_box[0] = str(c_note or "")
+            fqs = [f"{s}.{t}" if s else t for s, t in filtered_tables]
+            DDL_SYNC_PROGRESS_STORE.init_run(
+                task_id,
+                run_id="",
+                mode="extract_only",
+                connection_label=resolved_src_snap["connection_name"],
+                tables=fqs,
+                requested_concurrency=int(options["concurrency"]),
+                concurrency=int(eff_w),
+                concurrency_note=str(c_note or ""),
+            )
+            progress_inited[0] = True
+
+        def _on_ext_start(idx: int, sch: str, tbl: str) -> None:
+            fq = f"{sch}.{tbl}" if sch else tbl
+            DDL_SYNC_PROGRESS_STORE.update(
+                task_id,
+                active_table=fq,
+                active_stage="提取结构",
+                active_phase_idx=0,
+                table_idx=idx,
+                table_patch={"status": "RUNNING", "stage": "提取结构", "message": "正在提取结构…"},
+            )
+
+        def _on_ext_done(idx: int, _sch: str, _tbl: str, ok_flag: bool, msg: str) -> None:
+            DDL_SYNC_PROGRESS_STORE.update(
+                task_id,
+                done_steps_delta=1,
+                table_idx=idx,
+                table_patch={
+                    "status": "SUCCESS" if ok_flag else "FAILED",
+                    "stage": "",
+                    "action_kind": "EXTRACT",
+                    "message": msg,
+                },
+            )
+
+        try:
+            src_snap, src_env, extracted, extract_errors = self._extract_source_items(
+                ctx,
+                source_connection_id=src_conn_id,
+                selected_tables=params.get("selected_tables") or [],
+                table_patterns=str(params.get("table_patterns") or ""),
+                options=options,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+                on_resolved=_on_ext_resolved,
+                on_table_start=_on_ext_start,
+                on_table_done=_on_ext_done,
+            )
+        except Exception:
+            if progress_inited[0]:
+                is_cancel = bool(cancel_check and cancel_check())
+                term_status = "CANCELLED" if is_cancel else "FAILED"
+                DDL_SYNC_PROGRESS_STORE.finalize_pending(
+                    task_id,
+                    status=term_status,
+                    message="任务已取消" if is_cancel else "提取异常中断",
+                )
+                DDL_SYNC_PROGRESS_STORE.update(task_id, percent=100, status=term_status)
+            raise
+
+        ext_eff = ext_eff_box[0]
+        ext_note = ext_note_box[0]
 
         run_id = audit.create_run(
             tool_id=self.descriptor.tool_id,
@@ -1199,17 +1492,22 @@ class DdlSyncTool(BaseTool):
         )
 
         all_fqs = [f"{it['schema_name']}.{it['table_name']}" for it in extracted] + [e["fq_name"] for e in extract_errors]
-        DDL_SYNC_PROGRESS_STORE.init_run(
-            task_id,
-            run_id=run_id,
-            mode="extract_only",
-            connection_label=src_snap["connection_name"],
-            tables=all_fqs,
-        )
+        if not progress_inited[0]:
+            DDL_SYNC_PROGRESS_STORE.init_run(
+                task_id,
+                run_id=run_id,
+                mode="extract_only",
+                connection_label=src_snap["connection_name"],
+                tables=all_fqs,
+                requested_concurrency=int(options["concurrency"]),
+                concurrency=ext_eff,
+                concurrency_note=ext_note,
+            )
+        else:
+            DDL_SYNC_PROGRESS_STORE.update(task_id, run_id=run_id)
 
         seq = 0
         table_results: List[Dict[str, Any]] = []
-        backup_tables_meta: List[Dict[str, Any]] = []
         detail_lines: List[str] = []
 
         for idx, it in enumerate(extracted):
@@ -1246,16 +1544,17 @@ class DdlSyncTool(BaseTool):
             detail_lines.append(
                 f"  [导出成功] {fq:<36} | 字段: {it['col_count']:<4} | {it['storage_type']} | {it['dist_type']} | {it['part_type']}"
             )
-            DDL_SYNC_PROGRESS_STORE.update(
-                task_id,
-                percent=int(80 * (idx + 1) / max(1, len(all_fqs))),
-                done_steps=idx + 1,
-                active_table=fq,
-                active_stage="提取结构",
-                active_phase_idx=0,
-                table_idx=idx,
-                table_patch={"status": "SUCCESS", "action_kind": "EXTRACT", "message": msg},
-            )
+            if not progress_inited[0]:
+                DDL_SYNC_PROGRESS_STORE.update(
+                    task_id,
+                    percent=int(80 * (idx + 1) / max(1, len(all_fqs))),
+                    done_steps=idx + 1,
+                    active_table=fq,
+                    active_stage="提取结构",
+                    active_phase_idx=0,
+                    table_idx=idx,
+                    table_patch={"status": "SUCCESS", "stage": "", "action_kind": "EXTRACT", "message": msg},
+                )
 
         for err_i, err in enumerate(extract_errors):
             seq += 1
@@ -1287,11 +1586,12 @@ class DdlSyncTool(BaseTool):
                 }
             )
             detail_lines.append(f"  [导出失败] {err['fq_name']:<36} | 原因: {err['error']}")
-            DDL_SYNC_PROGRESS_STORE.update(
-                task_id,
-                table_idx=len(extracted) + err_i,
-                table_patch={"status": "FAILED", "message": err["error"]},
-            )
+            if not progress_inited[0]:
+                DDL_SYNC_PROGRESS_STORE.update(
+                    task_id,
+                    table_idx=len(extracted) + err_i,
+                    table_patch={"status": "FAILED", "stage": "", "message": err["error"]},
+                )
 
         snapshot_id = ""
         snapshot_name = ""
@@ -1327,6 +1627,7 @@ class DdlSyncTool(BaseTool):
             "                     【表结构同步报告 - EXPORT 导出完成】                       ",
             "================================================================================",
             f"  当前环境 : {src_env.get('env_name') or src_snap['db_type']}",
+            f"  并发线程 : {_format_concurrency_desc(ext_eff, ext_note)}",
             f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             f"  快照存档 : {snapshot_name or '-'} ({snapshot_id or '未存档'})",
             f"  统计汇总 : 共扫描 {len(all_fqs)} 张表 | 成功导出 {len(extracted)} 张 | 失败 {len(extract_errors)} 张",
@@ -1346,6 +1647,9 @@ class DdlSyncTool(BaseTool):
             "dialect_direction": f"{src_snap['db_type']} → 快照导出",
             "snapshot_id": snapshot_id,
             "snapshot_name": snapshot_name,
+            "requested_concurrency": int(options["concurrency"]),
+            "effective_concurrency": int(ext_eff),
+            "concurrency_note": ext_note,
             "extracted_count": len(extracted),
             "partitioned_count": part_cnt,
             "fk_total": fk_cnt,
@@ -1393,6 +1697,9 @@ class DdlSyncTool(BaseTool):
                 "fk_total": fk_cnt,
                 "duration_ms": duration_ms,
                 "source_db_type": src_snap["db_type"],
+                "requested_concurrency": int(options["concurrency"]),
+                "effective_concurrency": int(ext_eff),
+                "concurrency_note": ext_note,
             },
             "tables": table_results,
             "failed_tables": [e["fq_name"] for e in extract_errors],
@@ -1439,6 +1746,13 @@ class DdlSyncTool(BaseTool):
         src_db_tag = src_snap.get("db_type") or snapshot_meta.get("source_db_type") or "快照"
         direction = f"{src_db_tag} → {tgt_snap['db_type']}"
 
+        eff_workers, conc_note = resolve_effective_concurrency(
+            options["concurrency"],
+            db_type=tgt_snap["db_type"],
+            item_count=len(source_items),
+            writable=True,
+        )
+
         # 申请目标表级并发互斥锁
         lock_owner = f"DDL-{task_id or int(time.time())}"
         lock_targets = [
@@ -1470,7 +1784,11 @@ class DdlSyncTool(BaseTool):
         )
 
         target_fqs = [
-            f"{options['target_schema_override'] or it['schema_name']}.{it['table_name']}"
+            (
+                f"{options['target_schema_override'] or it.get('schema_name')}.{it['table_name']}"
+                if (options["target_schema_override"] or it.get("schema_name"))
+                else str(it["table_name"])
+            )
             for it in source_items
         ]
         DDL_SYNC_PROGRESS_STORE.init_run(
@@ -1479,10 +1797,40 @@ class DdlSyncTool(BaseTool):
             mode=mode,
             connection_label=f"{src_label} → {tgt_snap['connection_name']}",
             tables=target_fqs,
+            requested_concurrency=int(options["concurrency"]),
+            concurrency=int(eff_workers),
+            concurrency_note=conc_note,
         )
 
         bak_suffix = "_bak_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        seq_lock = threading.Lock()
         seq = 0
+
+        def _next_seq() -> int:
+            nonlocal seq
+            with seq_lock:
+                seq += 1
+                return seq
+
+        stop_event = threading.Event()
+        cancel_lock = threading.Lock()
+        cancelled = False
+
+        def _mark_cancelled() -> None:
+            nonlocal cancelled
+            with cancel_lock:
+                cancelled = True
+            stop_event.set()
+
+        def _check_cancelled() -> bool:
+            with cancel_lock:
+                if cancelled:
+                    return True
+            if cancel_check and cancel_check():
+                _mark_cancelled()
+                return True
+            return False
+
         created_cnt = 0
         rebuilt_cnt = 0
         backed_up_cnt = 0
@@ -1495,494 +1843,725 @@ class DdlSyncTool(BaseTool):
         detail_lines: List[str] = []
         failed_table_names: List[str] = [e["fq_name"] for e in extract_errors]
         deferred_fk_queue: List[Tuple[str, str, str]] = []  # (schema, fq, fk_sql)
-        cancelled = False
+        fk_total = 0
+        fk_succ = 0
+        fk_fail = 0
         tgt_env: Dict[str, Any] = {}
 
         try:
+            # Phase 0 (单会话预探查 + 目标 Schema 去重预创建，杜绝 PG/DWS 并发 CREATE SCHEMA 竞态)
+            resolved_schemas: Dict[str, str] = {}
+            schema_errors: Dict[str, str] = {}
+            pre_sanitized: List[Any] = []
+            tgt_dialect_id = tgt_dialect.capabilities.dialect_id
+            tgt_default_schema = tgt_snap["default_schema"] or "public"
+            is_pg_family = False
+            tgt_sql_compat = ""
+            tgt_server_ver = ""
+
             with open_writable_session(
                 ctx,
                 tgt_conn_id,
                 timeout_sec=max(60, options["lock_timeout_sec"] * 6),
                 supports_savepoint=tgt_dialect.capabilities.supports_savepoint,
-            ) as sess:
-                tgt_dialect.probe_runtime_mode(sess)
-                tgt_env = tgt_dialect.probe_ddl_env(sess)
+            ) as pre_sess:
+                tgt_dialect.probe_runtime_mode(pre_sess)
+                tgt_env = tgt_dialect.probe_ddl_env(pre_sess)
                 tgt_dialect_id = "DWS" if tgt_env.get("is_dws") else tgt_dialect.capabilities.dialect_id
-                tgt_default_schema = tgt_dialect.get_current_schema(sess) or tgt_snap["default_schema"] or "public"
+                tgt_default_schema = tgt_dialect.get_current_schema(pre_sess) or tgt_snap["default_schema"] or "public"
                 is_pg_family = tgt_dialect_id in ("POSTGRESQL", "DWS")
-                use_tx = bool(tgt_dialect.capabilities.supports_transactional_ddl) and not getattr(sess, "is_thrift", False)
+                pre_use_tx = bool(tgt_dialect.capabilities.supports_transactional_ddl) and not getattr(
+                    pre_sess, "is_thrift", False
+                )
+                tgt_sql_compat = tgt_dialect.sql_compatibility
+                tgt_server_ver = tgt_dialect.server_version
 
-                orig_app_name = ""
-                orig_search_path = ""
-                if is_pg_family:
-                    orig_app_name = str(
-                        sess.probe_scalar(
-                            "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'application_name' LIMIT 1",
-                            default="",
-                        )
-                        or ""
+                # 预清洗以识别可执行条目并收集去重后的目标 Schema 列表
+                needed_schemas: List[str] = []
+                seen_sch_low: set[str] = set()
+                for it in source_items:
+                    src_sch = str(it.get("schema_name") or "").strip()
+                    eff_sch = options["target_schema_override"] or (
+                        tgt_default_schema if tgt_dialect_id == "SQLITE" else (src_sch or tgt_default_schema)
                     )
-                    orig_search_path = str(
-                        sess.probe_scalar(
-                            "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'search_path' LIMIT 1",
-                            default="",
-                        )
-                        or ""
+                    san0 = sanitize_ddl_for_target(
+                        it["ddl_content"],
+                        target_dialect=tgt_dialect_id,
+                        target_pg_ver_num=int(tgt_env.get("pg_ver_num") or 160000),
+                        target_has_jsonb=bool(tgt_env.get("has_jsonb", True)),
+                        source_schema=src_sch,
+                        target_schema=eff_sch,
+                        include_comments=options["include_comments"],
+                        include_indexes=options["include_indexes"],
+                        include_foreign_keys=options["include_foreign_keys"],
+                        include_partitions=options["include_partitions"],
                     )
+                    pre_sanitized.append(san0)
+                    if san0.executable_stmts and eff_sch and eff_sch.lower() not in seen_sch_low:
+                        seen_sch_low.add(eff_sch.lower())
+                        needed_schemas.append(eff_sch)
+
+                for req_sch in needed_schemas:
+                    if _check_cancelled():
+                        break
+                    sch_t0 = time.perf_counter()
+                    try:
+                        if pre_use_tx:
+                            pre_sess.begin()
+                        tgt_dialect.apply_lock_timeout(pre_sess, options["lock_timeout_sec"])
+                        act_sch, sch_sql = tgt_dialect.ensure_schema_exists(pre_sess, req_sch)
+                        if pre_use_tx:
+                            pre_sess.commit()
+                        resolved_schemas[req_sch.lower()] = act_sch
+                        if isinstance(tgt_env.get("known_databases"), dict) and act_sch:
+                            tgt_env["known_databases"][act_sch.lower()] = act_sch
+                        if sch_sql:
+                            sch_dur_ms = int(round((time.perf_counter() - sch_t0) * 1000.0))
+                            audit.append_item(
+                                run_id=run_id,
+                                seq=_next_seq(),
+                                schema_name=act_sch,
+                                table_name="",
+                                phase="PREPARE_SCHEMA",
+                                action_type="CREATE_SCHEMA",
+                                status="SUCCESS",
+                                duration_ms=sch_dur_ms,
+                                executed_sql=sch_sql,
+                                error_message=f"自动创建目标 Schema [{act_sch}]",
+                            )
+                    except Exception as sch_exc:
+                        if pre_use_tx:
+                            try:
+                                pre_sess.rollback()
+                            except Exception:
+                                pass
+                        sch_dur_ms = int(round((time.perf_counter() - sch_t0) * 1000.0))
+                        schema_errors[req_sch.lower()] = str(sch_exc)
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=req_sch,
+                            table_name="",
+                            phase="PREPARE_SCHEMA",
+                            action_type="CREATE_SCHEMA",
+                            status="FAILED",
+                            duration_ms=sch_dur_ms,
+                            executed_sql="",
+                            error_message=str(sch_exc),
+                        )
+
+            @contextlib.contextmanager
+            def _writable_worker_session_factory():
+                with open_writable_session(
+                    ctx,
+                    tgt_conn_id,
+                    timeout_sec=max(60, options["lock_timeout_sec"] * 6),
+                    supports_savepoint=tgt_dialect.capabilities.supports_savepoint,
+                ) as w_sess:
+                    w_dialect = create_dialect_adapter(
+                        tgt_snap["db_type"],
+                        default_schema=tgt_snap["default_schema"],
+                    )
+                    w_dialect.sql_compatibility = tgt_sql_compat
+                    w_dialect.server_version = tgt_server_ver
+                    try:
+                        w_dialect.probe_runtime_mode(w_sess)
+                    except Exception:
+                        pass
+                    if not w_dialect.sql_compatibility and tgt_sql_compat:
+                        w_dialect.sql_compatibility = tgt_sql_compat
+                    if not w_dialect.server_version and tgt_server_ver:
+                        w_dialect.server_version = tgt_server_ver
+
+                    orig_app_name = ""
+                    orig_search_path = ""
+                    if is_pg_family:
+                        orig_app_name = str(
+                            w_sess.probe_scalar(
+                                "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'application_name' LIMIT 1",
+                                default="",
+                            )
+                            or ""
+                        )
+                        orig_search_path = str(
+                            w_sess.probe_scalar(
+                                "SELECT setting FROM pg_catalog.pg_settings WHERE name = 'search_path' LIMIT 1",
+                                default="",
+                            )
+                            or ""
+                        )
+                    try:
+                        yield (w_sess, w_dialect)
+                    finally:
+                        if is_pg_family:
+                            try:
+                                w_sess.reset_idle_transaction()
+                                if orig_app_name:
+                                    w_sess.probe_one(
+                                        "SELECT pg_catalog.set_config('application_name', %s, false)",
+                                        (orig_app_name,),
+                                    )
+                                if orig_search_path:
+                                    w_sess.probe_one(
+                                        "SELECT pg_catalog.set_config('search_path', %s, false)",
+                                        (orig_search_path,),
+                                    )
+                            except Exception:
+                                pass
+
+            # Pass 1: 多线程按表并发执行（单表原子事务：备份原表 → 重建结构 → 回插数据与序列重同步）
+            total_plan = len(source_items)
+            prog_lock = threading.Lock()
+            prog_done = 0
+
+            def _bump_progress_cb(fq_label: str) -> None:
+                nonlocal prog_done
+                if not progress_cb:
+                    return
+                with prog_lock:
+                    prog_done += 1
+                    cur_done = prog_done
+                progress_cb(
+                    10 + int(75 * cur_done / max(1, total_plan)),
+                    "同步表结构",
+                    f"正在同步 {fq_label} ({cur_done}/{total_plan})…",
+                    cur_done,
+                    max(1, total_plan),
+                )
+
+            def _sync_one_table(
+                idx: int,
+                it: Dict[str, Any],
+                sess_pair: Tuple[Any, Any],
+            ) -> Optional[Dict[str, Any]]:
+                if _check_cancelled() or should_stop(None, stop_event):
+                    return None
+
+                w_sess, w_dialect = sess_pair
+                w_use_tx = bool(w_dialect.capabilities.supports_transactional_ddl) and not getattr(
+                    w_sess, "is_thrift", False
+                )
+
+                t_item_start = time.perf_counter()
+                src_sch = str(it.get("schema_name") or "").strip()
+                tbl = str(it.get("table_name") or "").strip()
+                eff_sch = options["target_schema_override"] or (
+                    tgt_default_schema if tgt_dialect_id == "SQLITE" else (src_sch or tgt_default_schema)
+                )
+                act_sch = resolved_schemas.get(eff_sch.lower(), eff_sch) if eff_sch else eff_sch
+                fq_disp = f"{eff_sch}.{tbl}" if eff_sch else tbl
+
+                DDL_SYNC_PROGRESS_STORE.update(
+                    task_id,
+                    active_table=fq_disp,
+                    active_stage="备份原表",
+                    active_phase_idx=0,
+                    table_idx=idx,
+                    table_patch={
+                        "fq_name": fq_disp,
+                        "status": "RUNNING",
+                        "stage": "备份原表",
+                        "message": "正在处理…",
+                    },
+                )
+
+                san = pre_sanitized[idx] if idx < len(pre_sanitized) else sanitize_ddl_for_target(
+                    it["ddl_content"],
+                    target_dialect=tgt_dialect_id,
+                    target_pg_ver_num=int(tgt_env.get("pg_ver_num") or 160000),
+                    target_has_jsonb=bool(tgt_env.get("has_jsonb", True)),
+                    source_schema=src_sch,
+                    target_schema=eff_sch,
+                    include_comments=options["include_comments"],
+                    include_indexes=options["include_indexes"],
+                    include_foreign_keys=options["include_foreign_keys"],
+                    include_partitions=options["include_partitions"],
+                )
+                if not san.executable_stmts:
+                    err_m = "DDL 清洗后无可执行的建表语句"
+                    audit.append_item(
+                        run_id=run_id,
+                        seq=_next_seq(),
+                        schema_name=eff_sch,
+                        table_name=tbl,
+                        phase="TABLE_SUMMARY",
+                        action_type="CREATE_DDL",
+                        status="FAILED",
+                        error_message=err_m,
+                    )
+                    DDL_SYNC_PROGRESS_STORE.update(
+                        task_id,
+                        done_steps_delta=1,
+                        table_idx=idx,
+                        table_patch={"status": "FAILED", "stage": "", "message": err_m},
+                    )
+                    _bump_progress_cb(fq_disp)
+                    if not options["continue_on_error"]:
+                        stop_event.set()
+                    return {
+                        "table_result": {
+                            "fq_name": fq_disp,
+                            "schema_name": eff_sch,
+                            "table_name": tbl,
+                            "status": "FAILED",
+                            "action_kind": "FAILED",
+                            "backup_name": "",
+                            "restored_rows": 0,
+                            "duration_ms": 0,
+                            "message": err_m,
+                        },
+                        "detail_line": f"  [还原失败] {fq_disp:<34} | 报错: {err_m}",
+                        "failed": True,
+                        "failed_fq": fq_disp,
+                    }
+
+                if eff_sch and eff_sch.lower() in schema_errors:
+                    err_str = schema_errors[eff_sch.lower()]
+                    dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
+                    audit.append_item(
+                        run_id=run_id,
+                        seq=_next_seq(),
+                        schema_name=eff_sch,
+                        table_name=tbl,
+                        phase="TABLE_SUMMARY",
+                        action_type="SYNC_FAILED",
+                        status="FAILED",
+                        affected_rows=0,
+                        duration_ms=dur_ms,
+                        executed_sql="",
+                        error_message=err_str,
+                    )
+                    DDL_SYNC_PROGRESS_STORE.update(
+                        task_id,
+                        done_steps_delta=1,
+                        table_idx=idx,
+                        table_patch={"status": "FAILED", "stage": "", "duration_ms": dur_ms, "message": err_str},
+                    )
+                    _bump_progress_cb(fq_disp)
+                    if not options["continue_on_error"]:
+                        stop_event.set()
+                    return {
+                        "table_result": {
+                            "fq_name": fq_disp,
+                            "schema_name": eff_sch,
+                            "table_name": tbl,
+                            "status": "FAILED",
+                            "action_kind": "FAILED",
+                            "backup_name": "",
+                            "restored_rows": 0,
+                            "duration_ms": dur_ms,
+                            "message": err_str,
+                        },
+                        "detail_line": f"  [还原失败] {fq_disp:<34} | 耗时: {_format_duration_sec(dur_ms):>6} | 报错: {err_str}",
+                        "failed": True,
+                        "failed_fq": fq_disp,
+                    }
+
+                if act_sch and act_sch != eff_sch:
+                    san = sanitize_ddl_for_target(
+                        it["ddl_content"],
+                        target_dialect=tgt_dialect_id,
+                        target_pg_ver_num=int(tgt_env.get("pg_ver_num") or 160000),
+                        target_has_jsonb=bool(tgt_env.get("has_jsonb", True)),
+                        source_schema=src_sch,
+                        target_schema=act_sch,
+                        include_comments=options["include_comments"],
+                        include_indexes=options["include_indexes"],
+                        include_foreign_keys=options["include_foreign_keys"],
+                        include_partitions=options["include_partitions"],
+                    )
+
+                executed_sqls: List[str] = []
+                backup_name = ""
+                bak_info: Optional[Dict[str, Any]] = None
+                restored_rows = 0
+                restored_tbl_flag = 0
+                restore_note = ""
+                table_status = "SUCCESS"
+                action_kind = "NEW"
 
                 try:
-                    total_plan = len(source_items)
-                    for idx, it in enumerate(source_items):
-                        if cancel_check and cancel_check():
-                            cancelled = True
-                            break
+                    if w_use_tx:
+                        w_sess.begin()
+                    lt_sql = w_dialect.apply_lock_timeout(w_sess, options["lock_timeout_sec"])
+                    if lt_sql:
+                        executed_sqls.append(lt_sql)
 
-                        t_item_start = time.perf_counter()
-                        src_sch = str(it.get("schema_name") or "").strip()
-                        tbl = str(it.get("table_name") or "").strip()
-                        eff_sch = options["target_schema_override"] or (
-                            tgt_default_schema if tgt_dialect_id == "SQLITE" else (src_sch or tgt_default_schema)
-                        )
-                        fq_disp = f"{eff_sch}.{tbl}" if eff_sch else tbl
-
-                        DDL_SYNC_PROGRESS_STORE.update(
-                            task_id,
-                            percent=10 + int(75 * idx / max(1, total_plan)),
-                            done_steps=idx,
-                            active_table=fq_disp,
-                            active_stage="备份原表",
-                            active_phase_idx=0,
-                            table_idx=idx,
-                            table_patch={"status": "RUNNING", "message": "正在处理…"},
-                        )
-                        if progress_cb:
-                            progress_cb(
-                                10 + int(75 * idx / max(1, total_plan)),
-                                "同步表结构",
-                                f"正在同步 {fq_disp} ({idx + 1}/{total_plan})…",
-                                idx,
-                                max(1, total_plan),
-                            )
-
-                        san = sanitize_ddl_for_target(
-                            it["ddl_content"],
-                            target_dialect=tgt_dialect_id,
-                            target_pg_ver_num=int(tgt_env.get("pg_ver_num") or 160000),
-                            target_has_jsonb=bool(tgt_env.get("has_jsonb", True)),
-                            source_schema=src_sch,
-                            target_schema=eff_sch,
-                            include_comments=options["include_comments"],
-                            include_indexes=options["include_indexes"],
-                            include_foreign_keys=options["include_foreign_keys"],
-                            include_partitions=options["include_partitions"],
-                        )
-                        if not san.executable_stmts:
-                            failed_cnt += 1
-                            failed_table_names.append(fq_disp)
-                            err_m = "DDL 清洗后无可执行的建表语句"
-                            seq += 1
-                            audit.append_item(
-                                run_id=run_id,
-                                seq=seq,
-                                schema_name=eff_sch,
-                                table_name=tbl,
-                                phase="TABLE_SUMMARY",
-                                action_type="CREATE_DDL",
-                                status="FAILED",
-                                error_message=err_m,
-                            )
-                            table_results.append(
-                                {
-                                    "fq_name": fq_disp,
-                                    "schema_name": eff_sch,
-                                    "table_name": tbl,
-                                    "status": "FAILED",
-                                    "action_kind": "FAILED",
-                                    "backup_name": "",
-                                    "restored_rows": 0,
-                                    "duration_ms": 0,
-                                    "message": err_m,
-                                }
-                            )
-                            detail_lines.append(f"  [还原失败] {fq_disp:<34} | 报错: {err_m}")
-                            DDL_SYNC_PROGRESS_STORE.update(
-                                task_id, table_idx=idx, table_patch={"status": "FAILED", "message": err_m}
-                            )
-                            if not options["continue_on_error"]:
-                                break
-                            continue
-
-                        executed_sqls: List[str] = []
-                        backup_name = ""
-                        bak_info: Optional[Dict[str, Any]] = None
-                        act_sch = eff_sch
-                        restored_rows = 0
-                        restore_note = ""
-                        table_status = "SUCCESS"
-                        action_kind = "NEW"
-
-                        try:
-                            if use_tx:
-                                sess.begin()
-                            lt_sql = tgt_dialect.apply_lock_timeout(sess, options["lock_timeout_sec"])
-                            if lt_sql:
-                                executed_sqls.append(lt_sql)
-
-                            if is_pg_family:
-                                app_msg = f"ddl_sync:SYNC[{idx + 1}/{total_plan}] {tbl}"[:63]
-                                try:
-                                    with sess.savepoint("sp_app_name"):
-                                        sess.execute("SELECT pg_catalog.set_config('application_name', %s, true)", (app_msg,))
-                                except Exception:
-                                    pass
-
-                            act_sch, sch_sql = tgt_dialect.ensure_schema_exists(sess, eff_sch)
-                            if sch_sql:
-                                executed_sqls.append(sch_sql)
-
-                            if act_sch and act_sch != eff_sch:
-                                san = sanitize_ddl_for_target(
-                                    it["ddl_content"],
-                                    target_dialect=tgt_dialect_id,
-                                    target_pg_ver_num=int(tgt_env.get("pg_ver_num") or 160000),
-                                    target_has_jsonb=bool(tgt_env.get("has_jsonb", True)),
-                                    source_schema=src_sch,
-                                    target_schema=act_sch,
-                                    include_comments=options["include_comments"],
-                                    include_indexes=options["include_indexes"],
-                                    include_foreign_keys=options["include_foreign_keys"],
-                                    include_partitions=options["include_partitions"],
-                                )
-
-                            if is_pg_family:
-                                _apply_local_search_path(
-                                    sess,
-                                    tgt_dialect,
-                                    act_sch,
-                                    savepoint_name="sp_search_path",
-                                    executed_sqls=executed_sqls,
-                                )
-
-                            tgt_info = tgt_dialect.inspect_target_table_for_sync(sess, act_sch, tbl, env=tgt_env)
-                            if tgt_info.get("exists") and options["existing_table_policy"] == "skip_existing":
-                                if use_tx:
-                                    sess.rollback()
-                                skipped_cnt += 1
-                                dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
-                                msg = "目标表已存在，按策略跳过"
-                                seq += 1
-                                audit.append_item(
-                                    run_id=run_id,
-                                    seq=seq,
-                                    schema_name=act_sch,
-                                    table_name=tbl,
-                                    phase="TABLE_SUMMARY",
-                                    action_type="SKIP_EXISTING",
-                                    status="SKIPPED",
-                                    duration_ms=dur_ms,
-                                    error_message=msg,
-                                )
-                                table_results.append(
-                                    {
-                                        "fq_name": fq_disp,
-                                        "schema_name": act_sch,
-                                        "table_name": tbl,
-                                        "status": "SKIPPED",
-                                        "action_kind": "SKIP",
-                                        "backup_name": "",
-                                        "restored_rows": 0,
-                                        "duration_ms": dur_ms,
-                                        "message": msg,
-                                    }
-                                )
-                                detail_lines.append(f"  [已存在跳过] {fq_disp:<32} | 耗时: {_format_duration_sec(dur_ms):>6}")
-                                DDL_SYNC_PROGRESS_STORE.update(
-                                    task_id,
-                                    done_steps=idx + 1,
-                                    table_idx=idx,
-                                    table_patch={"status": "SKIPPED", "action_kind": "SKIP", "message": msg, "duration_ms": dur_ms},
-                                )
-                                continue
-
-                            # Stage 1: 安全备份老表（目标库无此表则直接新建）
-                            if tgt_info.get("exists"):
-                                action_kind = "REBUILD"
-                                bak_info = tgt_dialect.backup_existing_table(sess, tgt_info, bak_suffix, env=tgt_env)
-                                backup_name = str(bak_info["backup_table_name"])
-                                executed_sqls.extend(bak_info.get("executed_sqls") or [])
-
-                            # Stage 2: 执行清洗后的建表/子分区/索引/注释语句
-                            DDL_SYNC_PROGRESS_STORE.update(
-                                task_id,
-                                active_stage="重建结构" if bak_info is not None else "创建新表",
-                                active_phase_idx=1,
-                            )
-                            for _, stmt_sql in san.executable_stmts:
-                                executed_sqls.append(stmt_sql)
-                                sess.execute(stmt_sql)
-
-                            # Stage 3: 从备份表回插数据并重同步序列
-                            if bak_info is not None:
-                                if options["existing_table_policy"] == "rebuild_no_data":
-                                    restore_note = "（仅建结构，跳过数据回插）"
-                                elif not tgt_info.get("has_data"):
-                                    restore_note = "（原表为空表，无需回插）"
-                                else:
-                                    DDL_SYNC_PROGRESS_STORE.update(
-                                        task_id, active_stage="回插数据", active_phase_idx=2
-                                    )
-                                    try:
-                                        with sess.savepoint("sp_ddl_restore_data"):
-                                            rest = tgt_dialect.restore_data_from_backup(
-                                                sess,
-                                                act_sch,
-                                                tbl,
-                                                str(bak_info["backup_schema"]),
-                                                backup_name,
-                                                env=tgt_env,
-                                            )
-                                        restored_rows = int(rest.get("restored_rows") or 0)
-                                        executed_sqls.extend(rest.get("executed_sqls") or [])
-                                        if int(rest.get("common_col_count") or 0) > 0:
-                                            restored_tbl_cnt += 1
-                                            total_restored_rows += restored_rows
-                                            seq_note = (
-                                                f"，同步 {len(rest.get('resynced_sequences') or [])} 个序列"
-                                                if rest.get("resynced_sequences")
-                                                else ""
-                                            )
-                                            restore_note = f"，已回插 {restored_rows} 行（匹配 {rest['common_col_count']} 列{seq_note}）"
-                                        else:
-                                            restore_note = "，新旧表无同名字段，未回插数据"
-                                    except Exception as rest_exc:
-                                        if options["on_restore_error"] == "rollback":
-                                            raise RuntimeError(f"数据回插失败并已整表原子回滚: {rest_exc}") from rest_exc
-                                        table_status = "PARTIAL"
-                                        restore_note = f"，但数据回插失败({rest_exc})，原数据安全保留在备份表 [{backup_name}]"
-
-                            if use_tx:
-                                sess.commit()
-
-                            # 仅在表提交成功后，才将其延迟外键加入 Pass 2 队列（修复原存储过程隐患）
-                            for fk_sql in san.deferred_fk_stmts:
-                                deferred_fk_queue.append((act_sch, fq_disp, fk_sql))
-
-                            if bak_info is not None:
-                                backed_up_cnt += 1
-                                rebuilt_cnt += 1
-                                bak_sch = str(bak_info.get("backup_schema") or act_sch or "").strip()
-                                if backup_name and is_ddl_sync_backup_table(backup_name):
-                                    backup_tables_meta.append(
-                                        {
-                                            "schema_name": bak_sch,
-                                            "table_name": backup_name,
-                                            "fq_name": f"{bak_sch}.{backup_name}" if bak_sch else backup_name,
-                                            "origin_fq_name": fq_disp,
-                                            "restored_rows": restored_rows,
-                                        }
-                                    )
-                            else:
-                                created_cnt += 1
-
-                            dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
-                            summary_msg = (
-                                f"备份为 [{backup_name}]{restore_note}"
-                                if backup_name
-                                else f"全新创建 · {it.get('col_count', 0)} 列"
-                            )
-                            seq += 1
-                            audit.append_item(
-                                run_id=run_id,
-                                seq=seq,
-                                schema_name=act_sch,
-                                table_name=tbl,
-                                phase="TABLE_SUMMARY",
-                                action_type="BACKUP_REBUILD" if backup_name else "CREATE_NEW",
-                                status=table_status,
-                                affected_rows=restored_rows,
-                                duration_ms=dur_ms,
-                                executed_sql=";\n".join(executed_sqls) + (";" if executed_sqls else ""),
-                                error_message=summary_msg,
-                            )
-                            table_results.append(
-                                {
-                                    "fq_name": fq_disp,
-                                    "schema_name": act_sch,
-                                    "table_name": tbl,
-                                    "status": table_status,
-                                    "action_kind": action_kind,
-                                    "backup_name": backup_name,
-                                    "restored_rows": restored_rows,
-                                    "duration_ms": dur_ms,
-                                    "message": summary_msg,
-                                }
-                            )
-                            tag = "[备份重建]" if backup_name else "[全新创建]"
-                            detail_lines.append(
-                                f"  {tag} {fq_disp:<34} | 耗时: {_format_duration_sec(dur_ms):>6} | {summary_msg}"
-                            )
-                            DDL_SYNC_PROGRESS_STORE.update(
-                                task_id,
-                                done_steps=idx + 1,
-                                table_idx=idx,
-                                table_patch={
-                                    "status": table_status,
-                                    "action_kind": action_kind,
-                                    "backup_name": backup_name,
-                                    "restored_rows": restored_rows,
-                                    "duration_ms": dur_ms,
-                                    "message": summary_msg,
-                                },
-                            )
-                        except Exception as exc:
-                            err_str = str(exc)
-                            if use_tx:
-                                try:
-                                    sess.rollback()
-                                except Exception:
-                                    pass
-                            elif bak_info is not None and options["on_restore_error"] == "rollback" and backup_name:
-                                # 非事务 DDL 方言（如 Inceptor/ArgoDB）补偿回滚：清理半成品新表并将备份表还原回原名
-                                try:
-                                    b_sch = str(bak_info.get("backup_schema") or act_sch or eff_sch)
-                                    new_fq_rb = tgt_dialect.format_fq_table(act_sch or eff_sch, tbl)
-                                    bak_fq_rb = tgt_dialect.format_fq_table(b_sch, backup_name)
-                                    drop_rb = f"DROP TABLE IF EXISTS {new_fq_rb}"
-                                    ren_rb = f"ALTER TABLE {bak_fq_rb} RENAME TO {new_fq_rb}"
-                                    sess.execute(drop_rb)
-                                    sess.execute(ren_rb)
-                                    executed_sqls.extend([drop_rb, ren_rb])
-                                    err_str = f"{err_str}（已自动还原原表 {act_sch or eff_sch}.{tbl}）"
-                                except Exception:
-                                    err_str = f"{err_str}（原表备份保留为 {backup_name}）"
-                            dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
-                            failed_cnt += 1
-                            failed_table_names.append(fq_disp)
-                            seq += 1
-                            audit.append_item(
-                                run_id=run_id,
-                                seq=seq,
-                                schema_name=eff_sch,
-                                table_name=tbl,
-                                phase="TABLE_SUMMARY",
-                                action_type="SYNC_FAILED",
-                                status="FAILED",
-                                affected_rows=0,
-                                duration_ms=dur_ms,
-                                executed_sql=";\n".join(executed_sqls) + (";" if executed_sqls else ""),
-                                error_message=err_str,
-                            )
-                            table_results.append(
-                                {
-                                    "fq_name": fq_disp,
-                                    "schema_name": eff_sch,
-                                    "table_name": tbl,
-                                    "status": "FAILED",
-                                    "action_kind": "FAILED",
-                                    "backup_name": "",
-                                    "restored_rows": 0,
-                                    "duration_ms": dur_ms,
-                                    "message": err_str,
-                                }
-                            )
-                            detail_lines.append(
-                                f"  [还原失败] {fq_disp:<34} | 耗时: {_format_duration_sec(dur_ms):>6} | 报错: {err_str}"
-                            )
-                            DDL_SYNC_PROGRESS_STORE.update(
-                                task_id,
-                                done_steps=idx + 1,
-                                table_idx=idx,
-                                table_patch={"status": "FAILED", "duration_ms": dur_ms, "message": err_str},
-                            )
-                            if not options["continue_on_error"]:
-                                break
-
-                    # Pass 2: 应用延迟外键约束
-                    fk_total = len(deferred_fk_queue)
-                    fk_succ = 0
-                    fk_fail = 0
-                    if fk_total > 0 and not cancelled:
-                        DDL_SYNC_PROGRESS_STORE.update(
-                            task_id,
-                            percent=90,
-                            active_table=f"延迟外键 ({fk_total} 条)",
-                            active_stage="延迟外键",
-                            active_phase_idx=3,
-                            fk_total=fk_total,
-                        )
-                        for fk_sch, fk_fq, fk_sql in deferred_fk_queue:
-                            if cancel_check and cancel_check():
-                                cancelled = True
-                                break
-                            fk_t0 = time.perf_counter()
-                            try:
-                                if use_tx:
-                                    sess.begin()
-                                tgt_dialect.apply_lock_timeout(sess, options["lock_timeout_sec"])
-                                if is_pg_family:
-                                    _apply_local_search_path(
-                                        sess,
-                                        tgt_dialect,
-                                        fk_sch,
-                                        savepoint_name="sp_fk_sp",
-                                    )
-                                sess.execute(fk_sql)
-                                if use_tx:
-                                    sess.commit()
-                                fk_succ += 1
-                                seq += 1
-                                audit.append_item(
-                                    run_id=run_id,
-                                    seq=seq,
-                                    schema_name=fk_sch,
-                                    table_name=fk_fq.split(".", 1)[-1],
-                                    phase="DEFERRED_FK",
-                                    action_type="ADD_FOREIGN_KEY",
-                                    status="SUCCESS",
-                                    duration_ms=int(round((time.perf_counter() - fk_t0) * 1000.0)),
-                                    executed_sql=fk_sql,
-                                )
-                            except Exception as fk_exc:
-                                if use_tx:
-                                    try:
-                                        sess.rollback()
-                                    except Exception:
-                                        pass
-                                fk_fail += 1
-                                seq += 1
-                                audit.append_item(
-                                    run_id=run_id,
-                                    seq=seq,
-                                    schema_name=fk_sch,
-                                    table_name=fk_fq.split(".", 1)[-1],
-                                    phase="DEFERRED_FK",
-                                    action_type="ADD_FOREIGN_KEY",
-                                    status="FAILED",
-                                    duration_ms=int(round((time.perf_counter() - fk_t0) * 1000.0)),
-                                    executed_sql=fk_sql,
-                                    error_message=str(fk_exc),
-                                )
-                                detail_lines.append(f"  [外键失败] {fk_fq:<34} | 报错: {fk_exc}")
-                            DDL_SYNC_PROGRESS_STORE.update(task_id, fk_succeeded=fk_succ, fk_failed=fk_fail)
-
-                        if fk_succ > 0:
-                            detail_lines.append(f"  [外键恢复] 已应用延迟外键约束 {fk_succ}/{fk_total} 条")
-                finally:
                     if is_pg_family:
+                        app_msg = f"ddl_sync:SYNC[{idx + 1}/{total_plan}] {tbl}"[:63]
                         try:
-                            sess.reset_idle_transaction()
-                            if orig_app_name:
-                                sess.probe_one(
-                                    "SELECT pg_catalog.set_config('application_name', %s, false)",
-                                    (orig_app_name,),
-                                )
-                            if orig_search_path:
-                                sess.probe_one(
-                                    "SELECT pg_catalog.set_config('search_path', %s, false)",
-                                    (orig_search_path,),
+                            with w_sess.savepoint("sp_app_name"):
+                                w_sess.execute(
+                                    "SELECT pg_catalog.set_config('application_name', %s, true)", (app_msg,)
                                 )
                         except Exception:
                             pass
+
+                    if is_pg_family:
+                        _apply_local_search_path(
+                            w_sess,
+                            w_dialect,
+                            act_sch,
+                            savepoint_name="sp_search_path",
+                            executed_sqls=executed_sqls,
+                        )
+
+                    tgt_info = w_dialect.inspect_target_table_for_sync(w_sess, act_sch, tbl, env=tgt_env)
+                    if tgt_info.get("exists") and options["existing_table_policy"] == "skip_existing":
+                        if w_use_tx:
+                            w_sess.rollback()
+                        dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
+                        msg = "目标表已存在，按策略跳过"
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=act_sch,
+                            table_name=tbl,
+                            phase="TABLE_SUMMARY",
+                            action_type="SKIP_EXISTING",
+                            status="SKIPPED",
+                            duration_ms=dur_ms,
+                            error_message=msg,
+                        )
+                        DDL_SYNC_PROGRESS_STORE.update(
+                            task_id,
+                            done_steps_delta=1,
+                            table_idx=idx,
+                            table_patch={
+                                "status": "SKIPPED",
+                                "stage": "",
+                                "action_kind": "SKIP",
+                                "message": msg,
+                                "duration_ms": dur_ms,
+                            },
+                        )
+                        _bump_progress_cb(fq_disp)
+                        return {
+                            "table_result": {
+                                "fq_name": fq_disp,
+                                "schema_name": act_sch,
+                                "table_name": tbl,
+                                "status": "SKIPPED",
+                                "action_kind": "SKIP",
+                                "backup_name": "",
+                                "restored_rows": 0,
+                                "duration_ms": dur_ms,
+                                "message": msg,
+                            },
+                            "detail_line": f"  [已存在跳过] {fq_disp:<32} | 耗时: {_format_duration_sec(dur_ms):>6}",
+                            "skipped": True,
+                        }
+
+                    # Stage 1: 安全备份老表（目标库无此表则直接新建）
+                    if tgt_info.get("exists"):
+                        action_kind = "REBUILD"
+                        bak_info = w_dialect.backup_existing_table(w_sess, tgt_info, bak_suffix, env=tgt_env)
+                        backup_name = str(bak_info["backup_table_name"])
+                        executed_sqls.extend(bak_info.get("executed_sqls") or [])
+
+                    # Stage 2: 执行清洗后的建表/子分区/索引/注释语句
+                    build_stage = "重建结构" if bak_info is not None else "创建新表"
+                    DDL_SYNC_PROGRESS_STORE.update(
+                        task_id,
+                        active_stage=build_stage,
+                        active_phase_idx=1,
+                        table_idx=idx,
+                        table_patch={"stage": build_stage},
+                    )
+                    for _, stmt_sql in san.executable_stmts:
+                        executed_sqls.append(stmt_sql)
+                        w_sess.execute(stmt_sql)
+
+                    # Stage 3: 从备份表回插数据并重同步序列
+                    if bak_info is not None:
+                        if options["existing_table_policy"] == "rebuild_no_data":
+                            restore_note = "（仅建结构，跳过数据回插）"
+                        elif not tgt_info.get("has_data"):
+                            restore_note = "（原表为空表，无需回插）"
+                        else:
+                            DDL_SYNC_PROGRESS_STORE.update(
+                                task_id,
+                                active_stage="回插数据",
+                                active_phase_idx=2,
+                                table_idx=idx,
+                                table_patch={"stage": "回插数据"},
+                            )
+                            try:
+                                with w_sess.savepoint("sp_ddl_restore_data"):
+                                    rest = w_dialect.restore_data_from_backup(
+                                        w_sess,
+                                        act_sch,
+                                        tbl,
+                                        str(bak_info["backup_schema"]),
+                                        backup_name,
+                                        env=tgt_env,
+                                    )
+                                restored_rows = int(rest.get("restored_rows") or 0)
+                                executed_sqls.extend(rest.get("executed_sqls") or [])
+                                if int(rest.get("common_col_count") or 0) > 0:
+                                    restored_tbl_flag = 1
+                                    seq_note = (
+                                        f"，同步 {len(rest.get('resynced_sequences') or [])} 个序列"
+                                        if rest.get("resynced_sequences")
+                                        else ""
+                                    )
+                                    restore_note = f"，已回插 {restored_rows} 行（匹配 {rest['common_col_count']} 列{seq_note}）"
+                                else:
+                                    restore_note = "，新旧表无同名字段，未回插数据"
+                            except Exception as rest_exc:
+                                if options["on_restore_error"] == "rollback":
+                                    raise RuntimeError(f"数据回插失败并已整表原子回滚: {rest_exc}") from rest_exc
+                                table_status = "PARTIAL"
+                                restore_note = f"，但数据回插失败({rest_exc})，原数据安全保留在备份表 [{backup_name}]"
+
+                    if w_use_tx:
+                        w_sess.commit()
+
+                    # 仅在表提交成功后，收集其延迟外键待 Pass 2 串行应用（修复原存储过程隐患）
+                    item_fks = [(act_sch, fq_disp, fk_sql) for fk_sql in san.deferred_fk_stmts]
+
+                    backup_meta: Optional[Dict[str, Any]] = None
+                    if bak_info is not None:
+                        bak_sch = str(bak_info.get("backup_schema") or act_sch or "").strip()
+                        if backup_name and is_ddl_sync_backup_table(backup_name):
+                            backup_meta = {
+                                "schema_name": bak_sch,
+                                "table_name": backup_name,
+                                "fq_name": f"{bak_sch}.{backup_name}" if bak_sch else backup_name,
+                                "origin_fq_name": fq_disp,
+                                "restored_rows": restored_rows,
+                            }
+
+                    dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
+                    summary_msg = (
+                        f"备份为 [{backup_name}]{restore_note}"
+                        if backup_name
+                        else f"全新创建 · {it.get('col_count', 0)} 列"
+                    )
+                    audit.append_item(
+                        run_id=run_id,
+                        seq=_next_seq(),
+                        schema_name=act_sch,
+                        table_name=tbl,
+                        phase="TABLE_SUMMARY",
+                        action_type="BACKUP_REBUILD" if backup_name else "CREATE_NEW",
+                        status=table_status,
+                        affected_rows=restored_rows,
+                        duration_ms=dur_ms,
+                        executed_sql=";\n".join(executed_sqls) + (";" if executed_sqls else ""),
+                        error_message=summary_msg,
+                    )
+                    tag = "[备份重建]" if backup_name else "[全新创建]"
+                    DDL_SYNC_PROGRESS_STORE.update(
+                        task_id,
+                        done_steps_delta=1,
+                        table_idx=idx,
+                        table_patch={
+                            "status": table_status,
+                            "stage": "",
+                            "action_kind": action_kind,
+                            "backup_name": backup_name,
+                            "restored_rows": restored_rows,
+                            "duration_ms": dur_ms,
+                            "message": summary_msg,
+                        },
+                    )
+                    _bump_progress_cb(fq_disp)
+                    return {
+                        "table_result": {
+                            "fq_name": fq_disp,
+                            "schema_name": act_sch,
+                            "table_name": tbl,
+                            "status": table_status,
+                            "action_kind": action_kind,
+                            "backup_name": backup_name,
+                            "restored_rows": restored_rows,
+                            "duration_ms": dur_ms,
+                            "message": summary_msg,
+                        },
+                        "detail_line": f"  {tag} {fq_disp:<34} | 耗时: {_format_duration_sec(dur_ms):>6} | {summary_msg}",
+                        "created": 0 if bak_info is not None else 1,
+                        "rebuilt": 1 if bak_info is not None else 0,
+                        "backed_up": 1 if bak_info is not None else 0,
+                        "restored_tbl": restored_tbl_flag,
+                        "restored_rows": restored_rows,
+                        "backup_meta": backup_meta,
+                        "deferred_fks": item_fks,
+                    }
+                except Exception as exc:
+                    err_str = str(exc)
+                    if w_use_tx:
+                        try:
+                            w_sess.rollback()
+                        except Exception:
+                            pass
+                    elif bak_info is not None and options["on_restore_error"] == "rollback" and backup_name:
+                        # 非事务 DDL 方言（如 Inceptor/ArgoDB）补偿回滚：清理半成品新表并将备份表还原回原名
+                        try:
+                            b_sch = str(bak_info.get("backup_schema") or act_sch or eff_sch)
+                            new_fq_rb = w_dialect.format_fq_table(act_sch or eff_sch, tbl)
+                            bak_fq_rb = w_dialect.format_fq_table(b_sch, backup_name)
+                            drop_rb = f"DROP TABLE IF EXISTS {new_fq_rb}"
+                            ren_rb = f"ALTER TABLE {bak_fq_rb} RENAME TO {new_fq_rb}"
+                            w_sess.execute(drop_rb)
+                            w_sess.execute(ren_rb)
+                            executed_sqls.extend([drop_rb, ren_rb])
+                            err_str = f"{err_str}（已自动还原原表 {act_sch or eff_sch}.{tbl}）"
+                        except Exception:
+                            err_str = f"{err_str}（原表备份保留为 {backup_name}）"
+                    dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
+                    audit.append_item(
+                        run_id=run_id,
+                        seq=_next_seq(),
+                        schema_name=eff_sch,
+                        table_name=tbl,
+                        phase="TABLE_SUMMARY",
+                        action_type="SYNC_FAILED",
+                        status="FAILED",
+                        affected_rows=0,
+                        duration_ms=dur_ms,
+                        executed_sql=";\n".join(executed_sqls) + (";" if executed_sqls else ""),
+                        error_message=err_str,
+                    )
+                    DDL_SYNC_PROGRESS_STORE.update(
+                        task_id,
+                        done_steps_delta=1,
+                        table_idx=idx,
+                        table_patch={"status": "FAILED", "stage": "", "duration_ms": dur_ms, "message": err_str},
+                    )
+                    _bump_progress_cb(fq_disp)
+                    if not options["continue_on_error"]:
+                        stop_event.set()
+                    return {
+                        "table_result": {
+                            "fq_name": fq_disp,
+                            "schema_name": eff_sch,
+                            "table_name": tbl,
+                            "status": "FAILED",
+                            "action_kind": "FAILED",
+                            "backup_name": "",
+                            "restored_rows": 0,
+                            "duration_ms": dur_ms,
+                            "message": err_str,
+                        },
+                        "detail_line": f"  [还原失败] {fq_disp:<34} | 耗时: {_format_duration_sec(dur_ms):>6} | 报错: {err_str}",
+                        "failed": True,
+                        "failed_fq": fq_disp,
+                    }
+
+            pass1_outcomes: List[Optional[Dict[str, Any]]] = []
+            if source_items and not _check_cancelled():
+                pass1_outcomes = run_parallel_with_sessions(
+                    source_items,
+                    max_workers=eff_workers,
+                    session_factory=_writable_worker_session_factory,
+                    worker_fn=_sync_one_table,
+                    cancel_check=_check_cancelled,
+                    stop_event=stop_event,
+                )
+
+            _check_cancelled()
+
+            # 按原始表顺序确定性聚合 Pass 1 结果、备份表与延迟外键队列
+            for idx, outcome in enumerate(pass1_outcomes):
+                if outcome is None:
+                    DDL_SYNC_PROGRESS_STORE.update(
+                        task_id,
+                        table_idx=idx,
+                        table_patch={
+                            "status": "CANCELLED" if cancelled else "SKIPPED",
+                            "stage": "",
+                            "message": "任务已取消" if cancelled else "因前置表失败已中止",
+                        },
+                    )
+                    continue
+                table_results.append(outcome["table_result"])
+                detail_lines.append(outcome["detail_line"])
+                if outcome.get("failed"):
+                    failed_cnt += 1
+                    failed_table_names.append(outcome["failed_fq"])
+                elif outcome.get("skipped"):
+                    skipped_cnt += 1
+                else:
+                    created_cnt += int(outcome.get("created") or 0)
+                    rebuilt_cnt += int(outcome.get("rebuilt") or 0)
+                    backed_up_cnt += int(outcome.get("backed_up") or 0)
+                    restored_tbl_cnt += int(outcome.get("restored_tbl") or 0)
+                    total_restored_rows += int(outcome.get("restored_rows") or 0)
+                    if outcome.get("backup_meta"):
+                        backup_tables_meta.append(outcome["backup_meta"])
+                    if outcome.get("deferred_fks"):
+                        deferred_fk_queue.extend(outcome["deferred_fks"])
+
+            # BARRIER -> Pass 2: 所有 Pass 1 工作线程全部完成后，在单可写会话上串行应用延迟外键约束
+            fk_total = len(deferred_fk_queue)
+            if fk_total > 0 and not cancelled:
+                DDL_SYNC_PROGRESS_STORE.update(
+                    task_id,
+                    percent=90,
+                    active_table=f"延迟外键 ({fk_total} 条)",
+                    active_stage="延迟外键",
+                    active_phase_idx=3,
+                    fk_total=fk_total,
+                )
+                with _writable_worker_session_factory() as (fk_sess, fk_dialect):
+                    fk_use_tx = bool(fk_dialect.capabilities.supports_transactional_ddl) and not getattr(
+                        fk_sess, "is_thrift", False
+                    )
+                    for fk_sch, fk_fq, fk_sql in deferred_fk_queue:
+                        if _check_cancelled():
+                            break
+                        fk_t0 = time.perf_counter()
+                        try:
+                            if fk_use_tx:
+                                fk_sess.begin()
+                            fk_dialect.apply_lock_timeout(fk_sess, options["lock_timeout_sec"])
+                            if is_pg_family:
+                                _apply_local_search_path(
+                                    fk_sess,
+                                    fk_dialect,
+                                    fk_sch,
+                                    savepoint_name="sp_fk_sp",
+                                )
+                            fk_sess.execute(fk_sql)
+                            if fk_use_tx:
+                                fk_sess.commit()
+                            fk_succ += 1
+                            audit.append_item(
+                                run_id=run_id,
+                                seq=_next_seq(),
+                                schema_name=fk_sch,
+                                table_name=fk_fq.split(".", 1)[-1],
+                                phase="DEFERRED_FK",
+                                action_type="ADD_FOREIGN_KEY",
+                                status="SUCCESS",
+                                duration_ms=int(round((time.perf_counter() - fk_t0) * 1000.0)),
+                                executed_sql=fk_sql,
+                            )
+                        except Exception as fk_exc:
+                            if fk_use_tx:
+                                try:
+                                    fk_sess.rollback()
+                                except Exception:
+                                    pass
+                            fk_fail += 1
+                            audit.append_item(
+                                run_id=run_id,
+                                seq=_next_seq(),
+                                schema_name=fk_sch,
+                                table_name=fk_fq.split(".", 1)[-1],
+                                phase="DEFERRED_FK",
+                                action_type="ADD_FOREIGN_KEY",
+                                status="FAILED",
+                                duration_ms=int(round((time.perf_counter() - fk_t0) * 1000.0)),
+                                executed_sql=fk_sql,
+                                error_message=str(fk_exc),
+                            )
+                            detail_lines.append(f"  [外键失败] {fk_fq:<34} | 报错: {fk_exc}")
+                        DDL_SYNC_PROGRESS_STORE.update(task_id, fk_succeeded=fk_succ, fk_failed=fk_fail)
+
+                if fk_succ > 0:
+                    detail_lines.append(f"  [外键恢复] 已应用延迟外键约束 {fk_succ}/{fk_total} 条")
         finally:
             TABLE_LOCK_REGISTRY.release_many(held_locks, lock_owner)
 
@@ -2005,6 +2584,7 @@ class DdlSyncTool(BaseTool):
             "================================================================================",
             f"  目标环境 : {tgt_env.get('env_name') or tgt_snap['db_type']}",
             f"  同步方向 : {src_label} -> {tgt_snap['connection_name']} ({direction})",
+            f"  并发线程 : {_format_concurrency_desc(eff_workers, conc_note)}",
             "  安全确认 : 已校验通过",
             f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             (
@@ -2026,6 +2606,9 @@ class DdlSyncTool(BaseTool):
             "target_connection_name": tgt_snap["connection_name"],
             "dialect_direction": direction,
             "snapshot_id": str(params.get("snapshot_id") or ""),
+            "requested_concurrency": int(options["concurrency"]),
+            "effective_concurrency": int(eff_workers),
+            "concurrency_note": conc_note,
             "created_count": created_cnt,
             "rebuilt_count": rebuilt_cnt,
             "backed_up_count": backed_up_cnt,
@@ -2048,10 +2631,15 @@ class DdlSyncTool(BaseTool):
             report_text=report_text,
             plan_snapshot=plan_snapshot,
         )
+        DDL_SYNC_PROGRESS_STORE.finalize_pending(
+            task_id,
+            status="CANCELLED" if cancelled else "SKIPPED",
+            message="任务已取消" if cancelled else "已中止",
+        )
         DDL_SYNC_PROGRESS_STORE.update(
             task_id,
             percent=100,
-            done_steps=len(source_items),
+            done_steps=len(source_items) if not cancelled and not stop_event.is_set() else None,
             status=final_status,
         )
 
@@ -2087,6 +2675,9 @@ class DdlSyncTool(BaseTool):
                 "fk_succeeded": fk_succ,
                 "fk_failed": fk_fail,
                 "duration_ms": duration_ms,
+                "requested_concurrency": int(options["concurrency"]),
+                "effective_concurrency": int(eff_workers),
+                "concurrency_note": conc_note,
             },
             "tables": table_results,
             "backup_tables": backup_tables_meta,

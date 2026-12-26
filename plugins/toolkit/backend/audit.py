@@ -7,11 +7,13 @@ import datetime
 import hashlib
 import io
 import json
+import threading
 import uuid
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 AUDIT_RUNS_TABLE = "plg_toolkit_audit_runs"
 AUDIT_ITEMS_TABLE = "plg_toolkit_audit_items"
+_AUDIT_DB_LOCK = threading.RLock()
 
 
 def _now_str() -> str:
@@ -64,7 +66,10 @@ def compute_audit_digest(run_row: Dict[str, Any], items: Sequence[Dict[str, Any]
                 "executed_sql": str(it.get("executed_sql") or ""),
                 "error_message": str(it.get("error_message") or ""),
             }
-            for it in sorted(items, key=lambda x: int(x.get("seq") or 0))
+            for it in sorted(
+                items,
+                key=lambda x: (int(x.get("seq") or 0), str(x.get("item_id") or "")),
+            )
         ],
     }
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -80,138 +85,143 @@ class AuditService:
 
     @staticmethod
     def ensure_schema(store: Any) -> None:
-        store.register_table_schema(
-            AUDIT_RUNS_TABLE,
-            f"""
-            CREATE TABLE IF NOT EXISTS {AUDIT_RUNS_TABLE} (
-                run_id TEXT PRIMARY KEY,
-                parent_run_id TEXT NOT NULL DEFAULT '',
-                task_id TEXT NOT NULL DEFAULT '',
-                tool_id TEXT NOT NULL,
-                tool_version TEXT NOT NULL DEFAULT '1.0.0',
-                connection_id TEXT NOT NULL,
-                connection_name TEXT NOT NULL DEFAULT '',
-                db_type TEXT NOT NULL DEFAULT '',
-                connection_target_snapshot TEXT NOT NULL DEFAULT '',
-                target_connection_id TEXT NOT NULL DEFAULT '',
-                target_connection_name TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'RUNNING',
-                params_json TEXT NOT NULL DEFAULT '{{}}',
-                options_json TEXT NOT NULL DEFAULT '{{}}',
-                plan_snapshot_json TEXT NOT NULL DEFAULT '{{}}',
-                matched_tables INTEGER NOT NULL DEFAULT 0,
-                succeeded_tables INTEGER NOT NULL DEFAULT 0,
-                failed_tables INTEGER NOT NULL DEFAULT 0,
-                skipped_tables INTEGER NOT NULL DEFAULT 0,
-                total_deleted_rows INTEGER NOT NULL DEFAULT 0,
-                total_inserted_rows INTEGER NOT NULL DEFAULT 0,
-                total_truncated_partitions INTEGER NOT NULL DEFAULT 0,
-                total_added_partitions INTEGER NOT NULL DEFAULT 0,
-                total_split_partitions INTEGER NOT NULL DEFAULT 0,
-                started_at TEXT NOT NULL,
-                finished_at TEXT NOT NULL DEFAULT '',
-                duration_ms INTEGER NOT NULL DEFAULT 0,
-                report_text TEXT NOT NULL DEFAULT '',
-                error_message TEXT NOT NULL DEFAULT '',
-                audit_digest TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_plg_toolkit_runs_started ON {AUDIT_RUNS_TABLE}(started_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_plg_toolkit_runs_tool ON {AUDIT_RUNS_TABLE}(tool_id, status);
-            """,
-            [
-                ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
-                ("task_id", "TEXT NOT NULL DEFAULT ''"),
-                ("tool_version", "TEXT NOT NULL DEFAULT '1.0.0'"),
-                ("connection_name", "TEXT NOT NULL DEFAULT ''"),
-                ("db_type", "TEXT NOT NULL DEFAULT ''"),
-                ("connection_target_snapshot", "TEXT NOT NULL DEFAULT ''"),
-                ("target_connection_id", "TEXT NOT NULL DEFAULT ''"),
-                ("target_connection_name", "TEXT NOT NULL DEFAULT ''"),
-                ("params_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("options_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("plan_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("matched_tables", "INTEGER NOT NULL DEFAULT 0"),
-                ("succeeded_tables", "INTEGER NOT NULL DEFAULT 0"),
-                ("failed_tables", "INTEGER NOT NULL DEFAULT 0"),
-                ("skipped_tables", "INTEGER NOT NULL DEFAULT 0"),
-                ("total_deleted_rows", "INTEGER NOT NULL DEFAULT 0"),
-                ("total_inserted_rows", "INTEGER NOT NULL DEFAULT 0"),
-                ("total_truncated_partitions", "INTEGER NOT NULL DEFAULT 0"),
-                ("total_added_partitions", "INTEGER NOT NULL DEFAULT 0"),
-                ("total_split_partitions", "INTEGER NOT NULL DEFAULT 0"),
-                ("finished_at", "TEXT NOT NULL DEFAULT ''"),
-                ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
-                ("report_text", "TEXT NOT NULL DEFAULT ''"),
-                ("error_message", "TEXT NOT NULL DEFAULT ''"),
-                ("audit_digest", "TEXT NOT NULL DEFAULT ''"),
-            ],
-            scope="private",
-        )
-        store.register_table_schema(
-            AUDIT_ITEMS_TABLE,
-            f"""
-            CREATE TABLE IF NOT EXISTS {AUDIT_ITEMS_TABLE} (
-                item_id TEXT PRIMARY KEY,
-                run_id TEXT NOT NULL,
-                seq INTEGER NOT NULL,
-                schema_name TEXT NOT NULL DEFAULT '',
-                table_name TEXT NOT NULL DEFAULT '',
-                target_date TEXT NOT NULL DEFAULT '',
-                phase TEXT NOT NULL DEFAULT '',
-                action_type TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT '',
-                affected_rows INTEGER NOT NULL DEFAULT 0,
-                duration_ms INTEGER NOT NULL DEFAULT 0,
-                executed_sql TEXT NOT NULL DEFAULT '',
-                error_message TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_plg_toolkit_items_run_seq ON {AUDIT_ITEMS_TABLE}(run_id, seq);
-            """,
-            [
-                ("schema_name", "TEXT NOT NULL DEFAULT ''"),
-                ("table_name", "TEXT NOT NULL DEFAULT ''"),
-                ("target_date", "TEXT NOT NULL DEFAULT ''"),
-                ("phase", "TEXT NOT NULL DEFAULT ''"),
-                ("action_type", "TEXT NOT NULL DEFAULT ''"),
-                ("status", "TEXT NOT NULL DEFAULT ''"),
-                ("affected_rows", "INTEGER NOT NULL DEFAULT 0"),
-                ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
-                ("executed_sql", "TEXT NOT NULL DEFAULT ''"),
-                ("error_message", "TEXT NOT NULL DEFAULT ''"),
-                ("created_at", "TEXT NOT NULL DEFAULT ''"),
-            ],
-            scope="private",
-        )
+        with _AUDIT_DB_LOCK:
+            store.register_table_schema(
+                AUDIT_RUNS_TABLE,
+                f"""
+                CREATE TABLE IF NOT EXISTS {AUDIT_RUNS_TABLE} (
+                    run_id TEXT PRIMARY KEY,
+                    parent_run_id TEXT NOT NULL DEFAULT '',
+                    task_id TEXT NOT NULL DEFAULT '',
+                    tool_id TEXT NOT NULL,
+                    tool_version TEXT NOT NULL DEFAULT '1.0.0',
+                    connection_id TEXT NOT NULL,
+                    connection_name TEXT NOT NULL DEFAULT '',
+                    db_type TEXT NOT NULL DEFAULT '',
+                    connection_target_snapshot TEXT NOT NULL DEFAULT '',
+                    target_connection_id TEXT NOT NULL DEFAULT '',
+                    target_connection_name TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'RUNNING',
+                    params_json TEXT NOT NULL DEFAULT '{{}}',
+                    options_json TEXT NOT NULL DEFAULT '{{}}',
+                    plan_snapshot_json TEXT NOT NULL DEFAULT '{{}}',
+                    matched_tables INTEGER NOT NULL DEFAULT 0,
+                    succeeded_tables INTEGER NOT NULL DEFAULT 0,
+                    failed_tables INTEGER NOT NULL DEFAULT 0,
+                    skipped_tables INTEGER NOT NULL DEFAULT 0,
+                    total_deleted_rows INTEGER NOT NULL DEFAULT 0,
+                    total_inserted_rows INTEGER NOT NULL DEFAULT 0,
+                    total_truncated_partitions INTEGER NOT NULL DEFAULT 0,
+                    total_added_partitions INTEGER NOT NULL DEFAULT 0,
+                    total_split_partitions INTEGER NOT NULL DEFAULT 0,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT NOT NULL DEFAULT '',
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    report_text TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    audit_digest TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_plg_toolkit_runs_started ON {AUDIT_RUNS_TABLE}(started_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_plg_toolkit_runs_tool ON {AUDIT_RUNS_TABLE}(tool_id, status);
+                """,
+                [
+                    ("parent_run_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("task_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("tool_version", "TEXT NOT NULL DEFAULT '1.0.0'"),
+                    ("connection_name", "TEXT NOT NULL DEFAULT ''"),
+                    ("db_type", "TEXT NOT NULL DEFAULT ''"),
+                    ("connection_target_snapshot", "TEXT NOT NULL DEFAULT ''"),
+                    ("target_connection_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("target_connection_name", "TEXT NOT NULL DEFAULT ''"),
+                    ("params_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("options_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("plan_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
+                    ("matched_tables", "INTEGER NOT NULL DEFAULT 0"),
+                    ("succeeded_tables", "INTEGER NOT NULL DEFAULT 0"),
+                    ("failed_tables", "INTEGER NOT NULL DEFAULT 0"),
+                    ("skipped_tables", "INTEGER NOT NULL DEFAULT 0"),
+                    ("total_deleted_rows", "INTEGER NOT NULL DEFAULT 0"),
+                    ("total_inserted_rows", "INTEGER NOT NULL DEFAULT 0"),
+                    ("total_truncated_partitions", "INTEGER NOT NULL DEFAULT 0"),
+                    ("total_added_partitions", "INTEGER NOT NULL DEFAULT 0"),
+                    ("total_split_partitions", "INTEGER NOT NULL DEFAULT 0"),
+                    ("finished_at", "TEXT NOT NULL DEFAULT ''"),
+                    ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+                    ("report_text", "TEXT NOT NULL DEFAULT ''"),
+                    ("error_message", "TEXT NOT NULL DEFAULT ''"),
+                    ("audit_digest", "TEXT NOT NULL DEFAULT ''"),
+                ],
+                scope="private",
+            )
+            store.register_table_schema(
+                AUDIT_ITEMS_TABLE,
+                f"""
+                CREATE TABLE IF NOT EXISTS {AUDIT_ITEMS_TABLE} (
+                    item_id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    schema_name TEXT NOT NULL DEFAULT '',
+                    table_name TEXT NOT NULL DEFAULT '',
+                    target_date TEXT NOT NULL DEFAULT '',
+                    phase TEXT NOT NULL DEFAULT '',
+                    action_type TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    affected_rows INTEGER NOT NULL DEFAULT 0,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    executed_sql TEXT NOT NULL DEFAULT '',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_plg_toolkit_items_run_seq ON {AUDIT_ITEMS_TABLE}(run_id, seq);
+                """,
+                [
+                    ("schema_name", "TEXT NOT NULL DEFAULT ''"),
+                    ("table_name", "TEXT NOT NULL DEFAULT ''"),
+                    ("target_date", "TEXT NOT NULL DEFAULT ''"),
+                    ("phase", "TEXT NOT NULL DEFAULT ''"),
+                    ("action_type", "TEXT NOT NULL DEFAULT ''"),
+                    ("status", "TEXT NOT NULL DEFAULT ''"),
+                    ("affected_rows", "INTEGER NOT NULL DEFAULT 0"),
+                    ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+                    ("executed_sql", "TEXT NOT NULL DEFAULT ''"),
+                    ("error_message", "TEXT NOT NULL DEFAULT ''"),
+                    ("created_at", "TEXT NOT NULL DEFAULT ''"),
+                ],
+                scope="private",
+            )
 
     def mark_stale_running_interrupted(self) -> int:
         """插件启动时将上次进程异常崩溃遗留的 RUNNING 记录封存为 INTERRUPTED."""
         now = _now_str()
         updated = 0
-        with self.store.module_db(scope="private") as conn:
-            rows = conn.execute(f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE status = 'RUNNING'").fetchall()
-            for r in rows:
-                rdict = dict(r)
-                run_id = rdict["run_id"]
-                items = [
-                    dict(ir)
-                    for ir in conn.execute(
-                        f"SELECT * FROM {AUDIT_ITEMS_TABLE} WHERE run_id = ? ORDER BY seq ASC", (run_id,)
-                    ).fetchall()
-                ]
-                rdict["status"] = "INTERRUPTED"
-                rdict["finished_at"] = now
-                rdict["error_message"] = rdict.get("error_message") or "进程异常退出或服务重启，任务已自动标记为 INTERRUPTED"
-                digest = compute_audit_digest(rdict, items)
-                conn.execute(
-                    f"""
-                    UPDATE {AUDIT_RUNS_TABLE}
-                    SET status = 'INTERRUPTED', finished_at = ?, error_message = ?, audit_digest = ?
-                    WHERE run_id = ?
-                    """,
-                    (now, rdict["error_message"], digest, run_id),
-                )
-                updated += 1
+        with _AUDIT_DB_LOCK:
+            with self.store.module_db(scope="private") as conn:
+                rows = conn.execute(f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE status = 'RUNNING'").fetchall()
+                for r in rows:
+                    rdict = dict(r)
+                    run_id = rdict["run_id"]
+                    items = [
+                        dict(ir)
+                        for ir in conn.execute(
+                            f"SELECT * FROM {AUDIT_ITEMS_TABLE} WHERE run_id = ? ORDER BY seq ASC, item_id ASC",
+                            (run_id,),
+                        ).fetchall()
+                    ]
+                    rdict["status"] = "INTERRUPTED"
+                    rdict["finished_at"] = now
+                    rdict["error_message"] = (
+                        rdict.get("error_message") or "进程异常退出或服务重启，任务已自动标记为 INTERRUPTED"
+                    )
+                    digest = compute_audit_digest(rdict, items)
+                    conn.execute(
+                        f"""
+                        UPDATE {AUDIT_RUNS_TABLE}
+                        SET status = 'INTERRUPTED', finished_at = ?, error_message = ?, audit_digest = ?
+                        WHERE run_id = ?
+                        """,
+                        (now, rdict["error_message"], digest, run_id),
+                    )
+                    updated += 1
         return updated
 
     def create_run(
@@ -234,35 +244,36 @@ class AuditService:
     ) -> str:
         rid = run_id or f"RUN-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         now = _now_str()
-        with self.store.module_db(scope="private") as conn:
-            conn.execute(
-                f"""
-                INSERT INTO {AUDIT_RUNS_TABLE} (
-                    run_id, parent_run_id, task_id, tool_id, tool_version,
-                    connection_id, connection_name, db_type, connection_target_snapshot,
-                    target_connection_id, target_connection_name,
-                    status, params_json, options_json, plan_snapshot_json,
-                    started_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?)
-                """,
-                (
-                    rid,
-                    str(parent_run_id or ""),
-                    str(task_id or ""),
-                    str(tool_id),
-                    str(tool_version or "1.0.0"),
-                    str(connection_id),
-                    str(connection_name or ""),
-                    str(db_type or ""),
-                    str(connection_target_snapshot or ""),
-                    str(target_connection_id or ""),
-                    str(target_connection_name or ""),
-                    json.dumps(params or {}, ensure_ascii=False),
-                    json.dumps(options or {}, ensure_ascii=False),
-                    json.dumps(plan_snapshot or {}, ensure_ascii=False),
-                    now,
-                ),
-            )
+        with _AUDIT_DB_LOCK:
+            with self.store.module_db(scope="private") as conn:
+                conn.execute(
+                    f"""
+                    INSERT INTO {AUDIT_RUNS_TABLE} (
+                        run_id, parent_run_id, task_id, tool_id, tool_version,
+                        connection_id, connection_name, db_type, connection_target_snapshot,
+                        target_connection_id, target_connection_name,
+                        status, params_json, options_json, plan_snapshot_json,
+                        started_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?, ?, ?, ?)
+                    """,
+                    (
+                        rid,
+                        str(parent_run_id or ""),
+                        str(task_id or ""),
+                        str(tool_id),
+                        str(tool_version or "1.0.0"),
+                        str(connection_id),
+                        str(connection_name or ""),
+                        str(db_type or ""),
+                        str(connection_target_snapshot or ""),
+                        str(target_connection_id or ""),
+                        str(target_connection_name or ""),
+                        json.dumps(params or {}, ensure_ascii=False),
+                        json.dumps(options or {}, ensure_ascii=False),
+                        json.dumps(plan_snapshot or {}, ensure_ascii=False),
+                        now,
+                    ),
+                )
         return rid
 
     def append_item(
@@ -283,32 +294,33 @@ class AuditService:
     ) -> str:
         item_id = f"ITM-{uuid.uuid4().hex[:10]}"
         now = _now_str()
-        with self.store.module_db(scope="private") as conn:
-            conn.execute(
-                f"""
-                INSERT INTO {AUDIT_ITEMS_TABLE} (
-                    item_id, run_id, seq, schema_name, table_name, target_date,
-                    phase, action_type, status, affected_rows, duration_ms,
-                    executed_sql, error_message, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    item_id,
-                    run_id,
-                    int(seq),
-                    str(schema_name or ""),
-                    str(table_name or ""),
-                    str(target_date or ""),
-                    str(phase or ""),
-                    str(action_type or ""),
-                    str(status or ""),
-                    int(affected_rows or 0),
-                    int(duration_ms or 0),
-                    str(executed_sql or ""),
-                    str(error_message or ""),
-                    now,
-                ),
-            )
+        with _AUDIT_DB_LOCK:
+            with self.store.module_db(scope="private") as conn:
+                conn.execute(
+                    f"""
+                    INSERT INTO {AUDIT_ITEMS_TABLE} (
+                        item_id, run_id, seq, schema_name, table_name, target_date,
+                        phase, action_type, status, affected_rows, duration_ms,
+                        executed_sql, error_message, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item_id,
+                        run_id,
+                        int(seq),
+                        str(schema_name or ""),
+                        str(table_name or ""),
+                        str(target_date or ""),
+                        str(phase or ""),
+                        str(action_type or ""),
+                        str(status or ""),
+                        int(affected_rows or 0),
+                        int(duration_ms or 0),
+                        str(executed_sql or ""),
+                        str(error_message or ""),
+                        now,
+                    ),
+                )
         return item_id
 
     def finalize_run(
@@ -331,91 +343,93 @@ class AuditService:
         plan_snapshot: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         finished_at = _now_str()
-        with self.store.module_db(scope="private") as conn:
-            row = conn.execute(f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE run_id = ?", (run_id,)).fetchone()
-            if not row:
-                raise ValueError(f"审计主单不存在: {run_id}")
-            rdict = dict(row)
-            rdict.update(
-                {
-                    "status": str(status),
-                    "matched_tables": int(matched_tables),
-                    "succeeded_tables": int(succeeded_tables),
-                    "failed_tables": int(failed_tables),
-                    "skipped_tables": int(skipped_tables),
-                    "total_deleted_rows": int(total_deleted_rows),
-                    "total_inserted_rows": int(total_inserted_rows),
-                    "total_truncated_partitions": int(total_truncated_partitions),
-                    "total_added_partitions": int(total_added_partitions),
-                    "total_split_partitions": int(total_split_partitions),
-                    "finished_at": finished_at,
-                    "duration_ms": int(duration_ms),
-                    "report_text": str(report_text or ""),
-                    "error_message": str(error_message or ""),
-                }
-            )
-            if plan_snapshot is not None:
-                rdict["plan_snapshot_json"] = json.dumps(plan_snapshot, ensure_ascii=False)
-            items = [
-                dict(ir)
-                for ir in conn.execute(
-                    f"SELECT * FROM {AUDIT_ITEMS_TABLE} WHERE run_id = ? ORDER BY seq ASC", (run_id,)
-                ).fetchall()
-            ]
-            digest = compute_audit_digest(rdict, items)
-            rdict["audit_digest"] = digest
-            conn.execute(
-                f"""
-                UPDATE {AUDIT_RUNS_TABLE}
-                SET status = ?, matched_tables = ?, succeeded_tables = ?, failed_tables = ?, skipped_tables = ?,
-                    total_deleted_rows = ?, total_inserted_rows = ?, total_truncated_partitions = ?,
-                    total_added_partitions = ?, total_split_partitions = ?,
-                    plan_snapshot_json = ?,
-                    finished_at = ?, duration_ms = ?, report_text = ?, error_message = ?, audit_digest = ?
-                WHERE run_id = ?
-                """,
-                (
-                    rdict["status"],
-                    rdict["matched_tables"],
-                    rdict["succeeded_tables"],
-                    rdict["failed_tables"],
-                    rdict["skipped_tables"],
-                    rdict["total_deleted_rows"],
-                    rdict["total_inserted_rows"],
-                    rdict["total_truncated_partitions"],
-                    rdict["total_added_partitions"],
-                    rdict["total_split_partitions"],
-                    rdict["plan_snapshot_json"],
-                    finished_at,
-                    rdict["duration_ms"],
-                    rdict["report_text"],
-                    rdict["error_message"],
-                    digest,
-                    run_id,
-                ),
-            )
+        with _AUDIT_DB_LOCK:
+            with self.store.module_db(scope="private") as conn:
+                row = conn.execute(f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE run_id = ?", (run_id,)).fetchone()
+                if not row:
+                    raise ValueError(f"审计主单不存在: {run_id}")
+                rdict = dict(row)
+                rdict.update(
+                    {
+                        "status": str(status),
+                        "matched_tables": int(matched_tables),
+                        "succeeded_tables": int(succeeded_tables),
+                        "failed_tables": int(failed_tables),
+                        "skipped_tables": int(skipped_tables),
+                        "total_deleted_rows": int(total_deleted_rows),
+                        "total_inserted_rows": int(total_inserted_rows),
+                        "total_truncated_partitions": int(total_truncated_partitions),
+                        "total_added_partitions": int(total_added_partitions),
+                        "total_split_partitions": int(total_split_partitions),
+                        "finished_at": finished_at,
+                        "duration_ms": int(duration_ms),
+                        "report_text": str(report_text or ""),
+                        "error_message": str(error_message or ""),
+                    }
+                )
+                if plan_snapshot is not None:
+                    rdict["plan_snapshot_json"] = json.dumps(plan_snapshot, ensure_ascii=False)
+                items = [
+                    dict(ir)
+                    for ir in conn.execute(
+                        f"SELECT * FROM {AUDIT_ITEMS_TABLE} WHERE run_id = ? ORDER BY seq ASC, item_id ASC",
+                        (run_id,),
+                    ).fetchall()
+                ]
+                digest = compute_audit_digest(rdict, items)
+                rdict["audit_digest"] = digest
+                conn.execute(
+                    f"""
+                    UPDATE {AUDIT_RUNS_TABLE}
+                    SET status = ?, matched_tables = ?, succeeded_tables = ?, failed_tables = ?, skipped_tables = ?,
+                        total_deleted_rows = ?, total_inserted_rows = ?, total_truncated_partitions = ?,
+                        total_added_partitions = ?, total_split_partitions = ?,
+                        plan_snapshot_json = ?,
+                        finished_at = ?, duration_ms = ?, report_text = ?, error_message = ?, audit_digest = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        rdict["status"],
+                        rdict["matched_tables"],
+                        rdict["succeeded_tables"],
+                        rdict["failed_tables"],
+                        rdict["skipped_tables"],
+                        rdict["total_deleted_rows"],
+                        rdict["total_inserted_rows"],
+                        rdict["total_truncated_partitions"],
+                        rdict["total_added_partitions"],
+                        rdict["total_split_partitions"],
+                        rdict["plan_snapshot_json"],
+                        finished_at,
+                        rdict["duration_ms"],
+                        rdict["report_text"],
+                        rdict["error_message"],
+                        digest,
+                        run_id,
+                    ),
+                )
 
-        # 同步一条精简摘要到底座全局执行日志
-        try:
-            lvl = "INFO" if status == "SUCCESS" else ("WARN" if status in ("PARTIAL", "CANCELLED", "TIMEOUT") else "ERROR")
-            if rdict.get("tool_id") == "dws_session_guard":
-                msg = (
-                    f"[dws_session_guard] {run_id} 状态={status} | 命中 {matched_tables} / 终结 {succeeded_tables} / "
-                    f"失败 {failed_tables} / 跳过 {skipped_tables} 进程 | 耗时 {duration_ms}ms"
-                )
-            elif rdict.get("tool_id") == "ddl_extract_restore":
-                msg = (
-                    f"[ddl_extract_restore] {run_id} 状态={status} | 命中 {matched_tables} / 成功 {succeeded_tables} / "
-                    f"失败 {failed_tables} / 跳过 {skipped_tables} 表 | 回插 {total_inserted_rows} 行 | 耗时 {duration_ms}ms"
-                )
-            else:
-                msg = (
-                    f"[{rdict['tool_id']}] {run_id} 状态={status} | 命中 {matched_tables} / 成功 {succeeded_tables} / "
-                    f"失败 {failed_tables} / 跳过 {skipped_tables} | 插入 {total_inserted_rows} 行 | 耗时 {duration_ms}ms"
-                )
-            self.store.add_log(lvl, f"toolkit:{rdict['connection_name'] or rdict['connection_id']}", msg, "")
-        except Exception:
-            pass
+            # 同步一条精简摘要到底座全局执行日志
+            try:
+                lvl = "INFO" if status == "SUCCESS" else ("WARN" if status in ("PARTIAL", "CANCELLED", "TIMEOUT") else "ERROR")
+                if rdict.get("tool_id") == "dws_session_guard":
+                    msg = (
+                        f"[dws_session_guard] {run_id} 状态={status} | 命中 {matched_tables} / 终结 {succeeded_tables} / "
+                        f"失败 {failed_tables} / 跳过 {skipped_tables} 进程 | 耗时 {duration_ms}ms"
+                    )
+                elif rdict.get("tool_id") == "ddl_extract_restore":
+                    msg = (
+                        f"[ddl_extract_restore] {run_id} 状态={status} | 命中 {matched_tables} / 成功 {succeeded_tables} / "
+                        f"失败 {failed_tables} / 跳过 {skipped_tables} 表 | 回插 {total_inserted_rows} 行 | 耗时 {duration_ms}ms"
+                    )
+                else:
+                    msg = (
+                        f"[{rdict['tool_id']}] {run_id} 状态={status} | 命中 {matched_tables} / 成功 {succeeded_tables} / "
+                        f"失败 {failed_tables} / 跳过 {skipped_tables} | 插入 {total_inserted_rows} 行 | 耗时 {duration_ms}ms"
+                    )
+                self.store.add_log(lvl, f"toolkit:{rdict['connection_name'] or rdict['connection_id']}", msg, "")
+            except Exception:
+                pass
 
         return self._hydrate_run(rdict)
 
@@ -460,12 +474,13 @@ class AuditService:
         ps = max(1, min(200, int(page_size or 30)))
         offset = (p - 1) * ps
 
-        with self.store.module_db(scope="private") as conn:
-            total = int(conn.execute(f"SELECT COUNT(1) FROM {AUDIT_RUNS_TABLE} {where_sql}", args).fetchone()[0])
-            rows = conn.execute(
-                f"SELECT * FROM {AUDIT_RUNS_TABLE} {where_sql} ORDER BY started_at DESC, run_id DESC LIMIT ? OFFSET ?",
-                args + [ps, offset],
-            ).fetchall()
+        with _AUDIT_DB_LOCK:
+            with self.store.module_db(scope="private") as conn:
+                total = int(conn.execute(f"SELECT COUNT(1) FROM {AUDIT_RUNS_TABLE} {where_sql}", args).fetchone()[0])
+                rows = conn.execute(
+                    f"SELECT * FROM {AUDIT_RUNS_TABLE} {where_sql} ORDER BY started_at DESC, run_id DESC LIMIT ? OFFSET ?",
+                    args + [ps, offset],
+                ).fetchall()
         return {
             "items": [self._hydrate_run(dict(r)) for r in rows],
             "total": total,
@@ -474,17 +489,19 @@ class AuditService:
         }
 
     def get_run_detail(self, run_id: str, *, include_items: bool = True) -> Dict[str, Any]:
-        with self.store.module_db(scope="private") as conn:
-            row = conn.execute(f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE run_id = ?", (run_id,)).fetchone()
-            if not row:
-                raise ValueError(f"审计批次不存在: {run_id}")
-            rdict = dict(row)
-            items = [
-                dict(ir)
-                for ir in conn.execute(
-                    f"SELECT * FROM {AUDIT_ITEMS_TABLE} WHERE run_id = ? ORDER BY seq ASC", (run_id,)
-                ).fetchall()
-            ]
+        with _AUDIT_DB_LOCK:
+            with self.store.module_db(scope="private") as conn:
+                row = conn.execute(f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE run_id = ?", (run_id,)).fetchone()
+                if not row:
+                    raise ValueError(f"审计批次不存在: {run_id}")
+                rdict = dict(row)
+                items = [
+                    dict(ir)
+                    for ir in conn.execute(
+                        f"SELECT * FROM {AUDIT_ITEMS_TABLE} WHERE run_id = ? ORDER BY seq ASC, item_id ASC",
+                        (run_id,),
+                    ).fetchall()
+                ]
         expected_digest = compute_audit_digest(rdict, items)
         stored_digest = str(rdict.get("audit_digest") or "")
         digest_valid = bool(stored_digest and stored_digest == expected_digest)

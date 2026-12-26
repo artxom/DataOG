@@ -958,6 +958,19 @@ export function buildReceiptCard({
     (b) => !cleanedSet.has(b.fq_name.toLowerCase()) && !cleanedSet.has(b.table_name.toLowerCase())
   );
 
+  const isParallelTool =
+    toolId === "copy_date" || (toolId === "ddl_extract_restore" && receipt.mode !== "cleanup_backups");
+  const rawEffConc =
+    summary.effective_concurrency ??
+    receipt.effective_concurrency ??
+    receipt.options?.concurrency ??
+    receipt.run?.options?.concurrency;
+  const effConcNum = Math.round(Number(rawEffConc));
+  const parallelMetaText =
+    isParallelTool && Number.isFinite(effConcNum) && effConcNum > 1
+      ? `${effConcNum} 线程并行`
+      : "";
+
   return el(
     "section",
     { className: `tk-apple-card ${animate ? "tk-stage-enter " : ""}tk-receipt-card`.trim() },
@@ -976,6 +989,14 @@ export function buildReceiptCard({
         el("span", { className: "mono", text: runId || "-" }),
         receipt.connection_name ? el("span", { text: "·" }) : null,
         receipt.connection_name ? el("span", { text: receipt.connection_name }) : null,
+        parallelMetaText ? el("span", { text: "·" }) : null,
+        parallelMetaText
+          ? el("span", {
+              className: "tk-receipt-conc-meta",
+              title: String(summary.concurrency_note || ""),
+              text: parallelMetaText,
+            })
+          : null,
         el("span", { text: "·" }),
         el("span", { text: `耗时 ${formatDurationCompact(summary.duration_ms)}` })
       )

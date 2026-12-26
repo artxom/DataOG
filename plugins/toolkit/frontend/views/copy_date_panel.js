@@ -21,6 +21,26 @@ import {
 } from "./receipt_card.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
+const DEFAULT_CONCURRENCY = 4;
+const CONCURRENCY_PRESETS = [1, 2, 4, 8];
+
+function normalizeConcurrency(raw, fallback = DEFAULT_CONCURRENCY) {
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.max(1, Math.min(16, n));
+}
+
+function shortTableName(fq) {
+  const s = String(fq || "").trim();
+  const dotIdx = s.lastIndexOf(".");
+  return dotIdx >= 0 && dotIdx < s.length - 1 ? s.slice(dotIdx + 1) : s;
+}
+
+function compactDayLabel(raw) {
+  const s = String(raw || "").trim();
+  if (s.length >= 10 && /^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(5, 10);
+  return s;
+}
 
 function svgEl(tag, attrs = {}, ...children) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -125,6 +145,7 @@ function estimateTargetSummary(srcRaw, tgtRaw, maxDays = 90, skipSource = true) 
 
 function defaultOptions() {
   return {
+    concurrency: DEFAULT_CONCURRENCY,
     date_format_override: "auto",
     skip_source_date: true,
     skip_empty_source: true,
@@ -262,7 +283,7 @@ export class CopyDatePanel {
   _hasCustomStrategy() {
     const def = defaultOptions();
     const cur = this.form.options;
-    return Object.keys(def).some((k) => cur[k] !== def[k]);
+    return Object.keys(def).some((k) => k !== "concurrency" && cur[k] !== def[k]);
   }
 
   handleConnectionChanged(_connId, treeTables = []) {
@@ -312,6 +333,7 @@ export class CopyDatePanel {
     }
     if (run.options && typeof run.options === "object") {
       this.form.options = { ...defaultOptions(), ...run.options };
+      this.form.options.concurrency = normalizeConcurrency(this.form.options.concurrency, DEFAULT_CONCURRENCY);
     }
     this.planResult = null;
     this.excludedInPlan.clear();
@@ -415,7 +437,10 @@ export class CopyDatePanel {
       target_date: this._effectiveTargetDateExpr(),
       exclude_tables: hasOverride ? [] : Array.from(this.excludedInPlan),
       parent_run_id: parentRunId,
-      options: { ...this.form.options },
+      options: {
+        ...this.form.options,
+        concurrency: normalizeConcurrency(this.form.options.concurrency, DEFAULT_CONCURRENCY),
+      },
     };
   }
 
@@ -506,9 +531,17 @@ export class CopyDatePanel {
     }
 
     const tblCount = selectedPlanRows.length;
+    const reqConc = normalizeConcurrency(this.form.options.concurrency, DEFAULT_CONCURRENCY);
+    const isSqlite = String(conn?.db_type || "").toUpperCase() === "SQLITE";
+    const initConc = isSqlite || tblCount <= 1 ? 1 : Math.min(reqConc, tblCount);
+    const initNote =
+      this.planResult?.concurrency_note ||
+      (isSqlite && reqConc > 1 ? "SQLite 单文件写入仅支持单线程，已自动降级为 1 线程" : "");
     const confirmed = await Modal.confirm({
       title: parentRunId ? "重试失败表" : "开始批量日期复制",
-      message: `将在「${conn?.name || connId}」对 ${tblCount} 张表执行 ${this.form.sourceDate} → ${tgtExpr}（${sum.text}），全程写入不可变审计回执。`,
+      message: `将在「${conn?.name || connId}」对 ${tblCount} 张表执行 ${this.form.sourceDate} → ${tgtExpr}（${sum.text}${
+        initConc > 1 ? ` · ${initConc} 线程并行` : ""
+      }），全程写入不可变审计回执。`,
       confirmText: "开始复制",
       cancelText: "取消",
       danger: true,
@@ -521,6 +554,7 @@ export class CopyDatePanel {
     this.busyExec = true;
 
     const fqNames = selectedPlanRows.map((r) => r.fq_name);
+    const initialActiveCount = Math.max(1, Math.min(initConc, fqNames.length));
     this.liveProgress = {
       task_id: taskId,
       connection_name: conn?.name || connId,
@@ -529,6 +563,11 @@ export class CopyDatePanel {
       total_steps: Math.max(1, fqNames.length * Math.max(1, sum.dateList.length)),
       done_steps: 0,
       days: sum.dateList,
+      requested_concurrency: reqConc,
+      concurrency: initConc,
+      concurrency_note: initNote,
+      active_workers: initialActiveCount,
+      active_tables: fqNames.slice(0, initialActiveCount),
       active_table_idx: 0,
       active_table: fqNames[0] || "",
       active_day: sum.dateList[0] || "",
@@ -539,9 +578,11 @@ export class CopyDatePanel {
       cancelling: false,
       tables: fqNames.map((fq, idx) => ({
         fq_name: fq,
-        status: idx === 0 ? "RUNNING" : "PENDING",
+        status: idx < initialActiveCount ? "RUNNING" : "PENDING",
         days_done: 0,
         total_days: sum.dateList.length,
+        current_day: "",
+        stage: idx < initialActiveCount ? "准备中" : "",
         inserted_rows: 0,
         duration_ms: 0,
       })),
@@ -600,6 +641,7 @@ export class CopyDatePanel {
       days_count: daysCount,
       days_label: `${daysCount} 天`,
       date_flow_label: `${this.form.sourceDate} → ${tgtExpr}`,
+      options: res.options || { ...this.form.options },
     };
   }
 
@@ -620,10 +662,19 @@ export class CopyDatePanel {
                 ? Math.max(prevPct, Number(nextPctRaw))
                 : Number(nextPctRaw)
               : prevPct;
+          const prevDone = Number(this.liveProgress.done_steps || 0);
+          const nextDoneRaw = res.progress.done_steps;
+          const effDone =
+            nextDoneRaw !== undefined && nextDoneRaw !== null && Number.isFinite(Number(nextDoneRaw))
+              ? nextStatus === "RUNNING"
+                ? Math.max(prevDone, Number(nextDoneRaw))
+                : Number(nextDoneRaw)
+              : prevDone;
           this.liveProgress = {
             ...this.liveProgress,
             ...res.progress,
             percent: effPct,
+            done_steps: effDone,
             started_at_ms: this.liveProgress.started_at_ms,
             elapsed_ms: Math.max(0, Date.now() - this.liveProgress.started_at_ms),
             cancelling: this.liveProgress.cancelling,
@@ -651,6 +702,17 @@ export class CopyDatePanel {
     elMeta.textContent = this._formatProgressMetaLine(this.liveProgress);
   }
 
+  _resolveActiveTables(p) {
+    const tables = p?.tables || [];
+    if (Array.isArray(p?.active_tables)) {
+      return p.active_tables.filter(Boolean);
+    }
+    return tables
+      .filter((t) => String(t.status || "").toUpperCase() === "RUNNING")
+      .map((t) => t.fq_name)
+      .filter(Boolean);
+  }
+
   _formatProgressMetaLine(p) {
     const elapsedSec = Math.max(0.1, Number(p.elapsed_ms || 0) / 1000);
     const pct = Number(p.percent || 0);
@@ -658,7 +720,8 @@ export class CopyDatePanel {
       pct >= 12 && pct < 100
         ? ` · 预计剩余 ~${Math.max(1, Math.round((elapsedSec / pct) * (100 - pct)))}s`
         : "";
-    const dayStr = p.active_day ? `当前日期 ${p.active_day} · ` : "";
+    const activeTables = this._resolveActiveTables(p);
+    const dayStr = activeTables.length <= 1 && p.active_day ? `当前日期 ${p.active_day} · ` : "";
     return `${dayStr}已耗时 ${elapsedSec.toFixed(1)}s${etaStr}`;
   }
 
@@ -773,7 +836,10 @@ export class CopyDatePanel {
                   date_column: this.form.dateColumn,
                   source_date: this.form.sourceDate,
                   target_date: this._effectiveTargetDateExpr(),
-                  options: this.form.options,
+                  options: {
+                    ...this.form.options,
+                    concurrency: normalizeConcurrency(this.form.options.concurrency, DEFAULT_CONCURRENCY),
+                  },
                 },
               });
               Toast.success(`已保存模板「${name}」`);
@@ -821,7 +887,13 @@ export class CopyDatePanel {
                         this.form.sourceDate = sd ? sd.toISOString().slice(0, 10) : String(cfg.source_date);
                       }
                       if (cfg.target_date) this._syncRangeFromRaw(cfg.target_date);
-                      if (cfg.options) this.form.options = { ...defaultOptions(), ...cfg.options };
+                      if (cfg.options) {
+                        this.form.options = { ...defaultOptions(), ...cfg.options };
+                        this.form.options.concurrency = normalizeConcurrency(
+                          this.form.options.concurrency,
+                          DEFAULT_CONCURRENCY
+                        );
+                      }
                       if (p.connection_id) this.onSyncTreeSelection(p.connection_id, this.form.selectedTables);
                       Modal.close("apply");
                       this.render();
@@ -905,6 +977,28 @@ export class CopyDatePanel {
         sel
       );
     };
+
+    const concurrencyInput = el("input", {
+      type: "number",
+      min: "1",
+      max: "16",
+      step: "1",
+      className: "mac-input tk-sheet-num tabular-nums",
+      "aria-label": "并发线程数",
+      value: String(normalizeConcurrency(opts.concurrency, DEFAULT_CONCURRENCY)),
+      onInput: (e) => {
+        const n = Number(e.target.value);
+        if (Number.isFinite(n) && n >= 1) {
+          opts.concurrency = Math.max(1, Math.min(16, Math.round(n)));
+        }
+      },
+      onBlur: (e) => {
+        const clamped = normalizeConcurrency(e.target.value, DEFAULT_CONCURRENCY);
+        opts.concurrency = clamped;
+        e.target.value = String(clamped);
+        this.render();
+      },
+    });
 
     const maxDaysInput = el("input", {
       type: "number",
@@ -1003,6 +1097,12 @@ export class CopyDatePanel {
       el(
         "div",
         { className: "tk-inset-row tk-sheet-row" },
+        el("span", { className: "tk-sheet-row-label", text: "并发线程数" }),
+        concurrencyInput
+      ),
+      el(
+        "div",
+        { className: "tk-inset-row tk-sheet-row" },
         el("span", { className: "tk-sheet-row-label", text: "最大覆盖天数" }),
         maxDaysInput
       ),
@@ -1043,6 +1143,7 @@ export class CopyDatePanel {
           className: "mac-btn mac-btn-primary",
           text: "完成",
           onClick: () => {
+            opts.concurrency = normalizeConcurrency(concurrencyInput.value, opts.concurrency);
             Modal.close("done");
             this.render();
           },
@@ -1240,6 +1341,36 @@ export class CopyDatePanel {
       this.render();
     };
 
+    const curConcurrency = normalizeConcurrency(this.form.options.concurrency, DEFAULT_CONCURRENCY);
+    const hasCustomConc = !CONCURRENCY_PRESETS.includes(curConcurrency);
+    const concPills = el(
+      "div",
+      { className: "tk-conc-group", role: "group", "aria-label": "并发线程数" },
+      CONCURRENCY_PRESETS.map((n) =>
+        el("button", {
+          type: "button",
+          className: `tk-conc-pill ${curConcurrency === n ? "is-active" : ""}`.trim(),
+          "aria-pressed": curConcurrency === n ? "true" : "false",
+          title: n === 1 ? "单线程串行" : `${n} 线程并行`,
+          text: String(n),
+          onClick: () => {
+            this.form.options.concurrency = n;
+            this.render();
+          },
+        })
+      ),
+      hasCustomConc
+        ? el("button", {
+            type: "button",
+            className: "tk-conc-pill is-active",
+            "aria-pressed": "true",
+            title: `${curConcurrency} 线程并行（自定义，点击调整）`,
+            text: String(curConcurrency),
+            onClick: () => this._openStrategyModal(),
+          })
+        : null
+    );
+
     const customDot = this._hasCustomStrategy() ? el("span", { className: "tk-accent-dot" }) : null;
     const dialectFoot = conn
       ? `${dialect.display_name || conn.db_type} · ${
@@ -1401,6 +1532,14 @@ export class CopyDatePanel {
               targetBoxBody
             )
           )
+        ),
+
+        // 行 4：并发线程
+        el(
+          "div",
+          { className: "tk-inset-row tk-row-between" },
+          el("span", { className: "tk-field-label", text: "并发线程" }),
+          concPills
         )
       ),
 
@@ -1438,6 +1577,33 @@ export class CopyDatePanel {
       return acc + Math.max(0, Number(t.source_row_count || 0)) * Math.max(0, effD);
     }, 0);
     const unmatched = pr.unmatched_rules || [];
+    const reqConc = normalizeConcurrency(pr.requested_concurrency ?? this.form.options.concurrency, DEFAULT_CONCURRENCY);
+    const planEffConc =
+      pr.effective_concurrency != null && Number.isFinite(Number(pr.effective_concurrency))
+        ? normalizeConcurrency(pr.effective_concurrency, 1)
+        : reqConc;
+    const effConc = selectedExec.length > 0 ? Math.min(planEffConc, selectedExec.length) : planEffConc;
+    const concNote = String(pr.concurrency_note || "").trim();
+    const concBadge = concNote
+      ? el("span", {
+          className: "tk-conc-meta-badge is-warning",
+          title: concNote,
+          text: effConc > 1 ? `${effConc} 线程并行` : "1 线程 ⓘ",
+        })
+      : effConc > 1
+      ? el("span", {
+          className: "tk-conc-meta-badge",
+          title:
+            reqConc > effConc
+              ? `已配置 ${reqConc} 线程，按 ${selectedExec.length} 张表并行 ${effConc} 线程`
+              : `${effConc} 线程并行执行`,
+          text: `${effConc} 线程并行`,
+        })
+      : el("span", {
+          className: "tk-conc-meta-badge is-neutral",
+          title: reqConc > 1 && selectedExec.length <= 1 ? "仅 1 张可执行表，单线程执行" : "单线程串行执行",
+          text: "单线程",
+        });
 
     const checkRows = tables.length
       ? tables.map((t) => {
@@ -1539,6 +1705,7 @@ export class CopyDatePanel {
             className: "tk-muted-line tabular-nums",
             text: `${pr.source_date} → ${rangeDisplay}`,
           }),
+          concBadge,
           el("button", {
             type: "button",
             className: "mac-btn btn-xs",
@@ -1642,8 +1809,14 @@ export class CopyDatePanel {
       rightTxt = "已回滚";
     } else if (st === "SKIPPED") {
       rightTxt = "已跳过";
+    } else if (st === "CANCELLED") {
+      rightTxt = "已中止";
     } else if (st === "RUNNING") {
-      rightTxt = `${t.days_done || 0} / ${t.total_days || totalDaysFallback} 天`;
+      const daysPart = `${t.days_done || 0} / ${t.total_days || totalDaysFallback} 天`;
+      const dayTag = compactDayLabel(t.current_day);
+      const stageTag = String(t.stage || "").trim();
+      const detailTag = dayTag || stageTag;
+      rightTxt = detailTag ? `${detailTag} · ${daysPart}` : daysPart;
     } else {
       rightTxt = "等待中";
     }
@@ -1662,6 +1835,10 @@ export class CopyDatePanel {
         ref.iconEl.className = "tk-queue-icon is-warning";
         clearEl(ref.iconEl);
         ref.iconEl.textContent = "↷";
+      } else if (st === "CANCELLED") {
+        ref.iconEl.className = "tk-queue-icon is-warning";
+        clearEl(ref.iconEl);
+        ref.iconEl.textContent = "■";
       } else if (st === "RUNNING") {
         ref.iconEl.className = "tk-queue-icon is-primary";
         clearEl(ref.iconEl, el("span", { className: "tk-dot is-primary tk-pulse-soft" }));
@@ -1696,15 +1873,117 @@ export class CopyDatePanel {
     if (refs.stepsEl.textContent !== stepsTxt) refs.stepsEl.textContent = stepsTxt;
 
     const tables = p.tables || [];
-    const activeTbl = tables[p.active_table_idx] || tables[0] || { fq_name: p.active_table || "-", days_done: 0 };
+    const tableByFq = new Map();
+    for (const t of tables) {
+      if (t?.fq_name) tableByFq.set(t.fq_name, t);
+    }
+    const activeTables = this._resolveActiveTables(p);
+    const isMultiActive = activeTables.length > 1;
+    const singleFq = activeTables[0] || p.active_table || "";
+    const activeTbl =
+      (singleFq && tableByFq.get(singleFq)) ||
+      tables[p.active_table_idx] ||
+      tables[0] ||
+      { fq_name: singleFq || "-", days_done: 0 };
+
     const nowTxt = p.cancelling
       ? "正在安全中止并回滚…"
-      : `正在处理 ${p.active_table || activeTbl.fq_name || p.connection_name}`;
+      : isMultiActive
+      ? `并行处理 ${activeTables.length} 张表`
+      : `正在处理 ${singleFq || activeTbl.fq_name || p.connection_name}`;
     if (refs.nowTextEl.textContent !== nowTxt) refs.nowTextEl.textContent = nowTxt;
     if (refs.nowTextEl.title !== nowTxt) refs.nowTextEl.title = nowTxt;
 
+    // 并发状态徽章
+    const effConc = normalizeConcurrency(p.concurrency ?? (isMultiActive ? activeTables.length : 1), 1);
+    const concNote = String(p.concurrency_note || "").trim();
+    let concBadgeTxt;
+    let concBadgeCls;
+    let concBadgeTitle;
+    if (concNote) {
+      concBadgeTxt = effConc > 1 ? `${effConc} 线程并行` : "1 线程 ⓘ";
+      concBadgeCls = "tk-conc-meta-badge is-warning";
+      concBadgeTitle = concNote;
+    } else if (effConc > 1) {
+      concBadgeTxt = `${effConc} 线程并行`;
+      concBadgeCls = "tk-conc-meta-badge";
+      concBadgeTitle = `${effConc} 线程并行执行`;
+    } else {
+      concBadgeTxt = "单线程";
+      concBadgeCls = "tk-conc-meta-badge is-neutral";
+      concBadgeTitle = "单线程串行执行";
+    }
+    if (refs.concBadgeEl.textContent !== concBadgeTxt) refs.concBadgeEl.textContent = concBadgeTxt;
+    if (refs.concBadgeEl.className !== concBadgeCls) refs.concBadgeEl.className = concBadgeCls;
+    if (refs.concBadgeEl.title !== concBadgeTitle) refs.concBadgeEl.title = concBadgeTitle;
+
     const metaTxt = this._formatProgressMetaLine(p);
     if (refs.metaEl.textContent !== metaTxt) refs.metaEl.textContent = metaTxt;
+
+    // 并行工作表胶囊条（仅在同时活跃表 > 1 时显示，最多 6 个 + +K 溢出；原地 patch 防止脉冲闪烁）
+    refs.workerBadgesEl.hidden = !isMultiActive;
+    if (isMultiActive) {
+      const visibleActive = activeTables.slice(0, 6);
+      const overflowCount = Math.max(0, activeTables.length - visibleActive.length);
+      const shortCounts = new Map();
+      for (const fq of visibleActive) {
+        const sh = shortTableName(fq).toLowerCase();
+        shortCounts.set(sh, (shortCounts.get(sh) || 0) + 1);
+      }
+      const chipSpecs = visibleActive.map((fq) => {
+        const t = tableByFq.get(fq);
+        const dayTag = compactDayLabel(t?.current_day);
+        const stageTag = String(t?.stage || "").trim();
+        const tag = dayTag || stageTag || (t?.total_days ? `${t.days_done || 0}/${t.total_days}天` : "");
+        const tip = [fq, t?.current_day || "", stageTag].filter(Boolean).join(" · ");
+        const sh = shortTableName(fq);
+        const name = (shortCounts.get(sh.toLowerCase()) || 0) > 1 ? fq : sh;
+        return { fq, name, tag, tip };
+      });
+      const workerFqSig = `${visibleActive.join("\n")}#${overflowCount}`;
+      if (refs.workerFqSig !== workerFqSig) {
+        refs.workerFqSig = workerFqSig;
+        refs.workerChipRefs = chipSpecs.map((c) => {
+          const nameEl = el("span", { className: "tk-worker-chip-name", text: c.name });
+          const tagEl = el("span", {
+            className: "tk-worker-chip-tag",
+            hidden: !c.tag,
+            text: c.tag,
+          });
+          const chipEl = el(
+            "span",
+            { className: "tk-worker-chip", title: c.tip },
+            el("span", { className: "tk-dot is-primary tk-pulse-soft" }),
+            nameEl,
+            tagEl
+          );
+          return { chipEl, nameEl, tagEl };
+        });
+        const nodes = refs.workerChipRefs.map((r) => r.chipEl);
+        if (overflowCount > 0) {
+          nodes.push(
+            el("span", {
+              className: "tk-worker-chip is-more",
+              title: activeTables.slice(6).join("\n"),
+              text: `+${overflowCount}`,
+            })
+          );
+        }
+        clearEl(refs.workerBadgesEl, nodes);
+      } else {
+        chipSpecs.forEach((c, idx) => {
+          const cRef = refs.workerChipRefs[idx];
+          if (!cRef) return;
+          if (cRef.chipEl.title !== c.tip) cRef.chipEl.title = c.tip;
+          cRef.tagEl.hidden = !c.tag;
+          if (cRef.tagEl.textContent !== c.tag) cRef.tagEl.textContent = c.tag;
+        });
+      }
+    } else if (refs.workerFqSig !== "") {
+      refs.workerFqSig = "";
+      refs.workerChipRefs = [];
+      clearEl(refs.workerBadgesEl);
+    }
 
     const allDays = p.days || [];
     const visibleDays = allDays.slice(0, 12);
@@ -1722,18 +2001,20 @@ export class CopyDatePanel {
         hiddenDaysCount > 0
           ? [el("span", { className: "tk-day-pill tabular-nums", text: `+${hiddenDaysCount} 天` })]
           : [];
-      refs.dayTrackEl.hidden = visibleDays.length === 0;
       clearEl(refs.dayTrackEl, [...refs.dayPillEls, ...extraPill]);
     }
-    const activeDaysDone = Number(activeTbl.days_done || 0);
-    const activeDayIdx = Number(p.active_day_idx || 0);
-    const isTblRunning = activeTbl.status === "RUNNING";
-    refs.dayPillEls.forEach((pillEl, idx) => {
-      const done = idx < activeDaysDone;
-      const current = idx === activeDayIdx && isTblRunning;
-      const nextCls = `tk-day-pill tabular-nums ${done ? "is-done" : current ? "is-current" : ""}`.trim();
-      if (pillEl.className !== nextCls) pillEl.className = nextCls;
-    });
+    refs.dayTrackEl.hidden = visibleDays.length === 0 || isMultiActive;
+    if (!refs.dayTrackEl.hidden) {
+      const activeDaysDone = Number(activeTbl.days_done || 0);
+      const activeDayIdx = Number(p.active_day_idx || 0);
+      const isTblRunning = String(activeTbl.status || "").toUpperCase() === "RUNNING";
+      refs.dayPillEls.forEach((pillEl, idx) => {
+        const done = idx < activeDaysDone;
+        const current = idx === activeDayIdx && isTblRunning;
+        const nextCls = `tk-day-pill tabular-nums ${done ? "is-done" : current ? "is-current" : ""}`.trim();
+        if (pillEl.className !== nextCls) pillEl.className = nextCls;
+      });
+    }
 
     refs.queueGroupEl.hidden = tables.length === 0;
     const tblKey = tables.map((t) => t.fq_name || "").join("\n");
@@ -1747,15 +2028,17 @@ export class CopyDatePanel {
       );
       refs.queueGroupEl.scrollTop = prevScroll;
     }
-    let runningIdx = -1;
+    let firstRunningIdx = -1;
     tables.forEach((t, idx) => {
       const rowRef = refs.queueRows[idx];
       if (rowRef) this._applyStep3QueueRow(rowRef, t, allDays.length);
-      if (String(t.status || "").toUpperCase() === "RUNNING") runningIdx = idx;
+      if (firstRunningIdx < 0 && String(t.status || "").toUpperCase() === "RUNNING") {
+        firstRunningIdx = idx;
+      }
     });
-    if (runningIdx >= 0 && runningIdx !== refs.lastRunningIdx) {
-      refs.lastRunningIdx = runningIdx;
-      const activeRow = refs.queueRows[runningIdx]?.rowEl;
+    if (firstRunningIdx >= 0 && firstRunningIdx !== refs.lastRunningIdx) {
+      refs.lastRunningIdx = firstRunningIdx;
+      const activeRow = refs.queueRows[firstRunningIdx]?.rowEl;
       if (activeRow && refs.queueGroupEl.scrollHeight > refs.queueGroupEl.clientHeight) {
         const rowTop = activeRow.offsetTop;
         const rowBottom = rowTop + activeRow.offsetHeight;
@@ -1767,7 +2050,7 @@ export class CopyDatePanel {
     }
 
     refs.cancelBtn.disabled = Boolean(p.cancelling);
-    const cancelTxt = p.cancelling ? "正在中止…" : "停止并回滚当前表";
+    const cancelTxt = p.cancelling ? "正在中止…" : effConc > 1 ? "停止并回滚" : "停止并回滚当前表";
     if (refs.cancelBtn.textContent !== cancelTxt) refs.cancelBtn.textContent = cancelTxt;
   }
 
@@ -1797,11 +2080,13 @@ export class CopyDatePanel {
     const pctEl = el("span", { className: "tk-ring-pct tabular-nums", text: "0%" });
     const stepsEl = el("span", { className: "tk-ring-steps tabular-nums", text: "0 / 1" });
     const nowTextEl = el("span", { className: "tk-progress-now-label", text: "正在准备…" });
+    const concBadgeEl = el("span", { className: "tk-conc-meta-badge is-neutral", text: "单线程" });
     const metaEl = el("div", {
       id: "tkProgressMetaLine",
       className: "tk-muted-line tabular-nums tk-progress-meta",
       text: "",
     });
+    const workerBadgesEl = el("div", { className: "tk-worker-badges", hidden: true });
     const dayTrackEl = el("div", { className: "tk-day-track" });
     const queueGroupEl = el("div", { className: "tk-inset-group tk-progress-queue" });
     const cancelBtn = el("button", {
@@ -1829,7 +2114,8 @@ export class CopyDatePanel {
           el("span", { className: "tk-dot is-primary tk-pulse-soft" }),
           nowTextEl
         ),
-        metaEl,
+        el("div", { className: "tk-progress-meta-row" }, concBadgeEl, metaEl),
+        workerBadgesEl,
         dayTrackEl
       ),
       queueGroupEl,
@@ -1844,7 +2130,11 @@ export class CopyDatePanel {
       pctEl,
       stepsEl,
       nowTextEl,
+      concBadgeEl,
       metaEl,
+      workerBadgesEl,
+      workerFqSig: "",
+      workerChipRefs: [],
       dayTrackEl,
       dayKey: "",
       dayPillEls: [],

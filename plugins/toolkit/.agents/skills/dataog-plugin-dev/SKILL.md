@@ -21,7 +21,9 @@ description: >-
 4. 测试与单仓规范：
    - `tests/test_plugin.py` 必须优先读取 `DATAOG_SDK_DIR` 环境变量（回退 `_ROOT/.dataog_sdk`），以原生兼容主仓 `python3 tools/ci_plugin_runner.py verify <plugin_id>` 与 GitHub Actions 零漂移校验。
    - 单仓模式下 `.dataog_sdk/`、`.dataog_dev_data/`、`dist/` 与客户样本 `*.xlsx` 均严禁提交入库；需要刷新本地 SDK 时在主仓执行 `python3 tools/ci_plugin_runner.py sync-sdk <plugin_id>`。
-5. 主动验证与预览（由 Antigravity 自动执行）：
-   - 运行 `python3 .dataog_sdk/validate_plugin.py`
-   - 运行 `python3 -m unittest discover -s tests -p "test_*.py" -v`
-   - 需要视觉验证时运行 `python3 .dataog_sdk/dev_host.py --port 18090 --no-browser` 并打开浏览器预览。
+5. 主动验证、签名打包与强制自动发版（改完即全自动执行，无需用户催促）：
+   - 按 SemVer 递增 `plugin.json` 及受影响工具版本号（修复升 `PATCH`，新特性升 `MINOR`）；
+   - 运行 `python3 .dataog_sdk/validate_plugin.py`、`python3 -m unittest discover -s tests -p "test_*.py" -v`，并在主仓运行 `python3 tools/ci_plugin_runner.py verify toolkit --expect-tag plugin/toolkit/vX.Y.Z`；
+   - 需要视觉验证时运行 `python3 .dataog_sdk/dev_host.py --port 18090 --no-browser` 并打开浏览器预览；
+   - 立即在主仓执行签名打包 `python3 tools/ci_plugin_runner.py pack toolkit --output-dir plugins/toolkit/dist --sign-key .keygen_secrets/master_ed25519.key --skip-verify`（`dist/` 与私钥严禁入库）；
+   - 仅暂存 `plugins/toolkit/` 变更并提交推送至 `main`，随即创建并推送附注标签 `git tag -a plugin/toolkit/vX.Y.Z -m "..."` 与 `git push origin plugin/toolkit/vX.Y.Z`，触发 GitHub Actions 自动发布官方插件 GitHub Release。

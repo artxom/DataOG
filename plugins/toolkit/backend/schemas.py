@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Literal
 
 from pydantic import BaseModel, Field
 
+from .concurrency import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY
+
 
 class CopyDateOptionsPayload(BaseModel):
     date_format_override: Literal[
@@ -35,6 +37,7 @@ class CopyDateOptionsPayload(BaseModel):
     max_days: int = Field(default=90, ge=1, le=3660)
     timeout_sec: int = Field(default=120, ge=10, le=3600)
     continue_on_error: bool = Field(default=True)
+    concurrency: int = Field(default=DEFAULT_CONCURRENCY, ge=MIN_CONCURRENCY, le=MAX_CONCURRENCY)
 
 
 class CopyDateRequestPayload(BaseModel):
@@ -126,6 +129,7 @@ class DdlSyncOptionsPayload(BaseModel):
     continue_on_error: bool = Field(default=True)
     save_snapshot: bool = Field(default=True)
     snapshot_name: str = Field(default="", max_length=160)
+    concurrency: int = Field(default=DEFAULT_CONCURRENCY, ge=MIN_CONCURRENCY, le=MAX_CONCURRENCY)
 
 
 class DdlSyncRequestPayload(BaseModel):

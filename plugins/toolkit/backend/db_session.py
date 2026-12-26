@@ -10,7 +10,20 @@ import threading
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
+from .concurrency import ensure_jvm_thread_attached
+
 _SAFE_SAVEPOINT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{0,48}$")
+
+
+def _configure_sqlite_connection(raw_conn: Any, *, timeout_sec: int = 30) -> None:
+    """为 SQLite 会话设置合理的 busy_timeout，避免多线程并发读取或交替读写时出现瞬时锁冲突."""
+    if not isinstance(raw_conn, sqlite3.Connection):
+        return
+    try:
+        busy_ms = min(120_000, max(5000, int(max(1, int(timeout_sec or 30)) * 1000)))
+        raw_conn.execute(f"PRAGMA busy_timeout = {busy_ms};")
+    except Exception:
+        pass
 
 
 def strip_trailing_semicolon(sql: str) -> str:
@@ -398,6 +411,8 @@ class ManagedDbSession:
         try:
             if self._in_transaction:
                 self.rollback()
+            elif self._is_sqlite and getattr(self.raw_conn, "in_transaction", False):
+                self.raw_conn.rollback()
             else:
                 self._rollback_implicit_tx()
         except Exception:
@@ -729,10 +744,12 @@ def open_readonly_session(
     *,
     timeout_sec: int = 30,
 ) -> Iterator[ManagedDbSession]:
-    """打开只读探测会话（优先底座 readonly_session）."""
+    """打开只读探测会话（优先底座 readonly_session；多线程下自动挂载 JVM 并配置 SQLite busy_timeout）."""
+    ensure_jvm_thread_attached()
     prof = ctx.connection_hub.require_profile(connection_id)
     db_type = str(getattr(prof, "db_type", "") or "").upper()
     with ctx.connection_hub.readonly_session(connection_id, timeout_sec=timeout_sec) as raw_conn:
+        _configure_sqlite_connection(raw_conn, timeout_sec=timeout_sec)
         sess = ManagedDbSession(raw_conn, db_type=db_type, writable=False, supports_savepoint=False)
         try:
             yield sess
@@ -749,11 +766,13 @@ def open_writable_session(
     supports_savepoint: bool = True,
 ) -> Iterator[ManagedDbSession]:
     """打开可写变更会话（真实 Data.O.G 走 connection_hub.session；离线 SDK 沙箱 SQLite 自动降级本地直连）."""
+    ensure_jvm_thread_attached()
     prof = ctx.connection_hub.require_profile(connection_id)
     db_type = str(getattr(prof, "db_type", "") or "").upper()
 
     if hasattr(ctx.connection_hub, "session"):
         with ctx.connection_hub.session(connection_id, timeout_sec=timeout_sec) as raw_conn:
+            _configure_sqlite_connection(raw_conn, timeout_sec=timeout_sec)
             sess = ManagedDbSession(
                 raw_conn,
                 db_type=db_type,
@@ -774,6 +793,7 @@ def open_writable_session(
         raw_conn = sqlite3.connect(sqlite_path, timeout=max(10.0, float(timeout_sec)), check_same_thread=False)
         raw_conn.row_factory = sqlite3.Row
         raw_conn.isolation_level = None
+        _configure_sqlite_connection(raw_conn, timeout_sec=timeout_sec)
         sess = ManagedDbSession(
             raw_conn,
             db_type=db_type,

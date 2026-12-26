@@ -849,6 +849,10 @@
   padding-top: 2px;
 }
 
+.tk-day-track[hidden] {
+  display: none;
+}
+
 .tk-day-pill {
   padding: 2px 9px;
   border-radius: 999px;
@@ -1521,6 +1525,168 @@ select.tk-sheet-select,
 
 .tk-btn-danger-soft:hover:not(:disabled) {
   background: color-mix(in srgb, var(--status-danger) 18%, transparent) !important;
+}
+
+/* 多线程并发选择器、状态徽章与并行工作条（供日期复制与结构同步共享） */
+.tk-conc-group {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.tk-conc-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--os-border);
+  background: var(--os-win-bg);
+  color: var(--os-text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.tk-conc-pill:hover:not(:disabled) {
+  background: var(--os-hover);
+  color: var(--os-text);
+}
+
+.tk-conc-pill:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--os-accent) 45%, transparent);
+  outline-offset: 1px;
+}
+
+.tk-conc-pill:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.tk-conc-pill.is-active {
+  background: color-mix(in srgb, var(--os-accent) 14%, transparent);
+  color: var(--os-accent);
+  border-color: color-mix(in srgb, var(--os-accent) 36%, transparent);
+  font-weight: 600;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--os-accent) 12%, transparent);
+}
+
+.tk-conc-pill.is-active:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--os-accent) 18%, transparent);
+  color: var(--os-accent);
+}
+
+.tk-conc-meta-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--os-accent) 11%, transparent);
+  color: var(--os-accent);
+  border: 1px solid color-mix(in srgb, var(--os-accent) 24%, transparent);
+}
+
+.tk-conc-meta-badge:empty,
+.tk-conc-meta-badge[hidden] {
+  display: none;
+}
+
+.tk-conc-meta-badge.is-neutral,
+.tk-conc-meta-badge.is-single {
+  background: var(--os-seg-track);
+  color: var(--os-text-secondary);
+  border-color: var(--os-border);
+}
+
+.tk-conc-meta-badge.is-warning,
+.tk-conc-meta-badge.is-downgraded {
+  background: color-mix(in srgb, var(--status-warn) 13%, transparent);
+  color: var(--status-warn);
+  border-color: color-mix(in srgb, var(--status-warn) 28%, transparent);
+}
+
+.tk-progress-meta-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.tk-worker-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+  padding-top: 2px;
+}
+
+.tk-worker-badges:empty,
+.tk-worker-badges[hidden] {
+  display: none;
+}
+
+.tk-worker-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(260px, 100%);
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--os-accent) 11%, transparent);
+  color: var(--os-accent);
+  border: 1px solid color-mix(in srgb, var(--os-accent) 26%, transparent);
+}
+
+.tk-worker-chip.is-more {
+  background: var(--os-seg-track);
+  color: var(--os-text-secondary);
+  border-color: var(--os-border);
+  font-weight: 500;
+}
+
+.tk-worker-chip-name,
+.tk-worker-chip > .mono {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tk-worker-chip-tag {
+  flex-shrink: 0;
+  font-size: 11px;
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+.tk-worker-chip-tag[hidden] {
+  display: none;
+}
+
+.tk-receipt-conc-meta {
+  font-weight: 500;
+  color: var(--os-text-secondary);
 }
 
 @media (max-width: 780px) {
