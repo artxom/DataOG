@@ -8,13 +8,15 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from core.platform.context import PlatformContext, get_platform_context
 from core.platform.http_utils import extract_task_id, file_download_response, json_error, run_tracked_task
 
+from .db_session import TableLockConflictError
 from .schemas import (
     AIParamAssistPayload,
     AIPlanAnalyzePayload,
@@ -31,6 +33,36 @@ from .schemas import (
 from .service import ToolkitService
 
 router = APIRouter(prefix="/api/modules/toolkit", tags=["toolkit"])
+
+_LOCK_CONFLICT_SENTINEL = "_toolkit_table_lock_conflict"
+
+
+def _build_lock_conflict_sentinel(exc: TableLockConflictError) -> Dict[str, Any]:
+    locked = dict(getattr(exc, "locked_tables", None) or {})
+    conflict_run_ids = list(getattr(exc, "conflict_run_ids", None) or sorted(set(locked.values())))
+    return {
+        _LOCK_CONFLICT_SENTINEL: True,
+        "ok": False,
+        "error": str(exc),
+        "code": "TABLE_LOCK_CONFLICT",
+        "locked_tables": locked,
+        "conflict_run_ids": conflict_run_ids,
+    }
+
+
+def _make_lock_conflict_response_fn(ctx: PlatformContext, tid: str) -> Callable[[Any], Any]:
+    def _response(res: Any) -> Any:
+        if isinstance(res, dict) and res.get(_LOCK_CONFLICT_SENTINEL):
+            payload = {k: v for k, v in res.items() if k != _LOCK_CONFLICT_SENTINEL}
+            if tid:
+                try:
+                    ctx.task_progress.fail(tid, str(payload.get("error") or "目标表正在执行其他任务"))
+                except Exception:
+                    pass
+            return JSONResponse(payload, status_code=409)
+        return res
+
+    return _response
 
 
 @router.get("/overview")
@@ -101,12 +133,15 @@ async def api_copy_date_execute(
         progress_cb: Any = None,
         cancel_check: Any = None,
     ) -> Dict[str, Any]:
-        return svc.execute_copy_date(
-            p,
-            task_id=eff_tid,
-            progress_cb=progress_cb,
-            cancel_check=cancel_check,
-        )
+        try:
+            return svc.execute_copy_date(
+                p,
+                task_id=eff_tid,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+        except TableLockConflictError as exc:
+            return _build_lock_conflict_sentinel(exc)
 
     return await run_tracked_task(
         request=request,
@@ -122,8 +157,9 @@ async def api_copy_date_execute(
             int((r.get("summary") or {}).get("succeeded_tables") or 0),
             int((r.get("summary") or {}).get("matched_tables") or 0),
         ),
-        detail_fn=lambda r: str(r.get("message") or "执行完成"),
+        detail_fn=lambda r: str(r.get("message") or r.get("error") or "执行完成"),
         warning_fn=lambda r: str(r.get("warning") or ""),
+        response_fn=_make_lock_conflict_response_fn(ctx, eff_tid),
     )
 
 
@@ -182,12 +218,15 @@ async def api_kill_lock_execute(
         progress_cb: Any = None,
         cancel_check: Any = None,
     ) -> Dict[str, Any]:
-        return svc.execute_kill_lock(
-            p,
-            task_id=eff_tid,
-            progress_cb=progress_cb,
-            cancel_check=cancel_check,
-        )
+        try:
+            return svc.execute_kill_lock(
+                p,
+                task_id=eff_tid,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+        except TableLockConflictError as exc:
+            return _build_lock_conflict_sentinel(exc)
 
     return await run_tracked_task(
         request=request,
@@ -203,8 +242,9 @@ async def api_kill_lock_execute(
             int((r.get("summary") or {}).get("total_killed") or 0),
             max(1, int((r.get("summary") or {}).get("matched_sessions") or 1)),
         ),
-        detail_fn=lambda r: str(r.get("message") or "清场完成"),
+        detail_fn=lambda r: str(r.get("message") or r.get("error") or "清场完成"),
         warning_fn=lambda r: str(r.get("warning") or ""),
+        response_fn=_make_lock_conflict_response_fn(ctx, eff_tid),
     )
 
 
@@ -263,12 +303,15 @@ async def api_ddl_sync_execute(
         progress_cb: Any = None,
         cancel_check: Any = None,
     ) -> Dict[str, Any]:
-        return svc.execute_ddl_sync(
-            p,
-            task_id=eff_tid,
-            progress_cb=progress_cb,
-            cancel_check=cancel_check,
-        )
+        try:
+            return svc.execute_ddl_sync(
+                p,
+                task_id=eff_tid,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+        except TableLockConflictError as exc:
+            return _build_lock_conflict_sentinel(exc)
 
     return await run_tracked_task(
         request=request,
@@ -284,8 +327,9 @@ async def api_ddl_sync_execute(
             int((r.get("summary") or {}).get("succeeded_tables") or 0),
             max(1, int((r.get("summary") or {}).get("matched_tables") or 1)),
         ),
-        detail_fn=lambda r: str(r.get("message") or "结构同步完成"),
+        detail_fn=lambda r: str(r.get("message") or r.get("error") or "结构同步完成"),
         warning_fn=lambda r: str(r.get("warning") or ""),
+        response_fn=_make_lock_conflict_response_fn(ctx, eff_tid),
     )
 
 
@@ -329,12 +373,15 @@ async def api_cleanup_ddl_backups(
         progress_cb: Any = None,
         cancel_check: Any = None,
     ) -> Dict[str, Any]:
-        return svc.cleanup_ddl_backups(
-            p,
-            task_id=eff_tid,
-            progress_cb=progress_cb,
-            cancel_check=cancel_check,
-        )
+        try:
+            return svc.cleanup_ddl_backups(
+                p,
+                task_id=eff_tid,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+        except TableLockConflictError as exc:
+            return _build_lock_conflict_sentinel(exc)
 
     return await run_tracked_task(
         request=request,
@@ -350,7 +397,8 @@ async def api_cleanup_ddl_backups(
             int((r.get("summary") or {}).get("dropped_count") or 0),
             max(1, int((r.get("summary") or {}).get("matched_tables") or 1)),
         ),
-        detail_fn=lambda r: str(r.get("message") or "备份表清理完成"),
+        detail_fn=lambda r: str(r.get("message") or r.get("error") or "备份表清理完成"),
+        response_fn=_make_lock_conflict_response_fn(ctx, eff_tid),
     )
 
 
@@ -446,6 +494,28 @@ def api_get_audit_run(
         return ToolkitService(ctx).get_audit_run(run_id)
     except Exception as exc:
         return json_error(str(exc), 404)
+
+
+@router.post("/audit/runs/{run_id}/terminate")
+def api_terminate_audit_run(
+    run_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return ToolkitService(ctx).terminate_audit_run(run_id)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/tasks/{task_id}/abort")
+def api_abort_task(
+    task_id: str,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return ToolkitService(ctx).abort_task(task_id)
+    except Exception as exc:
+        return json_error(str(exc), 400)
 
 
 @router.get("/audit/runs/{run_id}/export")

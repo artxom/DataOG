@@ -4,6 +4,7 @@
  */
 
 import { clearEl, el } from "/js/core/dom.js";
+import { Modal } from "/js/ui/modal.js";
 import { Toast } from "/js/ui/toast.js";
 import { toolkitApi } from "../api.js";
 import {
@@ -335,6 +336,7 @@ export class AuditPanel {
       },
       [
         ["", "全部状态"],
+        ["RUNNING", "执行中"],
         ["SUCCESS", "成功"],
         ["PARTIAL", "部分完成"],
         ["TIMEOUT", "已超时"],
@@ -514,6 +516,30 @@ export class AuditPanel {
     );
   }
 
+  async _handleTerminateRun(runId) {
+    if (!runId) return;
+    const confirmed = await Modal.confirm({
+      title: "中止执行中任务",
+      message: `确认中止批次 ${runId} 并释放相关表锁？`,
+      confirmText: "确认中止",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      const res = await toolkitApi.terminateAuditRun(runId);
+      const nextStatus = String(res?.status || "").toUpperCase();
+      if (nextStatus === "INTERRUPTED") {
+        Toast.success("已自动收敛为中断状态");
+      } else {
+        Toast.success("任务已中止并释放表锁");
+      }
+      await this.loadRuns({ openRunId: runId });
+    } catch (err) {
+      Toast.error(err.message || "中止任务失败");
+    }
+  }
+
   _renderSelectedDetail() {
     if (!this.selectedDetail?.run) return null;
     const run = this.selectedDetail.run;
@@ -529,6 +555,7 @@ export class AuditPanel {
       animate: shouldAnimate,
       preloadedItems: items,
       aiDiagCache: this.aiDiagCache,
+      onTerminateRun: (runId) => this._handleTerminateRun(runId),
       onRetryFailed: (failedTables, runId) =>
         this.onRerunFromAudit?.(run, { retryFailedOnly: true, failedTables, parentRunId: runId }),
       onRerun:

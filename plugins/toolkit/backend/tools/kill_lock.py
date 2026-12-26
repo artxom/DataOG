@@ -19,10 +19,14 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..audit import AuditService
 from ..db_session import (
-    TABLE_LOCK_REGISTRY,
     get_connection_profile_snapshot,
     open_readonly_session,
     open_writable_session,
+)
+from ..run_lifecycle import (
+    RunLifecycleGuard,
+    acquire_table_locks_safely,
+    register_progress_terminator,
 )
 from ..dialects import create_dialect_adapter
 from ..dialects.base import make_short_query, match_query_against_tables, validate_pid
@@ -225,6 +229,32 @@ class _KillLockProgressStore:
             if len(ev_list) > 80:
                 del ev_list[80:]
 
+    def mark_terminal(self, key: str, status: str, message: str = "") -> None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return
+        term_status = str(status or "INTERRUPTED").strip().upper()
+        term_msg = str(message or "").strip() or (
+            "守护已被用户停止" if term_status == "CANCELLED" else "守护任务已异常中断"
+        )
+        with self._lock:
+            targets: List[Dict[str, Any]] = []
+            direct = self._items.get(clean_key)
+            if direct is not None:
+                targets.append(direct)
+            else:
+                for rec in self._items.values():
+                    if rec.get("run_id") == clean_key or rec.get("task_id") == clean_key:
+                        targets.append(rec)
+            now = time.monotonic()
+            for rec in targets:
+                if str(rec.get("status") or "").upper() != "RUNNING":
+                    continue
+                rec["_ts"] = now
+                rec["status"] = term_status
+                rec["phase"] = "DONE"
+                rec["last_event"] = term_msg
+
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         if not key:
             return None
@@ -242,6 +272,7 @@ class _KillLockProgressStore:
 
 
 KILL_LOCK_PROGRESS_STORE = _KillLockProgressStore()
+register_progress_terminator(KILL_LOCK_PROGRESS_STORE.mark_terminal)
 
 
 class _DwsDemoSimulator:
@@ -640,7 +671,7 @@ class KillLockTool(BaseTool):
             tool_id="dws_session_guard",
             name="表锁清场与会话守护",
             category=ToolCategory.CLUSTER_OPS,
-            version="1.0.0",
+            version="1.0.1",
             summary=(
                 "脱胎于 rdam.kill_lock 存储过程，融合真实表锁视图与跨 CN 活跃会话扫描，"
                 "支持单次精准查杀与连续静默守护清场、防假清场权限熔断及不可变 SHA-256 审计回执。"
@@ -816,12 +847,29 @@ class KillLockTool(BaseTool):
         lock_keys = [f"__kill_lock__:{t.lower()}" for t in (target_names or ["__cluster__"])]
         run_id = f"RUN-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         prog_key = str(task_id or run_id).strip()
+        task_progress = getattr(ctx, "task_progress", None)
 
-        acquired = TABLE_LOCK_REGISTRY.acquire_many(conn_id, lock_keys, run_id)
+        acquired = acquire_table_locks_safely(
+            ctx.store,
+            conn_id,
+            lock_keys,
+            run_id,
+            task_progress=task_progress,
+        )
         audit = AuditService(ctx.store)
         t_start = time.perf_counter()
 
-        try:
+        with RunLifecycleGuard(
+            store=ctx.store,
+            run_id=run_id,
+            task_id=prog_key,
+            tool_id=self.descriptor.tool_id,
+            connection_id=conn_id,
+            tables=lock_keys,
+            task_progress=task_progress,
+            cancel_check=cancel_check,
+            acquired_locks=acquired,
+        ) as guard:
             eff_dialect = DwsDialectAdapter(db_type="DWS", default_schema="rdam") if simulated else dialect
             audit.create_run(
                 run_id=run_id,
@@ -854,6 +902,9 @@ class KillLockTool(BaseTool):
                 quiet_target_sec=options["quiet_seconds"],
                 max_timeout_sec=options["max_timeout_sec"],
             )
+
+            def _is_cancelled() -> bool:
+                return guard.is_cancelled()
 
             seq = 0
 
@@ -966,9 +1017,10 @@ class KillLockTool(BaseTool):
                         last_event=f"正在精准处理 {len(selected_sessions)} 个已选会话…",
                     )
                     for idx, item in enumerate(selected_sessions, start=1):
-                        if cancel_check and cancel_check():
+                        if _is_cancelled():
                             final_status = "CANCELLED"
                             return
+                        guard.touch()
                         pid = validate_pid(item.get("pid"))
                         cn = str(item.get("coorname") or "").strip()
                         res = kill_fn(pid, action_mode, cn)
@@ -1000,10 +1052,11 @@ class KillLockTool(BaseTool):
                 poll_interval = float(options["poll_interval_sec"])
 
                 while True:
-                    if cancel_check and cancel_check():
+                    if _is_cancelled():
                         final_status = "CANCELLED"
                         return
 
+                    guard.touch()
                     poll_rounds += 1
                     raw_sessions = list_fn(True)
                     matched_now, _ = filter_and_classify_sessions(
@@ -1032,7 +1085,7 @@ class KillLockTool(BaseTool):
                         )
 
                         for s in matched_now:
-                            if cancel_check and cancel_check():
+                            if _is_cancelled():
                                 final_status = "CANCELLED"
                                 return
                             pid = int(s["pid"])
@@ -1127,7 +1180,7 @@ class KillLockTool(BaseTool):
                         released = False
                         return
 
-                    if _interruptible_sleep(poll_interval, cancel_check):
+                    if _interruptible_sleep(poll_interval, _is_cancelled):
                         final_status = "CANCELLED"
                         return
 
@@ -1145,6 +1198,7 @@ class KillLockTool(BaseTool):
                         conn_id,
                         timeout_sec=max(60, int(options["max_timeout_sec"]) + 30),
                         supports_savepoint=False,
+                        run_handle=guard.handle,
                     ) as sess:
                         sess.set_autocommit(True)
                         eff_dialect.probe_runtime_mode(sess)
@@ -1154,8 +1208,12 @@ class KillLockTool(BaseTool):
                             lambda pid, m, cn: eff_dialect.build_terminate_sql(pid, mode=m, coorname=cn),
                         )
             except Exception as run_exc:
-                fatal_err = str(run_exc)
-                final_status = "FAILED"
+                if guard.handle.cancel_event.is_set() or guard.handle.reclaimed or _is_cancelled():
+                    final_status = "CANCELLED"
+                    fatal_err = ""
+                else:
+                    fatal_err = str(run_exc)
+                    final_status = "FAILED"
 
             total_ms = int((time.perf_counter() - t_start) * 1000)
             nodes_list = sorted(seen_nodes)
@@ -1228,20 +1286,22 @@ class KillLockTool(BaseTool):
                 error_message=fatal_err,
                 plan_snapshot=final_snapshot,
             )
+            guard.mark_finalized()
 
-            KILL_LOCK_PROGRESS_STORE.update(
-                prog_key,
-                status=final_status,
-                phase="DONE",
-                quiet_sec=quiet_sec,
-                poll_round=poll_rounds,
-                reset_count=reset_count,
-                total_killed=total_killed,
-                total_gone=total_gone,
-                total_failed=total_failed,
-                active_nodes=nodes_list,
-                last_event=conclusion,
-            )
+            if not guard.handle.reclaimed:
+                KILL_LOCK_PROGRESS_STORE.update(
+                    prog_key,
+                    status=final_status,
+                    phase="DONE",
+                    quiet_sec=quiet_sec,
+                    poll_round=poll_rounds,
+                    reset_count=reset_count,
+                    total_killed=total_killed,
+                    total_gone=total_gone,
+                    total_failed=total_failed,
+                    active_nodes=nodes_list,
+                    last_event=conclusion,
+                )
 
             if progress_cb:
                 progress_cb(
@@ -1260,11 +1320,12 @@ class KillLockTool(BaseTool):
             elif final_status == "PARTIAL":
                 warning_msg = fatal_err or f"部分进程终结失败（成功 {total_killed} / 失败 {total_failed}）"
 
+            eff_status = str(run_record.get("status") or final_status)
             return {
-                "ok": final_status not in ("FAILED",),
+                "ok": eff_status not in ("FAILED",),
                 "tool_id": self.descriptor.tool_id,
                 "run_id": run_id,
-                "status": final_status,
+                "status": eff_status,
                 "released": released,
                 "simulated": simulated,
                 "error": fatal_err,
@@ -1290,5 +1351,3 @@ class KillLockTool(BaseTool):
                 "unkillable_sessions": unkillable_sessions,
                 "report_text": report_text,
             }
-        finally:
-            TABLE_LOCK_REGISTRY.release_many(acquired, run_id)

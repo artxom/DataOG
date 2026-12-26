@@ -9,7 +9,7 @@ import io
 import json
 import threading
 import uuid
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 AUDIT_RUNS_TABLE = "plg_toolkit_audit_runs"
 AUDIT_ITEMS_TABLE = "plg_toolkit_audit_items"
@@ -18,6 +18,16 @@ _AUDIT_DB_LOCK = threading.RLock()
 
 def _now_str() -> str:
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _elapsed_ms_between(started_at: str, finished_at: str) -> int:
+    """计算两个 'YYYY-MM-DD HH:MM:SS' 时间戳之间的毫秒差（解析失败返回 0，最小为 0）."""
+    try:
+        t0 = datetime.datetime.strptime(str(started_at or "").strip(), "%Y-%m-%d %H:%M:%S")
+        t1 = datetime.datetime.strptime(str(finished_at or "").strip(), "%Y-%m-%d %H:%M:%S")
+        return max(0, int(round((t1 - t0).total_seconds() * 1000.0)))
+    except Exception:
+        return 0
 
 
 def sanitize_formula_cell(val: Any) -> Any:
@@ -190,38 +200,123 @@ class AuditService:
                 scope="private",
             )
 
-    def mark_stale_running_interrupted(self) -> int:
-        """插件启动时将上次进程异常崩溃遗留的 RUNNING 记录封存为 INTERRUPTED."""
-        now = _now_str()
-        updated = 0
+    def list_running_runs(self) -> List[Dict[str, Any]]:
+        """线程安全地返回所有仍处于 RUNNING 状态的审计主单（已反序列化 JSON 字段）."""
         with _AUDIT_DB_LOCK:
             with self.store.module_db(scope="private") as conn:
-                rows = conn.execute(f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE status = 'RUNNING'").fetchall()
-                for r in rows:
-                    rdict = dict(r)
-                    run_id = rdict["run_id"]
-                    items = [
-                        dict(ir)
-                        for ir in conn.execute(
-                            f"SELECT * FROM {AUDIT_ITEMS_TABLE} WHERE run_id = ? ORDER BY seq ASC, item_id ASC",
-                            (run_id,),
-                        ).fetchall()
-                    ]
-                    rdict["status"] = "INTERRUPTED"
-                    rdict["finished_at"] = now
-                    rdict["error_message"] = (
-                        rdict.get("error_message") or "进程异常退出或服务重启，任务已自动标记为 INTERRUPTED"
-                    )
-                    digest = compute_audit_digest(rdict, items)
-                    conn.execute(
-                        f"""
-                        UPDATE {AUDIT_RUNS_TABLE}
-                        SET status = 'INTERRUPTED', finished_at = ?, error_message = ?, audit_digest = ?
-                        WHERE run_id = ?
-                        """,
-                        (now, rdict["error_message"], digest, run_id),
-                    )
-                    updated += 1
+                rows = conn.execute(
+                    f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE status = 'RUNNING' ORDER BY started_at DESC, run_id DESC"
+                ).fetchall()
+        return [self._hydrate_run(dict(r)) for r in rows]
+
+    def find_run(self, run_id_or_task_id: str) -> Optional[Dict[str, Any]]:
+        """按 run_id 或 task_id 查找最新一条审计主单（未命中返回 None）."""
+        key = str(run_id_or_task_id or "").strip()
+        if not key:
+            return None
+        with _AUDIT_DB_LOCK:
+            with self.store.module_db(scope="private") as conn:
+                row = conn.execute(
+                    f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE run_id = ?",
+                    (key,),
+                ).fetchone()
+                if row is None:
+                    row = conn.execute(
+                        f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE task_id = ? ORDER BY started_at DESC, run_id DESC LIMIT 1",
+                        (key,),
+                    ).fetchone()
+        return self._hydrate_run(dict(row)) if row is not None else None
+
+    def reconcile_running_run(
+        self,
+        run_id: str,
+        *,
+        status: str = "INTERRUPTED",
+        error_message: str = "",
+        duration_ms: Optional[int] = None,
+    ) -> bool:
+        """将仍处于 RUNNING 状态的单条审计主单安全收敛至终态并重算 SHA-256 摘要.
+
+        若主单不存在或已处于终态（status != 'RUNNING'），绝不修改历史不可变记录，直接返回 False。
+        """
+        rid = str(run_id or "").strip()
+        if not rid:
+            return False
+        target_status = str(status or "INTERRUPTED").strip().upper() or "INTERRUPTED"
+        finished_at = _now_str()
+        log_payload: Optional[Tuple[str, str]] = None
+
+        with _AUDIT_DB_LOCK:
+            with self.store.module_db(scope="private") as conn:
+                row = conn.execute(
+                    f"SELECT * FROM {AUDIT_RUNS_TABLE} WHERE run_id = ?",
+                    (rid,),
+                ).fetchone()
+                if not row:
+                    return False
+                rdict = dict(row)
+                if str(rdict.get("status") or "").strip().upper() != "RUNNING":
+                    return False
+
+                eff_duration_ms = (
+                    max(0, int(duration_ms))
+                    if duration_ms is not None
+                    else _elapsed_ms_between(str(rdict.get("started_at") or ""), finished_at)
+                )
+                eff_error = str(error_message or "").strip() or str(rdict.get("error_message") or "").strip()
+
+                rdict["status"] = target_status
+                rdict["finished_at"] = finished_at
+                rdict["duration_ms"] = eff_duration_ms
+                rdict["error_message"] = eff_error
+
+                items = [
+                    dict(ir)
+                    for ir in conn.execute(
+                        f"SELECT * FROM {AUDIT_ITEMS_TABLE} WHERE run_id = ? ORDER BY seq ASC, item_id ASC",
+                        (rid,),
+                    ).fetchall()
+                ]
+                digest = compute_audit_digest(rdict, items)
+                rdict["audit_digest"] = digest
+
+                cur = conn.execute(
+                    f"""
+                    UPDATE {AUDIT_RUNS_TABLE}
+                    SET status = ?, finished_at = ?, duration_ms = ?, error_message = ?, audit_digest = ?
+                    WHERE run_id = ? AND status = 'RUNNING'
+                    """,
+                    (target_status, finished_at, eff_duration_ms, eff_error, digest, rid),
+                )
+                if cur.rowcount == 0:
+                    return False
+
+                target_label = f"toolkit:{rdict.get('connection_name') or rdict.get('connection_id') or ''}"
+                log_msg = (
+                    f"[{rdict.get('tool_id')}] {rid} 运行态收敛={target_status} | "
+                    f"{eff_error or '任务已收敛至终态'} | 耗时 {eff_duration_ms}ms"
+                )
+                log_payload = (target_label, log_msg)
+
+            if log_payload is not None:
+                try:
+                    self.store.add_log("WARN", log_payload[0], log_payload[1], "")
+                except Exception:
+                    pass
+
+        return True
+
+    def mark_stale_running_interrupted(self, active_run_ids: Optional[Iterable[str]] = None) -> int:
+        """将未在活跃集合中的遗留 RUNNING 记录安全封存为 INTERRUPTED."""
+        active_set = {str(rid).strip() for rid in (active_run_ids or ()) if str(rid or "").strip()}
+        updated = 0
+        for rdict in self.list_running_runs():
+            rid = str(rdict.get("run_id") or "").strip()
+            if not rid or rid in active_set:
+                continue
+            msg = str(rdict.get("error_message") or "").strip() or "进程异常退出或服务重启，任务已自动标记为 INTERRUPTED"
+            if self.reconcile_running_run(rid, status="INTERRUPTED", error_message=msg):
+                updated += 1
         return updated
 
     def create_run(
@@ -349,6 +444,9 @@ class AuditService:
                 if not row:
                     raise ValueError(f"审计主单不存在: {run_id}")
                 rdict = dict(row)
+                if str(rdict.get("status") or "").strip().upper() != "RUNNING":
+                    # 防止已被强收/封存的终态主单被滞留僵尸线程覆盖，严格保护审计不可变性
+                    return self._hydrate_run(rdict)
                 rdict.update(
                     {
                         "status": str(status),
@@ -386,7 +484,7 @@ class AuditService:
                         total_added_partitions = ?, total_split_partitions = ?,
                         plan_snapshot_json = ?,
                         finished_at = ?, duration_ms = ?, report_text = ?, error_message = ?, audit_digest = ?
-                    WHERE run_id = ?
+                    WHERE run_id = ? AND status = 'RUNNING'
                     """,
                     (
                         rdict["status"],

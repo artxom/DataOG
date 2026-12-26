@@ -113,20 +113,35 @@ def run_parallel_with_sessions(
     cancel_check: Optional[Callable[[], bool]] = None,
     stop_event: Optional[threading.Event] = None,
     on_worker_error: Optional[Callable[[int, T, Exception], R]] = None,
+    run_handle: Any = None,
 ) -> List[Optional[R]]:
     """以每工作线程独立会话的方式并发处理 items，严格保持原顺序并返回等长结果列表.
 
     - 当 `max_workers <= 1` 或 `len(items) <= 1` 时，在当前线程中复用单个会话顺序执行；
     - 当 `max_workers > 1` 且 `len(items) > 1` 时，拉起 `min(max_workers, len(items))`
       个工作线程，每个线程各自挂载 JVM、打开 1 个独立会话并循环从队列消费 `(idx, item)`；
+    - 若传入 `run_handle`，每个工作线程启动前注册、退出时注销，便于进程内存活监控与强制中断；
     - 未被 `on_worker_error` 接管的异常会记录首错、触发内部停止事件，待所有线程安全回收后重新抛出。
     """
     total = len(items)
     if total == 0:
         return []
 
+    def _handle_cancelled() -> bool:
+        if run_handle is None:
+            return False
+        try:
+            ev = getattr(run_handle, "cancel_event", None)
+            if ev is not None and ev.is_set():
+                return True
+            if bool(getattr(run_handle, "reclaimed", False)):
+                return True
+        except Exception:
+            pass
+        return False
+
     results: List[Optional[R]] = [None] * total
-    if should_stop(cancel_check, stop_event):
+    if _handle_cancelled() or should_stop(cancel_check, stop_event):
         return results
 
     workers_req = int(max_workers or 1)
@@ -134,7 +149,7 @@ def run_parallel_with_sessions(
         ensure_jvm_thread_attached()
         with session_factory() as session:
             for idx, item in enumerate(items):
-                if should_stop(cancel_check, stop_event):
+                if _handle_cancelled() or should_stop(cancel_check, stop_event):
                     break
                 try:
                     results[idx] = worker_fn(idx, item, session)
@@ -156,7 +171,7 @@ def run_parallel_with_sessions(
     first_error: List[Optional[Exception]] = [None]
 
     def _stopped() -> bool:
-        return internal_stop.is_set() or should_stop(cancel_check, stop_event)
+        return internal_stop.is_set() or _handle_cancelled() or should_stop(cancel_check, stop_event)
 
     def _record_error(exc: Exception) -> None:
         with err_lock:
@@ -164,36 +179,47 @@ def run_parallel_with_sessions(
                 first_error[0] = exc
         internal_stop.set()
 
+    add_wt = getattr(run_handle, "add_worker_thread", None) if run_handle is not None else None
+    rem_wt = getattr(run_handle, "remove_worker_thread", None) if run_handle is not None else None
+
     def _worker() -> None:
-        if _stopped():
-            return
-        ensure_jvm_thread_attached()
+        cur_t = threading.current_thread()
         try:
-            with session_factory() as session:
-                while not _stopped():
-                    try:
-                        idx, item = work_queue.get_nowait()
-                    except queue.Empty:
-                        break
-                    try:
-                        res = worker_fn(idx, item, session)
-                    except Exception as exc:
-                        if on_worker_error is not None:
-                            try:
-                                fallback = on_worker_error(idx, item, exc)
-                            except Exception as handler_exc:
-                                _record_error(handler_exc)
-                                break
-                            with results_lock:
-                                results[idx] = fallback
-                        else:
-                            _record_error(exc)
+            if _stopped():
+                return
+            ensure_jvm_thread_attached()
+            try:
+                with session_factory() as session:
+                    while not _stopped():
+                        try:
+                            idx, item = work_queue.get_nowait()
+                        except queue.Empty:
                             break
-                    else:
-                        with results_lock:
-                            results[idx] = res
-        except Exception as exc:
-            _record_error(exc)
+                        try:
+                            res = worker_fn(idx, item, session)
+                        except Exception as exc:
+                            if on_worker_error is not None:
+                                try:
+                                    fallback = on_worker_error(idx, item, exc)
+                                except Exception as handler_exc:
+                                    _record_error(handler_exc)
+                                    break
+                                with results_lock:
+                                    results[idx] = fallback
+                            else:
+                                _record_error(exc)
+                                break
+                        else:
+                            with results_lock:
+                                results[idx] = res
+            except Exception as exc:
+                _record_error(exc)
+        finally:
+            if callable(rem_wt):
+                try:
+                    rem_wt(cur_t)
+                except Exception:
+                    pass
 
     threads: List[threading.Thread] = [
         threading.Thread(
@@ -203,14 +229,44 @@ def run_parallel_with_sessions(
         )
         for i in range(eff)
     ]
-    for t in threads:
-        t.start()
+    started_threads: List[threading.Thread] = []
     try:
         for t in threads:
+            if callable(add_wt):
+                try:
+                    add_wt(t)
+                except Exception:
+                    pass
+            t.start()
+            started_threads.append(t)
+    except BaseException:
+        for t in threads:
+            if t not in started_threads and callable(rem_wt):
+                try:
+                    rem_wt(t)
+                except Exception:
+                    pass
+        internal_stop.set()
+        if run_handle is not None and callable(getattr(run_handle, "interrupt_sessions", None)):
+            try:
+                run_handle.interrupt_sessions()
+            except Exception:
+                pass
+        for t in started_threads:
+            t.join(timeout=1.0)
+        raise
+
+    try:
+        for t in started_threads:
             t.join()
     except BaseException:
         internal_stop.set()
-        for t in threads:
+        if run_handle is not None and callable(getattr(run_handle, "interrupt_sessions", None)):
+            try:
+                run_handle.interrupt_sessions()
+            except Exception:
+                pass
+        for t in started_threads:
             t.join(timeout=1.0)
         raise
 

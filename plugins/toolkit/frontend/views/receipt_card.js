@@ -386,34 +386,50 @@ export function openBackupCleanupModal({
     }
   };
 
+  const executeCleanupPayload = async (picked) => {
+    const res = await toolkitApi.cleanupDdlBackups({
+      connection_id: activeConnId,
+      backup_tables: picked.map((it) => ({
+        schema_name: it.schema_name || "",
+        table_name: it.table_name,
+      })),
+      source_run_id: isRunScoped ? runId : "",
+      cascade: Boolean(cascade && listData?.supports_cascade),
+      confirm_drop: true,
+    });
+    Modal.close("cleaned");
+    if (res.status === "SUCCESS") {
+      Toast.success(res.message || `已清理 ${picked.length} 张备份表`);
+    } else if (res.status === "SKIPPED") {
+      Toast.info(res.message || "所选备份表已不存在");
+    } else if (res.status === "PARTIAL") {
+      Toast.warn(res.message || "部分备份表清理失败，请查看审计回执");
+    } else {
+      Toast.error(res.message || "备份表清理失败");
+    }
+    onCleaned?.(res);
+  };
+
   const runCleanup = async () => {
     const picked = getSelectedItems();
     if (!picked.length || cleaning || !activeConnId) return;
     cleaning = true;
     syncFooter();
     try {
-      const res = await toolkitApi.cleanupDdlBackups({
-        connection_id: activeConnId,
-        backup_tables: picked.map((it) => ({
-          schema_name: it.schema_name || "",
-          table_name: it.table_name,
-        })),
-        source_run_id: isRunScoped ? runId : "",
-        cascade: Boolean(cascade && listData?.supports_cascade),
-        confirm_drop: true,
-      });
-      Modal.close("cleaned");
-      if (res.status === "SUCCESS") {
-        Toast.success(res.message || `已清理 ${picked.length} 张备份表`);
-      } else if (res.status === "SKIPPED") {
-        Toast.info(res.message || "所选备份表已不存在");
-      } else if (res.status === "PARTIAL") {
-        Toast.warn(res.message || "部分备份表清理失败，请查看审计回执");
-      } else {
-        Toast.error(res.message || "备份表清理失败");
-      }
-      onCleaned?.(res);
+      await executeCleanupPayload(picked);
     } catch (err) {
+      if (err?.data?.code === "TABLE_LOCK_CONFLICT") {
+        cleaning = false;
+        const recovered = await confirmAndTerminateLockConflict(err);
+        if (recovered) {
+          try {
+            await executeCleanupPayload(picked);
+          } catch (retryErr) {
+            Toast.error(retryErr.message || "清理备份表失败");
+          }
+        }
+        return;
+      }
       Toast.error(err.message || "清理备份表失败");
       cleaning = false;
       renderBody();
@@ -428,6 +444,55 @@ export function openBackupCleanupModal({
   });
 
   loadBackups();
+}
+
+/**
+ * 处理 409 TABLE_LOCK_CONFLICT：展示占用表与执行中批次，支持一键中止旧任务并继续
+ * @returns {Promise<boolean>} true 表示已中止冲突任务，调用方应以 skipConfirm: true 继续执行
+ */
+export async function confirmAndTerminateLockConflict(err) {
+  const data = err?.data || {};
+  const lockedMap = data.locked_tables && typeof data.locked_tables === "object" ? data.locked_tables : {};
+  const lockedTables = Object.keys(lockedMap);
+  const conflictRunIds = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(data.conflict_run_ids) ? data.conflict_run_ids : []),
+        ...Object.values(lockedMap),
+      ]
+        .map((x) => String(x || "").trim())
+        .filter(Boolean)
+    )
+  );
+  if (!conflictRunIds.length) {
+    Toast.error(err?.message || "目标表正被其他任务占用，请稍后重试");
+    return false;
+  }
+
+  const tblPreview = lockedTables.length
+    ? lockedTables.length > 3
+      ? `${lockedTables.slice(0, 3).join("、")} 等 ${lockedTables.length} 张表`
+      : lockedTables.join("、")
+    : "目标表";
+  const runPreview = conflictRunIds.join("、");
+
+  const confirmed = await Modal.confirm({
+    title: "目标表正被占用",
+    message: `${tblPreview} 正被执行中批次 ${runPreview} 占用，是否中止旧任务并继续？`,
+    confirmText: "中止旧任务并继续",
+    cancelText: "取消",
+    danger: true,
+  });
+  if (!confirmed) return false;
+
+  try {
+    await Promise.all(conflictRunIds.map((rid) => toolkitApi.terminateAuditRun(rid)));
+    Toast.info("已中止占用任务，正在继续执行…");
+    return true;
+  } catch (termErr) {
+    Toast.error(termErr?.message || "中止占用任务失败");
+    return false;
+  }
 }
 
 export function statusVisualMeta(status, toolId = "") {
@@ -459,6 +524,14 @@ export function statusVisualMeta(status, toolId = "") {
       symbol: "■",
       title: isGuard ? "守护已手动停止" : isDdlSync ? "同步已中止" : "任务已中止",
       label: "已中止",
+    };
+  }
+  if (s === "INTERRUPTED") {
+    return {
+      tone: "warning",
+      symbol: "!",
+      title: isGuard ? "守护已中断" : isDdlSync ? "同步已中断" : "任务已中断",
+      label: "异常中断",
     };
   }
   if (s === "SKIPPED") {
@@ -668,6 +741,7 @@ export function buildReceiptCard({
   onOpenHistory = null,
   onRestoreSnapshot = null,
   onCleanupBackups = null,
+  onTerminateRun = null,
 }) {
   const runId = receipt.run_id || "";
   const toolId = String(receipt.tool_id || "copy_date");
@@ -715,6 +789,8 @@ export function buildReceiptCard({
       ? "超时退出"
       : status === "CANCELLED"
       ? "手动停止"
+      : status === "INTERRUPTED"
+      ? "异常中断"
       : `静默 ${quietSec}/${quietTarget}s`;
 
     kpiItems = [
@@ -787,6 +863,9 @@ export function buildReceiptCard({
       if (status === "SUCCESS") heroTitle = "备份表已清理";
       else if (status === "SKIPPED") heroTitle = "备份表均已不存在";
       else if (status === "PARTIAL") heroTitle = `部分清理（${failedTables.length} 表失败）`;
+      else if (status === "INTERRUPTED") heroTitle = "清理已中断";
+      else if (status === "CANCELLED") heroTitle = "清理已中止";
+      else if (status === "RUNNING") heroTitle = "正在清理备份表";
       else heroTitle = "备份表清理失败";
     } else if (status === "SUCCESS" && isExtract) {
       heroTitle = "DDL 快照已提取";
@@ -950,13 +1029,45 @@ export function buildReceiptCard({
   }
 
   const hasErrorOrWarn =
-    status === "FAILED" || status === "PARTIAL" || status === "TIMEOUT" || Boolean(receipt.error);
+    status === "FAILED" ||
+    status === "PARTIAL" ||
+    status === "TIMEOUT" ||
+    status === "INTERRUPTED" ||
+    Boolean(receipt.error);
   const hasLedgerRows = isSessionGuard ? (receipt.sessions || []).length > 0 : (receipt.tables || []).length > 0;
   const receiptBackups = isDdlSync ? extractReceiptBackupTables(receipt) : [];
   const cleanedSet = receipt._cleanedBackupFqs instanceof Set ? receipt._cleanedBackupFqs : new Set();
   const remainingBackups = receiptBackups.filter(
     (b) => !cleanedSet.has(b.fq_name.toLowerCase()) && !cleanedSet.has(b.table_name.toLowerCase())
   );
+
+  let terminating = false;
+  const terminateBtn =
+    status === "RUNNING" && typeof onTerminateRun === "function" && runId
+      ? el("button", {
+          type: "button",
+          className: "mac-btn tk-btn-danger",
+          text: "中止任务",
+          onClick: async (e) => {
+            if (terminating) return;
+            const btn = e.currentTarget;
+            terminating = true;
+            if (btn) {
+              btn.disabled = true;
+              btn.textContent = "中止中…";
+            }
+            try {
+              await onTerminateRun(runId);
+            } finally {
+              terminating = false;
+              if (btn && btn.isConnected) {
+                btn.disabled = false;
+                btn.textContent = "中止任务";
+              }
+            }
+          },
+        })
+      : null;
 
   const isParallelTool =
     toolId === "copy_date" || (toolId === "ddl_extract_restore" && receipt.mode !== "cleanup_backups");
@@ -1026,8 +1137,23 @@ export function buildReceiptCard({
       el(
         "span",
         { className: "tk-row" },
-        el("span", { className: `tk-dot is-${receipt.digest_valid === false ? "error" : "success"}` }),
-        el("span", { text: receipt.digest_valid === false ? "摘要校验异常" : "SHA-256 已存证" }),
+        el("span", {
+          className: `tk-dot is-${
+            status === "RUNNING" && !digest
+              ? "primary"
+              : receipt.digest_valid === false
+              ? "error"
+              : "success"
+          }`,
+        }),
+        el("span", {
+          text:
+            status === "RUNNING" && !digest
+              ? "执行中 · 待封存存证"
+              : receipt.digest_valid === false
+              ? "摘要校验异常"
+              : "SHA-256 已存证",
+        }),
         shortDigest ? el("span", { className: "mono tk-digest-short", title: digest, text: shortDigest }) : null
       ),
       footRightText
@@ -1109,6 +1235,7 @@ export function buildReceiptCard({
       el(
         "div",
         { className: "tk-row" },
+        terminateBtn,
         failedTables.length && onRetryFailed
           ? el("button", {
               type: "button",
@@ -1143,7 +1270,7 @@ export function buildReceiptCard({
         mode === "stage" && onNewJob
           ? el("button", {
               type: "button",
-              className: failedTables.length ? "mac-btn" : "mac-btn mac-btn-primary",
+              className: failedTables.length || terminateBtn ? "mac-btn" : "mac-btn mac-btn-primary",
               text: isSessionGuard ? "再次清场" : "再来一笔",
               onClick: () => onNewJob(),
             })
@@ -1151,7 +1278,7 @@ export function buildReceiptCard({
         mode === "history" && onRerun
           ? el("button", {
               type: "button",
-              className: failedTables.length ? "mac-btn" : "mac-btn mac-btn-primary",
+              className: failedTables.length || terminateBtn ? "mac-btn" : "mac-btn mac-btn-primary",
               text: "带参数复跑",
               onClick: () => onRerun(),
             })

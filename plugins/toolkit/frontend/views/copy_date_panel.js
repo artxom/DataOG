@@ -16,6 +16,7 @@ import { Toast } from "/js/ui/toast.js";
 import { toolkitApi } from "../api.js";
 import {
   buildReceiptCard,
+  confirmAndTerminateLockConflict,
   formatCompactCount,
   statusVisualMeta,
 } from "./receipt_card.js";
@@ -216,6 +217,10 @@ export class CopyDatePanel {
     this.liveProgress = null;
     this._activeTaskId = "";
     this._activeAbortCtrl = null;
+    this._teardownAbortedTaskId = "";
+    this._onPageHide = () => {
+      this._abortActiveExecutionOnTeardown();
+    };
     this._pollTimer = null;
     this._pollInFlight = false;
     this._elapsedTimer = null;
@@ -224,10 +229,35 @@ export class CopyDatePanel {
     this._aiDiagCache = new Map();
   }
 
+  _attachPageHideGuard() {
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", this._onPageHide);
+    }
+  }
+
+  _detachPageHideGuard() {
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this._onPageHide);
+    }
+  }
+
+  _abortActiveExecutionOnTeardown() {
+    if (this.busyExec && this._activeTaskId) {
+      const taskId = this._activeTaskId;
+      if (this._teardownAbortedTaskId !== taskId) {
+        this._teardownAbortedTaskId = taskId;
+        toolkitApi.abortTask(taskId, { keepalive: true });
+        Promise.resolve(tasksApi.cancel(taskId)).catch(() => {});
+      }
+    }
+    this._activeAbortCtrl?.abort();
+  }
+
   destroy() {
     clearTimeout(this._suggestTimer);
     this._stopProgressPolling();
-    this._activeAbortCtrl?.abort();
+    this._detachPageHideGuard();
+    this._abortActiveExecutionOnTeardown();
   }
 
   _setStep(nextStep) {
@@ -501,7 +531,8 @@ export class CopyDatePanel {
     }
   }
 
-  async handleExecute({ overrideTables = null, parentRunId = "" } = {}) {
+  async handleExecute({ overrideTables = null, parentRunId = "", skipConfirm = false } = {}) {
+    if (this.busyExec || this.busyPlan) return;
     const connId = this.getActiveConnectionId();
     if (!connId) {
       Toast.warn("请先选择数据源");
@@ -537,63 +568,68 @@ export class CopyDatePanel {
     const initNote =
       this.planResult?.concurrency_note ||
       (isSqlite && reqConc > 1 ? "SQLite 单文件写入仅支持单线程，已自动降级为 1 线程" : "");
-    const confirmed = await Modal.confirm({
-      title: parentRunId ? "重试失败表" : "开始批量日期复制",
-      message: `将在「${conn?.name || connId}」对 ${tblCount} 张表执行 ${this.form.sourceDate} → ${tgtExpr}（${sum.text}${
-        initConc > 1 ? ` · ${initConc} 线程并行` : ""
-      }），全程写入不可变审计回执。`,
-      confirmText: "开始复制",
-      cancelText: "取消",
-      danger: true,
-    });
-    if (!confirmed) return;
+    if (!skipConfirm) {
+      const confirmed = await Modal.confirm({
+        title: parentRunId ? "重试失败表" : "开始批量日期复制",
+        message: `将在「${conn?.name || connId}」对 ${tblCount} 张表执行 ${this.form.sourceDate} → ${tgtExpr}（${sum.text}${
+          initConc > 1 ? ` · ${initConc} 线程并行` : ""
+        }），全程写入不可变审计回执。`,
+        confirmText: "开始复制",
+        cancelText: "取消",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
 
     const taskId = createTaskId("copy_exec");
     this._activeTaskId = taskId;
     this._activeAbortCtrl = new AbortController();
+    this._teardownAbortedTaskId = "";
     this.busyExec = true;
+    this._attachPageHideGuard();
 
-    const fqNames = selectedPlanRows.map((r) => r.fq_name);
-    const initialActiveCount = Math.max(1, Math.min(initConc, fqNames.length));
-    this.liveProgress = {
-      task_id: taskId,
-      connection_name: conn?.name || connId,
-      status: "RUNNING",
-      percent: 6,
-      total_steps: Math.max(1, fqNames.length * Math.max(1, sum.dateList.length)),
-      done_steps: 0,
-      days: sum.dateList,
-      requested_concurrency: reqConc,
-      concurrency: initConc,
-      concurrency_note: initNote,
-      active_workers: initialActiveCount,
-      active_tables: fqNames.slice(0, initialActiveCount),
-      active_table_idx: 0,
-      active_table: fqNames[0] || "",
-      active_day: sum.dateList[0] || "",
-      active_day_idx: 0,
-      active_stage: "准备写入会话",
-      started_at_ms: Date.now(),
-      elapsed_ms: 0,
-      cancelling: false,
-      tables: fqNames.map((fq, idx) => ({
-        fq_name: fq,
-        status: idx < initialActiveCount ? "RUNNING" : "PENDING",
-        days_done: 0,
-        total_days: sum.dateList.length,
-        current_day: "",
-        stage: idx < initialActiveCount ? "准备中" : "",
-        inserted_rows: 0,
-        duration_ms: 0,
-      })),
-    };
-
-    this._setStep(3);
-    this.render();
-    this._startProgressPolling(taskId);
-
-    const payload = this._buildPayload({ overrideTables, parentRunId });
+    let lockConflictErr = null;
     try {
+      const fqNames = selectedPlanRows.map((r) => r.fq_name);
+      const initialActiveCount = Math.max(1, Math.min(initConc, fqNames.length));
+      this.liveProgress = {
+        task_id: taskId,
+        connection_name: conn?.name || connId,
+        status: "RUNNING",
+        percent: 6,
+        total_steps: Math.max(1, fqNames.length * Math.max(1, sum.dateList.length)),
+        done_steps: 0,
+        days: sum.dateList,
+        requested_concurrency: reqConc,
+        concurrency: initConc,
+        concurrency_note: initNote,
+        active_workers: initialActiveCount,
+        active_tables: fqNames.slice(0, initialActiveCount),
+        active_table_idx: 0,
+        active_table: fqNames[0] || "",
+        active_day: sum.dateList[0] || "",
+        active_day_idx: 0,
+        active_stage: "准备写入会话",
+        started_at_ms: Date.now(),
+        elapsed_ms: 0,
+        cancelling: false,
+        tables: fqNames.map((fq, idx) => ({
+          fq_name: fq,
+          status: idx < initialActiveCount ? "RUNNING" : "PENDING",
+          days_done: 0,
+          total_days: sum.dateList.length,
+          current_day: "",
+          stage: idx < initialActiveCount ? "准备中" : "",
+          inserted_rows: 0,
+          duration_ms: 0,
+        })),
+      };
+
+      this._setStep(3);
+      this.render();
+      this._startProgressPolling(taskId);
+
+      const payload = this._buildPayload({ overrideTables, parentRunId });
       const res = await toolkitApi.executeCopyDate(payload, {
         taskId,
         signal: this._activeAbortCtrl.signal,
@@ -617,6 +653,9 @@ export class CopyDatePanel {
         Toast.info("已发送中止请求");
         this._setStep(1);
         this.onRunCompleted?.();
+      } else if (err?.data?.code === "TABLE_LOCK_CONFLICT") {
+        lockConflictErr = err;
+        this._setStep(this.planResult ? 2 : 1);
       } else if (err?.data?.run_id) {
         this.execResult = this._enrichExecResult(err.data, conn?.name || connId, tgtExpr, sum.days);
         this._setStep(4);
@@ -627,10 +666,20 @@ export class CopyDatePanel {
         this._setStep(this.planResult ? 2 : 1);
       }
     } finally {
+      this._stopProgressPolling();
+      this._detachPageHideGuard();
       this.busyExec = false;
       this._activeTaskId = "";
       this._activeAbortCtrl = null;
+      this._teardownAbortedTaskId = "";
       this.render();
+    }
+
+    if (lockConflictErr) {
+      const recovered = await confirmAndTerminateLockConflict(lockConflictErr);
+      if (recovered) {
+        return this.handleExecute({ overrideTables, parentRunId, skipConfirm: true });
+      }
     }
   }
 
@@ -727,14 +776,18 @@ export class CopyDatePanel {
 
   async _handleCancelExecution() {
     if (!this.busyExec || !this._activeTaskId) return;
+    const taskId = this._activeTaskId;
     if (this.liveProgress) {
       this.liveProgress.cancelling = true;
       this._patchStep3Progress();
     }
-    try {
-      await tasksApi.cancel(this._activeTaskId);
+    const [cancelRes, abortRes] = await Promise.allSettled([
+      tasksApi.cancel(taskId),
+      toolkitApi.abortTask(taskId),
+    ]);
+    if (cancelRes.status === "fulfilled" || abortRes.status === "fulfilled") {
       Toast.info("正在安全中止并回滚当前表…");
-    } catch (_err) {
+    } else {
       this._activeAbortCtrl?.abort();
     }
   }

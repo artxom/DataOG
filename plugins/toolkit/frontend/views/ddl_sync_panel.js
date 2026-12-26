@@ -15,7 +15,12 @@ import { SqlCodeBox } from "/js/ui/sql_code_box.js";
 import { createTaskId } from "/js/ui/task_activity_bar.js";
 import { Toast } from "/js/ui/toast.js";
 import { toolkitApi } from "../api.js";
-import { buildReceiptCard, formatDurationCompact, openBackupCleanupModal } from "./receipt_card.js";
+import {
+  buildReceiptCard,
+  confirmAndTerminateLockConflict,
+  formatDurationCompact,
+  openBackupCleanupModal,
+} from "./receipt_card.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const TOOL_ID = "ddl_extract_restore";
@@ -171,6 +176,10 @@ export class DdlSyncPanel {
     this.liveProgress = null;
     this._activeTaskId = "";
     this._activeAbortCtrl = null;
+    this._teardownAbortedTaskId = "";
+    this._onPageHide = () => {
+      this._abortActiveExecutionOnTeardown();
+    };
     this._pollTimer = null;
     this._pollInFlight = false;
     this._elapsedTimer = null;
@@ -178,9 +187,34 @@ export class DdlSyncPanel {
     this._aiPlanCache = new WeakMap();
   }
 
+  _attachPageHideGuard() {
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", this._onPageHide);
+    }
+  }
+
+  _detachPageHideGuard() {
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this._onPageHide);
+    }
+  }
+
+  _abortActiveExecutionOnTeardown() {
+    if (this.busyExec && this._activeTaskId) {
+      const taskId = this._activeTaskId;
+      if (this._teardownAbortedTaskId !== taskId) {
+        this._teardownAbortedTaskId = taskId;
+        toolkitApi.abortTask(taskId, { keepalive: true });
+        Promise.resolve(tasksApi.cancel(taskId)).catch(() => {});
+      }
+    }
+    this._activeAbortCtrl?.abort();
+  }
+
   destroy() {
     this._stopProgressPolling();
-    this._activeAbortCtrl?.abort();
+    this._detachPageHideGuard();
+    this._abortActiveExecutionOnTeardown();
   }
 
   _setStep(nextStep) {
@@ -570,7 +604,7 @@ export class DdlSyncPanel {
     }
   }
 
-  async handleExecute() {
+  async handleExecute({ skipConfirm = false } = {}) {
     if (this.busyExec || this.busyPlan) return;
     const mode = this.form.mode;
     const isExtract = mode === "extract_only";
@@ -582,7 +616,7 @@ export class DdlSyncPanel {
       return;
     }
 
-    if (!isExtract) {
+    if (!isExtract && !skipConfirm) {
       const rebuildCnt = pickedTables.filter((t) => t.target_exists).length;
       const createCnt = pickedTables.length - rebuildCnt;
       const tgtName = this._targetConnection()?.name || this.form.targetConnectionId;
@@ -606,62 +640,65 @@ export class DdlSyncPanel {
     const taskId = createTaskId("ddl_exec");
     this._activeTaskId = taskId;
     this._activeAbortCtrl = new AbortController();
+    this._teardownAbortedTaskId = "";
     this.busyExec = true;
+    this._attachPageHideGuard();
 
-    const reqConc = normalizeConcurrency(this.form.options.concurrency);
-    const planMatchesConc =
-      this.planResult?.requested_concurrency === undefined ||
-      Number(this.planResult.requested_concurrency) === reqConc;
-    const planEffRaw = planMatchesConc ? this.planResult?.effective_concurrency : null;
-    const initConc = normalizeConcurrency(
-      planEffRaw !== undefined && planEffRaw !== null
-        ? Math.min(Number(planEffRaw), Math.max(1, pickedTables.length))
-        : Math.min(reqConc, Math.max(1, pickedTables.length)),
-      1
-    );
-    const initConcNote = planMatchesConc ? String(this.planResult?.concurrency_note || "").trim() : "";
-
-    const phases = isExtract ? ["提取结构", "保存快照"] : ["备份原表", "重建结构", "回插数据", "延迟外键"];
-    this.liveProgress = {
-      task_id: taskId,
-      mode,
-      status: "RUNNING",
-      percent: 6,
-      total_steps: pickedTables.length,
-      done_steps: 0,
-      requested_concurrency: reqConc,
-      concurrency: initConc,
-      concurrency_note: initConcNote,
-      active_workers: 0,
-      active_tables: [],
-      active_table: pickedTables[0]?.target_fq_name || pickedTables[0]?.fq_name || "",
-      active_stage: phases[0],
-      phases,
-      active_phase_idx: 0,
-      fk_total: 0,
-      fk_succeeded: 0,
-      fk_failed: 0,
-      tables: pickedTables.map((t) => ({
-        fq_name: t.target_fq_name || t.fq_name,
-        status: "PENDING",
-        stage: "",
-        action_kind: "",
-        backup_name: "",
-        restored_rows: 0,
-        duration_ms: 0,
-        message: "",
-      })),
-      started_at_ms: Date.now(),
-      elapsed_ms: 0,
-      cancelling: false,
-    };
-
-    this._setStep(3);
-    this.render();
-    this._startProgressPolling(taskId);
-
-    const payload = this._buildPayload({ fromSelectedPlan: true, confirmRestore: !isExtract });
+    let lockConflictErr = null;
     try {
+      const reqConc = normalizeConcurrency(this.form.options.concurrency);
+      const planMatchesConc =
+        this.planResult?.requested_concurrency === undefined ||
+        Number(this.planResult.requested_concurrency) === reqConc;
+      const planEffRaw = planMatchesConc ? this.planResult?.effective_concurrency : null;
+      const initConc = normalizeConcurrency(
+        planEffRaw !== undefined && planEffRaw !== null
+          ? Math.min(Number(planEffRaw), Math.max(1, pickedTables.length))
+          : Math.min(reqConc, Math.max(1, pickedTables.length)),
+        1
+      );
+      const initConcNote = planMatchesConc ? String(this.planResult?.concurrency_note || "").trim() : "";
+
+      const phases = isExtract ? ["提取结构", "保存快照"] : ["备份原表", "重建结构", "回插数据", "延迟外键"];
+      this.liveProgress = {
+        task_id: taskId,
+        mode,
+        status: "RUNNING",
+        percent: 6,
+        total_steps: pickedTables.length,
+        done_steps: 0,
+        requested_concurrency: reqConc,
+        concurrency: initConc,
+        concurrency_note: initConcNote,
+        active_workers: 0,
+        active_tables: [],
+        active_table: pickedTables[0]?.target_fq_name || pickedTables[0]?.fq_name || "",
+        active_stage: phases[0],
+        phases,
+        active_phase_idx: 0,
+        fk_total: 0,
+        fk_succeeded: 0,
+        fk_failed: 0,
+        tables: pickedTables.map((t) => ({
+          fq_name: t.target_fq_name || t.fq_name,
+          status: "PENDING",
+          stage: "",
+          action_kind: "",
+          backup_name: "",
+          restored_rows: 0,
+          duration_ms: 0,
+          message: "",
+        })),
+        started_at_ms: Date.now(),
+        elapsed_ms: 0,
+        cancelling: false,
+      };
+
+      this._setStep(3);
+      this.render();
+      this._startProgressPolling(taskId);
+
+      const payload = this._buildPayload({ fromSelectedPlan: true, confirmRestore: !isExtract });
       const res = await toolkitApi.executeDdlSync(payload, {
         taskId,
         signal: this._activeAbortCtrl.signal,
@@ -688,6 +725,9 @@ export class DdlSyncPanel {
         Toast.info("已中止结构同步");
         this._setStep(2);
         this.onRunCompleted?.();
+      } else if (err?.data?.code === "TABLE_LOCK_CONFLICT") {
+        lockConflictErr = err;
+        this._setStep(this.planResult ? 2 : 1);
       } else if (err?.data?.run_id) {
         this.execResult = { ...err.data, tool_id: TOOL_ID };
         this._setStep(4);
@@ -698,10 +738,20 @@ export class DdlSyncPanel {
         this._setStep(this.planResult ? 2 : 1);
       }
     } finally {
+      this._stopProgressPolling();
+      this._detachPageHideGuard();
       this.busyExec = false;
       this._activeTaskId = "";
       this._activeAbortCtrl = null;
+      this._teardownAbortedTaskId = "";
       this.render();
+    }
+
+    if (lockConflictErr) {
+      const recovered = await confirmAndTerminateLockConflict(lockConflictErr);
+      if (recovered) {
+        return this.handleExecute({ skipConfirm: true });
+      }
     }
   }
 
@@ -762,14 +812,18 @@ export class DdlSyncPanel {
 
   async _handleCancelExec() {
     if (!this.busyExec || !this._activeTaskId) return;
+    const taskId = this._activeTaskId;
     if (this.liveProgress) {
       this.liveProgress.cancelling = true;
       this._patchStep3Progress();
     }
-    try {
-      await tasksApi.cancel(this._activeTaskId);
+    const [cancelRes, abortRes] = await Promise.allSettled([
+      tasksApi.cancel(taskId),
+      toolkitApi.abortTask(taskId),
+    ]);
+    if (cancelRes.status === "fulfilled" || abortRes.status === "fulfilled") {
       Toast.info("正在安全中止并回滚当前未提交表…");
-    } catch (_err) {
+    } else {
       this._activeAbortCtrl?.abort();
     }
   }

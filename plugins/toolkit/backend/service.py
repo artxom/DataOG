@@ -15,6 +15,11 @@ from .dialects import describe_connection_dialect
 from .dialects.base import clean_column_name_input, extract_string_type_length
 from .dialects.inceptor import parse_inceptor_create_table_ddl
 from .presets import PRESETS_TABLE, PresetService
+from .run_lifecycle import (
+    ACTIVE_RUN_REGISTRY,
+    reconcile_stale_running_runs,
+    terminate_or_reclaim_run,
+)
 from .tools import get_tool_registry
 from .tools.copy_date import LIVE_PROGRESS_STORE
 from .tools.ddl_sync import DDL_SYNC_PROGRESS_STORE
@@ -54,9 +59,12 @@ class ToolkitService:
     @staticmethod
     def on_startup(ctx: Any) -> None:
         ToolkitService.ensure_schema(ctx.store)
-        AuditService(ctx.store).mark_stale_running_interrupted()
+        reconcile_stale_running_runs(ctx.store, task_progress=getattr(ctx, "task_progress", None))
 
     def get_overview(self) -> Dict[str, Any]:
+        task_progress = getattr(self.ctx, "task_progress", None)
+        reconcile_stale_running_runs(self.ctx.store, task_progress=task_progress)
+
         conns_raw = self.ctx.connection_hub.list_profiles() or []
         enriched_conns: List[Dict[str, Any]] = []
         for c in conns_raw:
@@ -65,6 +73,10 @@ class ToolkitService:
             enriched_conns.append(item)
 
         recent_runs = self.audit.list_runs(page=1, page_size=12)
+        for item in recent_runs.get("items") or []:
+            item["is_live"] = ACTIVE_RUN_REGISTRY.is_run_alive(
+                str(item.get("run_id") or ""), task_progress=task_progress
+            )
         presets = self.presets.list_presets()
         ddl_snapshots = self.ddl_snapshots.list_snapshots(limit=50)
         llm_models = []
@@ -89,6 +101,7 @@ class ToolkitService:
             "presets": presets,
             "ddl_snapshots": ddl_snapshots,
             "active_locks": TABLE_LOCK_REGISTRY.snapshot(),
+            "active_runs": ACTIVE_RUN_REGISTRY.snapshot(task_progress=task_progress),
             "ai_ready": len(llm_models) > 0,
             "ai_models": llm_models[:8],
         }
@@ -418,6 +431,8 @@ class ToolkitService:
         page: int = 1,
         page_size: int = 30,
     ) -> Dict[str, Any]:
+        task_progress = getattr(self.ctx, "task_progress", None)
+        reconcile_stale_running_runs(self.ctx.store, task_progress=task_progress)
         res = self.audit.list_runs(
             tool_id=tool_id,
             connection_id=connection_id,
@@ -426,11 +441,50 @@ class ToolkitService:
             page=page,
             page_size=page_size,
         )
+        for item in res.get("items") or []:
+            item["is_live"] = ACTIVE_RUN_REGISTRY.is_run_alive(
+                str(item.get("run_id") or ""), task_progress=task_progress
+            )
         return {"ok": True, **res}
 
     def get_audit_run(self, run_id: str) -> Dict[str, Any]:
+        task_progress = getattr(self.ctx, "task_progress", None)
+        reconcile_stale_running_runs(self.ctx.store, task_progress=task_progress)
         detail = self.audit.get_run_detail(run_id, include_items=True)
+        run_obj = detail.get("run")
+        if isinstance(run_obj, dict):
+            run_obj["is_live"] = ACTIVE_RUN_REGISTRY.is_run_alive(
+                str(run_obj.get("run_id") or run_id), task_progress=task_progress
+            )
         return {"ok": True, **detail}
+
+    def terminate_audit_run(self, run_id: str) -> Dict[str, Any]:
+        clean_id = str(run_id or "").strip()
+        if not clean_id:
+            raise ValueError("缺少有效的审计批次号 run_id")
+        return terminate_or_reclaim_run(
+            self.ctx.store,
+            clean_id,
+            task_progress=getattr(self.ctx, "task_progress", None),
+            reason="用户手动中止任务",
+        )
+
+    def abort_task(self, task_id: str) -> Dict[str, Any]:
+        clean_id = str(task_id or "").strip()
+        if not clean_id:
+            raise ValueError("缺少有效的任务标识 task_id")
+        task_progress = getattr(self.ctx, "task_progress", None)
+        if task_progress is not None:
+            try:
+                task_progress.cancel(clean_id)
+            except Exception:
+                pass
+        return terminate_or_reclaim_run(
+            self.ctx.store,
+            clean_id,
+            task_progress=task_progress,
+            reason="前端中止或页面退出触发任务终止",
+        )
 
     def export_audit_run(self, run_id: str, fmt: str = "xlsx") -> Tuple[bytes, str, str]:
         return self.audit.export_run(run_id, fmt=fmt)

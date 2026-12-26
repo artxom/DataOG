@@ -281,9 +281,17 @@ class TestCopyDateEndToEnd(unittest.TestCase):
     def test_table_lock_conflict_cancel_and_crash_recovery(self) -> None:
         from dataog_plugins.toolkit.audit import AuditService
         from dataog_plugins.toolkit.db_session import TABLE_LOCK_REGISTRY
+        from dataog_plugins.toolkit.run_lifecycle import ACTIVE_RUN_REGISTRY
         from dataog_plugins.toolkit.service import ToolkitService
 
-        # 1. 表级并发写互斥锁拦截
+        # 1a. 真正存活占锁者的表级并发写互斥锁拦截（HTTP 409 TABLE_LOCK_CONFLICT）
+        ACTIVE_RUN_REGISTRY.register(
+            "RUN-BUSY-001",
+            task_id="task-busy-001",
+            tool_id="copy_date",
+            connection_id="conn_demo_sqlite",
+            tables=("main.fact_sales_ymd",),
+        )
         held = TABLE_LOCK_REGISTRY.acquire_many("conn_demo_sqlite", ["main.fact_sales_ymd"], "RUN-BUSY-001")
         try:
             conflict = self.client.post(
@@ -296,10 +304,31 @@ class TestCopyDateEndToEnd(unittest.TestCase):
                     "target_date": "2026-03-02",
                 },
             )
-            self.assertEqual(conflict.status_code, 400)
-            self.assertIn("RUN-BUSY-001", conflict.json()["error"])
+            self.assertEqual(conflict.status_code, 409)
+            payload = conflict.json()
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "TABLE_LOCK_CONFLICT")
+            self.assertEqual(payload["conflict_run_ids"], ["RUN-BUSY-001"])
+            self.assertIn("RUN-BUSY-001", payload["error"])
         finally:
             TABLE_LOCK_REGISTRY.release_many(held, "RUN-BUSY-001")
+            ACTIVE_RUN_REGISTRY.unregister("RUN-BUSY-001")
+
+        # 1b. 已失活（未注册存活句柄）的僵尸表锁自动回收，绝不阻断后续执行
+        TABLE_LOCK_REGISTRY.acquire_many("conn_demo_sqlite", ["main.fact_sales_ymd"], "RUN-STALE-DEAD-001")
+        reclaim_resp = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_ymd"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02",
+            },
+        )
+        self.assertEqual(reclaim_resp.status_code, 200)
+        self.assertEqual(reclaim_resp.json()["status"], "SUCCESS")
+        self.assertEqual(TABLE_LOCK_REGISTRY.snapshot(), {})
 
         # 2. 协作式取消（第 2 天取消 -> 当前表整表回滚）
         calls = {"n": 0}

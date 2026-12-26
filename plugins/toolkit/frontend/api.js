@@ -130,6 +130,29 @@ export const toolkitApi = {
   getAuditRun: (runId) =>
     requestJson(`${BASE}/audit/runs/${encodeURIComponent(runId)}`, { cache: "no-store" }),
 
+  terminateAuditRun: (runId) =>
+    requestJson(`${BASE}/audit/runs/${encodeURIComponent(runId)}/terminate`, {
+      method: "POST",
+    }),
+
+  abortTask: (taskId, { keepalive = false } = {}) => {
+    const id = String(taskId || "").trim();
+    if (!id) return Promise.resolve({ ok: false });
+    const url = `${BASE}/tasks/${encodeURIComponent(id)}/abort`;
+    if (keepalive) {
+      try {
+        return fetch(url, {
+          method: "POST",
+          keepalive: true,
+          headers: { "Content-Type": "application/json" },
+        }).catch(() => {});
+      } catch (_err) {
+        return Promise.resolve();
+      }
+    }
+    return requestJson(url, { method: "POST" });
+  },
+
   exportAuditRun: (runId, fmt = "xlsx") =>
     downloadApiFile(
       `${BASE}/audit/runs/${encodeURIComponent(runId)}/export?fmt=${encodeURIComponent(fmt)}`,

@@ -18,11 +18,15 @@ from ..concurrency import (
     should_stop,
 )
 from ..db_session import (
-    TABLE_LOCK_REGISTRY,
     ManagedDbSession,
     get_connection_profile_snapshot,
     open_readonly_session,
     open_writable_session,
+)
+from ..run_lifecycle import (
+    RunLifecycleGuard,
+    acquire_table_locks_safely,
+    register_progress_terminator,
 )
 from ..dialects import (
     DialectAdapter,
@@ -188,6 +192,45 @@ class _LiveProgressStore:
                 if first_t.get("stage"):
                     rec["active_stage"] = first_t["stage"]
 
+    def mark_terminal(self, key: str, status: str, message: str = "") -> None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return
+        term_status = str(status or "INTERRUPTED").strip().upper()
+        term_msg = str(message or "").strip() or (
+            "任务已取消" if term_status == "CANCELLED" else "任务已异常中断"
+        )
+        stage_label = (
+            "已取消"
+            if term_status == "CANCELLED"
+            else ("已中断" if term_status == "INTERRUPTED" else f"结束 ({term_status})")
+        )
+        with self._lock:
+            targets: List[Dict[str, Any]] = []
+            direct = self._items.get(clean_key)
+            if direct is not None:
+                targets.append(direct)
+            else:
+                for rec in self._items.values():
+                    if rec.get("run_id") == clean_key or rec.get("task_id") == clean_key:
+                        targets.append(rec)
+            now = time.monotonic()
+            for rec in targets:
+                if str(rec.get("status") or "").upper() != "RUNNING":
+                    continue
+                rec["_ts"] = now
+                rec["status"] = term_status
+                rec["percent"] = 100
+                rec["active_stage"] = stage_label
+                rec["active_tables"] = []
+                rec["active_workers"] = 0
+                for t in rec.get("tables") or []:
+                    if str(t.get("status") or "").upper() in ("RUNNING", "PENDING"):
+                        t["status"] = term_status
+                        t["current_day"] = ""
+                        t["stage"] = stage_label
+                        t["message"] = term_msg
+
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         if not key:
             return None
@@ -205,6 +248,7 @@ class _LiveProgressStore:
 
 
 LIVE_PROGRESS_STORE = _LiveProgressStore()
+register_progress_terminator(LIVE_PROGRESS_STORE.mark_terminal)
 
 DEFAULT_OPTIONS: Dict[str, Any] = {
     "date_format_override": "auto",
@@ -308,7 +352,7 @@ class CopyDateTool(BaseTool):
             tool_id="copy_date",
             name="批量日期数据复制",
             category=ToolCategory.DATA_OPS,
-            version="1.3.0",
+            version="1.3.1",
             summary=(
                 "脱胎于 rdam.copy_date 存储过程，支持多表精确勾选/通配批量按日复制、区间/离散多日补数、"
                 "DWS ORA 兼容模式与 MAXVALUE/空洞 SPLIT 分区、星环 Inceptor ORC ACID 与 ArgoDB Holodesk 表、单表原子回滚与不可变审计账本。"
@@ -667,11 +711,29 @@ class CopyDateTool(BaseTool):
 
         fq_list = [f"{s}.{t}" if s else t for (s, t) in matched]
 
-        # 先准备 run_id，获取表级写互斥锁后再创建 RUNNING 主单（冲突时直接拦截）
+        # 先准备 run_id，安全清理失活/中止中旧锁并获取表级写互斥锁后再创建 RUNNING 主单（真冲突时拦截）
         run_id = f"RUN-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        acquired_locks = TABLE_LOCK_REGISTRY.acquire_many(conn_id, fq_list, run_id)
+        prog_key = str(task_id or run_id).strip()
+        task_progress = getattr(ctx, "task_progress", None)
+        acquired_locks = acquire_table_locks_safely(
+            ctx.store,
+            conn_id,
+            fq_list,
+            run_id,
+            task_progress=task_progress,
+        )
 
-        try:
+        with RunLifecycleGuard(
+            store=ctx.store,
+            run_id=run_id,
+            task_id=prog_key,
+            tool_id=self.descriptor.tool_id,
+            connection_id=conn_id,
+            tables=fq_list,
+            task_progress=task_progress,
+            cancel_check=cancel_check,
+            acquired_locks=acquired_locks,
+        ) as guard:
             audit.create_run(
                 run_id=run_id,
                 tool_id=self.descriptor.tool_id,
@@ -699,7 +761,7 @@ class CopyDateTool(BaseTool):
                     "effective_concurrency": eff_workers,
                     "concurrency_note": conc_note,
                 },
-                task_id=task_id,
+                task_id=prog_key,
                 parent_run_id=parent_run_id,
             )
 
@@ -717,7 +779,6 @@ class CopyDateTool(BaseTool):
             report_lines: List[str] = []
             cancelled = False
             fatal_err = ""
-            prog_key = task_id or run_id
             day_strs = [d.isoformat() for d in tgt_parsed.dates]
             LIVE_PROGRESS_STORE.init_run(
                 prog_key,
@@ -758,12 +819,14 @@ class CopyDateTool(BaseTool):
             def _check_user_cancel() -> bool:
                 if cancel_flag.is_set():
                     return True
-                if cancel_check is None:
-                    return False
+                if guard.handle.cancel_event.is_set() or guard.handle.reclaimed:
+                    cancel_flag.set()
+                    stop_event.set()
+                    return True
                 with cancel_lock:
                     if cancel_flag.is_set():
                         return True
-                    if cancel_check():
+                    if guard.is_cancelled():
                         cancel_flag.set()
                         stop_event.set()
                         return True
@@ -777,6 +840,7 @@ class CopyDateTool(BaseTool):
                 table_done_delta: int = 0,
             ) -> None:
                 nonlocal completed_ops, completed_tables, last_pct
+                guard.touch()
                 with progress_lock:
                     if ops_delta > 0:
                         completed_ops = min(total_ops, completed_ops + ops_delta)
@@ -1124,6 +1188,14 @@ class CopyDateTool(BaseTool):
                                         res = session.execute(cur_step.sql)
                                     break
                                 except Exception as step_exc:
+                                    if (
+                                        cancel_flag.is_set()
+                                        or guard.handle.cancel_event.is_set()
+                                        or guard.handle.reclaimed
+                                    ):
+                                        cancel_flag.set()
+                                        stop_event.set()
+                                        raise
                                     recovery = None
                                     if recover_round < 4 and not session.in_transaction:
                                         recovery = dialect.try_recover_step_error(
@@ -1539,6 +1611,98 @@ class CopyDateTool(BaseTool):
                     )
 
                 except Exception as tbl_exc:
+                    if (
+                        cancel_flag.is_set()
+                        or guard.handle.cancel_event.is_set()
+                        or guard.handle.reclaimed
+                        or _check_user_cancel()
+                    ):
+                        cancel_flag.set()
+                        stop_event.set()
+                        rolled_back_cancel = False
+                        if session.in_transaction:
+                            try:
+                                session.rollback()
+                                rolled_back_cancel = True
+                            except Exception:
+                                pass
+                        session.reset_idle_transaction()
+                        if rolled_back_cancel:
+                            audit.append_item(
+                                run_id=run_id,
+                                seq=_next_seq(),
+                                schema_name=sch,
+                                table_name=tbl,
+                                phase="ROLLBACK",
+                                action_type="ROLLBACK_ON_CANCEL",
+                                status="ROLLED_BACK",
+                                error_message="任务被中止，正在执行的 SQL 已中断且当前表未提交变更已回滚",
+                            )
+                        committed_partial = not (rolled_back_cancel and eff_commit_mode == "per_table")
+                        eff_del = tbl_del if committed_partial else 0
+                        eff_ins = tbl_ins if committed_partial else 0
+                        eff_trunc = tbl_trunc if committed_partial else 0
+                        eff_add = tbl_add if committed_partial else 0
+                        eff_split = tbl_split if committed_partial else 0
+                        tbl_ms = int((time.perf_counter() - tbl_t0) * 1000)
+                        stop_msg = (
+                            "任务被取消（当前表已回滚）"
+                            if not committed_partial
+                            else f"任务被取消（按天提交模式：此前已提交 {tbl_days_done} 天，剩余天数已中止）"
+                        )
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=sch,
+                            table_name=tbl,
+                            phase="TABLE_SUMMARY",
+                            action_type="CANCELLED",
+                            status="ROLLED_BACK" if not committed_partial else "CANCELLED",
+                            affected_rows=eff_ins,
+                            duration_ms=tbl_ms,
+                            error_message=stop_msg,
+                        )
+                        LIVE_PROGRESS_STORE.update(
+                            prog_key,
+                            table_idx=idx,
+                            table_patch={
+                                "status": "CANCELLED",
+                                "current_day": "",
+                                "stage": "已取消",
+                                "days_done": 0 if not committed_partial else tbl_days_done,
+                                "inserted_rows": eff_ins,
+                                "deleted_rows": eff_del,
+                                "duration_ms": tbl_ms,
+                                "message": stop_msg,
+                            },
+                        )
+                        return _record_outcome(
+                            idx,
+                            {
+                                "outcome": "CANCELLED",
+                                "del_rows": eff_del,
+                                "ins_rows": eff_ins,
+                                "trunc_parts": eff_trunc,
+                                "add_parts": eff_add,
+                                "split_parts": eff_split,
+                                "table_result": {
+                                    "fq_name": fq_display,
+                                    "status": "CANCELLED",
+                                    "storage_engine": meta.storage_engine,
+                                    "date_format": meta.detected_date_format.value,
+                                    "days_processed": 0 if not committed_partial else tbl_days_done,
+                                    "days_skipped": tbl_days_skipped,
+                                    "deleted_rows": eff_del,
+                                    "inserted_rows": eff_ins,
+                                    "truncated_partitions": eff_trunc,
+                                    "added_partitions": eff_add,
+                                    "split_partitions": eff_split,
+                                    "duration_ms": tbl_ms,
+                                    "message": stop_msg,
+                                },
+                                "report_line": f"⏹️ {fq_display} | {stop_msg} | 耗时: {_format_duration_sec(tbl_ms)}",
+                            },
+                        )
                     # 单表失败：回滚当前事务（per_table 模式下整表所有日期原子撤销；per_day 模式仅撤销当日）
                     rolled_back = False
                     if session.in_transaction:
@@ -1648,15 +1812,33 @@ class CopyDateTool(BaseTool):
                         matched,
                         max_workers=eff_workers,
                         session_factory=lambda: open_writable_session(
-                            ctx, conn_id, timeout_sec=options["timeout_sec"], supports_savepoint=supports_sp
+                            ctx,
+                            conn_id,
+                            timeout_sec=options["timeout_sec"],
+                            supports_savepoint=supports_sp,
+                            run_handle=guard.handle,
                         ),
                         worker_fn=_execute_single_table,
                         stop_event=stop_event,
+                        run_handle=guard.handle,
                     )
             except Exception as run_exc:
-                fatal_err = str(run_exc)
+                if (
+                    cancel_flag.is_set()
+                    or guard.handle.cancel_event.is_set()
+                    or guard.handle.reclaimed
+                    or _check_user_cancel()
+                ):
+                    cancel_flag.set()
+                    stop_event.set()
+                else:
+                    fatal_err = str(run_exc)
 
-            cancelled = cancel_flag.is_set()
+            cancelled = bool(
+                cancel_flag.is_set()
+                or guard.handle.cancel_event.is_set()
+                or guard.handle.reclaimed
+            )
 
             for idx in range(total_tables):
                 out = slot_outcomes[idx]
@@ -1704,10 +1886,10 @@ class CopyDateTool(BaseTool):
                     )
 
             total_ms = int((time.perf_counter() - t_start) * 1000)
-            if fatal_err:
-                final_status = "FAILED"
-            elif cancelled:
+            if cancelled:
                 final_status = "CANCELLED"
+            elif fatal_err:
+                final_status = "FAILED"
             elif fail_tables > 0 and succ_tables > 0:
                 final_status = "PARTIAL"
             elif fail_tables > 0:
@@ -1765,14 +1947,16 @@ class CopyDateTool(BaseTool):
                 report_text=report_text,
                 error_message=fatal_err,
             )
+            guard.mark_finalized()
 
-            LIVE_PROGRESS_STORE.update(
-                prog_key,
-                percent=100,
-                done_steps=max(1, len(matched) * max(1, tgt_parsed.total_days)),
-                status=final_status,
-                active_stage="执行完成" if final_status == "SUCCESS" else f"结束 ({final_status})",
-            )
+            if not guard.handle.reclaimed:
+                LIVE_PROGRESS_STORE.update(
+                    prog_key,
+                    percent=100,
+                    done_steps=max(1, len(matched) * max(1, tgt_parsed.total_days)),
+                    status=final_status,
+                    active_stage="执行完成" if final_status == "SUCCESS" else f"结束 ({final_status})",
+                )
 
             if progress_cb:
                 progress_cb(
@@ -1796,7 +1980,7 @@ class CopyDateTool(BaseTool):
                 "ok": not bool(fatal_err),
                 "run_id": run_id,
                 "parent_run_id": parent_run_id,
-                "status": final_status,
+                "status": str(run_record.get("status") or final_status),
                 "error": fatal_err,
                 "warning": warning_msg,
                 "message": f"批次 {run_id} 完成：成功 {succ_tables} / 失败 {fail_tables} / 跳过 {skip_tables} 表",
@@ -1821,5 +2005,3 @@ class CopyDateTool(BaseTool):
                 "tables": table_results,
                 "report_text": report_text,
             }
-        finally:
-            TABLE_LOCK_REGISTRY.release_many(acquired_locks, run_id)

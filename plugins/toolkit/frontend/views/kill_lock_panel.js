@@ -15,7 +15,11 @@ import { SqlCodeBox } from "/js/ui/sql_code_box.js";
 import { createTaskId } from "/js/ui/task_activity_bar.js";
 import { Toast } from "/js/ui/toast.js";
 import { toolkitApi } from "../api.js";
-import { buildReceiptCard, formatDurationCompact } from "./receipt_card.js";
+import {
+  buildReceiptCard,
+  confirmAndTerminateLockConflict,
+  formatDurationCompact,
+} from "./receipt_card.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const TOOL_ID = "dws_session_guard";
@@ -114,15 +118,44 @@ export class KillLockPanel {
     this.liveProgress = null;
     this._activeTaskId = "";
     this._activeAbortCtrl = null;
+    this._teardownAbortedTaskId = "";
+    this._onPageHide = () => {
+      this._abortActiveExecutionOnTeardown();
+    };
     this._pollTimer = null;
     this._pollInFlight = false;
     this._elapsedTimer = null;
     this._aiDiagCache = new Map();
   }
 
+  _attachPageHideGuard() {
+    if (typeof window !== "undefined") {
+      window.addEventListener("pagehide", this._onPageHide);
+    }
+  }
+
+  _detachPageHideGuard() {
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this._onPageHide);
+    }
+  }
+
+  _abortActiveExecutionOnTeardown() {
+    if (this.busyExec && this._activeTaskId) {
+      const taskId = this._activeTaskId;
+      if (this._teardownAbortedTaskId !== taskId) {
+        this._teardownAbortedTaskId = taskId;
+        toolkitApi.abortTask(taskId, { keepalive: true });
+        Promise.resolve(tasksApi.cancel(taskId)).catch(() => {});
+      }
+    }
+    this._activeAbortCtrl?.abort();
+  }
+
   destroy() {
     this._stopProgressPolling();
-    this._activeAbortCtrl?.abort();
+    this._detachPageHideGuard();
+    this._abortActiveExecutionOnTeardown();
   }
 
   _setStep(nextStep) {
@@ -314,7 +347,7 @@ export class KillLockPanel {
     }
   }
 
-  async handleExecute() {
+  async handleExecute({ skipConfirm = false } = {}) {
     if (this.busyExec || this.busyScan) return;
     const conn = this._activeConnection();
     const connId = this.getActiveConnectionId();
@@ -333,56 +366,61 @@ export class KillLockPanel {
     const actionWord = this.form.options.action_mode === "cancel" ? "取消查询" : "强杀会话";
     const targets = this.scanResult?.target_tables || [];
     const targetDesc = targets.length ? targets.join("、") : "已选会话";
-    const confirmMsg = isSingle
-      ? `将在「${conn?.name || connId}」对 ${selectedCnt} 个已选会话执行${actionWord}，全程写入不可变审计账本。`
-      : `将在「${conn?.name || connId}」对 ${targetDesc} 启动持续守护清场（${actionWord} · 静默 ${this.form.options.quiet_seconds}s 释放 · 超时 ${this.form.options.max_timeout_sec}s），全程写入不可变审计账本。`;
+    if (!skipConfirm) {
+      const confirmMsg = isSingle
+        ? `将在「${conn?.name || connId}」对 ${selectedCnt} 个已选会话执行${actionWord}，全程写入不可变审计账本。`
+        : `将在「${conn?.name || connId}」对 ${targetDesc} 启动持续守护清场（${actionWord} · 静默 ${this.form.options.quiet_seconds}s 释放 · 超时 ${this.form.options.max_timeout_sec}s），全程写入不可变审计账本。`;
 
-    const confirmed = await Modal.confirm({
-      title: isSingle ? `确认${actionWord}` : "启动持续守护清场",
-      message: confirmMsg,
-      confirmText: isSingle ? `执行${actionWord}` : "启动守护",
-      cancelText: "取消",
-      danger: true,
-    });
-    if (!confirmed) return;
+      const confirmed = await Modal.confirm({
+        title: isSingle ? `确认${actionWord}` : "启动持续守护清场",
+        message: confirmMsg,
+        confirmText: isSingle ? `执行${actionWord}` : "启动守护",
+        cancelText: "取消",
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
 
     const taskId = createTaskId("kill_exec");
     this._activeTaskId = taskId;
     this._activeAbortCtrl = new AbortController();
+    this._teardownAbortedTaskId = "";
     this.busyExec = true;
+    this._attachPageHideGuard();
 
-    this.liveProgress = {
-      task_id: taskId,
-      connection_name: conn?.name || connId,
-      mode,
-      action_mode: this.form.options.action_mode,
-      target_tables: targets,
-      status: "RUNNING",
-      phase: "SCANNING",
-      quiet_sec: 0,
-      quiet_target_sec: Number(this.form.options.quiet_seconds || 10),
-      max_timeout_sec: Number(this.form.options.max_timeout_sec || 300),
-      poll_round: 0,
-      reset_count: 0,
-      total_killed: 0,
-      total_gone: 0,
-      total_failed: 0,
-      last_loop_killed: 0,
-      last_loop_matched: 0,
-      last_event: isSingle ? "正在下发精准查杀指令…" : "正在连接集群并开启守护巡检…",
-      active_nodes: [],
-      events: [],
-      started_at_ms: Date.now(),
-      elapsed_ms: 0,
-      cancelling: false,
-    };
-
-    this._setStep(3);
-    this.render();
-    this._startProgressPolling(taskId);
-
-    const payload = this._buildPayload({ includeSelectedSessions: isSingle });
+    let lockConflictErr = null;
     try {
+      this.liveProgress = {
+        task_id: taskId,
+        connection_name: conn?.name || connId,
+        mode,
+        action_mode: this.form.options.action_mode,
+        target_tables: targets,
+        status: "RUNNING",
+        phase: "SCANNING",
+        quiet_sec: 0,
+        quiet_target_sec: Number(this.form.options.quiet_seconds || 10),
+        max_timeout_sec: Number(this.form.options.max_timeout_sec || 300),
+        poll_round: 0,
+        reset_count: 0,
+        total_killed: 0,
+        total_gone: 0,
+        total_failed: 0,
+        last_loop_killed: 0,
+        last_loop_matched: 0,
+        last_event: isSingle ? "正在下发精准查杀指令…" : "正在连接集群并开启守护巡检…",
+        active_nodes: [],
+        events: [],
+        started_at_ms: Date.now(),
+        elapsed_ms: 0,
+        cancelling: false,
+      };
+
+      this._setStep(3);
+      this.render();
+      this._startProgressPolling(taskId);
+
+      const payload = this._buildPayload({ includeSelectedSessions: isSingle });
       const res = await toolkitApi.executeKillLock(payload, {
         taskId,
         signal: this._activeAbortCtrl.signal,
@@ -410,6 +448,9 @@ export class KillLockPanel {
         Toast.info("已中止清场请求");
         this._setStep(2);
         this.onRunCompleted?.();
+      } else if (err?.data?.code === "TABLE_LOCK_CONFLICT") {
+        lockConflictErr = err;
+        this._setStep(this.scanResult ? 2 : 1);
       } else if (err?.data?.run_id) {
         this.execResult = {
           ...err.data,
@@ -424,10 +465,20 @@ export class KillLockPanel {
         this._setStep(this.scanResult ? 2 : 1);
       }
     } finally {
+      this._stopProgressPolling();
+      this._detachPageHideGuard();
       this.busyExec = false;
       this._activeTaskId = "";
       this._activeAbortCtrl = null;
+      this._teardownAbortedTaskId = "";
       this.render();
+    }
+
+    if (lockConflictErr) {
+      const recovered = await confirmAndTerminateLockConflict(lockConflictErr);
+      if (recovered) {
+        return this.handleExecute({ skipConfirm: true });
+      }
     }
   }
 
@@ -486,14 +537,18 @@ export class KillLockPanel {
 
   async _handleStopGuard() {
     if (!this.busyExec || !this._activeTaskId) return;
+    const taskId = this._activeTaskId;
     if (this.liveProgress) {
       this.liveProgress.cancelling = true;
       this._patchStep3Progress();
     }
-    try {
-      await tasksApi.cancel(this._activeTaskId);
+    const [cancelRes, abortRes] = await Promise.allSettled([
+      tasksApi.cancel(taskId),
+      toolkitApi.abortTask(taskId),
+    ]);
+    if (cancelRes.status === "fulfilled" || abortRes.status === "fulfilled") {
       Toast.info("正在安全停止守护并封存回执…");
-    } catch (_err) {
+    } else {
       this._activeAbortCtrl?.abort();
     }
   }

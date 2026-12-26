@@ -5,10 +5,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import re
+import socket
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from .concurrency import ensure_jvm_thread_attached
 
@@ -154,11 +155,101 @@ class ManagedDbSession:
         self._probe_seq = 0
         self._orig_autocommit: Optional[bool] = None
         self._orig_isolation_level: Any = None
+        self._interrupted: bool = False
+        self._active_cur_lock = threading.Lock()
+        self._active_cursor: Any = None
         self._capture_initial_state()
 
     @property
     def is_thrift(self) -> bool:
         return self._is_thrift
+
+    @property
+    def interrupted(self) -> bool:
+        return self._interrupted
+
+    def interrupt(self) -> bool:
+        """线程安全地中断当前会话正在执行的阻塞 SQL（绝不抛出异常），返回是否已发送中断信号."""
+        self._interrupted = True
+        sent = False
+        try:
+            if self._is_sqlite:
+                interrupt_fn = getattr(self.raw_conn, "interrupt", None)
+                if callable(interrupt_fn):
+                    interrupt_fn()
+                    sent = True
+            elif callable(getattr(self.raw_conn, "cancel", None)):
+                self.raw_conn.cancel()
+                sent = True
+            elif self._is_thrift:
+                sock = getattr(self.raw_conn, "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                        sent = True
+                    except Exception:
+                        pass
+                    try:
+                        sock.close()
+                        sent = True
+                    except Exception:
+                        pass
+                if not sent:
+                    close_sock = getattr(self.raw_conn, "_close_socket_only", None)
+                    if callable(close_sock):
+                        try:
+                            close_sock()
+                            sent = True
+                        except Exception:
+                            pass
+                if not sent:
+                    close_fn = getattr(self.raw_conn, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                            sent = True
+                        except Exception:
+                            pass
+            elif self._is_jdbc:
+                with self._active_cur_lock:
+                    cur = self._active_cursor
+                if cur is not None:
+                    for stmt_attr in ("_prep", "_stmt", "stmt", "statement"):
+                        stmt = getattr(cur, stmt_attr, None)
+                        if stmt is not None and callable(getattr(stmt, "cancel", None)):
+                            try:
+                                stmt.cancel()
+                                sent = True
+                                break
+                            except Exception:
+                                pass
+                    if not sent and callable(getattr(cur, "cancel", None)):
+                        try:
+                            cur.cancel()
+                            sent = True
+                        except Exception:
+                            pass
+                    close_fn = getattr(cur, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                            sent = True
+                        except Exception:
+                            pass
+            else:
+                interrupt_fn = getattr(self.raw_conn, "interrupt", None)
+                if callable(interrupt_fn):
+                    interrupt_fn()
+                    sent = True
+                else:
+                    with self._active_cur_lock:
+                        cur = self._active_cursor
+                    if cur is not None and callable(getattr(cur, "cancel", None)):
+                        cur.cancel()
+                        sent = True
+        except Exception:
+            pass
+        return sent
 
     @staticmethod
     def _format_sql_literal(val: Any) -> str:
@@ -456,24 +547,31 @@ class ManagedDbSession:
 
         cur = self.raw_conn.cursor()
         try:
-            if params is not None:
-                exec_sql = adapt_sql_placeholders(clean_sql, self._param_style)
-                cur.execute(exec_sql, params)
-            else:
-                cur.execute(clean_sql)
-            cols = [str(d[0]) for d in (cur.description or [])]
-            rows = []
-            if fetch == "one":
-                one = cur.fetchone()
-                if one is not None:
-                    rows = [tuple(normalize_db_value(v) for v in one)]
-            elif fetch == "all":
-                raw_rows = cur.fetchall() or []
-                rows = [tuple(normalize_db_value(v) for v in r) for r in raw_rows]
-            raw_rc = getattr(cur, "rowcount", -1)
-            rc = int(raw_rc) if raw_rc is not None else -1
-            elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
-            return SqlExecResult(rowcount=rc, columns=cols, rows=rows, elapsed_ms=elapsed_ms)
+            with self._active_cur_lock:
+                self._active_cursor = cur
+            try:
+                if params is not None:
+                    exec_sql = adapt_sql_placeholders(clean_sql, self._param_style)
+                    cur.execute(exec_sql, params)
+                else:
+                    cur.execute(clean_sql)
+                cols = [str(d[0]) for d in (cur.description or [])]
+                rows = []
+                if fetch == "one":
+                    one = cur.fetchone()
+                    if one is not None:
+                        rows = [tuple(normalize_db_value(v) for v in one)]
+                elif fetch == "all":
+                    raw_rows = cur.fetchall() or []
+                    rows = [tuple(normalize_db_value(v) for v in r) for r in raw_rows]
+                raw_rc = getattr(cur, "rowcount", -1)
+                rc = int(raw_rc) if raw_rc is not None else -1
+                elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+                return SqlExecResult(rowcount=rc, columns=cols, rows=rows, elapsed_ms=elapsed_ms)
+            finally:
+                with self._active_cur_lock:
+                    if self._active_cursor is cur:
+                        self._active_cursor = None
         finally:
             try:
                 cur.close()
@@ -573,7 +671,14 @@ class ManagedDbSession:
         def _extract_from_cursor() -> List[Tuple[str, str]]:
             cur = self.raw_conn.cursor()
             try:
-                cur.execute(clean_sql)
+                with self._active_cur_lock:
+                    self._active_cursor = cur
+                try:
+                    cur.execute(clean_sql)
+                finally:
+                    with self._active_cur_lock:
+                        if self._active_cursor is cur:
+                            self._active_cursor = None
                 # 优先尝试 JDBC ResultSetMetaData 获取精确类型与长度（如 VARCHAR(8)）
                 rs = getattr(cur, "_rs", None)
                 if rs is not None and hasattr(rs, "getMetaData"):
@@ -666,11 +771,14 @@ class TableLockConflictError(RuntimeError):
 
     def __init__(self, message: str, *, locked_tables: Optional[Dict[str, str]] = None) -> None:
         super().__init__(message)
-        self.locked_tables = dict(locked_tables or {})
+        self.locked_tables: Dict[str, str] = dict(locked_tables or {})
+        self.conflict_run_ids: List[str] = sorted(
+            {str(rid).strip() for rid in self.locked_tables.values() if str(rid or "").strip()}
+        )
 
 
 class TableLockRegistry:
-    """进程内 (connection_id, schema.table) 粒度并发写互斥锁注册表."""
+    """进程内 (connection_id, schema.table) 粒度自愈式并发写互斥锁注册表."""
 
     def __init__(self) -> None:
         self._guard = threading.Lock()
@@ -680,24 +788,192 @@ class TableLockRegistry:
     def _norm_key(connection_id: str, fq_table: str) -> Tuple[str, str]:
         return (str(connection_id or "").strip(), str(fq_table or "").strip().lower())
 
-    def acquire_many(self, connection_id: str, fq_tables: Iterable[str], owner_run_id: str) -> List[Tuple[str, str]]:
+    @staticmethod
+    def _safe_pred(fn: Callable[[str], bool], owner_id: str, *, default: bool) -> bool:
+        try:
+            return bool(fn(owner_id))
+        except Exception:
+            return default
+
+    def release_owner(self, owner_run_id: str) -> int:
+        """释放指定 owner_run_id 持有的全部表锁，返回释放数量."""
+        target = str(owner_run_id or "").strip()
+        if not target:
+            return 0
+        with self._guard:
+            to_drop = [k for k, v in self._held.items() if v == target]
+            for k in to_drop:
+                self._held.pop(k, None)
+            return len(to_drop)
+
+    def prune_dead_owners(self, is_alive_fn: Callable[[str], bool]) -> List[str]:
+        """扫描并驱逐所有已失活的占锁者，返回被驱逐的唯一 owner_run_id 列表."""
+        with self._guard:
+            owners = sorted(set(self._held.values()))
+        dead_set = {
+            oid for oid in owners if not self._safe_pred(is_alive_fn, oid, default=True)
+        }
+        if not dead_set:
+            return []
+        evicted_set: set[str] = set()
+        with self._guard:
+            to_drop = [k for k, v in self._held.items() if v in dead_set]
+            for k in to_drop:
+                owner = self._held.pop(k, None)
+                if owner is not None:
+                    evicted_set.add(owner)
+        return sorted(evicted_set)
+
+    def _evict_owners(self, owner_ids: Iterable[str]) -> List[str]:
+        target_set = {str(o).strip() for o in owner_ids if str(o or "").strip()}
+        if not target_set:
+            return []
+        evicted_set: set[str] = set()
+        with self._guard:
+            to_drop = [k for k, v in self._held.items() if v in target_set]
+            for k in to_drop:
+                owner = self._held.pop(k, None)
+                if owner is not None:
+                    evicted_set.add(owner)
+        return sorted(evicted_set)
+
+    def acquire_many(
+        self,
+        connection_id: str,
+        fq_tables: Iterable[str],
+        owner_run_id: str,
+        *,
+        is_alive_fn: Optional[Callable[[str], bool]] = None,
+        is_cancelling_fn: Optional[Callable[[str], bool]] = None,
+        on_interrupt_owner: Optional[Callable[[str], None]] = None,
+        on_reclaim_owner: Optional[Callable[[str], None]] = None,
+        cancel_wait_sec: float = 3.5,
+    ) -> List[Tuple[str, str]]:
         keys = sorted({self._norm_key(connection_id, t) for t in fq_tables if str(t or "").strip()})
         if not keys:
             return []
-        with self._guard:
-            conflicts: Dict[str, str] = {}
-            for k in keys:
-                if k in self._held:
-                    conflicts[k[1]] = self._held[k]
-            if conflicts:
-                detail = ", ".join(f"{tbl}(占用任务 {rid})" for tbl, rid in conflicts.items())
-                raise TableLockConflictError(
-                    f"存在正在执行变更的目标表，为防止锁冲突与脏写已拦截：{detail}",
-                    locked_tables=conflicts,
-                )
-            for k in keys:
-                self._held[k] = owner_run_id
+
+        def _try_acquire_or_conflicts() -> Tuple[bool, Dict[str, str]]:
+            with self._guard:
+                conflicts: Dict[str, str] = {}
+                for k in keys:
+                    existing = self._held.get(k)
+                    if existing is not None and existing != owner_run_id:
+                        conflicts[k[1]] = existing
+                if not conflicts:
+                    for k in keys:
+                        self._held[k] = owner_run_id
+                    return True, {}
+                return False, conflicts
+
+        acquired, conflicts = _try_acquire_or_conflicts()
+        if acquired:
             return keys
+
+        # 第 1 步：驱逐所有已失活的冲突占锁者，并在锁外触发回收回调
+        if is_alive_fn is not None:
+            conflict_owners = sorted(set(conflicts.values()))
+            dead_owners = [
+                oid for oid in conflict_owners if not self._safe_pred(is_alive_fn, oid, default=True)
+            ]
+            if dead_owners:
+                evicted_dead = self._evict_owners(dead_owners)
+                if on_reclaim_owner is not None:
+                    for oid in evicted_dead:
+                        try:
+                            on_reclaim_owner(oid)
+                        except Exception:
+                            pass
+                acquired, conflicts = _try_acquire_or_conflicts()
+                if acquired:
+                    return keys
+
+        # 第 2 步：对正在取消中的冲突占锁者发送中断并短暂轮询等待，超时则强制回收
+        if is_cancelling_fn is not None and conflicts:
+            conflict_owners = sorted(set(conflicts.values()))
+            cancelling_owners = [
+                oid for oid in conflict_owners if self._safe_pred(is_cancelling_fn, oid, default=False)
+            ]
+            if cancelling_owners:
+                cancelling_set = set(cancelling_owners)
+                if on_interrupt_owner is not None:
+                    for oid in cancelling_owners:
+                        try:
+                            on_interrupt_owner(oid)
+                        except Exception:
+                            pass
+
+                deadline = time.monotonic() + max(0.0, float(cancel_wait_sec))
+                while True:
+                    # 若全部目标键均已空闲，直接原子加锁返回
+                    acquired, conflicts = _try_acquire_or_conflicts()
+                    if acquired:
+                        return keys
+
+                    # 若取消中的占锁者已释放全部冲突键，提前结束等待
+                    still_cancelling = {
+                        oid for oid in conflicts.values() if oid in cancelling_set
+                    }
+                    if not still_cancelling:
+                        break
+
+                    # 若其中有占锁者在等待期间已失活，提前驱逐并回收
+                    if is_alive_fn is not None:
+                        newly_dead = [
+                            oid
+                            for oid in sorted(still_cancelling)
+                            if not self._safe_pred(is_alive_fn, oid, default=True)
+                        ]
+                        if newly_dead:
+                            evicted_now = self._evict_owners(newly_dead)
+                            if on_reclaim_owner is not None:
+                                for oid in evicted_now:
+                                    try:
+                                        on_reclaim_owner(oid)
+                                    except Exception:
+                                        pass
+                            acquired, conflicts = _try_acquire_or_conflicts()
+                            if acquired:
+                                return keys
+                            still_cancelling = {
+                                oid for oid in conflicts.values() if oid in cancelling_set
+                            }
+                            if not still_cancelling:
+                                break
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.05, remaining))
+
+                # 超时仍持有锁的取消中占锁者：强制驱逐其全部锁并调用回收回调
+                with self._guard:
+                    stuck_cancelling = sorted(
+                        {
+                            self._held[k]
+                            for k in keys
+                            if k in self._held and self._held[k] in cancelling_set
+                        }
+                    )
+                if stuck_cancelling:
+                    evicted_stuck = self._evict_owners(stuck_cancelling)
+                    if on_reclaim_owner is not None:
+                        for oid in evicted_stuck:
+                            try:
+                                on_reclaim_owner(oid)
+                            except Exception:
+                                pass
+
+        # 第 3 步：最终原子复检——若零冲突则立即加锁，否则抛出结构化冲突异常
+        acquired, final_conflicts = _try_acquire_or_conflicts()
+        if acquired:
+            return keys
+
+        detail = ", ".join(f"{tbl}(占用任务 {rid})" for tbl, rid in final_conflicts.items())
+        raise TableLockConflictError(
+            f"存在正在执行变更的目标表，为防止锁冲突与脏写已拦截：{detail}",
+            locked_tables=final_conflicts,
+        )
 
     def release_many(self, keys: Iterable[Tuple[str, str]], owner_run_id: str) -> None:
         with self._guard:
@@ -743,17 +1019,22 @@ def open_readonly_session(
     connection_id: str,
     *,
     timeout_sec: int = 30,
+    run_handle: Any = None,
 ) -> Iterator[ManagedDbSession]:
-    """打开只读探测会话（优先底座 readonly_session；多线程下自动挂载 JVM 并配置 SQLite busy_timeout）."""
+    """打开只读探测会话（优先底座 readonly_session；多线程下自动挂载 JVM 并注册活跃会话供中断）."""
     ensure_jvm_thread_attached()
     prof = ctx.connection_hub.require_profile(connection_id)
     db_type = str(getattr(prof, "db_type", "") or "").upper()
     with ctx.connection_hub.readonly_session(connection_id, timeout_sec=timeout_sec) as raw_conn:
         _configure_sqlite_connection(raw_conn, timeout_sec=timeout_sec)
         sess = ManagedDbSession(raw_conn, db_type=db_type, writable=False, supports_savepoint=False)
+        if run_handle is not None and callable(getattr(run_handle, "add_session", None)):
+            run_handle.add_session(sess)
         try:
             yield sess
         finally:
+            if run_handle is not None and callable(getattr(run_handle, "remove_session", None)):
+                run_handle.remove_session(sess)
             sess.reset_idle_transaction()
 
 
@@ -764,6 +1045,7 @@ def open_writable_session(
     *,
     timeout_sec: int = 120,
     supports_savepoint: bool = True,
+    run_handle: Any = None,
 ) -> Iterator[ManagedDbSession]:
     """打开可写变更会话（真实 Data.O.G 走 connection_hub.session；离线 SDK 沙箱 SQLite 自动降级本地直连）."""
     ensure_jvm_thread_attached()
@@ -779,9 +1061,13 @@ def open_writable_session(
                 writable=True,
                 supports_savepoint=supports_savepoint,
             )
+            if run_handle is not None and callable(getattr(run_handle, "add_session", None)):
+                run_handle.add_session(sess)
             try:
                 yield sess
             finally:
+                if run_handle is not None and callable(getattr(run_handle, "remove_session", None)):
+                    run_handle.remove_session(sess)
                 sess.cleanup_for_pool()
         return
 
@@ -800,9 +1086,13 @@ def open_writable_session(
             writable=True,
             supports_savepoint=supports_savepoint,
         )
+        if run_handle is not None and callable(getattr(run_handle, "add_session", None)):
+            run_handle.add_session(sess)
         try:
             yield sess
         finally:
+            if run_handle is not None and callable(getattr(run_handle, "remove_session", None)):
+                run_handle.remove_session(sess)
             try:
                 sess.cleanup_for_pool()
             finally:

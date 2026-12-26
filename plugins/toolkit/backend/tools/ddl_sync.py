@@ -18,6 +18,7 @@ import datetime
 import re
 import threading
 import time
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..audit import AuditService
@@ -29,10 +30,14 @@ from ..concurrency import (
     should_stop,
 )
 from ..db_session import (
-    TABLE_LOCK_REGISTRY,
     get_connection_profile_snapshot,
     open_readonly_session,
     open_writable_session,
+)
+from ..run_lifecycle import (
+    RunLifecycleGuard,
+    acquire_table_locks_safely,
+    register_progress_terminator,
 )
 from ..ddl_sanitizer import (
     extract_ddl_column_names,
@@ -557,6 +562,44 @@ class _DdlSyncProgressStore:
             rec["active_tables"] = running_tables
             rec["active_workers"] = len(running_tables)
 
+    def mark_terminal(self, key: str, status: str, message: str = "") -> None:
+        clean_key = str(key or "").strip()
+        if not clean_key:
+            return
+        term_status = str(status or "INTERRUPTED").strip().upper()
+        term_msg = str(message or "").strip() or (
+            "任务已取消" if term_status == "CANCELLED" else "任务已异常中断"
+        )
+        stage_label = (
+            "已取消"
+            if term_status == "CANCELLED"
+            else ("已中断" if term_status == "INTERRUPTED" else f"结束 ({term_status})")
+        )
+        with self._lock:
+            targets: List[Dict[str, Any]] = []
+            direct = self._items.get(clean_key)
+            if direct is not None:
+                targets.append(direct)
+            else:
+                for rec in self._items.values():
+                    if rec.get("run_id") == clean_key or rec.get("task_id") == clean_key:
+                        targets.append(rec)
+            now = time.monotonic()
+            for rec in targets:
+                if str(rec.get("status") or "").upper() != "RUNNING":
+                    continue
+                rec["_ts"] = now
+                rec["status"] = term_status
+                rec["percent"] = 100
+                rec["active_stage"] = stage_label
+                rec["active_tables"] = []
+                rec["active_workers"] = 0
+                for t in rec.get("tables") or []:
+                    if str(t.get("status") or "").upper() in ("RUNNING", "PENDING"):
+                        t["status"] = term_status
+                        t["stage"] = stage_label
+                        t["message"] = term_msg
+
     def get(self, key: str) -> Optional[Dict[str, Any]]:
         if not key:
             return None
@@ -574,6 +617,7 @@ class _DdlSyncProgressStore:
 
 
 DDL_SYNC_PROGRESS_STORE = _DdlSyncProgressStore()
+register_progress_terminator(DDL_SYNC_PROGRESS_STORE.mark_terminal)
 
 
 class DdlSyncTool(BaseTool):
@@ -585,7 +629,7 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.3.0",
+            version="1.3.1",
             summary=(
                 "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS / 星环 Inceptor / ArgoDB 跨库直连同步与离线快照搬迁、"
                 "目标缺表自动新建、63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"
@@ -642,6 +686,7 @@ class DdlSyncTool(BaseTool):
         options: Dict[str, Any],
         progress_cb: Optional[Callable[..., None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        run_handle: Any = None,
         on_resolved: Optional[Callable[[Dict[str, Any], List[Tuple[str, str]], int, str], None]] = None,
         on_table_start: Optional[Callable[[int, str, str], None]] = None,
         on_table_done: Optional[Callable[[int, str, str, bool, str], None]] = None,
@@ -652,7 +697,12 @@ class DdlSyncTool(BaseTool):
         if not src_dialect.capabilities.supports_ddl_extract:
             raise ValueError(f"源数据源方言 [{src_dialect.capabilities.display_name}] 暂不支持结构化 DDL 提取")
 
-        with open_readonly_session(ctx, source_connection_id, timeout_sec=60) as sess:
+        def _is_ext_cancelled() -> bool:
+            if run_handle is not None and (run_handle.cancel_event.is_set() or run_handle.reclaimed):
+                return True
+            return bool(cancel_check and cancel_check())
+
+        with open_readonly_session(ctx, source_connection_id, timeout_sec=60, run_handle=run_handle) as sess:
             src_dialect.probe_runtime_mode(sess)
             src_env = src_dialect.probe_ddl_env(sess)
             cur_schema = src_dialect.get_current_schema(sess)
@@ -732,14 +782,14 @@ class DdlSyncTool(BaseTool):
         if on_resolved:
             on_resolved(src_snap, filtered_tables, ext_workers, ext_note)
 
-        if cancel_check and cancel_check():
+        if _is_ext_cancelled():
             raise RuntimeError("提取已取消")
         if not filtered_tables:
             return src_snap, src_env, [], []
 
         @contextlib.contextmanager
         def _extract_session_factory():
-            with open_readonly_session(ctx, source_connection_id, timeout_sec=60) as w_sess:
+            with open_readonly_session(ctx, source_connection_id, timeout_sec=60, run_handle=run_handle) as w_sess:
                 w_dialect = create_dialect_adapter(
                     src_snap["db_type"],
                     default_schema=src_snap["default_schema"],
@@ -764,8 +814,12 @@ class DdlSyncTool(BaseTool):
             idx: int,
             pair: Tuple[str, str],
             sess_pair: Tuple[Any, Any],
-        ) -> Tuple[bool, Dict[str, Any]]:
+        ) -> Optional[Tuple[bool, Dict[str, Any]]]:
             nonlocal prog_done
+            if _is_ext_cancelled():
+                return None
+            if run_handle is not None:
+                run_handle.touch()
             sch, tbl = pair
             w_sess, w_dialect = sess_pair
             if on_table_start:
@@ -777,6 +831,8 @@ class DdlSyncTool(BaseTool):
                     on_table_done(idx, sch, tbl, True, msg)
                 outcome: Tuple[bool, Dict[str, Any]] = (True, item)
             except Exception as exc:
+                if _is_ext_cancelled():
+                    return None
                 err_obj = {
                     "schema_name": sch,
                     "table_name": tbl,
@@ -787,6 +843,8 @@ class DdlSyncTool(BaseTool):
                     on_table_done(idx, sch, tbl, False, str(exc))
                 outcome = (False, err_obj)
 
+            if run_handle is not None:
+                run_handle.touch()
             if progress_cb:
                 with prog_lock:
                     prog_done += 1
@@ -800,9 +858,10 @@ class DdlSyncTool(BaseTool):
             max_workers=ext_workers,
             session_factory=_extract_session_factory,
             worker_fn=_extract_one,
-            cancel_check=cancel_check,
+            cancel_check=_is_ext_cancelled,
+            run_handle=run_handle,
         )
-        if cancel_check and cancel_check():
+        if _is_ext_cancelled():
             raise RuntimeError("提取已取消")
 
         extracted: List[Dict[str, Any]] = []
@@ -1396,56 +1455,97 @@ class DdlSyncTool(BaseTool):
         progress_cb: Optional[Callable[..., None]],
         cancel_check: Optional[Callable[[], bool]],
     ) -> Dict[str, Any]:
+        src_snap_init = get_connection_profile_snapshot(ctx, src_conn_id)
+        src_dialect_init = create_dialect_adapter(
+            src_snap_init["db_type"], default_schema=src_snap_init["default_schema"]
+        )
+        if not src_dialect_init.capabilities.supports_ddl_extract:
+            raise ValueError(f"源数据源方言 [{src_dialect_init.capabilities.display_name}] 暂不支持结构化 DDL 提取")
+
+        run_id = f"RUN-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        prog_key = str(task_id or run_id).strip()
+        task_progress = getattr(ctx, "task_progress", None)
         ext_eff_box = [1]
         ext_note_box = [""]
         progress_inited = [False]
 
-        def _on_ext_resolved(
-            resolved_src_snap: Dict[str, Any],
-            filtered_tables: List[Tuple[str, str]],
-            eff_w: int,
-            c_note: str,
-        ) -> None:
-            ext_eff_box[0] = int(eff_w)
-            ext_note_box[0] = str(c_note or "")
-            fqs = [f"{s}.{t}" if s else t for s, t in filtered_tables]
-            DDL_SYNC_PROGRESS_STORE.init_run(
-                task_id,
-                run_id="",
-                mode="extract_only",
-                connection_label=resolved_src_snap["connection_name"],
-                tables=fqs,
-                requested_concurrency=int(options["concurrency"]),
-                concurrency=int(eff_w),
-                concurrency_note=str(c_note or ""),
-            )
-            progress_inited[0] = True
-
-        def _on_ext_start(idx: int, sch: str, tbl: str) -> None:
-            fq = f"{sch}.{tbl}" if sch else tbl
-            DDL_SYNC_PROGRESS_STORE.update(
-                task_id,
-                active_table=fq,
-                active_stage="提取结构",
-                active_phase_idx=0,
-                table_idx=idx,
-                table_patch={"status": "RUNNING", "stage": "提取结构", "message": "正在提取结构…"},
-            )
-
-        def _on_ext_done(idx: int, _sch: str, _tbl: str, ok_flag: bool, msg: str) -> None:
-            DDL_SYNC_PROGRESS_STORE.update(
-                task_id,
-                done_steps_delta=1,
-                table_idx=idx,
-                table_patch={
-                    "status": "SUCCESS" if ok_flag else "FAILED",
-                    "stage": "",
-                    "action_kind": "EXTRACT",
-                    "message": msg,
+        with RunLifecycleGuard(
+            store=ctx.store,
+            run_id=run_id,
+            task_id=prog_key,
+            tool_id=self.descriptor.tool_id,
+            connection_id=src_conn_id,
+            tables=(),
+            task_progress=task_progress,
+            cancel_check=cancel_check,
+        ) as guard:
+            audit.create_run(
+                run_id=run_id,
+                tool_id=self.descriptor.tool_id,
+                tool_version=self.descriptor.version,
+                connection_id=src_conn_id,
+                connection_name=src_snap_init["connection_name"],
+                db_type=src_snap_init["db_type"],
+                connection_target_snapshot=src_snap_init["target_snapshot"],
+                params={
+                    "mode": "extract_only",
+                    "source_connection_id": src_conn_id,
+                    "selected_tables": params.get("selected_tables") or [],
+                    "table_patterns": str(params.get("table_patterns") or ""),
                 },
+                options=options,
+                task_id=prog_key,
+                parent_run_id=str(params.get("parent_run_id") or ""),
             )
 
-        try:
+            def _on_ext_resolved(
+                resolved_src_snap: Dict[str, Any],
+                filtered_tables: List[Tuple[str, str]],
+                eff_w: int,
+                c_note: str,
+            ) -> None:
+                guard.touch()
+                ext_eff_box[0] = int(eff_w)
+                ext_note_box[0] = str(c_note or "")
+                fqs = [f"{s}.{t}" if s else t for s, t in filtered_tables]
+                DDL_SYNC_PROGRESS_STORE.init_run(
+                    prog_key,
+                    run_id=run_id,
+                    mode="extract_only",
+                    connection_label=resolved_src_snap["connection_name"],
+                    tables=fqs,
+                    requested_concurrency=int(options["concurrency"]),
+                    concurrency=int(eff_w),
+                    concurrency_note=str(c_note or ""),
+                )
+                progress_inited[0] = True
+
+            def _on_ext_start(idx: int, sch: str, tbl: str) -> None:
+                guard.touch()
+                fq = f"{sch}.{tbl}" if sch else tbl
+                DDL_SYNC_PROGRESS_STORE.update(
+                    prog_key,
+                    active_table=fq,
+                    active_stage="提取结构",
+                    active_phase_idx=0,
+                    table_idx=idx,
+                    table_patch={"status": "RUNNING", "stage": "提取结构", "message": "正在提取结构…"},
+                )
+
+            def _on_ext_done(idx: int, _sch: str, _tbl: str, ok_flag: bool, msg: str) -> None:
+                guard.touch()
+                DDL_SYNC_PROGRESS_STORE.update(
+                    prog_key,
+                    done_steps_delta=1,
+                    table_idx=idx,
+                    table_patch={
+                        "status": "SUCCESS" if ok_flag else "FAILED",
+                        "stage": "",
+                        "action_kind": "EXTRACT",
+                        "message": msg,
+                    },
+                )
+
             src_snap, src_env, extracted, extract_errors = self._extract_source_items(
                 ctx,
                 source_connection_id=src_conn_id,
@@ -1453,257 +1553,234 @@ class DdlSyncTool(BaseTool):
                 table_patterns=str(params.get("table_patterns") or ""),
                 options=options,
                 progress_cb=progress_cb,
-                cancel_check=cancel_check,
+                cancel_check=guard.is_cancelled,
+                run_handle=guard.handle,
                 on_resolved=_on_ext_resolved,
                 on_table_start=_on_ext_start,
                 on_table_done=_on_ext_done,
             )
-        except Exception:
-            if progress_inited[0]:
-                is_cancel = bool(cancel_check and cancel_check())
-                term_status = "CANCELLED" if is_cancel else "FAILED"
-                DDL_SYNC_PROGRESS_STORE.finalize_pending(
-                    task_id,
-                    status=term_status,
-                    message="任务已取消" if is_cancel else "提取异常中断",
+
+            ext_eff = ext_eff_box[0]
+            ext_note = ext_note_box[0]
+
+            all_fqs = [f"{it['schema_name']}.{it['table_name']}" for it in extracted] + [e["fq_name"] for e in extract_errors]
+            if not progress_inited[0]:
+                DDL_SYNC_PROGRESS_STORE.init_run(
+                    prog_key,
+                    run_id=run_id,
+                    mode="extract_only",
+                    connection_label=src_snap["connection_name"],
+                    tables=all_fqs,
+                    requested_concurrency=int(options["concurrency"]),
+                    concurrency=ext_eff,
+                    concurrency_note=ext_note,
                 )
-                DDL_SYNC_PROGRESS_STORE.update(task_id, percent=100, status=term_status)
-            raise
+            else:
+                DDL_SYNC_PROGRESS_STORE.update(prog_key, run_id=run_id)
 
-        ext_eff = ext_eff_box[0]
-        ext_note = ext_note_box[0]
+            seq = 0
+            table_results: List[Dict[str, Any]] = []
+            detail_lines: List[str] = []
 
-        run_id = audit.create_run(
-            tool_id=self.descriptor.tool_id,
-            tool_version=self.descriptor.version,
-            connection_id=src_conn_id,
-            connection_name=src_snap["connection_name"],
-            db_type=src_snap["db_type"],
-            connection_target_snapshot=src_snap["target_snapshot"],
-            params={
+            for idx, it in enumerate(extracted):
+                seq += 1
+                fq = f"{it['schema_name']}.{it['table_name']}" if it.get("schema_name") else it["table_name"]
+                msg = f"{it['col_count']} 列 · {it['storage_type']} · {it['dist_type']} · {it['part_type']}"
+                audit.append_item(
+                    run_id=run_id,
+                    seq=seq,
+                    schema_name=it["schema_name"],
+                    table_name=it["table_name"],
+                    phase="TABLE_SUMMARY",
+                    action_type="EXTRACT_DDL",
+                    status="SUCCESS",
+                    affected_rows=int(it.get("col_count") or 0),
+                    duration_ms=0,
+                    executed_sql=it["ddl_content"],
+                    error_message=msg,
+                )
+                table_results.append(
+                    {
+                        "fq_name": fq,
+                        "schema_name": it["schema_name"],
+                        "table_name": it["table_name"],
+                        "status": "SUCCESS",
+                        "action_kind": "EXTRACT",
+                        "col_count": it["col_count"],
+                        "restored_rows": 0,
+                        "backup_name": "",
+                        "duration_ms": 0,
+                        "message": msg,
+                    }
+                )
+                detail_lines.append(
+                    f"  [导出成功] {fq:<36} | 字段: {it['col_count']:<4} | {it['storage_type']} | {it['dist_type']} | {it['part_type']}"
+                )
+                if not progress_inited[0]:
+                    DDL_SYNC_PROGRESS_STORE.update(
+                        prog_key,
+                        percent=int(80 * (idx + 1) / max(1, len(all_fqs))),
+                        done_steps=idx + 1,
+                        active_table=fq,
+                        active_stage="提取结构",
+                        active_phase_idx=0,
+                        table_idx=idx,
+                        table_patch={"status": "SUCCESS", "stage": "", "action_kind": "EXTRACT", "message": msg},
+                    )
+
+            for err_i, err in enumerate(extract_errors):
+                seq += 1
+                audit.append_item(
+                    run_id=run_id,
+                    seq=seq,
+                    schema_name=err["schema_name"],
+                    table_name=err["table_name"],
+                    phase="TABLE_SUMMARY",
+                    action_type="EXTRACT_DDL",
+                    status="FAILED",
+                    affected_rows=0,
+                    duration_ms=0,
+                    executed_sql="",
+                    error_message=err["error"],
+                )
+                table_results.append(
+                    {
+                        "fq_name": err["fq_name"],
+                        "schema_name": err["schema_name"],
+                        "table_name": err["table_name"],
+                        "status": "FAILED",
+                        "action_kind": "EXTRACT",
+                        "col_count": 0,
+                        "restored_rows": 0,
+                        "backup_name": "",
+                        "duration_ms": 0,
+                        "message": err["error"],
+                    }
+                )
+                detail_lines.append(f"  [导出失败] {err['fq_name']:<36} | 原因: {err['error']}")
+                if not progress_inited[0]:
+                    DDL_SYNC_PROGRESS_STORE.update(
+                        prog_key,
+                        table_idx=len(extracted) + err_i,
+                        table_patch={"status": "FAILED", "stage": "", "message": err["error"]},
+                    )
+
+            snapshot_id = ""
+            snapshot_name = ""
+            if options.get("save_snapshot", True) and extracted:
+                guard.touch()
+                DDL_SYNC_PROGRESS_STORE.update(prog_key, percent=92, active_stage="保存快照", active_phase_idx=1)
+                default_snap_name = options.get("snapshot_name") or (
+                    f"{src_snap['connection_name']}_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}"
+                )
+                saved = DdlSnapshotService(ctx.store).save_snapshot(
+                    name=default_snap_name,
+                    items=extracted,
+                    source_connection_id=src_conn_id,
+                    source_connection_name=src_snap["connection_name"],
+                    source_db_type=src_snap["db_type"],
+                    source_env_label=src_env.get("env_name") or src_snap["db_type"],
+                    notes=f"由审计批次 {run_id} 提取生成",
+                )
+                snapshot_id = saved["snapshot_id"]
+                snapshot_name = saved["name"]
+
+            duration_ms = int(round((time.perf_counter() - t_start) * 1000.0))
+            if guard.handle.cancel_event.is_set() or guard.handle.reclaimed:
+                final_status = "CANCELLED"
+            elif extracted and not extract_errors:
+                final_status = "SUCCESS"
+            elif extracted and extract_errors:
+                final_status = "PARTIAL"
+            elif not extracted and not extract_errors:
+                final_status = "SKIPPED"
+            else:
+                final_status = "FAILED"
+
+            report_lines = [
+                "================================================================================",
+                "                     【表结构同步报告 - EXPORT 导出完成】                       ",
+                "================================================================================",
+                f"  当前环境 : {src_env.get('env_name') or src_snap['db_type']}",
+                f"  并发线程 : {_format_concurrency_desc(ext_eff, ext_note)}",
+                f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                f"  快照存档 : {snapshot_name or '-'} ({snapshot_id or '未存档'})",
+                f"  统计汇总 : 共扫描 {len(all_fqs)} 张表 | 成功导出 {len(extracted)} 张 | 失败 {len(extract_errors)} 张",
+                "--------------------------------------------------------------------------------",
+                "【明细列表】:",
+                *(detail_lines if detail_lines else ["  (未匹配到任何符合条件的表)"]),
+                "================================================================================",
+            ]
+            report_text = "\n".join(report_lines)
+
+            fk_cnt = sum(1 for it in extracted if it.get("has_fk"))
+            part_cnt = sum(1 for it in extracted if it.get("is_partitioned"))
+            plan_snapshot = {
                 "mode": "extract_only",
-                "source_connection_id": src_conn_id,
-                "selected_tables": params.get("selected_tables") or [],
-                "table_patterns": str(params.get("table_patterns") or ""),
-            },
-            options=options,
-            task_id=task_id,
-            parent_run_id=str(params.get("parent_run_id") or ""),
-        )
-
-        all_fqs = [f"{it['schema_name']}.{it['table_name']}" for it in extracted] + [e["fq_name"] for e in extract_errors]
-        if not progress_inited[0]:
-            DDL_SYNC_PROGRESS_STORE.init_run(
-                task_id,
-                run_id=run_id,
-                mode="extract_only",
-                connection_label=src_snap["connection_name"],
-                tables=all_fqs,
-                requested_concurrency=int(options["concurrency"]),
-                concurrency=ext_eff,
-                concurrency_note=ext_note,
-            )
-        else:
-            DDL_SYNC_PROGRESS_STORE.update(task_id, run_id=run_id)
-
-        seq = 0
-        table_results: List[Dict[str, Any]] = []
-        detail_lines: List[str] = []
-
-        for idx, it in enumerate(extracted):
-            seq += 1
-            fq = f"{it['schema_name']}.{it['table_name']}" if it.get("schema_name") else it["table_name"]
-            msg = f"{it['col_count']} 列 · {it['storage_type']} · {it['dist_type']} · {it['part_type']}"
-            audit.append_item(
-                run_id=run_id,
-                seq=seq,
-                schema_name=it["schema_name"],
-                table_name=it["table_name"],
-                phase="TABLE_SUMMARY",
-                action_type="EXTRACT_DDL",
-                status="SUCCESS",
-                affected_rows=int(it.get("col_count") or 0),
-                duration_ms=0,
-                executed_sql=it["ddl_content"],
-                error_message=msg,
-            )
-            table_results.append(
-                {
-                    "fq_name": fq,
-                    "schema_name": it["schema_name"],
-                    "table_name": it["table_name"],
-                    "status": "SUCCESS",
-                    "action_kind": "EXTRACT",
-                    "col_count": it["col_count"],
-                    "restored_rows": 0,
-                    "backup_name": "",
-                    "duration_ms": 0,
-                    "message": msg,
-                }
-            )
-            detail_lines.append(
-                f"  [导出成功] {fq:<36} | 字段: {it['col_count']:<4} | {it['storage_type']} | {it['dist_type']} | {it['part_type']}"
-            )
-            if not progress_inited[0]:
-                DDL_SYNC_PROGRESS_STORE.update(
-                    task_id,
-                    percent=int(80 * (idx + 1) / max(1, len(all_fqs))),
-                    done_steps=idx + 1,
-                    active_table=fq,
-                    active_stage="提取结构",
-                    active_phase_idx=0,
-                    table_idx=idx,
-                    table_patch={"status": "SUCCESS", "stage": "", "action_kind": "EXTRACT", "message": msg},
-                )
-
-        for err_i, err in enumerate(extract_errors):
-            seq += 1
-            audit.append_item(
-                run_id=run_id,
-                seq=seq,
-                schema_name=err["schema_name"],
-                table_name=err["table_name"],
-                phase="TABLE_SUMMARY",
-                action_type="EXTRACT_DDL",
-                status="FAILED",
-                affected_rows=0,
-                duration_ms=0,
-                executed_sql="",
-                error_message=err["error"],
-            )
-            table_results.append(
-                {
-                    "fq_name": err["fq_name"],
-                    "schema_name": err["schema_name"],
-                    "table_name": err["table_name"],
-                    "status": "FAILED",
-                    "action_kind": "EXTRACT",
-                    "col_count": 0,
-                    "restored_rows": 0,
-                    "backup_name": "",
-                    "duration_ms": 0,
-                    "message": err["error"],
-                }
-            )
-            detail_lines.append(f"  [导出失败] {err['fq_name']:<36} | 原因: {err['error']}")
-            if not progress_inited[0]:
-                DDL_SYNC_PROGRESS_STORE.update(
-                    task_id,
-                    table_idx=len(extracted) + err_i,
-                    table_patch={"status": "FAILED", "stage": "", "message": err["error"]},
-                )
-
-        snapshot_id = ""
-        snapshot_name = ""
-        if options.get("save_snapshot", True) and extracted:
-            DDL_SYNC_PROGRESS_STORE.update(task_id, percent=92, active_stage="保存快照", active_phase_idx=1)
-            default_snap_name = options.get("snapshot_name") or (
-                f"{src_snap['connection_name']}_{datetime.datetime.now().strftime('%Y%m%d_%H%M')}"
-            )
-            saved = DdlSnapshotService(ctx.store).save_snapshot(
-                name=default_snap_name,
-                items=extracted,
-                source_connection_id=src_conn_id,
-                source_connection_name=src_snap["connection_name"],
-                source_db_type=src_snap["db_type"],
-                source_env_label=src_env.get("env_name") or src_snap["db_type"],
-                notes=f"由审计批次 {run_id} 提取生成",
-            )
-            snapshot_id = saved["snapshot_id"]
-            snapshot_name = saved["name"]
-
-        duration_ms = int(round((time.perf_counter() - t_start) * 1000.0))
-        if extracted and not extract_errors:
-            final_status = "SUCCESS"
-        elif extracted and extract_errors:
-            final_status = "PARTIAL"
-        elif not extracted and not extract_errors:
-            final_status = "SKIPPED"
-        else:
-            final_status = "FAILED"
-
-        report_lines = [
-            "================================================================================",
-            "                     【表结构同步报告 - EXPORT 导出完成】                       ",
-            "================================================================================",
-            f"  当前环境 : {src_env.get('env_name') or src_snap['db_type']}",
-            f"  并发线程 : {_format_concurrency_desc(ext_eff, ext_note)}",
-            f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            f"  快照存档 : {snapshot_name or '-'} ({snapshot_id or '未存档'})",
-            f"  统计汇总 : 共扫描 {len(all_fqs)} 张表 | 成功导出 {len(extracted)} 张 | 失败 {len(extract_errors)} 张",
-            "--------------------------------------------------------------------------------",
-            "【明细列表】:",
-            *(detail_lines if detail_lines else ["  (未匹配到任何符合条件的表)"]),
-            "================================================================================",
-        ]
-        report_text = "\n".join(report_lines)
-
-        fk_cnt = sum(1 for it in extracted if it.get("has_fk"))
-        part_cnt = sum(1 for it in extracted if it.get("is_partitioned"))
-        plan_snapshot = {
-            "mode": "extract_only",
-            "source_connection_name": src_snap["connection_name"],
-            "target_connection_name": "",
-            "dialect_direction": f"{src_snap['db_type']} → 快照导出",
-            "snapshot_id": snapshot_id,
-            "snapshot_name": snapshot_name,
-            "requested_concurrency": int(options["concurrency"]),
-            "effective_concurrency": int(ext_eff),
-            "concurrency_note": ext_note,
-            "extracted_count": len(extracted),
-            "partitioned_count": part_cnt,
-            "fk_total": fk_cnt,
-            "created_count": 0,
-            "rebuilt_count": 0,
-            "backed_up_count": 0,
-            "restored_tables_count": 0,
-            "restored_rows": 0,
-            "fk_succeeded": 0,
-            "fk_failed": 0,
-        }
-        final_run = audit.finalize_run(
-            run_id,
-            status=final_status,
-            matched_tables=len(all_fqs),
-            succeeded_tables=len(extracted),
-            failed_tables=len(extract_errors),
-            skipped_tables=0,
-            duration_ms=duration_ms,
-            report_text=report_text,
-            plan_snapshot=plan_snapshot,
-        )
-        DDL_SYNC_PROGRESS_STORE.update(task_id, percent=100, done_steps=len(all_fqs), status=final_status)
-
-        return {
-            "ok": True,
-            "tool_id": self.descriptor.tool_id,
-            "mode": "extract_only",
-            "run_id": run_id,
-            "status": final_status,
-            "snapshot_id": snapshot_id,
-            "snapshot_name": snapshot_name,
-            "connection_name": src_snap["connection_name"],
-            "dialect_direction": plan_snapshot["dialect_direction"],
-            "audit_digest": final_run.get("audit_digest") or "",
-            "digest_valid": True,
-            "report_text": report_text,
-            "message": f"已提取 {len(extracted)} 张表结构" + (f"并存档快照 {snapshot_name}" if snapshot_id else ""),
-            "summary": {
-                "matched_tables": len(all_fqs),
-                "succeeded_tables": len(extracted),
-                "failed_tables": len(extract_errors),
-                "skipped_tables": 0,
-                "partitioned_count": part_cnt,
-                "fk_total": fk_cnt,
-                "duration_ms": duration_ms,
-                "source_db_type": src_snap["db_type"],
+                "source_connection_name": src_snap["connection_name"],
+                "target_connection_name": "",
+                "dialect_direction": f"{src_snap['db_type']} → 快照导出",
+                "snapshot_id": snapshot_id,
+                "snapshot_name": snapshot_name,
                 "requested_concurrency": int(options["concurrency"]),
                 "effective_concurrency": int(ext_eff),
                 "concurrency_note": ext_note,
-            },
-            "tables": table_results,
-            "failed_tables": [e["fq_name"] for e in extract_errors],
-        }
+                "extracted_count": len(extracted),
+                "partitioned_count": part_cnt,
+                "fk_total": fk_cnt,
+                "created_count": 0,
+                "rebuilt_count": 0,
+                "backed_up_count": 0,
+                "restored_tables_count": 0,
+                "restored_rows": 0,
+                "fk_succeeded": 0,
+                "fk_failed": 0,
+            }
+            final_run = audit.finalize_run(
+                run_id,
+                status=final_status,
+                matched_tables=len(all_fqs),
+                succeeded_tables=len(extracted),
+                failed_tables=len(extract_errors),
+                skipped_tables=0,
+                duration_ms=duration_ms,
+                report_text=report_text,
+                plan_snapshot=plan_snapshot,
+            )
+            guard.mark_finalized()
+            if not guard.handle.reclaimed:
+                DDL_SYNC_PROGRESS_STORE.update(prog_key, percent=100, done_steps=len(all_fqs), status=final_status)
+
+            return {
+                "ok": True,
+                "tool_id": self.descriptor.tool_id,
+                "mode": "extract_only",
+                "run_id": run_id,
+                "status": str(final_run.get("status") or final_status),
+                "snapshot_id": snapshot_id,
+                "snapshot_name": snapshot_name,
+                "connection_name": src_snap["connection_name"],
+                "dialect_direction": plan_snapshot["dialect_direction"],
+                "audit_digest": final_run.get("audit_digest") or "",
+                "digest_valid": True,
+                "report_text": report_text,
+                "message": f"已提取 {len(extracted)} 张表结构" + (f"并存档快照 {snapshot_name}" if snapshot_id else ""),
+                "summary": {
+                    "matched_tables": len(all_fqs),
+                    "succeeded_tables": len(extracted),
+                    "failed_tables": len(extract_errors),
+                    "skipped_tables": 0,
+                    "partitioned_count": part_cnt,
+                    "fk_total": fk_cnt,
+                    "duration_ms": duration_ms,
+                    "source_db_type": src_snap["db_type"],
+                    "requested_concurrency": int(options["concurrency"]),
+                    "effective_concurrency": int(ext_eff),
+                    "concurrency_note": ext_note,
+                },
+                "tables": table_results,
+                "failed_tables": [e["fq_name"] for e in extract_errors],
+            }
 
     def _execute_sync_or_restore(
         self,
@@ -1753,102 +1830,121 @@ class DdlSyncTool(BaseTool):
             writable=True,
         )
 
-        # 申请目标表级并发互斥锁
-        lock_owner = f"DDL-{task_id or int(time.time())}"
+        # 统一以 run_id 作为表级并发互斥锁 owner，并在创建 RUNNING 主单前安全清理失活/中止中旧锁
+        run_id = f"RUN-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        prog_key = str(task_id or run_id).strip()
+        task_progress = getattr(ctx, "task_progress", None)
         lock_targets = [
             f"{options['target_schema_override'] or it['schema_name']}.{it['table_name']}"
             for it in source_items
         ]
-        held_locks = TABLE_LOCK_REGISTRY.acquire_many(tgt_conn_id, lock_targets, lock_owner)
-
-        run_id = audit.create_run(
-            tool_id=self.descriptor.tool_id,
-            tool_version=self.descriptor.version,
-            connection_id=src_conn_id or tgt_conn_id,
-            connection_name=src_label if mode == "direct_sync" else tgt_snap["connection_name"],
-            db_type=tgt_snap["db_type"],
-            connection_target_snapshot=f"{src_label} -> {tgt_snap['target_snapshot']}",
-            target_connection_id=tgt_conn_id,
-            target_connection_name=tgt_snap["connection_name"],
-            params={
-                "mode": mode,
-                "source_connection_id": src_conn_id,
-                "target_connection_id": tgt_conn_id,
-                "snapshot_id": str(params.get("snapshot_id") or ""),
-                "selected_tables": params.get("selected_tables") or [],
-                "table_patterns": str(params.get("table_patterns") or ""),
-            },
-            options=options,
-            task_id=task_id,
-            parent_run_id=str(params.get("parent_run_id") or ""),
+        held_locks = acquire_table_locks_safely(
+            ctx.store,
+            tgt_conn_id,
+            lock_targets,
+            run_id,
+            task_progress=task_progress,
         )
 
-        target_fqs = [
-            (
-                f"{options['target_schema_override'] or it.get('schema_name')}.{it['table_name']}"
-                if (options["target_schema_override"] or it.get("schema_name"))
-                else str(it["table_name"])
-            )
-            for it in source_items
-        ]
-        DDL_SYNC_PROGRESS_STORE.init_run(
-            task_id,
+        with RunLifecycleGuard(
+            store=ctx.store,
             run_id=run_id,
-            mode=mode,
-            connection_label=f"{src_label} → {tgt_snap['connection_name']}",
-            tables=target_fqs,
-            requested_concurrency=int(options["concurrency"]),
-            concurrency=int(eff_workers),
-            concurrency_note=conc_note,
-        )
+            task_id=prog_key,
+            tool_id=self.descriptor.tool_id,
+            connection_id=tgt_conn_id,
+            tables=lock_targets,
+            task_progress=task_progress,
+            cancel_check=cancel_check,
+            acquired_locks=held_locks,
+        ) as guard:
+            audit.create_run(
+                run_id=run_id,
+                tool_id=self.descriptor.tool_id,
+                tool_version=self.descriptor.version,
+                connection_id=src_conn_id or tgt_conn_id,
+                connection_name=src_label if mode == "direct_sync" else tgt_snap["connection_name"],
+                db_type=tgt_snap["db_type"],
+                connection_target_snapshot=f"{src_label} -> {tgt_snap['target_snapshot']}",
+                target_connection_id=tgt_conn_id,
+                target_connection_name=tgt_snap["connection_name"],
+                params={
+                    "mode": mode,
+                    "source_connection_id": src_conn_id,
+                    "target_connection_id": tgt_conn_id,
+                    "snapshot_id": str(params.get("snapshot_id") or ""),
+                    "selected_tables": params.get("selected_tables") or [],
+                    "table_patterns": str(params.get("table_patterns") or ""),
+                },
+                options=options,
+                task_id=prog_key,
+                parent_run_id=str(params.get("parent_run_id") or ""),
+            )
 
-        bak_suffix = "_bak_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        seq_lock = threading.Lock()
-        seq = 0
+            target_fqs = [
+                (
+                    f"{options['target_schema_override'] or it.get('schema_name')}.{it['table_name']}"
+                    if (options["target_schema_override"] or it.get("schema_name"))
+                    else str(it["table_name"])
+                )
+                for it in source_items
+            ]
+            DDL_SYNC_PROGRESS_STORE.init_run(
+                prog_key,
+                run_id=run_id,
+                mode=mode,
+                connection_label=f"{src_label} → {tgt_snap['connection_name']}",
+                tables=target_fqs,
+                requested_concurrency=int(options["concurrency"]),
+                concurrency=int(eff_workers),
+                concurrency_note=conc_note,
+            )
 
-        def _next_seq() -> int:
-            nonlocal seq
-            with seq_lock:
-                seq += 1
-                return seq
+            bak_suffix = "_bak_" + datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            seq_lock = threading.Lock()
+            seq = 0
 
-        stop_event = threading.Event()
-        cancel_lock = threading.Lock()
-        cancelled = False
+            def _next_seq() -> int:
+                nonlocal seq
+                with seq_lock:
+                    seq += 1
+                    return seq
 
-        def _mark_cancelled() -> None:
-            nonlocal cancelled
-            with cancel_lock:
-                cancelled = True
-            stop_event.set()
+            stop_event = threading.Event()
+            cancel_lock = threading.Lock()
+            cancelled = False
 
-        def _check_cancelled() -> bool:
-            with cancel_lock:
-                if cancelled:
+            def _mark_cancelled() -> None:
+                nonlocal cancelled
+                with cancel_lock:
+                    cancelled = True
+                stop_event.set()
+
+            def _check_cancelled() -> bool:
+                with cancel_lock:
+                    if cancelled:
+                        return True
+                if guard.handle.cancel_event.is_set() or guard.handle.reclaimed or guard.is_cancelled():
+                    _mark_cancelled()
                     return True
-            if cancel_check and cancel_check():
-                _mark_cancelled()
-                return True
-            return False
+                return False
 
-        created_cnt = 0
-        rebuilt_cnt = 0
-        backed_up_cnt = 0
-        restored_tbl_cnt = 0
-        total_restored_rows = 0
-        skipped_cnt = 0
-        failed_cnt = len(extract_errors)
-        table_results: List[Dict[str, Any]] = []
-        backup_tables_meta: List[Dict[str, Any]] = []
-        detail_lines: List[str] = []
-        failed_table_names: List[str] = [e["fq_name"] for e in extract_errors]
-        deferred_fk_queue: List[Tuple[str, str, str]] = []  # (schema, fq, fk_sql)
-        fk_total = 0
-        fk_succ = 0
-        fk_fail = 0
-        tgt_env: Dict[str, Any] = {}
+            created_cnt = 0
+            rebuilt_cnt = 0
+            backed_up_cnt = 0
+            restored_tbl_cnt = 0
+            total_restored_rows = 0
+            skipped_cnt = 0
+            failed_cnt = len(extract_errors)
+            table_results: List[Dict[str, Any]] = []
+            backup_tables_meta: List[Dict[str, Any]] = []
+            detail_lines: List[str] = []
+            failed_table_names: List[str] = [e["fq_name"] for e in extract_errors]
+            deferred_fk_queue: List[Tuple[str, str, str]] = []  # (schema, fq, fk_sql)
+            fk_total = 0
+            fk_succ = 0
+            fk_fail = 0
+            tgt_env: Dict[str, Any] = {}
 
-        try:
             # Phase 0 (单会话预探查 + 目标 Schema 去重预创建，杜绝 PG/DWS 并发 CREATE SCHEMA 竞态)
             resolved_schemas: Dict[str, str] = {}
             schema_errors: Dict[str, str] = {}
@@ -1864,6 +1960,7 @@ class DdlSyncTool(BaseTool):
                 tgt_conn_id,
                 timeout_sec=max(60, options["lock_timeout_sec"] * 6),
                 supports_savepoint=tgt_dialect.capabilities.supports_savepoint,
+                run_handle=guard.handle,
             ) as pre_sess:
                 tgt_dialect.probe_runtime_mode(pre_sess)
                 tgt_env = tgt_dialect.probe_ddl_env(pre_sess)
@@ -1904,6 +2001,7 @@ class DdlSyncTool(BaseTool):
                 for req_sch in needed_schemas:
                     if _check_cancelled():
                         break
+                    guard.touch()
                     sch_t0 = time.perf_counter()
                     try:
                         if pre_use_tx:
@@ -1935,6 +2033,8 @@ class DdlSyncTool(BaseTool):
                                 pre_sess.rollback()
                             except Exception:
                                 pass
+                        if _check_cancelled():
+                            break
                         sch_dur_ms = int(round((time.perf_counter() - sch_t0) * 1000.0))
                         schema_errors[req_sch.lower()] = str(sch_exc)
                         audit.append_item(
@@ -1957,6 +2057,7 @@ class DdlSyncTool(BaseTool):
                     tgt_conn_id,
                     timeout_sec=max(60, options["lock_timeout_sec"] * 6),
                     supports_savepoint=tgt_dialect.capabilities.supports_savepoint,
+                    run_handle=guard.handle,
                 ) as w_sess:
                     w_dialect = create_dialect_adapter(
                         tgt_snap["db_type"],
@@ -2016,6 +2117,7 @@ class DdlSyncTool(BaseTool):
 
             def _bump_progress_cb(fq_label: str) -> None:
                 nonlocal prog_done
+                guard.touch()
                 if not progress_cb:
                     return
                 with prog_lock:
@@ -2036,6 +2138,7 @@ class DdlSyncTool(BaseTool):
             ) -> Optional[Dict[str, Any]]:
                 if _check_cancelled() or should_stop(None, stop_event):
                     return None
+                guard.touch()
 
                 w_sess, w_dialect = sess_pair
                 w_use_tx = bool(w_dialect.capabilities.supports_transactional_ddl) and not getattr(
@@ -2052,7 +2155,7 @@ class DdlSyncTool(BaseTool):
                 fq_disp = f"{eff_sch}.{tbl}" if eff_sch else tbl
 
                 DDL_SYNC_PROGRESS_STORE.update(
-                    task_id,
+                    prog_key,
                     active_table=fq_disp,
                     active_stage="备份原表",
                     active_phase_idx=0,
@@ -2090,7 +2193,7 @@ class DdlSyncTool(BaseTool):
                         error_message=err_m,
                     )
                     DDL_SYNC_PROGRESS_STORE.update(
-                        task_id,
+                        prog_key,
                         done_steps_delta=1,
                         table_idx=idx,
                         table_patch={"status": "FAILED", "stage": "", "message": err_m},
@@ -2132,7 +2235,7 @@ class DdlSyncTool(BaseTool):
                         error_message=err_str,
                     )
                     DDL_SYNC_PROGRESS_STORE.update(
-                        task_id,
+                        prog_key,
                         done_steps_delta=1,
                         table_idx=idx,
                         table_patch={"status": "FAILED", "stage": "", "duration_ms": dur_ms, "message": err_str},
@@ -2224,7 +2327,7 @@ class DdlSyncTool(BaseTool):
                             error_message=msg,
                         )
                         DDL_SYNC_PROGRESS_STORE.update(
-                            task_id,
+                            prog_key,
                             done_steps_delta=1,
                             table_idx=idx,
                             table_patch={
@@ -2262,7 +2365,7 @@ class DdlSyncTool(BaseTool):
                     # Stage 2: 执行清洗后的建表/子分区/索引/注释语句
                     build_stage = "重建结构" if bak_info is not None else "创建新表"
                     DDL_SYNC_PROGRESS_STORE.update(
-                        task_id,
+                        prog_key,
                         active_stage=build_stage,
                         active_phase_idx=1,
                         table_idx=idx,
@@ -2280,7 +2383,7 @@ class DdlSyncTool(BaseTool):
                             restore_note = "（原表为空表，无需回插）"
                         else:
                             DDL_SYNC_PROGRESS_STORE.update(
-                                task_id,
+                                prog_key,
                                 active_stage="回插数据",
                                 active_phase_idx=2,
                                 table_idx=idx,
@@ -2353,7 +2456,7 @@ class DdlSyncTool(BaseTool):
                     )
                     tag = "[备份重建]" if backup_name else "[全新创建]"
                     DDL_SYNC_PROGRESS_STORE.update(
-                        task_id,
+                        prog_key,
                         done_steps_delta=1,
                         table_idx=idx,
                         table_patch={
@@ -2409,6 +2512,22 @@ class DdlSyncTool(BaseTool):
                             err_str = f"{err_str}（已自动还原原表 {act_sch or eff_sch}.{tbl}）"
                         except Exception:
                             err_str = f"{err_str}（原表备份保留为 {backup_name}）"
+                    if _check_cancelled():
+                        dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=eff_sch,
+                            table_name=tbl,
+                            phase="TABLE_SUMMARY",
+                            action_type="CANCELLED",
+                            status="CANCELLED",
+                            affected_rows=0,
+                            duration_ms=dur_ms,
+                            executed_sql=";\n".join(executed_sqls) + (";" if executed_sqls else ""),
+                            error_message="任务已取消，当前表未提交变更已回滚",
+                        )
+                        return None
                     dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
                     audit.append_item(
                         run_id=run_id,
@@ -2424,7 +2543,7 @@ class DdlSyncTool(BaseTool):
                         error_message=err_str,
                     )
                     DDL_SYNC_PROGRESS_STORE.update(
-                        task_id,
+                        prog_key,
                         done_steps_delta=1,
                         table_idx=idx,
                         table_patch={"status": "FAILED", "stage": "", "duration_ms": dur_ms, "message": err_str},
@@ -2458,6 +2577,7 @@ class DdlSyncTool(BaseTool):
                     worker_fn=_sync_one_table,
                     cancel_check=_check_cancelled,
                     stop_event=stop_event,
+                    run_handle=guard.handle,
                 )
 
             _check_cancelled()
@@ -2466,7 +2586,7 @@ class DdlSyncTool(BaseTool):
             for idx, outcome in enumerate(pass1_outcomes):
                 if outcome is None:
                     DDL_SYNC_PROGRESS_STORE.update(
-                        task_id,
+                        prog_key,
                         table_idx=idx,
                         table_patch={
                             "status": "CANCELLED" if cancelled else "SKIPPED",
@@ -2497,7 +2617,7 @@ class DdlSyncTool(BaseTool):
             fk_total = len(deferred_fk_queue)
             if fk_total > 0 and not cancelled:
                 DDL_SYNC_PROGRESS_STORE.update(
-                    task_id,
+                    prog_key,
                     percent=90,
                     active_table=f"延迟外键 ({fk_total} 条)",
                     active_stage="延迟外键",
@@ -2511,6 +2631,7 @@ class DdlSyncTool(BaseTool):
                     for fk_sch, fk_fq, fk_sql in deferred_fk_queue:
                         if _check_cancelled():
                             break
+                        guard.touch()
                         fk_t0 = time.perf_counter()
                         try:
                             if fk_use_tx:
@@ -2544,6 +2665,8 @@ class DdlSyncTool(BaseTool):
                                     fk_sess.rollback()
                                 except Exception:
                                     pass
+                            if _check_cancelled():
+                                break
                             fk_fail += 1
                             audit.append_item(
                                 run_id=run_id,
@@ -2558,131 +2681,131 @@ class DdlSyncTool(BaseTool):
                                 error_message=str(fk_exc),
                             )
                             detail_lines.append(f"  [外键失败] {fk_fq:<34} | 报错: {fk_exc}")
-                        DDL_SYNC_PROGRESS_STORE.update(task_id, fk_succeeded=fk_succ, fk_failed=fk_fail)
+                        DDL_SYNC_PROGRESS_STORE.update(prog_key, fk_succeeded=fk_succ, fk_failed=fk_fail)
 
                 if fk_succ > 0:
                     detail_lines.append(f"  [外键恢复] 已应用延迟外键约束 {fk_succ}/{fk_total} 条")
-        finally:
-            TABLE_LOCK_REGISTRY.release_many(held_locks, lock_owner)
 
-        succeeded_cnt = created_cnt + rebuilt_cnt
-        has_partial_tbl = any(t["status"] == "PARTIAL" for t in table_results)
-        if cancelled:
-            final_status = "CANCELLED"
-        elif failed_cnt == 0 and fk_fail == 0 and not has_partial_tbl:
-            final_status = "SUCCESS" if (succeeded_cnt > 0 or skipped_cnt > 0) else "SKIPPED"
-        elif succeeded_cnt > 0 or skipped_cnt > 0:
-            final_status = "PARTIAL"
-        else:
-            final_status = "FAILED"
+            succeeded_cnt = created_cnt + rebuilt_cnt
+            has_partial_tbl = any(t["status"] == "PARTIAL" for t in table_results)
+            if cancelled or guard.handle.cancel_event.is_set() or guard.handle.reclaimed:
+                final_status = "CANCELLED"
+            elif failed_cnt == 0 and fk_fail == 0 and not has_partial_tbl:
+                final_status = "SUCCESS" if (succeeded_cnt > 0 or skipped_cnt > 0) else "SKIPPED"
+            elif succeeded_cnt > 0 or skipped_cnt > 0:
+                final_status = "PARTIAL"
+            else:
+                final_status = "FAILED"
 
-        duration_ms = int(round((time.perf_counter() - t_start) * 1000.0))
-        fk_summary_line = f" | 外键 {fk_succ}/{fk_total}" if fk_total > 0 else ""
-        report_lines = [
-            "================================================================================",
-            "                     【表结构同步报告 - IMPORT 还原完成】                       ",
-            "================================================================================",
-            f"  目标环境 : {tgt_env.get('env_name') or tgt_snap['db_type']}",
-            f"  同步方向 : {src_label} -> {tgt_snap['connection_name']} ({direction})",
-            f"  并发线程 : {_format_concurrency_desc(eff_workers, conc_note)}",
-            "  安全确认 : 已校验通过",
-            f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            (
-                f"  统计汇总 : 共处理 {len(source_items)} 张表 | 成功 {succeeded_cnt} 张 "
-                f"(新建 {created_cnt}, 备份重建 {rebuilt_cnt}, 回插 {restored_tbl_cnt} 表 / {total_restored_rows} 行) "
-                f"| 跳过 {skipped_cnt} 张 | 失败 {failed_cnt} 张{fk_summary_line}"
-            ),
-            "--------------------------------------------------------------------------------",
-            "【明细列表】:",
-            *(detail_lines if detail_lines else ["  (未匹配到任何待同步表)"]),
-            "================================================================================",
-        ]
-        report_text = "\n".join(report_lines)
+            duration_ms = int(round((time.perf_counter() - t_start) * 1000.0))
+            fk_summary_line = f" | 外键 {fk_succ}/{fk_total}" if fk_total > 0 else ""
+            report_lines = [
+                "================================================================================",
+                "                     【表结构同步报告 - IMPORT 还原完成】                       ",
+                "================================================================================",
+                f"  目标环境 : {tgt_env.get('env_name') or tgt_snap['db_type']}",
+                f"  同步方向 : {src_label} -> {tgt_snap['connection_name']} ({direction})",
+                f"  并发线程 : {_format_concurrency_desc(eff_workers, conc_note)}",
+                "  安全确认 : 已校验通过",
+                f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                (
+                    f"  统计汇总 : 共处理 {len(source_items)} 张表 | 成功 {succeeded_cnt} 张 "
+                    f"(新建 {created_cnt}, 备份重建 {rebuilt_cnt}, 回插 {restored_tbl_cnt} 表 / {total_restored_rows} 行) "
+                    f"| 跳过 {skipped_cnt} 张 | 失败 {failed_cnt} 张{fk_summary_line}"
+                ),
+                "--------------------------------------------------------------------------------",
+                "【明细列表】:",
+                *(detail_lines if detail_lines else ["  (未匹配到任何待同步表)"]),
+                "================================================================================",
+            ]
+            report_text = "\n".join(report_lines)
 
-        plan_snapshot = {
-            "mode": mode,
-            "source_connection_name": src_label,
-            "target_connection_id": tgt_conn_id,
-            "target_connection_name": tgt_snap["connection_name"],
-            "dialect_direction": direction,
-            "snapshot_id": str(params.get("snapshot_id") or ""),
-            "requested_concurrency": int(options["concurrency"]),
-            "effective_concurrency": int(eff_workers),
-            "concurrency_note": conc_note,
-            "created_count": created_cnt,
-            "rebuilt_count": rebuilt_cnt,
-            "backed_up_count": backed_up_cnt,
-            "backup_tables": backup_tables_meta,
-            "restored_tables_count": restored_tbl_cnt,
-            "restored_rows": total_restored_rows,
-            "fk_total": fk_total,
-            "fk_succeeded": fk_succ,
-            "fk_failed": fk_fail,
-        }
-        final_run = audit.finalize_run(
-            run_id,
-            status=final_status,
-            matched_tables=len(source_items) + len(extract_errors),
-            succeeded_tables=succeeded_cnt,
-            failed_tables=failed_cnt,
-            skipped_tables=skipped_cnt,
-            total_inserted_rows=total_restored_rows,
-            duration_ms=duration_ms,
-            report_text=report_text,
-            plan_snapshot=plan_snapshot,
-        )
-        DDL_SYNC_PROGRESS_STORE.finalize_pending(
-            task_id,
-            status="CANCELLED" if cancelled else "SKIPPED",
-            message="任务已取消" if cancelled else "已中止",
-        )
-        DDL_SYNC_PROGRESS_STORE.update(
-            task_id,
-            percent=100,
-            done_steps=len(source_items) if not cancelled and not stop_event.is_set() else None,
-            status=final_status,
-        )
-
-        return {
-            "ok": True,
-            "tool_id": self.descriptor.tool_id,
-            "mode": mode,
-            "run_id": run_id,
-            "status": final_status,
-            "connection_name": f"{src_label} → {tgt_snap['connection_name']}",
-            "target_connection_id": tgt_conn_id,
-            "target_connection_name": tgt_snap["connection_name"],
-            "dialect_direction": direction,
-            "audit_digest": final_run.get("audit_digest") or "",
-            "digest_valid": True,
-            "report_text": report_text,
-            "message": (
-                f"同步完成：成功 {succeeded_cnt} 表（新建 {created_cnt} / 重建 {rebuilt_cnt} / 回插 {total_restored_rows} 行）"
-                + (f"，失败 {failed_cnt} 表" if failed_cnt else "")
-            ),
-            "warning": f"存在 {fk_fail} 条延迟外键约束应用失败，请查看回执明细" if fk_fail > 0 else "",
-            "summary": {
-                "matched_tables": len(source_items) + len(extract_errors),
-                "succeeded_tables": succeeded_cnt,
-                "failed_tables": failed_cnt,
-                "skipped_tables": skipped_cnt,
-                "created_count": created_cnt,
-                "rebuilt_count": rebuilt_cnt,
-                "backed_up_count": backed_up_cnt,
-                "restored_tables_count": restored_tbl_cnt,
-                "total_inserted_rows": total_restored_rows,
-                "fk_total": fk_total,
-                "fk_succeeded": fk_succ,
-                "fk_failed": fk_fail,
-                "duration_ms": duration_ms,
+            plan_snapshot = {
+                "mode": mode,
+                "source_connection_name": src_label,
+                "target_connection_id": tgt_conn_id,
+                "target_connection_name": tgt_snap["connection_name"],
+                "dialect_direction": direction,
+                "snapshot_id": str(params.get("snapshot_id") or ""),
                 "requested_concurrency": int(options["concurrency"]),
                 "effective_concurrency": int(eff_workers),
                 "concurrency_note": conc_note,
-            },
-            "tables": table_results,
-            "backup_tables": backup_tables_meta,
-            "failed_tables": failed_table_names,
-        }
+                "created_count": created_cnt,
+                "rebuilt_count": rebuilt_cnt,
+                "backed_up_count": backed_up_cnt,
+                "backup_tables": backup_tables_meta,
+                "restored_tables_count": restored_tbl_cnt,
+                "restored_rows": total_restored_rows,
+                "fk_total": fk_total,
+                "fk_succeeded": fk_succ,
+                "fk_failed": fk_fail,
+            }
+            final_run = audit.finalize_run(
+                run_id,
+                status=final_status,
+                matched_tables=len(source_items) + len(extract_errors),
+                succeeded_tables=succeeded_cnt,
+                failed_tables=failed_cnt,
+                skipped_tables=skipped_cnt,
+                total_inserted_rows=total_restored_rows,
+                duration_ms=duration_ms,
+                report_text=report_text,
+                plan_snapshot=plan_snapshot,
+            )
+            guard.mark_finalized()
+            if not guard.handle.reclaimed:
+                DDL_SYNC_PROGRESS_STORE.finalize_pending(
+                    prog_key,
+                    status="CANCELLED" if final_status == "CANCELLED" else "SKIPPED",
+                    message="任务已取消" if final_status == "CANCELLED" else "已中止",
+                )
+                DDL_SYNC_PROGRESS_STORE.update(
+                    prog_key,
+                    percent=100,
+                    done_steps=len(source_items) if final_status != "CANCELLED" and not stop_event.is_set() else None,
+                    status=final_status,
+                )
+
+            return {
+                "ok": True,
+                "tool_id": self.descriptor.tool_id,
+                "mode": mode,
+                "run_id": run_id,
+                "status": str(final_run.get("status") or final_status),
+                "connection_name": f"{src_label} → {tgt_snap['connection_name']}",
+                "target_connection_id": tgt_conn_id,
+                "target_connection_name": tgt_snap["connection_name"],
+                "dialect_direction": direction,
+                "audit_digest": final_run.get("audit_digest") or "",
+                "digest_valid": True,
+                "report_text": report_text,
+                "message": (
+                    f"同步完成：成功 {succeeded_cnt} 表（新建 {created_cnt} / 重建 {rebuilt_cnt} / 回插 {total_restored_rows} 行）"
+                    + (f"，失败 {failed_cnt} 表" if failed_cnt else "")
+                ),
+                "warning": f"存在 {fk_fail} 条延迟外键约束应用失败，请查看回执明细" if fk_fail > 0 else "",
+                "summary": {
+                    "matched_tables": len(source_items) + len(extract_errors),
+                    "succeeded_tables": succeeded_cnt,
+                    "failed_tables": failed_cnt,
+                    "skipped_tables": skipped_cnt,
+                    "created_count": created_cnt,
+                    "rebuilt_count": rebuilt_cnt,
+                    "backed_up_count": backed_up_cnt,
+                    "restored_tables_count": restored_tbl_cnt,
+                    "total_inserted_rows": total_restored_rows,
+                    "fk_total": fk_total,
+                    "fk_succeeded": fk_succ,
+                    "fk_failed": fk_fail,
+                    "duration_ms": duration_ms,
+                    "requested_concurrency": int(options["concurrency"]),
+                    "effective_concurrency": int(eff_workers),
+                    "concurrency_note": conc_note,
+                },
+                "tables": table_results,
+                "backup_tables": backup_tables_meta,
+                "failed_tables": failed_table_names,
+            }
 
     # ==================== 一键清理备份表（列表探查 + 安全清理 + 审计存证） ====================
 
@@ -2877,52 +3000,73 @@ class DdlSyncTool(BaseTool):
         if not dialect.capabilities.supports_ddl_extract:
             raise ValueError(f"数据源方言 [{dialect.capabilities.display_name}] 暂不支持备份表清理")
 
-        lock_owner = f"DDL-CLEAN-{task_id or int(time.time())}"
+        run_id = f"RUN-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        prog_key = str(task_id or run_id).strip()
+        task_progress = getattr(ctx, "task_progress", None)
         lock_targets = [f"{s}.{t}" if s else t for s, t in targets]
-        held_locks = TABLE_LOCK_REGISTRY.acquire_many(conn_id, lock_targets, lock_owner)
-
-        audit = AuditService(ctx.store)
-        run_id = audit.create_run(
-            tool_id=self.descriptor.tool_id,
-            tool_version=self.descriptor.version,
-            connection_id=conn_id,
-            connection_name=conn_snap["connection_name"],
-            db_type=conn_snap["db_type"],
-            connection_target_snapshot=conn_snap["target_snapshot"],
-            target_connection_id=conn_id,
-            target_connection_name=conn_snap["connection_name"],
-            params={
-                "mode": "cleanup_backups",
-                "target_connection_id": conn_id,
-                "source_run_id": source_run_id,
-                "backup_tables": [{"schema_name": s, "table_name": t} for s, t in targets],
-            },
-            options={
-                "lock_timeout_sec": lock_timeout_sec,
-                "cascade": cascade,
-                "continue_on_error": continue_on_error,
-            },
-            task_id=task_id,
-            parent_run_id=source_run_id,
+        held_locks = acquire_table_locks_safely(
+            ctx.store,
+            conn_id,
+            lock_targets,
+            run_id,
+            task_progress=task_progress,
         )
 
-        dropped_cnt = 0
-        already_gone_cnt = 0
-        failed_cnt = 0
-        cancelled = False
-        dropped_fqs: List[str] = []
-        already_gone_fqs: List[str] = []
-        failed_tables: List[str] = []
-        table_results: List[Dict[str, Any]] = []
-        detail_lines: List[str] = []
-        seq = 0
+        audit = AuditService(ctx.store)
 
-        try:
+        with RunLifecycleGuard(
+            store=ctx.store,
+            run_id=run_id,
+            task_id=prog_key,
+            tool_id=self.descriptor.tool_id,
+            connection_id=conn_id,
+            tables=lock_targets,
+            task_progress=task_progress,
+            cancel_check=cancel_check,
+            acquired_locks=held_locks,
+        ) as guard:
+            audit.create_run(
+                run_id=run_id,
+                tool_id=self.descriptor.tool_id,
+                tool_version=self.descriptor.version,
+                connection_id=conn_id,
+                connection_name=conn_snap["connection_name"],
+                db_type=conn_snap["db_type"],
+                connection_target_snapshot=conn_snap["target_snapshot"],
+                target_connection_id=conn_id,
+                target_connection_name=conn_snap["connection_name"],
+                params={
+                    "mode": "cleanup_backups",
+                    "target_connection_id": conn_id,
+                    "source_run_id": source_run_id,
+                    "backup_tables": [{"schema_name": s, "table_name": t} for s, t in targets],
+                },
+                options={
+                    "lock_timeout_sec": lock_timeout_sec,
+                    "cascade": cascade,
+                    "continue_on_error": continue_on_error,
+                },
+                task_id=prog_key,
+                parent_run_id=source_run_id,
+            )
+
+            dropped_cnt = 0
+            already_gone_cnt = 0
+            failed_cnt = 0
+            cancelled = False
+            dropped_fqs: List[str] = []
+            already_gone_fqs: List[str] = []
+            failed_tables: List[str] = []
+            table_results: List[Dict[str, Any]] = []
+            detail_lines: List[str] = []
+            seq = 0
+
             with open_writable_session(
                 ctx,
                 conn_id,
                 timeout_sec=max(60, lock_timeout_sec * 6),
                 supports_savepoint=dialect.capabilities.supports_savepoint,
+                run_handle=guard.handle,
             ) as sess:
                 dialect.probe_runtime_mode(sess)
                 env = dialect.probe_ddl_env(sess)
@@ -2930,9 +3074,10 @@ class DdlSyncTool(BaseTool):
                 total = len(targets)
 
                 for idx, (sch, tbl) in enumerate(targets, start=1):
-                    if cancel_check and cancel_check():
+                    if guard.is_cancelled():
                         cancelled = True
                         break
+                    guard.touch()
                     fq_disp = f"{sch}.{tbl}" if sch else tbl
                     if progress_cb:
                         pct = int(95 * idx / max(1, total))
@@ -3000,6 +3145,9 @@ class DdlSyncTool(BaseTool):
                                 sess.rollback()
                             except Exception:
                                 pass
+                        if guard.is_cancelled():
+                            cancelled = True
+                            break
                         dur_ms = int(round((time.perf_counter() - t_item) * 1000.0))
                         failed_cnt += 1
                         failed_tables.append(fq_disp)
@@ -3031,96 +3179,95 @@ class DdlSyncTool(BaseTool):
                         detail_lines.append(f"  [清理失败] {fq_disp:<40} | 报错: {err_str}")
                         if not continue_on_error:
                             break
-        finally:
-            TABLE_LOCK_REGISTRY.release_many(held_locks, lock_owner)
 
-        duration_ms = int(round((time.perf_counter() - t_start) * 1000.0))
-        if cancelled:
-            final_status = "CANCELLED"
-        elif failed_cnt == 0:
-            final_status = "SUCCESS" if dropped_cnt > 0 else "SKIPPED"
-        elif dropped_cnt > 0 or already_gone_cnt > 0:
-            final_status = "PARTIAL"
-        else:
-            final_status = "FAILED"
+            duration_ms = int(round((time.perf_counter() - t_start) * 1000.0))
+            if cancelled or guard.handle.cancel_event.is_set() or guard.handle.reclaimed:
+                final_status = "CANCELLED"
+            elif failed_cnt == 0:
+                final_status = "SUCCESS" if dropped_cnt > 0 else "SKIPPED"
+            elif dropped_cnt > 0 or already_gone_cnt > 0:
+                final_status = "PARTIAL"
+            else:
+                final_status = "FAILED"
 
-        report_lines = [
-            "================================================================================",
-            "                     【表结构同步 - 历史备份表清理报告】                       ",
-            "================================================================================",
-            f"  目标连接 : {conn_snap['connection_name']} ({conn_snap['db_type']})",
-            f"  关联批次 : {source_run_id or '全局扫描'}",
-            f"  级联模式 : {'CASCADE' if cascade else 'RESTRICT（安全默认）'}",
-            f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-            f"  统计汇总 : 目标 {len(targets)} 表 | 已清理 {dropped_cnt} 表 | 已不存在 {already_gone_cnt} 表 | 失败 {failed_cnt} 表",
-            "--------------------------------------------------------------------------------",
-            "【明细列表】:",
-            *(detail_lines if detail_lines else ["  (无待清理记录)"]),
-            "================================================================================",
-        ]
-        report_text = "\n".join(report_lines)
+            report_lines = [
+                "================================================================================",
+                "                     【表结构同步 - 历史备份表清理报告】                       ",
+                "================================================================================",
+                f"  目标连接 : {conn_snap['connection_name']} ({conn_snap['db_type']})",
+                f"  关联批次 : {source_run_id or '全局扫描'}",
+                f"  级联模式 : {'CASCADE' if cascade else 'RESTRICT（安全默认）'}",
+                f"  执行时间 : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+                f"  统计汇总 : 目标 {len(targets)} 表 | 已清理 {dropped_cnt} 表 | 已不存在 {already_gone_cnt} 表 | 失败 {failed_cnt} 表",
+                "--------------------------------------------------------------------------------",
+                "【明细列表】:",
+                *(detail_lines if detail_lines else ["  (无待清理记录)"]),
+                "================================================================================",
+            ]
+            report_text = "\n".join(report_lines)
 
-        plan_snapshot = {
-            "mode": "cleanup_backups",
-            "source_run_id": source_run_id,
-            "target_connection_id": conn_id,
-            "target_connection_name": conn_snap["connection_name"],
-            "dialect_direction": f"{conn_snap['db_type']} · 清理备份",
-            "dropped_count": dropped_cnt,
-            "already_gone_count": already_gone_cnt,
-            "failed_count": failed_cnt,
-            "cascade": cascade,
-        }
-        final_run = audit.finalize_run(
-            run_id,
-            status=final_status,
-            matched_tables=len(targets),
-            succeeded_tables=dropped_cnt,
-            failed_tables=failed_cnt,
-            skipped_tables=already_gone_cnt,
-            duration_ms=duration_ms,
-            report_text=report_text,
-            plan_snapshot=plan_snapshot,
-        )
-
-        if progress_cb:
-            progress_cb(
-                100,
-                "清理完成",
-                f"已清理 {dropped_cnt} 张备份表" + (f"，失败 {failed_cnt} 张" if failed_cnt else ""),
-                dropped_cnt + already_gone_cnt,
-                max(1, len(targets)),
-            )
-
-        return {
-            "ok": True,
-            "tool_id": self.descriptor.tool_id,
-            "mode": "cleanup_backups",
-            "run_id": run_id,
-            "source_run_id": source_run_id,
-            "connection_id": conn_id,
-            "connection_name": conn_snap["connection_name"],
-            "dialect_direction": plan_snapshot["dialect_direction"],
-            "status": final_status,
-            "audit_digest": final_run.get("audit_digest") or "",
-            "digest_valid": True,
-            "report_text": report_text,
-            "message": (
-                f"已清理 {dropped_cnt} 张备份表"
-                + (f"（{already_gone_cnt} 张已不存在）" if already_gone_cnt else "")
-                + (f"，失败 {failed_cnt} 张" if failed_cnt else "")
-            ),
-            "summary": {
-                "matched_tables": len(targets),
-                "succeeded_tables": dropped_cnt,
+            plan_snapshot = {
+                "mode": "cleanup_backups",
+                "source_run_id": source_run_id,
+                "target_connection_id": conn_id,
+                "target_connection_name": conn_snap["connection_name"],
+                "dialect_direction": f"{conn_snap['db_type']} · 清理备份",
                 "dropped_count": dropped_cnt,
                 "already_gone_count": already_gone_cnt,
-                "skipped_tables": already_gone_cnt,
-                "failed_tables": failed_cnt,
-                "duration_ms": duration_ms,
-            },
-            "tables": table_results,
-            "dropped_fqs": dropped_fqs,
-            "already_gone_fqs": already_gone_fqs,
-            "failed_tables": failed_tables,
-        }
+                "failed_count": failed_cnt,
+                "cascade": cascade,
+            }
+            final_run = audit.finalize_run(
+                run_id,
+                status=final_status,
+                matched_tables=len(targets),
+                succeeded_tables=dropped_cnt,
+                failed_tables=failed_cnt,
+                skipped_tables=already_gone_cnt,
+                duration_ms=duration_ms,
+                report_text=report_text,
+                plan_snapshot=plan_snapshot,
+            )
+            guard.mark_finalized()
+
+            if progress_cb:
+                progress_cb(
+                    100,
+                    "清理完成",
+                    f"已清理 {dropped_cnt} 张备份表" + (f"，失败 {failed_cnt} 张" if failed_cnt else ""),
+                    dropped_cnt + already_gone_cnt,
+                    max(1, len(targets)),
+                )
+
+            return {
+                "ok": True,
+                "tool_id": self.descriptor.tool_id,
+                "mode": "cleanup_backups",
+                "run_id": run_id,
+                "source_run_id": source_run_id,
+                "connection_id": conn_id,
+                "connection_name": conn_snap["connection_name"],
+                "dialect_direction": plan_snapshot["dialect_direction"],
+                "status": str(final_run.get("status") or final_status),
+                "audit_digest": final_run.get("audit_digest") or "",
+                "digest_valid": True,
+                "report_text": report_text,
+                "message": (
+                    f"已清理 {dropped_cnt} 张备份表"
+                    + (f"（{already_gone_cnt} 张已不存在）" if already_gone_cnt else "")
+                    + (f"，失败 {failed_cnt} 张" if failed_cnt else "")
+                ),
+                "summary": {
+                    "matched_tables": len(targets),
+                    "succeeded_tables": dropped_cnt,
+                    "dropped_count": dropped_cnt,
+                    "already_gone_count": already_gone_cnt,
+                    "skipped_tables": already_gone_cnt,
+                    "failed_tables": failed_cnt,
+                    "duration_ms": duration_ms,
+                },
+                "tables": table_results,
+                "dropped_fqs": dropped_fqs,
+                "already_gone_fqs": already_gone_fqs,
+                "failed_tables": failed_tables,
+            }
