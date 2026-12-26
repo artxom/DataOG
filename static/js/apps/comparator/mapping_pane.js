@@ -10,6 +10,7 @@
 import { badge, clearEl, el, svgIcon } from "../../core/dom.js";
 import { store } from "../../core/state.js";
 import { analyzeCrossColumnCompat } from "../../core/type_compat.js";
+import { undoHub } from "../../core/undo_hub.js";
 import { Toast } from "../../ui/toast.js";
 import { comparatorApi } from "./api.js";
 import { openColumnRuleModal, openOptionalStandardModal } from "./modals.js";
@@ -88,6 +89,7 @@ export class MappingStructurePane {
     onOpenAddPair = null,
     onOpenTemplateImport = null,
     onReloadCurrent = null,
+    onSelectPair = null,
   } = {}) {
     this.onDirtyChange = onDirtyChange;
     this.onSaved = onSaved;
@@ -96,6 +98,7 @@ export class MappingStructurePane {
     this.onOpenAddPair = onOpenAddPair;
     this.onOpenTemplateImport = onOpenTemplateImport;
     this.onReloadCurrent = onReloadCurrent;
+    this.onSelectPair = onSelectPair;
 
     this.overview = null;
     this.activeLink = null;
@@ -111,6 +114,7 @@ export class MappingStructurePane {
     this.inlineSearch = "";
     this.dirty = false;
     this.saving = false;
+    this._saveEpoch = 0;
 
     this.root = el("div", { className: "cmp-wide" });
 
@@ -119,6 +123,7 @@ export class MappingStructurePane {
       className: "mac-input input-xs",
       style: { width: "188px" },
       type: "search",
+      dataset: { escClear: "1" },
       placeholder: "搜字段名 / 类型 / 注释...",
       onInput: (e) => {
         this.keyword = e.target.value;
@@ -134,11 +139,88 @@ export class MappingStructurePane {
         this._renderTableBody();
       }
     };
-    document.addEventListener("click", this._onDocClick);
+    if (typeof document !== "undefined") {
+      document.addEventListener("click", this._onDocClick);
+    }
   }
 
   destroy() {
-    document.removeEventListener("click", this._onDocClick);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("click", this._onDocClick);
+    }
+  }
+
+  closeInlinePair() {
+    if (!this.inlinePair) return false;
+    this.inlinePair = null;
+    this._renderTableBody();
+    return true;
+  }
+
+  focusSearch() {
+    if (!this.overview?.active_comparison || !this.colSearchInput?.focus) return false;
+    this.colSearchInput.focus();
+    this.colSearchInput.select?.();
+    return true;
+  }
+
+  _getTablePairSummary() {
+    const comp = this.overview?.active_comparison;
+    const tb = comp?.table_binding || {};
+    const src = tb.source_table || comp?.source_panel?.table_name || "";
+    const tgt = tb.target_table || comp?.target_panel?.table_name || "";
+    if (src && tgt) return `${src} → ${tgt}`;
+    return this.activeTableKey || "字段映射";
+  }
+
+  _snapshotState() {
+    const clone = (val) => (val === undefined ? undefined : JSON.parse(JSON.stringify(val)));
+    return {
+      tableKey: this.activeTableKey || "",
+      linkId: this.activeLink?.link_id || "",
+      rows: clone(this.rows || []),
+      unmatchedSrc: clone(this.unmatchedSrc || []),
+      unmatchedTgt: clone(this.unmatchedTgt || []),
+      dirty: Boolean(this.dirty),
+    };
+  }
+
+  async _restoreSnapshot(snap, { resyncSaved = false } = {}) {
+    if (!snap) return;
+    if (snap.tableKey && this.activeTableKey && snap.tableKey !== this.activeTableKey && typeof this.onSelectPair === "function") {
+      await this.onSelectPair(snap.tableKey);
+    }
+    const clone = (val) => (val === undefined ? undefined : JSON.parse(JSON.stringify(val)));
+    this.rows = clone(snap.rows || []);
+    this.unmatchedSrc = clone(snap.unmatchedSrc || []);
+    this.unmatchedTgt = clone(snap.unmatchedTgt || []);
+    this.inlinePair = null;
+    this.dirty = Boolean(snap.dirty);
+    this.onDirtyChange?.(this.dirty);
+    this.render();
+    if (resyncSaved) {
+      await this.savePairings({ silent: true, fromUndo: true });
+    }
+  }
+
+  _pushMappingUndo({ title, details, before, after }) {
+    const pushEpoch = this._saveEpoch;
+    const summary = this._getTablePairSummary();
+    undoHub.push({
+      scopeAppId: "comparator",
+      scopeLabel: "数据比对",
+      title,
+      summary,
+      details: Array.isArray(details) ? details : [],
+      undo: async () => {
+        const wasSavedSince = this._saveEpoch > pushEpoch;
+        await this._restoreSnapshot(before, { resyncSaved: wasSavedSince });
+      },
+      redo: async () => {
+        const wasSavedSince = this._saveEpoch > pushEpoch;
+        await this._restoreSnapshot(after, { resyncSaved: wasSavedSince });
+      },
+    });
   }
 
   hydrate({ overview, activeLink, activeTableKey }) {
@@ -242,9 +324,10 @@ export class MappingStructurePane {
       targetColumns: this.unmatchedTgt,
       onConfirm: (picked) => {
         if (!picked?.length) return;
+        const before = this._snapshotState();
         const srcMap = new Map(this.unmatchedSrc.map((c) => [String(c.column_name || "").toLowerCase(), c]));
         const tgtMap = new Map(this.unmatchedTgt.map((c) => [String(c.column_name || "").toLowerCase(), c]));
-        let added = 0;
+        const pairedList = [];
         for (const m of picked) {
           const sc = srcMap.get(String(m.source_col || "").toLowerCase());
           const tc = tgtMap.get(String(m.target_col || "").toLowerCase());
@@ -256,19 +339,35 @@ export class MappingStructurePane {
             tgtStdCode: m.target_std_code || "",
             isKey: Boolean(m.is_key),
           });
-          added += 1;
+          pairedList.push({ src: sc.column_name, tgt: tc.column_name });
         }
-        if (added > 0) {
-          Toast.success(`已确认配对 ${added} 对字段，别忘了点击右上角「保存映射」`);
+        if (pairedList.length > 0) {
           this._markDirty();
+          const after = this._snapshotState();
+          const details = pairedList.slice(0, 25).map((p) => ({
+            label: `${p.src} ↔ ${p.tgt}`,
+            before: "未配对",
+            after: "智能配对",
+            tone: "accent",
+          }));
+          if (pairedList.length > 25) {
+            details.push(`… 另有 ${pairedList.length - 25} 对字段`);
+          }
+          this._pushMappingUndo({
+            title: `智能配对 ${pairedList.length} 对字段`,
+            details,
+            before,
+            after,
+          });
+          Toast.success(`已确认配对 ${pairedList.length} 对字段，别忘了点击右上角「保存映射」`);
         }
       },
     });
   }
 
-  async savePairings() {
+  async savePairings({ silent = false, fromUndo = false } = {}) {
     const comp = this.overview?.active_comparison;
-    if (!comp || this.saving) return;
+    if (!comp || this.saving) return { saved: false };
     this.saving = true;
     try {
       const tb = comp.table_binding || {};
@@ -306,12 +405,19 @@ export class MappingStructurePane {
         key_columns: keyColumns,
         sync_to_field_bindings: this.rows.some((r) => r.source_std_code || r.target_std_code),
       });
+      if (!fromUndo) {
+        this._saveEpoch += 1;
+      }
       this.dirty = false;
       this.onDirtyChange?.(false);
-      Toast.success("映射关系已保存");
+      if (!silent) {
+        Toast.success("映射关系已保存");
+      }
       this.onSaved?.(res);
+      return { saved: true, message: "映射关系已保存", toastShown: !silent };
     } catch (err) {
       Toast.error(err.message);
+      return { saved: false };
     } finally {
       this.saving = false;
     }
@@ -787,12 +893,29 @@ export class MappingStructurePane {
                 openOptionalStandardModal({
                   currentCode: stdCode,
                   onPick: (code, pickedItem) => {
-                    row.source_std_code = code;
-                    row.target_std_code = code;
+                    const nextCode = String(code || "");
+                    if (nextCode === stdCode) return;
+                    const before = this._snapshotState();
+                    row.source_std_code = nextCode;
+                    row.target_std_code = nextCode;
                     row.target_std = pickedItem
                       ? { std_code: pickedItem.std_code, cn_name: pickedItem.cn_name, resolved_type: pickedItem.data_format || "" }
                       : null;
                     this._markDirty();
+                    const after = this._snapshotState();
+                    this._pushMappingUndo({
+                      title: nextCode ? "关联字段数据标准" : "移除字段数据标准",
+                      details: [
+                        {
+                          label: `${sc.column_name || "—"} ↔ ${tc.column_name || "—"}`,
+                          before: stdCode || "无",
+                          after: nextCode || "无",
+                          tone: "accent",
+                        },
+                      ],
+                      before,
+                      after,
+                    });
                   },
                 }),
             },
@@ -839,8 +962,24 @@ export class MappingStructurePane {
             className: `cmp-key-toggle ${row.is_key ? "is-key" : ""}`,
             title: row.is_key ? "取消核对对齐键" : "设为核对对齐键 (PK/业务键)",
             onClick: () => {
-              row.is_key = !row.is_key;
+              const before = this._snapshotState();
+              const prevKey = Boolean(row.is_key);
+              row.is_key = !prevKey;
               this._markDirty();
+              const after = this._snapshotState();
+              this._pushMappingUndo({
+                title: row.is_key ? "设为核对主键" : "取消核对主键",
+                details: [
+                  {
+                    label: `${sc.column_name || "—"} ↔ ${tc.column_name || "—"}`,
+                    before: prevKey ? "对齐键" : "普通列",
+                    after: row.is_key ? "对齐键" : "普通列",
+                    tone: "accent",
+                  },
+                ],
+                before,
+                after,
+              });
             },
           },
           svgIcon("key", 13)
@@ -894,8 +1033,66 @@ export class MappingStructurePane {
                 openColumnRuleModal({
                   row,
                   onSave: (upd) => {
+                    const pairLabel = `${sc.column_name || "—"} ↔ ${tc.column_name || "—"}`;
+                    const details = [];
+                    if (Boolean(row.is_key) !== Boolean(upd.is_key)) {
+                      details.push({
+                        label: `${pairLabel} · 对齐键`,
+                        before: row.is_key ? "对齐键" : "普通列",
+                        after: upd.is_key ? "对齐键" : "普通列",
+                        tone: "accent",
+                      });
+                    }
+                    if (Boolean(row.ignore_in_data_diff) !== Boolean(upd.ignore_in_data_diff)) {
+                      details.push({
+                        label: `${pairLabel} · 核对策略`,
+                        before: row.ignore_in_data_diff ? "忽略核对" : "参与核对",
+                        after: upd.ignore_in_data_diff ? "忽略核对" : "参与核对",
+                        tone: "warn",
+                      });
+                    }
+                    if ((row.transform_expr || "") !== (upd.transform_expr || "")) {
+                      details.push({
+                        label: `${pairLabel} · 加工逻辑`,
+                        before: row.transform_expr || "无",
+                        after: upd.transform_expr || "无",
+                        tone: "neutral",
+                      });
+                    }
+                    const prevStd = row.target_std_code || row.source_std_code || "";
+                    const nextStd = upd.target_std_code || upd.source_std_code || "";
+                    if (prevStd !== nextStd) {
+                      details.push({
+                        label: `${pairLabel} · 数据标准`,
+                        before: prevStd || "无",
+                        after: nextStd || "无",
+                        tone: "accent",
+                      });
+                    }
+                    const prevOverride = [row.source_schema_override, row.source_table_override].filter(Boolean).join(".");
+                    const nextOverride = [upd.source_schema_override, upd.source_table_override].filter(Boolean).join(".");
+                    if (prevOverride !== nextOverride) {
+                      details.push({
+                        label: `${pairLabel} · 多源表`,
+                        before: prevOverride || "主来源表",
+                        after: nextOverride || "主来源表",
+                        tone: "neutral",
+                      });
+                    }
+                    if (!details.length) return;
+                    const prevIgnore = Boolean(row.ignore_in_data_diff);
+                    const prevKey = Boolean(row.is_key);
+                    const before = this._snapshotState();
                     Object.assign(row, upd);
                     this._markDirty();
+                    const after = this._snapshotState();
+                    let title = "编辑字段映射规则";
+                    if (details.length === 1 && prevIgnore !== Boolean(upd.ignore_in_data_diff)) {
+                      title = upd.ignore_in_data_diff ? "忽略字段数据核对" : "恢复字段数据核对";
+                    } else if (details.length === 1 && prevKey !== Boolean(upd.is_key)) {
+                      title = upd.is_key ? "设为核对主键" : "取消核对主键";
+                    }
+                    this._pushMappingUndo({ title, details, before, after });
                   },
                 }),
             },
@@ -908,10 +1105,25 @@ export class MappingStructurePane {
               className: "cmp-icon-btn",
               title: "解除配对",
               onClick: () => {
+                const before = this._snapshotState();
                 this.rows = this.rows.filter((x) => x !== row);
                 if (row.source_col) this.unmatchedSrc.unshift(row.source_col);
                 if (row.target_col) this.unmatchedTgt.unshift(row.target_col);
                 this._markDirty();
+                const after = this._snapshotState();
+                this._pushMappingUndo({
+                  title: "解除字段配对",
+                  details: [
+                    {
+                      label: `${sc.column_name || "—"} ↔ ${tc.column_name || "—"}`,
+                      before: "已配对",
+                      after: "未配对",
+                      tone: "warn",
+                    },
+                  ],
+                  before,
+                  after,
+                });
               },
             },
             svgIcon("unlink", 13)
@@ -979,11 +1191,27 @@ export class MappingStructurePane {
                 className: "cmp-inline-pop-item",
                 onClick: (e) => {
                   e.stopPropagation();
+                  const before = this._snapshotState();
                   this.inlinePair = null;
-                  if (isSrc) this._pairColumns(col, cand, { lineageSource: "manual" });
-                  else this._pairColumns(cand, col, { lineageSource: "manual" });
-                  Toast.success(`已配对：${isSrc ? col.column_name : cand.column_name} ↔ ${isSrc ? cand.column_name : col.column_name}`);
+                  const srcCol = isSrc ? col : cand;
+                  const tgtCol = isSrc ? cand : col;
+                  this._pairColumns(srcCol, tgtCol, { lineageSource: "manual" });
                   this._markDirty();
+                  const after = this._snapshotState();
+                  this._pushMappingUndo({
+                    title: "行内配对字段",
+                    details: [
+                      {
+                        label: `${srcCol.column_name} ↔ ${tgtCol.column_name}`,
+                        before: "未配对",
+                        after: "手动配对",
+                        tone: "accent",
+                      },
+                    ],
+                    before,
+                    after,
+                  });
+                  Toast.success(`已配对：${srcCol.column_name} ↔ ${tgtCol.column_name}`);
                 },
               },
               el(

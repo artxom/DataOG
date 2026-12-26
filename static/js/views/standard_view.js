@@ -163,6 +163,36 @@ export class StandardView {
     }
   }
 
+  _getActivePane() {
+    if (this.mode === "dictionary") return this.dictPane;
+    if (this.mode === "migrator") return this.migratorPane;
+    return this.codeAdjustPane;
+  }
+
+  onShortcutSave(e) {
+    return this._getActivePane()?.onShortcutSave?.(e);
+  }
+
+  onShortcutEscape(e) {
+    return this._getActivePane()?.onShortcutEscape?.(e) ?? false;
+  }
+
+  onShortcutRun(e) {
+    return this._getActivePane()?.onShortcutRun?.(e) ?? false;
+  }
+
+  onShortcutFocusSearch(e) {
+    return this._getActivePane()?.onShortcutFocusSearch?.(e) ?? false;
+  }
+
+  onShortcutRefresh(e) {
+    return this._getActivePane()?.onShortcutRefresh?.(e) ?? false;
+  }
+
+  getShortcutHints() {
+    return this._getActivePane()?.getShortcutHints?.() || [];
+  }
+
   render() {
     let targetPane = null;
     if (this.mode === "dictionary") {

@@ -8,8 +8,9 @@
  */
 
 import { migratorApi } from "../api/migrator_api.js";
-import { clearEl, el, svgIcon } from "../core/dom.js";
+import { clearEl, downloadBlob, el, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { Modal } from "../ui/modal.js";
 import { TaskActivityBar } from "../ui/task_activity_bar.js";
 import { Toast } from "../ui/toast.js";
@@ -44,6 +45,8 @@ export class CodeAdjustView {
 
     this.sqlPanel = new SqlRewritePanel(this);
     this.xmlPanel = new XmlRewritePanel(this);
+    this._restoringUndo = false;
+    this._panelUndoSnapshots = { sql: null, xml: null };
 
     this.jsonFileInput = el("input", {
       type: "file",
@@ -88,6 +91,246 @@ export class CodeAdjustView {
 
   getActivePanel() {
     return this.activeTab === "xml" ? this.xmlPanel : this.sqlPanel;
+  }
+
+  _clonePanelPatchMap(panel) {
+    const out = new Map();
+    if (panel?.selectedPatchesByFile instanceof Map) {
+      for (const [fname, set] of panel.selectedPatchesByFile.entries()) {
+        out.set(fname, new Set(set || []));
+      }
+    }
+    return out;
+  }
+
+  _capturePanelStateSnapshot(panel) {
+    if (!panel) return null;
+    const fileRes = panel._getActiveResultFile?.() || null;
+    const activeFname = fileRes?.filename || "";
+    const activePatchIds =
+      activeFname && panel.selectedPatchesByFile instanceof Map
+        ? new Set(panel.selectedPatchesByFile.get(activeFname) || [])
+        : new Set();
+    return {
+      resultRef: panel.result || null,
+      activeFname,
+      activePatchIds,
+      patchMap: this._clonePanelPatchMap(panel),
+      activeScriptId: panel.activeScriptId || "",
+      scripts: Array.isArray(panel.scripts)
+        ? panel.scripts.map((s) => ({ id: s.id, filename: s.filename, content: String(s.content || "") }))
+        : [],
+    };
+  }
+
+  _observePanelUndoDelta(tabKey, panel) {
+    const nextSnap = this._capturePanelStateSnapshot(panel);
+    const prevSnap = this._panelUndoSnapshots[tabKey];
+    this._panelUndoSnapshots[tabKey] = nextSnap;
+    if (this._restoringUndo || !prevSnap || !nextSnap) return;
+
+    const kindLabel = tabKey === "xml" ? "XML" : "SQL";
+
+    // 1. 同一分析结果上的补丁勾选变更
+    if (
+      prevSnap.resultRef &&
+      prevSnap.resultRef === nextSnap.resultRef &&
+      prevSnap.activeFname &&
+      prevSnap.activeFname === nextSnap.activeFname
+    ) {
+      const prevSet = prevSnap.activePatchIds;
+      const nextSet = nextSnap.activePatchIds;
+      const added = [...nextSet].filter((id) => !prevSet.has(id));
+      const removed = [...prevSet].filter((id) => !nextSet.has(id));
+      if (added.length > 0 || removed.length > 0) {
+        const fileRes = panel._getActiveResultFile?.();
+        const patchById = new Map((fileRes?.patches || []).map((p) => [p.patch_id, p]));
+        const details = [];
+        for (const pid of added.slice(0, 12)) {
+          const p = patchById.get(pid);
+          details.push({
+            label: p ? `L${p.line} · ${p.kind || pid}` : String(pid),
+            before: "未勾选",
+            after: "已采纳",
+            tone: "accent",
+          });
+        }
+        for (const pid of removed.slice(0, 12)) {
+          const p = patchById.get(pid);
+          details.push({
+            label: p ? `L${p.line} · ${p.kind || pid}` : String(pid),
+            before: "已采纳",
+            after: "取消勾选",
+            tone: "warn",
+          });
+        }
+        const extra = added.length + removed.length - details.length;
+        if (extra > 0) details.push(`其余 ${extra} 处补丁勾选变化…`);
+
+        const targetResultRef = prevSnap.resultRef;
+        const targetFname = prevSnap.activeFname;
+        const restorePrev = new Set(prevSet);
+        const restoreNext = new Set(nextSet);
+
+        undoHub.push({
+          scopeAppId: "standard",
+          scopeLabel: "数据标准",
+          title: `调整 ${kindLabel} 补丁勾选 (${targetFname})`,
+          summary: `已采纳 ${prevSet.size} 处 → ${nextSet.size} 处`,
+          details,
+          undo: async () => {
+            if (panel.result !== targetResultRef) {
+              Toast.warn("改写结果已更新，该补丁撤销项已失效");
+              return;
+            }
+            this._restoringUndo = true;
+            try {
+              this.activeTab = tabKey;
+              panel.selectedPatchesByFile.set(targetFname, new Set(restorePrev));
+              this.render();
+              this.onStateUpdate?.();
+            } finally {
+              this._restoringUndo = false;
+            }
+          },
+          redo: async () => {
+            if (panel.result !== targetResultRef) {
+              Toast.warn("改写结果已更新，无法重做该补丁勾选");
+              return;
+            }
+            this._restoringUndo = true;
+            try {
+              this.activeTab = tabKey;
+              panel.selectedPatchesByFile.set(targetFname, new Set(restoreNext));
+              this.render();
+              this.onStateUpdate?.();
+            } finally {
+              this._restoringUndo = false;
+            }
+          },
+        });
+      }
+      return;
+    }
+
+    // 2. 清空脚本内容或移除脚本文件
+    const prevNonEmpty = prevSnap.scripts.filter((s) => s.content.trim().length > 0);
+    const nextNonEmpty = nextSnap.scripts.filter((s) => s.content.trim().length > 0);
+    const removedFiles = prevSnap.scripts.length > nextSnap.scripts.length;
+    const clearedActive =
+      !removedFiles &&
+      prevNonEmpty.length > nextNonEmpty.length &&
+      nextSnap.resultRef === null;
+
+    if ((removedFiles || clearedActive) && prevNonEmpty.length > 0) {
+      const prevScriptsClone = prevSnap.scripts.map((s) => ({ ...s }));
+      const nextScriptsClone = nextSnap.scripts.map((s) => ({ ...s }));
+      const prevActiveId = prevSnap.activeScriptId;
+      const nextActiveId = nextSnap.activeScriptId;
+      const prevResultRef = prevSnap.resultRef;
+      const prevPatchMap = new Map([...prevSnap.patchMap.entries()].map(([k, v]) => [k, new Set(v)]));
+
+      undoHub.push({
+        scopeAppId: "standard",
+        scopeLabel: "数据标准",
+        title: removedFiles ? `移除 ${kindLabel} 脚本` : `清空 ${kindLabel} 脚本内容`,
+        summary: `${prevNonEmpty.length} 份非空脚本 → ${nextNonEmpty.length} 份`,
+        details: prevNonEmpty.slice(0, 8).map((s) => ({
+          label: s.filename,
+          before: `${s.content.split(/\r?\n/).length} 行`,
+          after: nextSnap.scripts.find((n) => n.id === s.id)?.content?.trim() ? "保留" : "已清空/移除",
+          tone: "warn",
+        })),
+        undo: async () => {
+          this._restoringUndo = true;
+          try {
+            this.activeTab = tabKey;
+            panel.scripts = prevScriptsClone.map((s) => ({ ...s }));
+            panel.activeScriptId = prevActiveId;
+            panel.result = prevResultRef;
+            panel.selectedPatchesByFile = new Map(
+              [...prevPatchMap.entries()].map(([k, v]) => [k, new Set(v)])
+            );
+            this.render();
+            this.onStateUpdate?.();
+          } finally {
+            this._restoringUndo = false;
+          }
+        },
+        redo: async () => {
+          this._restoringUndo = true;
+          try {
+            this.activeTab = tabKey;
+            panel.scripts = nextScriptsClone.map((s) => ({ ...s }));
+            panel.activeScriptId = nextActiveId;
+            panel.result = null;
+            panel.selectedPatchesByFile = new Map();
+            this.render();
+            this.onStateUpdate?.();
+          } finally {
+            this._restoringUndo = false;
+          }
+        },
+      });
+    }
+  }
+
+  async onShortcutSave() {
+    const panel = this.getActivePanel();
+    if (panel?.hasResult?.()) {
+      const files = panel.result?.files || [];
+      if (files.length > 1 && typeof panel.exportZipBundle === "function") {
+        await panel.exportZipBundle();
+        return true;
+      }
+      const fileRes = panel._getActiveResultFile?.() || files[0];
+      const live = fileRes ? panel._computeLiveOutput?.(fileRes) : null;
+      const content = this.activeTab === "xml" ? live?.rewrittenXml : live?.rewrittenSql;
+      if (typeof content === "string" && content.length > 0) {
+        const ext = this.activeTab === "xml" ? ".xml" : ".sql";
+        const baseName = fileRes?.filename || (this.activeTab === "xml" ? "mapping.xml" : "script.sql");
+        const fname = baseName.startsWith("rewritten_") ? baseName : `rewritten_${baseName}`;
+        const mime = ext === ".xml" ? "application/xml;charset=utf-8" : "text/plain;charset=utf-8";
+        downloadBlob(new Blob([content], { type: mime }), fname);
+        return { saved: true, message: `已导出 ${fname}` };
+      }
+    }
+    return { saved: true, message: "代码改写工作台状态已就绪" };
+  }
+
+  onShortcutRun() {
+    const panel = this.getActivePanel();
+    if (panel && !panel.analyzing && typeof panel.runAnalyze === "function") {
+      void panel.runAnalyze();
+      return true;
+    }
+    return false;
+  }
+
+  onShortcutEscape() {
+    const panel = this.getActivePanel();
+    if (panel?.hasResult?.() && panel.rightTab && panel.rightTab !== "diff") {
+      panel.rightTab = "diff";
+      this.render();
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRefresh() {
+    await this.loadContext({ silent: false });
+    Toast.info("已刷新生效字段变更底座");
+    return true;
+  }
+
+  getShortcutHints() {
+    return [
+      { combo: "Mod+Enter", label: "开始分析与改写当前脚本", category: "当前页面" },
+      { combo: "Mod+S", label: "导出改写后的脚本 (.sql / .xml / .zip)", category: "当前页面" },
+      { combo: "Mod+Z", label: "撤销补丁勾选或清空脚本", category: "当前页面" },
+      { combo: "Alt+R", label: "刷新生效变更底座", category: "当前页面" },
+      { displayKeys: ["Esc"], label: "返回差异视图或最小化窗口", category: "当前页面" },
+    ];
   }
 
   getSharedRewriteState() {
@@ -433,8 +676,38 @@ export class CodeAdjustView {
               title: "清除离线 JSON 台账，恢复读取当前工作区变更日志",
               text: "切回工作区日志",
               onClick: () => {
+                const prevName = this.externalJsonName;
+                const prevText = this.externalJsonText;
                 this.externalJsonName = "";
                 this.externalJsonText = "";
+                if (prevName || prevText) {
+                  undoHub.push({
+                    scopeAppId: "standard",
+                    scopeLabel: "数据标准",
+                    title: "清除离线 JSON 变更底座",
+                    summary: prevName || "离线台账",
+                    details: [
+                      {
+                        label: "变更来源",
+                        before: `离线 JSON (${prevName || "已加载"})`,
+                        after: "当前工作区日志",
+                        tone: "warn",
+                      },
+                    ],
+                    undo: async () => {
+                      this.externalJsonName = prevName;
+                      this.externalJsonText = prevText;
+                      this.render();
+                      this.onStateUpdate?.();
+                    },
+                    redo: async () => {
+                      this.externalJsonName = "";
+                      this.externalJsonText = "";
+                      this.render();
+                      this.onStateUpdate?.();
+                    },
+                  });
+                }
                 this.render();
                 this.onStateUpdate?.();
               },
@@ -445,8 +718,9 @@ export class CodeAdjustView {
     );
     clearEl(this.subbarMount, subbar);
 
-    // 3. 挂载当前子工作台内容（SQL 或 XML）
+    // 3. 挂载当前子工作台内容（SQL 或 XML）并追踪补丁勾选 / 清空脚本撤销点
     const activePanel = this.getActivePanel();
+    this._observePanelUndoDelta(this.activeTab === "xml" ? "xml" : "sql", activePanel);
     clearEl(this.contentMount, activePanel.renderBody());
   }
 }

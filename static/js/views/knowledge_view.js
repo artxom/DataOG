@@ -12,6 +12,7 @@
 import { knowledgeApi } from "../core/platform_api.js";
 import { badge, clearEl, el, formatBytes, pickLocalFile, statusDot, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { Modal } from "../ui/modal.js";
 import { TaskActivityBar } from "../ui/task_activity_bar.js";
 import { Toast } from "../ui/toast.js";
@@ -53,6 +54,7 @@ export class KnowledgeSettingsView {
     this.testResult = null;
     this.embeddingExpanded = false;
     this.busy = false;
+    this._filterInputEl = null;
 
     this.activityBar = new TaskActivityBar({ graceMs: 120 });
     this.root = el("div", { style: { display: "flex", flexDirection: "column", gap: "14px" } });
@@ -60,6 +62,49 @@ export class KnowledgeSettingsView {
 
   destroy() {
     this.activityBar?.destroy();
+  }
+
+  async _saveEmbeddingConfig() {
+    try {
+      const res = await knowledgeApi.saveEmbeddingConfig(this.embeddingConfig);
+      this.embeddingConfig = { ...res.embedding_config, api_key: "", clear_api_key: false };
+      Toast.success(res.message || "已保存");
+      await this.refreshFromServer();
+      return { saved: true, message: res.message || "Embedding 配置已保存", toastShown: true };
+    } catch (err) {
+      Toast.error(err.message);
+      return { saved: false };
+    }
+  }
+
+  async onShortcutSave() {
+    if (this.embeddingExpanded) {
+      return await this._saveEmbeddingConfig();
+    }
+    return { saved: true, message: "参考知识库变更已实时保存" };
+  }
+
+  onShortcutEscape() {
+    if (this.embeddingExpanded) {
+      this.embeddingExpanded = false;
+      this.render();
+      return true;
+    }
+    return false;
+  }
+
+  onShortcutFocusSearch() {
+    if (this._filterInputEl?.focus) {
+      this._filterInputEl.focus();
+      this._filterInputEl.select?.();
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRefresh() {
+    await this.refreshFromServer();
+    return true;
   }
 
   async refreshFromServer() {
@@ -479,8 +524,10 @@ export class KnowledgeSettingsView {
           return opt;
         })
       ),
-      el("input", {
+      (this._filterInputEl = el("input", {
         className: "mac-input mac-input-sm",
+        type: "search",
+        dataset: { escClear: "1" },
         style: { flex: "1", minWidth: "180px" },
         placeholder: "筛选资料标题或文件名...",
         value: this.searchKeyword,
@@ -490,7 +537,7 @@ export class KnowledgeSettingsView {
         onKeydown: (e) => {
           if (e.key === "Enter") this.refreshFromServer();
         },
-      }),
+      })),
       el(
         "label",
         { style: { display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "12px", cursor: "pointer" } },
@@ -558,8 +605,34 @@ export class KnowledgeSettingsView {
                   className: "btn btn-xs",
                   text: d.enabled ? "停用" : "启用",
                   onClick: async () => {
+                    const prevEnabled = Boolean(d.enabled);
+                    const nextEnabled = !prevEnabled;
+                    const docId = d.doc_id;
+                    const docTitle = d.title;
                     try {
-                      await knowledgeApi.updateDocument(d.doc_id, { enabled: !d.enabled });
+                      await knowledgeApi.updateDocument(docId, { enabled: nextEnabled });
+                      undoHub.push({
+                        scopeAppId: "settings",
+                        scopeLabel: "系统配置",
+                        title: nextEnabled ? `启用知识文档《${docTitle}》` : `停用知识文档《${docTitle}》`,
+                        summary: `${d.dialect || "GENERIC"} · 离线参考知识库`,
+                        details: [
+                          {
+                            label: docTitle,
+                            before: prevEnabled ? "已启用" : "已停用",
+                            after: nextEnabled ? "已启用" : "已停用",
+                            tone: nextEnabled ? "accent" : "warn",
+                          },
+                        ],
+                        undo: async () => {
+                          await knowledgeApi.updateDocument(docId, { enabled: prevEnabled });
+                          await this.refreshFromServer();
+                        },
+                        redo: async () => {
+                          await knowledgeApi.updateDocument(docId, { enabled: nextEnabled });
+                          await this.refreshFromServer();
+                        },
+                      });
                       await this.refreshFromServer();
                     } catch (err) {
                       Toast.error(err.message);
@@ -786,16 +859,7 @@ export class KnowledgeSettingsView {
                 type: "button",
                 className: "mac-btn mac-btn-primary",
                 text: "保存配置",
-                onClick: async () => {
-                  try {
-                    const res = await knowledgeApi.saveEmbeddingConfig(cfg);
-                    this.embeddingConfig = { ...res.embedding_config, api_key: "", clear_api_key: false };
-                    Toast.success(res.message || "已保存");
-                    await this.refreshFromServer();
-                  } catch (err) {
-                    Toast.error(err.message);
-                  }
-                },
+                onClick: () => this._saveEmbeddingConfig(),
               })
             )
           )

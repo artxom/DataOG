@@ -1,4 +1,4 @@
-# Data.O.G v5.4.1 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.5.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -21,7 +21,8 @@
 
 ### 1. 离线登录授权、桌面 Dock 与窗口控制语义（红黄绿三键）
 - **离线非对称激活码登录门禁（默认开启）**：未激活、到期、跨机拷贝或手动锁定时全屏毛玻璃门禁拦截，默认选中「激活码模式」（「账号密码登录」在离线试用期标注暂未开放），自动采集展示本机 IP 与机器码并支持一键复制设备申请码 (`REQ1-...`)；激活时弹出 `<dialog>` 提示 **`当前激活码可用日期至 YYYY-MM-DD`**，有效期内再次打开直接进入工作台，支持顶部菜单栏查看授权、在线续期或一键锁定退回登录页。
-- **顶部 28px 毛玻璃全局菜单栏**：提供 `Data.O.G` 快速显示桌面、当前活动应用指示、当前团队工作区快速入口胶囊、`授权至 YYYY-MM-DD` 授权胶囊、AI 模型状态胶囊、`⌘K` Spotlight 秒级库表字段检索、SQL 执行审计日志弹窗、一键无缓存「重载」、自动/浅色/深色外观切换与实时时钟。
+- **顶部 28px 毛玻璃全局菜单栏**：提供 `Data.O.G` 系统下拉菜单、当前活动应用指示、当前团队工作区快速入口胶囊、`授权至 YYYY-MM-DD` 授权胶囊、AI 模型状态胶囊、`⌘K` Spotlight 秒级库表字段检索、`F1` 半透明毛玻璃快捷键浮动速查面板、SQL 执行审计日志弹窗、一键无缓存「重载」、自动/浅色/深色外观切换与实时时钟。
+- **全局快捷键、确认式撤销与目录树提效**：支持 `F1`/`Mod+/`/`?` 随时悬浮查阅当前页与全局快捷键，`Mod+S` 保存进度，`Mod+Z`/`Mod+Shift+Z` 弹出 Apple HIG 变更明细确认窗撤销/重做高价值操作（严守输入框原生文本撤销不劫持），macOS 逐层 `Esc` 返回/退出全屏/缩略至 Dock，`Mod+B` 折叠左侧栏，`Alt+1..9` 切换 Dock 应用；左侧数据库目录树与比对/智能助手表选单内置毛玻璃右键上下文菜单及 Excel 多行表名粘贴批量勾选。
 - **底部居中悬浮毛玻璃 macOS Dock 栏**：纯净桌面壁纸留白，底部居中 Dock 承载六大核心应用图标（悬停放大上浮、名称气泡与运行圆点），常规窗口态常驻底部，全屏最大化时自动下沉隐藏、鼠标贴底即可唤出。
 - 🔴 **关闭 (`✕`)**：关闭当前窗口返回桌面，并**彻底销毁重置当前工具的运行时界面状态**（已落盘的 SQLite 配置与数据标准不受影响）。
 - 🟡 **最小化 (`−`)**：将当前工作窗口收纳至 **Dock 栏竖直分隔线右侧缩略窗口区**，**100% 保留内存 DOM、未提交的编辑内容与滚动位置**；点击 Dock 缩略窗口即可瞬间恢复回离开前的工作现场。
@@ -69,9 +70,9 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.4.1，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.5.0，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.4.1 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.5.0 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
@@ -111,7 +112,7 @@ DataOG/
 │   └── ai_assistant/             # /api/modules/ai_assistant      Data.O.G 3.0 旗舰多轮渐进式数据库智能助手（含写确认门禁）
 ├── static/                       # 零 Node 构建链原生 ES Modules macOS 桌面工作台
 │   ├── css/                      # tokens.css（明暗双主题与壁纸令牌）与 workbench.css（macOS 桌面与工作台全局样式表）
-│   └── js/                       # main.js（零业务视图静态依赖）、core/（http / perf_monitor / platform_api / app_registry / dom / state / type_compat）、apps/（3.0 独立懒加载应用含 ai_assistant/）、api/（模块独立 API 客户端）、ui/（底座共享组件）、views/（拆解后的高内聚业务视图含 vcs_sync_view.js、knowledge_view.js、updates_view.js 与 diagnostics_view.js）
+│   └── js/                       # main.js（零业务视图静态依赖，挂载 ShortcutHub/ShortcutHUD）、core/（http / perf_monitor / platform_api / app_registry / dom / state / type_compat / shortcut_hub / undo_hub / table_paste_parser）、apps/（3.0 独立懒加载应用含 comparator/ 与 ai_assistant/）、api/（模块独立 API 客户端）、ui/（底座共享组件含 shortcut_hud / context_menu / database_tree / sidebar_resizer）、views/（拆解后的高内聚业务视图含 vcs_sync_view.js、knowledge_view.js、updates_view.js 与 diagnostics_view.js）
 ├── wiki/                         # 离线直开 + 内嵌 `/wiki/` 双态平行功能演示手册（v5.1.2 基线：10 支高清配音与磨砂字幕串讲视频、16 章 66 段步骤轨迹微视频、同步文稿跳播、官方插件专区与 ⌘K 检索）
 ├── plugins/                      # 单仓统一托管的官方外置应用插件源码（cbhb / toolkit / data_migrator，.dataog_sdk/ 忽略入库由主仓按需派生）
 ├── docs/                         # 架构与演进文档 (PLUGIN_SDK_4_0.md / MODULE_SDK_3_0.md / archive/AI_ASSISTANT_LONG_SQL_GOAL_PLAN.md [已归档])
@@ -119,7 +120,7 @@ DataOG/
 ├── installer/                    # Windows x64 纯中文免管理员权限 Inno Setup 6 安装包脚本 (`DataOG.iss`, `ChineseSimplified.isl`, 全屏壁纸与低音量《晨景》音频)
 ├── tools/                        # 官方插件统一 CI/打包/隔离工具 (`ci_plugin_runner.py`)、实景 Wiki 代码变更感知与按章增量录制工作台 (`wiki_studio/`)、本地管理员总控台 (`admin_console/`)、4.0 SDK CLI 导出器 (`export_plugin_sdk.py`) 与零依赖 C 激活码生成器 (`build_keygen.py`)
 ├── demo_sandbox/                 # 独立「启明商业银行」信创数仓治理演示沙箱（Docker 三引擎同源矩阵 + 164 条标准 + 156×162 表工作区 + 演示剧本；绝不打入 .exe）
-├── tests/                        # 218 项全量自动化测试（覆盖 SVN/Git 团队更新与插件双轨分发、Windows `[WinError 5]` 原子轮换兜底与锁自愈、离线/内嵌动态融合 Wiki 手册、独立离线 Wiki 包与 Windows 免权限安装包/CI 四产物、`tools/wiki_studio/` 过时章节感知、桌面运行时与后台一键重启、内置精简 SVN CLI 兜底、变更日志 5-Sheet Excel 与回滚、单仓外置插件工作区创建与零漂移校验、Git/SVN 团队工作区分支同名分片同步、Step 4 SQL/XML Exact-Span 改写、数据探查在线编辑与 Excel/CSV 多行粘贴新增及 4 位验证码回滚、数据比对全链路核对与智能匹配、DGP2 增量升级、智能助手 Thinking/Goal 闭环、离线知识库、性能诊断 Benchmark、三层存储分离与离线 Ed25519 授权全栈回归）
+├── tests/                        # 239 项全量自动化测试（覆盖全局快捷键/撤销确认/毛玻璃右键菜单/Excel 多行表名粘贴、SVN/Git 团队更新与插件双轨分发、Windows `[WinError 5]` 原子轮换兜底与锁自愈、离线/内嵌动态融合 Wiki 手册、独立离线 Wiki 包与 Windows 免权限安装包/CI 四产物、`tools/wiki_studio/` 过时章节感知、桌面运行时与后台一键重启、内置精简 SVN CLI 兜底、变更日志 5-Sheet Excel 与回滚、单仓外置插件工作区创建与零漂移校验、Git/SVN 团队工作区分支同名分片同步、Step 4 SQL/XML Exact-Span 改写、数据探查在线编辑/Excel·CSV 多行粘贴/跨库分区透视、数据比对全链路核对与智能匹配、DGP2 增量升级、智能助手 Thinking/Goal 闭环、离线知识库、性能诊断 Benchmark、三层存储分离与离线 Ed25519 授权全栈回归）
 ├── build_update_pack.py          # 同二级版本累积增量包 (DataOG-Update-vX.Y.Z.zip) DGP2 加密混淆 + Ed25519 签名构建脚本
 ├── build_exe.py                  # Windows DataOG.exe 精简打包、免权限安装包 (Inno Setup) 与独立离线 Wiki 包 (`DataOG-Wiki-Offline-*.zip`) 一体化构建脚本（内置精简 SVN 1.15.0 CLI、严格剔除 tests/ 与 tools/）
 ├── AGENTS.md                     # 项目架构铁律、会话交接快照与工程协作规范
@@ -217,7 +218,8 @@ DataOG/
 | **`v5.3.5`** | `fix/inceptor-stargate-insert` → `main` | **彻底解决星环 Inceptor Stargate / Holodesk 分区表写入触发 `Code=20014` 并系统排除星环数据插入全链路障碍，同步发布 `data_migrator v1.4.4`（Rust Sidecar `v1.3.3`）**：Rust 与 Python 双引擎对齐实现「命中 `Code=20014` (`STARGATE_NONEXIST_STATIC_PARTITION`) 自动串行幂等 `ALTER TABLE ... ADD IF NOT EXISTS PARTITION` + 粘性新分区预建 + 无 `ALTER` 权限零失真切换 `stargate.dynamic.partition.enabled=true` 动态分区 + 按需开启 `hive.crud.dynamic.partition=true` / `transaction.type=inceptor` / `hive.enforce.bucketing` + `${` 变量替换隔离 + 宽表自适应行宽与 AST/Janino 超限二分拆批 + Shiva/Hive 锁冲突指数退避重试 + 科学计数法精确小数/日期/带时区时间戳/二进制 `UNHEX` 全类型规整」，并修复底座 `# Range/List Partition Information` 与 `# Not a partitioned table` 识别、`type_mapper` Inceptor `BINARY`/`STRING`/免 `NOT NULL` 与专项故障诊断（225 项测试全绿） |
 | **`v5.3.6`** | `fix/inceptor-stargate-hardening-r2` → `main` | **星环 Inceptor / Stargate / Holodesk 数据写入第二轮全链路深度边界加固，同步发布 `data_migrator v1.4.5`（Rust Sidecar `v1.3.4`）**：补齐集群全局预开 `hive.crud.dynamic.partition=true` (`11335..11397`) 静态切动态自愈、Range/List 分区表 `10095`/`10096`/`20015` 组合会话参数自愈、Janino 二分拆批后跨批持久收窄 `adaptive_max_rows` 与超宽表 1 行下限、`ALTER` 权限拒绝跨分区粘性短路、`confwhitelist` 拒 `SET` 错误摘要透传、`MERGE INTO` 剔除分区键禁改、`VARCHAR(>65535)` 映射 `STRING`、无界面 CLI 导出自动补齐分区元数据、Range 分区未映射键预检告警、`SHOW CREATE TABLE` 退化路径 Range/List 解析、`TO_DATE`/括号感知严格 `WHERE` 解析与 `Code=11424`/`confwhitelist` 专项诊断（225 项主仓单测 + 37 项插件单测 + 22 项 Rust 单测全绿） |
 | **`v5.4.0`** | `feat/partition-inspector` → `main` | **「数据探查」全新 Apple HIG 全库图形化「分区透视」工作台**：新增 `partition_dialects.py`、`partition_metrics.py`、`partition_service.py` 与 `/partitions/{inspect,profile-column,scan-schema}` 只读接口，覆盖 DWS（含 DN `table_distribution`/`xc_node_id` 节点倾斜）、PostgreSQL/openGauss/Kingbase（含递归多级分区与 `tableoid` 精确统计）、Inceptor/Hive（单值/多级/RANGE/LIST）、MySQL 家族子引擎自动识别（MySQL/MariaDB/OceanBase/TiDB TiKV/Doris & StarRocks BE Tablet 倾斜）、Oracle/DM8（规避 `LONG` 陷阱与复合子分区）、Db2（含 DPF 分布键）、GBase 8a·8s、ClickHouse、SQL Server 与 SQLite 优雅降级；前端内置零 XSS 纯 SVG 分区分布柱状图（含均值/中位双参考线、毛玻璃悬浮提示与点击裁剪预览）、倾斜健康弧形仪表盘、MPP 节点倾斜图、字段值倾斜试算、分区明细搜索筛选、Inset Grouped 分区定义及完整「SQL 存证」弹窗，浅深双色浏览器实测全通过（231 项测试全绿） |
-| **`v5.4.1`**（当前正式版） | `feat/inceptor-hyper-engine-and-acid-fix` → `main` | **星环 Inceptor 超向量大包并发引擎、自适应大内存+硬盘中转与 `Error 10221` ACID 自愈**：同步发布 `data_migrator v1.5.0`（Rust Sidecar `v1.5.0` + Python 双引擎升级 `30,000 行 / 8 MB` 单字符零正则分隔 + 按列稀疏投影 `LATERAL VIEW explode`、12 路相位错峰温连接池 + 同分区互斥锁、极速模式按宿主机 45% 物理内存自适应配额最高 `32 GB` + 本机硬盘中转抗反压、强类型 `INT`/`DATE` 分区裁剪与零扫表 `RANGE`/`LIST` DDL 分片）、`toolkit v1.2.5`（识别 `CREATE TRANSACTIONAL TABLE` 与 `AcidOutputFormat`，`ORC_ACID` 默认走 `DELETE + INSERT` 并支持 `20014 -> 10221 -> 20132` 四轮链式自愈与跨日记忆）及底座 `InceptorThriftClient` `TColumn.nulls`/`TBinaryColumn`/`recv_into`/`execute_statement` 升级（232 项主仓单测 + 39 项迁移单测 + 27 项 Rust 单测 + 72 项工具箱单测全绿） |
+| **`v5.4.1`** | `feat/inceptor-hyper-engine-and-acid-fix` → `main` | **星环 Inceptor 超向量大包并发引擎、自适应大内存+硬盘中转与 `Error 10221` ACID 自愈**：同步发布 `data_migrator v1.5.0`（Rust Sidecar `v1.5.0` + Python 双引擎升级 `30,000 行 / 8 MB` 单字符零正则分隔 + 按列稀疏投影 `LATERAL VIEW explode`、12 路相位错峰温连接池 + 同分区互斥锁、极速模式按宿主机 45% 物理内存自适应配额最高 `32 GB` + 本机硬盘中转抗反压、强类型 `INT`/`DATE` 分区裁剪与零扫表 `RANGE`/`LIST` DDL 分片）、`toolkit v1.2.5`（识别 `CREATE TRANSACTIONAL TABLE` 与 `AcidOutputFormat`，`ORC_ACID` 默认走 `DELETE + INSERT` 并支持 `20014 -> 10221 -> 20132` 四轮链式自愈与跨日记忆）及底座 `InceptorThriftClient` `TColumn.nulls`/`TBinaryColumn`/`recv_into`/`execute_statement` 升级（232 项主仓单测 + 39 项迁移单测 + 27 项 Rust 单测 + 72 项工具箱单测全绿） |
+| **`v5.5.0`**（当前正式版） | `feat/shortcuts-undo-tree-ux` → `main` | **平台级全局快捷键中枢、确认式撤销栈 (`Mod+Z`)、半透明毛玻璃 `F1` 速查面板、目录树右键菜单与 Excel 多行表名粘贴批量勾选**：新增 `ShortcutHub`、`ShortcutHUD`（`F1`/`Mod+/`/`?` 与菜单栏触发，浅深双色半透明毛玻璃、上下文高亮与实时过滤）、`UndoManager`（Apple HIG 差异确认弹窗、`mergeKey` 合并、不劫持输入框原生文本撤销）、10 层 macOS 逐层 `Esc` 返回/退出全屏/缩略至 Dock、`ContextMenu`（目录树 5 类节点 + 比对侧栏）与 `table_paste_parser.js`（Excel 单/双/三列、引号/方括号、中英文分隔符、表头跳过与忽略 Schema 感知），赋能 `DatabaseTree`（`multi` 模式绕过 300 表渲染上限批量勾选、`single` 模式 OR 筛选与 `.tree-paste-bar`）、数据探查/数据标准/多邻国/数据比对/智能助手/系统配置六大应用统一快捷键、`Mod+B` 侧栏折叠与全量 4.0 SDK DTS 自动派生（239 项主仓单测全绿 + 浅深双色真机 Chromium E2E 验收通过） |
 
 ---
 
@@ -228,7 +230,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（232 项，发布前本地执行）
+# 运行全量自动化单元测试（239 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）

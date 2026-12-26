@@ -1717,7 +1717,8 @@ __GOAL_BRIEF_SECTION__## 1. 工作区结构与严苛红线
 - `frontend/`：零构建原生 ES Modules 前端（`register.js`、`api.js`、`view.js`、`style.css`）。
   - **根绝对导入**：导入平台底座前端模块必须使用 `/js/core/*.js` 与 `/js/ui/*.js`（以及 `/plugins/<plugin_id>/style.css`），详见 [`.dataog_sdk/frontend_api.d.ts`](.dataog_sdk/frontend_api.d.ts)。
   - **零 XSS 与非阻塞交互**：严禁出现 `innerHTML`、`outerHTML`、`insertAdjacentHTML`、`document.write`、`eval`、`new Function` 及 `window.alert`/`confirm`/`prompt`；一律使用 `/js/core/dom.js` (`el` / `clearEl`) 与 `/js/ui/modal.js` (`Modal`)。
-  - **左侧栏与目录树统一规范**：若界面包含左侧分栏（`.mac-sidebar` / Schema 目录树选单），一律复用 `/js/ui/sidebar_resizer.js` (`SidebarResizer`) 挂载 `.mac-split-resizer` 支持拖拽调宽与持久化；若挂载 `/js/ui/database_tree.js` (`DatabaseTree`)，须接入「忽略」「忽略其他」与已忽略 Schema 恢复能力。
+  - **左侧栏与目录树统一规范**：若界面包含左侧分栏（`.mac-sidebar` / Schema 目录树选单），一律复用 `/js/ui/sidebar_resizer.js` (`SidebarResizer`) 挂载 `.mac-split-resizer` 支持拖拽调宽、折叠与持久化；若挂载 `/js/ui/database_tree.js` (`DatabaseTree`)，须接入「忽略」「忽略其他」与已忽略 Schema 恢复能力（传入 `scopeAppId` / `scopeLabel` / `getContextMenuItems` 可自动继承右键菜单与 Excel 多行粘贴）。
+  - **快捷键与撤销栈接入**：视图控制器可按需实现 `onShortcutSave`、`onShortcutEscape`、`onShortcutRun`、`onShortcutFocusSearch`、`onShortcutRefresh`、`getShortcutHints` 接入全局快捷键中枢（`/js/core/shortcut_hub.js`）与 `F1` 浮动速查面板；高价值批量修改/删除操作可通过 `/js/core/undo_hub.js` (`undoHub.push(...)`) 接入带确认弹窗的 `Mod+Z` 撤销能力，右键菜单复用 `/js/ui/context_menu.js` (`contextMenu`)。
 - **单仓托管与忽略红线**：本插件托管于 Data.O.G 主仓 `plugins/__PLUGIN_ID__/`（目录名与 `plugin.json` 中 `plugin_id` 严格一致）。`.dataog_sdk/`、`.dataog_dev_data/`、`dist/` 与真实客户样本 `*.xlsx` 均已由 `.gitignore` 忽略，**严禁提交入库**；`tests/test_plugin.py` 优先读取 `DATAOG_SDK_DIR` 环境变量以原生兼容主仓 `tools/ci_plugin_runner.py verify` 与 GitHub Actions 零漂移校验。
 
 ## 2. Antigravity 可直接调用的双轨校验、预览、联调与独立发版命令
@@ -1775,7 +1776,7 @@ description: >-
    - 内部文件引用一律使用相对导入（`from .service import ...`）。
 3. 编辑 `frontend/`：
    - `register.js` 调用 `registerDesktopApp({ id, title, iconPath, iconGradient, stylesheets: ["/plugins/<plugin_id>/style.css"], loader: ... })`。
-   - 仅从 `/js/core/*` 与 `/js/ui/*` 导入，100% 使用 `el()` / `clearEl()` 构造 DOM，弹窗使用 `Modal`，提示使用 `Toast`；有左侧分栏时复用 `/js/ui/sidebar_resizer.js`。
+   - 仅从 `/js/core/*` 与 `/js/ui/*` 导入，100% 使用 `el()` / `clearEl()` 构造 DOM，弹窗使用 `Modal`，提示使用 `Toast`；有左侧分栏时复用 `/js/ui/sidebar_resizer.js`；可按需实现 `onShortcutSave`/`onShortcutEscape`/`getShortcutHints` 并复用 `/js/core/shortcut_hub.js`、`/js/core/undo_hub.js` 与 `/js/ui/context_menu.js`。
 4. 测试与单仓规范：
    - `tests/test_plugin.py` 必须优先读取 `DATAOG_SDK_DIR` 环境变量（回退 `_ROOT/.dataog_sdk`），以原生兼容主仓 `python3 tools/ci_plugin_runner.py verify <plugin_id>` 与 GitHub Actions 零漂移校验。
    - 单仓模式下 `.dataog_sdk/`、`.dataog_dev_data/`、`dist/` 与客户样本 `*.xlsx` 均严禁提交入库；需要刷新本地 SDK 时在主仓执行 `python3 tools/ci_plugin_runner.py sync-sdk <plugin_id>`。

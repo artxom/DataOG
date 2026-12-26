@@ -8,8 +8,15 @@
  *     1. 映射与结构 (mapping) -> 2. 血缘解析 (lineage) -> 3. 数据核对 (reconcile) -> 4. 历史回执 (history)
  */
 
-import { badge, clearEl, el, svgIcon } from "../../core/dom.js";
+import { badge, clearEl, copyText, el, svgIcon } from "../../core/dom.js";
 import { store } from "../../core/state.js";
+import {
+  isMultiTablePasteText,
+  matchPastedTables,
+  parseTablePasteList,
+} from "../../core/table_paste_parser.js";
+import { undoHub } from "../../core/undo_hub.js";
+import { contextMenu } from "../../ui/context_menu.js";
 import { Modal } from "../../ui/modal.js";
 import { SidebarResizer } from "../../ui/sidebar_resizer.js";
 import { Toast } from "../../ui/toast.js";
@@ -44,6 +51,8 @@ export class ComparatorView {
     this.unassignedCount = 0;
     this.activeTableKey = "";
     this.pairKeyword = "";
+    this.pasteFilterKeys = null; // Set<std_table_key> | null
+    this.pasteSummary = null; // { matchedCount, unmatchedCount, unmatchedList, mode }
     this.linkPickerOpen = false;
     this.batchMode = false;
     this.batchSelected = new Set();
@@ -66,17 +75,25 @@ export class ComparatorView {
       ariaLabel: "调整比对侧栏宽度",
     });
 
-    // 侧栏常驻搜索框，避免输入时重绘丢焦点
+    // 侧栏常驻搜索框，支持单行搜索与 Excel 多行表名批量粘贴
     this.pairSearchInput = el("input", {
       className: "mac-input input-xs cmp-pair-search",
       type: "search",
-      placeholder: "搜索表名 / Schema...",
+      dataset: { escClear: "1" },
+      placeholder: "搜索或粘贴多行表名...",
       onInput: (e) => {
         this.pairKeyword = e.target.value;
+        if (this.pairKeyword.trim() && (this.pasteFilterKeys || this.pasteSummary)) {
+          this.pasteFilterKeys = null;
+          this.pasteSummary = null;
+          this._renderPasteBar();
+        }
         this._renderSidebarListAndFoot();
       },
+      onPaste: (e) => this._handleSidebarPaste(e),
     });
     this.sidebarTopBar = el("div", { className: "cmp-sidebar-top" });
+    this.pasteBarWrap = el("div");
     this.pairListWrap = el("div", { className: "cmp-pair-list" });
     this.sidebarFootWrap = el("div", { className: "cmp-sidebar-foot" });
 
@@ -92,6 +109,7 @@ export class ComparatorView {
       onGoLineage: () => this.switchMode("lineage"),
       onOpenAddPair: () => this.openAddPairDialog(),
       onOpenTemplateImport: () => this.openTemplateImportDialog(),
+      onSelectPair: (key) => this.selectPair(key),
       onReloadCurrent: () =>
         this.loadOverview({
           tableKey: this.activeTableKey,
@@ -139,7 +157,9 @@ export class ComparatorView {
         this.renderBanner();
       }
     };
-    document.addEventListener("click", this._onDocClick);
+    if (typeof document !== "undefined") {
+      document.addEventListener("click", this._onDocClick);
+    }
 
     this._unsubStore = store.subscribe((state, reason) => {
       if ((reason === "connections" || reason === "bootstrap") && this.overview) {
@@ -150,12 +170,451 @@ export class ComparatorView {
 
   destroy() {
     this._destroyed = true;
-    document.removeEventListener("click", this._onDocClick);
+    if (typeof document !== "undefined") {
+      document.removeEventListener("click", this._onDocClick);
+    }
     this.resizer?.destroy();
     this.mappingPane?.destroy?.();
     this.reconcilePane?.destroy();
     this._unsubStore?.();
     this._unsubStore = null;
+  }
+
+  async onShortcutSave() {
+    if (this.mode === "mapping") {
+      if (!this.overview?.active_comparison) {
+        return { saved: true, message: "当前无可保存的字段映射" };
+      }
+      return await this.mappingPane.savePairings();
+    }
+    if (this.mode === "lineage") {
+      if (this.lineagePane.subMode === "excel" && this.lineagePane.excelPreview) {
+        await this.lineagePane._commitExcelUpload();
+        return { saved: true, message: "已提交 Excel 映射导入" };
+      }
+      if (this.lineagePane.subMode === "code_ai" && this.lineagePane.activeSession) {
+        await this.lineagePane._commitSession();
+        return { saved: true, message: "已提交血缘解析映射" };
+      }
+      return { saved: true, message: "血缘解析工作台已就绪" };
+    }
+    return { saved: true, message: "数据比对进度已实时保存" };
+  }
+
+  onShortcutEscape() {
+    // 1) 关闭库对切换浮层
+    if (this.linkPickerOpen) {
+      this.linkPickerOpen = false;
+      this.renderBanner();
+      return true;
+    }
+    // 2) 关闭映射页行内配对浮层
+    if (this.mode === "mapping" && this.mappingPane.closeInlinePair()) {
+      return true;
+    }
+    // 3) 清除侧栏批量粘贴筛选条
+    if (this._clearPasteFilter()) {
+      return true;
+    }
+    // 4) 退出侧栏批量选择模式
+    if (this.batchMode) {
+      this.batchMode = false;
+      this.batchSelected.clear();
+      this.renderSidebar();
+      return true;
+    }
+    // 5) 历史回执页：从回执详情返回列表
+    if (this.mode === "history" && this.historyPane.selectedRun) {
+      this.historyPane.selectedRun = null;
+      this.historyPane.render();
+      return true;
+    }
+    // 6) 数据核对页：从回执返回配置卡（绝不静默中止 running 中的核对任务）
+    if (this.mode === "reconcile" && this.reconcilePane.stage === "receipt") {
+      this.reconcilePane.stage = "cfg";
+      this.reconcilePane.render();
+      this.refreshHeader?.();
+      return true;
+    }
+    // 7) 血缘解析页：从活跃解析会话返回新建卡
+    if (this.mode === "lineage" && this.lineagePane.activeSession) {
+      this.lineagePane.activeSession = null;
+      this.lineagePane.render();
+      return true;
+    }
+    // 8) 根层级：交还桌面壳退出最大化或最小化至 Dock
+    return false;
+  }
+
+  onShortcutRun() {
+    if (this.mode === "reconcile" && this.reconcilePane.stage === "cfg") {
+      void this.reconcilePane.startReconcile();
+      return true;
+    }
+    if (this.mode === "mapping") {
+      if (this.dirty) {
+        void this.mappingPane.savePairings();
+        return true;
+      }
+      if (this.mappingPane.unmatchedSrc.length > 0 && this.mappingPane.unmatchedTgt.length > 0) {
+        this.mappingPane.openSmartColumnMatchDialog();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  onShortcutFocusSearch() {
+    if (this.mode === "mapping" && this.mappingPane.focusSearch()) {
+      return true;
+    }
+    if (this.pairSearchInput?.focus) {
+      this.pairSearchInput.focus();
+      this.pairSearchInput.select?.();
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRefresh() {
+    if (this.mode === "history") {
+      await this.historyPane.reload();
+      return true;
+    }
+    if (this.mode === "lineage") {
+      await this.lineagePane.refreshSessions();
+      this.lineagePane.render();
+      return true;
+    }
+    await this.loadOverview({
+      tableKey: this.activeTableKey,
+      linkId: this.activeLink?.link_id || "",
+      forceRefresh: this.mode === "mapping",
+    });
+    return true;
+  }
+
+  getShortcutHints() {
+    return [
+      { combo: "Mod+S", label: "保存字段映射 / 提交血缘" },
+      { combo: "Mod+Enter", label: "开始核对 / 智能配对字段" },
+      { combo: "Mod+F", label: "聚焦字段或表对搜索" },
+      { combo: "Mod+Z", label: "撤销映射修改或批量操作" },
+      { combo: "Alt+R", label: "刷新表结构与表对清单" },
+      { combo: "Escape", label: "关闭浮层 / 退出批量 / 返回列表" },
+    ];
+  }
+
+  _clearPasteFilter() {
+    if (!this.pasteFilterKeys && !this.pasteSummary) return false;
+    this.pasteFilterKeys = null;
+    this.pasteSummary = null;
+    this._renderPasteBar();
+    this._renderSidebarListAndFoot();
+    return true;
+  }
+
+  _handleSidebarPaste(e) {
+    const rawText = e?.clipboardData?.getData?.("text/plain") || "";
+    if (!isMultiTablePasteText(rawText)) return;
+    e.preventDefault?.();
+    this.applyPairPasteText(rawText);
+  }
+
+  applyPairPasteText(rawText) {
+    const parsed = parseTablePasteList(rawText);
+    const entries = parsed?.entries || [];
+    if (!entries.length) return;
+
+    const candidates = [];
+    const seenCandKeys = new Set();
+    const keyToPairs = new Map();
+    const registerCandidate = (schema, table, pair) => {
+      const s = String(schema || "").trim();
+      const t = String(table || "").trim();
+      if (!t) return;
+      const fqKey = s ? `${s}.${t}`.toLowerCase() : t.toLowerCase();
+      if (!keyToPairs.has(fqKey)) keyToPairs.set(fqKey, new Set());
+      keyToPairs.get(fqKey).add(pair);
+      if (!seenCandKeys.has(fqKey)) {
+        seenCandKeys.add(fqKey);
+        candidates.push({ schema_name: s, table_name: t, _pair: pair });
+      }
+    };
+
+    for (const p of this.linkPairs || []) {
+      registerCandidate(p.source_schema, p.source_table, p);
+      registerCandidate(p.target_schema, p.target_table, p);
+    }
+
+    const res = matchPastedTables(entries, candidates);
+    const matchedPairsMap = new Map();
+    const collectByKey = (schema, table, key, item) => {
+      if (item?._pair?.std_table_key) {
+        matchedPairsMap.set(item._pair.std_table_key, item._pair);
+      }
+      const lookupKey = String(key || (schema ? `${schema}.${table}` : table) || "").toLowerCase();
+      const pairSet = keyToPairs.get(lookupKey);
+      if (pairSet) {
+        for (const p of pairSet) {
+          matchedPairsMap.set(p.std_table_key, p);
+        }
+      }
+    };
+
+    for (const m of res?.matched || []) {
+      collectByKey(m.schema, m.table, m.key, m.item);
+    }
+    for (const amb of res?.ambiguous || []) {
+      for (const m of amb.matches || []) {
+        collectByKey(m.schema, m.table, m.key, null);
+      }
+    }
+
+    const unmatchedList = (res?.unmatched || []).map((u) => u.raw).filter(Boolean);
+    if (matchedPairsMap.size === 0) {
+      this.pasteFilterKeys = null;
+      this.pasteSummary = {
+        matchedCount: 0,
+        unmatchedCount: unmatchedList.length,
+        unmatchedList,
+        mode: this.batchMode ? "batch" : "filter",
+      };
+      this._renderPasteBar();
+      Toast.warn(`粘贴的 ${entries.length} 张表均未在当前库对中匹配到`);
+      return;
+    }
+
+    this.pairKeyword = "";
+    this.pairSearchInput.value = "";
+    const shouldBatch = this.batchMode || matchedPairsMap.size >= 2;
+
+    if (shouldBatch) {
+      const prevBatchMode = this.batchMode;
+      const prevSelected = new Set(this.batchSelected);
+      this.batchMode = true;
+      for (const key of matchedPairsMap.keys()) {
+        this.batchSelected.add(key);
+      }
+      const nextSelected = new Set(this.batchSelected);
+      const matchedKeys = new Set(matchedPairsMap.keys());
+      this.pasteFilterKeys = matchedKeys;
+      this.pasteSummary = {
+        matchedCount: matchedPairsMap.size,
+        unmatchedCount: unmatchedList.length,
+        unmatchedList,
+        mode: "batch",
+      };
+
+      const changed =
+        prevBatchMode !== this.batchMode ||
+        prevSelected.size !== nextSelected.size ||
+        Array.from(nextSelected).some((k) => !prevSelected.has(k));
+      if (changed) {
+        const matchedEntries = Array.from(matchedPairsMap.entries());
+        const details = matchedEntries.slice(0, 20).map(([k, p]) => ({
+          label: `${p.source_table} → ${p.target_table}`,
+          before: prevSelected.has(k) ? "已勾选" : "未勾选",
+          after: "已勾选",
+          tone: "accent",
+        }));
+        if (matchedEntries.length > 20) {
+          details.push(`… 另有 ${matchedEntries.length - 20} 对表`);
+        }
+        undoHub.push({
+          scopeAppId: "comparator",
+          scopeLabel: "数据比对",
+          title: `批量粘贴勾选 ${matchedPairsMap.size} 对表`,
+          summary: `原已选 ${prevSelected.size} 对 → 现已选 ${nextSelected.size} 对`,
+          details,
+          undo: async () => {
+            this.batchMode = prevBatchMode;
+            this.batchSelected = new Set(prevSelected);
+            this.pasteFilterKeys = null;
+            this.pasteSummary = null;
+            this.renderSidebar();
+          },
+          redo: async () => {
+            this.batchMode = true;
+            this.batchSelected = new Set(nextSelected);
+            this.pasteFilterKeys = new Set(matchedKeys);
+            this.pasteSummary = {
+              matchedCount: matchedKeys.size,
+              unmatchedCount: unmatchedList.length,
+              unmatchedList,
+              mode: "batch",
+            };
+            this.renderSidebar();
+          },
+        });
+      }
+
+      this.renderSidebar();
+      Toast.success(
+        unmatchedList.length
+          ? `已批量选中 ${matchedPairsMap.size} 对表（${unmatchedList.length} 项未命中）`
+          : `已批量选中 ${matchedPairsMap.size} 对表`
+      );
+      return;
+    }
+
+    // 仅命中 1 对且未处于批量模式：清爽筛选展示
+    this.pasteFilterKeys = new Set(matchedPairsMap.keys());
+    this.pasteSummary = {
+      matchedCount: matchedPairsMap.size,
+      unmatchedCount: unmatchedList.length,
+      unmatchedList,
+      mode: "filter",
+    };
+    this._renderPasteBar();
+    this._renderSidebarListAndFoot();
+    Toast.success(
+      unmatchedList.length
+        ? `已筛选 ${matchedPairsMap.size} 对表（${unmatchedList.length} 项未命中）`
+        : "已定位匹配表对"
+    );
+  }
+
+  _renderPasteBar() {
+    if (!this.pasteSummary) {
+      clearEl(this.pasteBarWrap);
+      return;
+    }
+    const { matchedCount, unmatchedCount, unmatchedList = [], mode } = this.pasteSummary;
+    const summaryText =
+      matchedCount > 0
+        ? mode === "batch"
+          ? `已选 ${matchedCount} 对`
+          : `筛选 ${matchedCount} 对`
+        : "无匹配表对";
+
+    clearEl(
+      this.pasteBarWrap,
+      el(
+        "div",
+        { className: "tree-paste-bar" },
+        el(
+          "div",
+          { className: "tree-paste-summary" },
+          el("span", {
+            className: `tree-paste-chip ${matchedCount > 0 ? "is-active" : "is-warn"}`,
+            text: summaryText,
+          }),
+          unmatchedCount > 0
+            ? el("span", {
+                className: "tree-paste-chip is-warn",
+                title: unmatchedList.slice(0, 15).join("\n"),
+                text: `未命中 ${unmatchedCount}`,
+              })
+            : null
+        ),
+        el(
+          "div",
+          { className: "tree-paste-actions" },
+          el("button", {
+            type: "button",
+            className: "tree-paste-clear",
+            text: "清除",
+            onClick: () => this._clearPasteFilter(),
+          })
+        )
+      )
+    );
+  }
+
+  async _confirmDeleteSinglePair(p) {
+    const confirmed = await Modal.confirm({
+      title: "删除映射表对",
+      message: `确定移除表对「${p.source_table} → ${p.target_table}」吗？`,
+      confirmText: "删除",
+      danger: true,
+    });
+    if (!confirmed) return;
+    await comparatorApi.deletePair(p.std_table_key);
+    Toast.success("已删除表对");
+    await this.loadOverview({ linkId: this.activeLink?.link_id || "" });
+  }
+
+  _openPairContextMenu(e, p, anchorEl) {
+    const srcRef = `${p.source_schema ? `${p.source_schema}.` : ""}${p.source_table || ""}`;
+    const tgtRef = `${p.target_schema ? `${p.target_schema}.` : ""}${p.target_table || ""}`;
+    const isBatchChecked = this.batchMode && this.batchSelected.has(p.std_table_key);
+
+    contextMenu.open({
+      x: e.clientX,
+      y: e.clientY,
+      title: `${p.source_table} → ${p.target_table}`,
+      anchorEl,
+      items: [
+        {
+          label: "打开字段映射",
+          icon: "columns",
+          onClick: async () => {
+            await this.selectPair(p.std_table_key);
+            if (this.mode !== "mapping") {
+              await this.switchMode("mapping");
+            }
+          },
+        },
+        {
+          label: "去核对数据",
+          icon: "activity",
+          onClick: async () => {
+            await this.selectPair(p.std_table_key);
+            await this.switchMode("reconcile");
+          },
+        },
+        {
+          label: "切换批量选择",
+          icon: "check",
+          checked: isBatchChecked,
+          onClick: () => {
+            if (!this.batchMode) {
+              this.batchMode = true;
+              this.batchSelected.add(p.std_table_key);
+            } else if (this.batchSelected.has(p.std_table_key)) {
+              this.batchSelected.delete(p.std_table_key);
+            } else {
+              this.batchSelected.add(p.std_table_key);
+            }
+            this.renderSidebar();
+          },
+        },
+        { type: "divider" },
+        {
+          label: "复制源表名",
+          icon: "copy",
+          onClick: async () => {
+            await copyText(srcRef);
+            Toast.success(`已复制：${srcRef}`);
+          },
+        },
+        {
+          label: "复制目标表名",
+          icon: "copy",
+          onClick: async () => {
+            await copyText(tgtRef);
+            Toast.success(`已复制：${tgtRef}`);
+          },
+        },
+        {
+          label: "导出对标模板",
+          icon: "download",
+          onClick: () =>
+            comparatorApi.downloadPairingTemplate({
+              tableKey: p.std_table_key,
+              linkId: this.activeLink?.link_id || "",
+            }),
+        },
+        { type: "divider" },
+        {
+          label: "删除表对",
+          icon: "trash",
+          tone: "danger",
+          onClick: () => this._confirmDeleteSinglePair(p),
+        },
+      ],
+    });
   }
 
   getHeaderParts() {
@@ -242,7 +701,14 @@ export class ComparatorView {
       this.activeTableKey = context.tableKey;
     }
 
-    clearEl(this.sidebarEl, this.sidebarTopBar, this.pairSearchInput, this.pairListWrap, this.sidebarFootWrap);
+    clearEl(
+      this.sidebarEl,
+      this.sidebarTopBar,
+      this.pairSearchInput,
+      this.pasteBarWrap,
+      this.pairListWrap,
+      this.sidebarFootWrap
+    );
     clearEl(this.splitEl, this.sidebarEl, this.resizer.el, this.mainEl);
     clearEl(this.root, this.bannerEl, this.splitEl);
     clearEl(container, this.root);
@@ -303,6 +769,7 @@ export class ComparatorView {
 
   _applyOverview(res) {
     if (!res) return;
+    const prevLinkId = this.activeLink?.link_id || "";
     this.overview = res;
     this.links = res.links || [];
     this.activeLink = res.active_link || this.links[0] || null;
@@ -310,10 +777,23 @@ export class ComparatorView {
     this.unassignedCount = Number(res.unassigned_count || 0);
     this.activeTableKey = res.active_table_key || "";
     this.dirty = false;
-    // 清理已不存在的批量勾选项
+    if (prevLinkId && this.activeLink?.link_id && prevLinkId !== this.activeLink.link_id) {
+      this.pasteFilterKeys = null;
+      this.pasteSummary = null;
+    }
+    // 清理已不存在的批量勾选项与粘贴筛选键
     const validKeys = new Set(this.linkPairs.map((p) => p.std_table_key));
     for (const k of Array.from(this.batchSelected)) {
       if (!validKeys.has(k)) this.batchSelected.delete(k);
+    }
+    if (this.pasteFilterKeys) {
+      for (const k of Array.from(this.pasteFilterKeys)) {
+        if (!validKeys.has(k)) this.pasteFilterKeys.delete(k);
+      }
+      if (this.pasteFilterKeys.size === 0) {
+        this.pasteFilterKeys = null;
+        this.pasteSummary = null;
+      }
     }
 
     this.mappingPane.hydrate({
@@ -424,15 +904,67 @@ export class ComparatorView {
   openBatchMoveDialog() {
     const keys = Array.from(this.batchSelected);
     if (!keys.length) return;
+    const prevLinkId = this.activeLink?.link_id || "";
+    const prevLinkName =
+      this.activeLink?.name ||
+      `${this.activeLink?.source_connection_name || "源库"} → ${this.activeLink?.target_connection_name || "目标库"}`;
+    const movedLabels = keys.map((k) => {
+      const found = this.linkPairs.find((p) => p.std_table_key === k);
+      return found ? `${found.source_table} → ${found.target_table}` : k;
+    });
+
     openBatchMoveModal({
       tableKeys: keys,
-      currentLinkId: this.activeLink?.link_id || "",
+      currentLinkId: prevLinkId,
       links: this.links,
       connections: this.overview?.connections || store.state.connections || [],
-      onMoved: async () => {
+      onMoved: async (res) => {
+        const targetLinkId = res?.target_link_id || "__unassigned__";
+        const targetLink = this.links.find((l) => l.link_id === targetLinkId);
+        const targetLinkName =
+          targetLinkId === "__unassigned__"
+            ? "历史未归属收件箱"
+            : targetLink?.name ||
+              (targetLink
+                ? `${targetLink.source_connection_name || ""} → ${targetLink.target_connection_name || ""}`
+                : targetLinkId);
+        if (prevLinkId) {
+          const details = movedLabels.slice(0, 20).map((label) => ({
+            label,
+            before: prevLinkName,
+            after: targetLinkName,
+            tone: "accent",
+          }));
+          if (movedLabels.length > 20) {
+            details.push(`… 另有 ${movedLabels.length - 20} 对表`);
+          }
+          undoHub.push({
+            scopeAppId: "comparator",
+            scopeLabel: "数据比对",
+            title: `批量转移 ${keys.length} 对表`,
+            summary: `${prevLinkName} → ${targetLinkName}`,
+            details,
+            undo: async () => {
+              await comparatorApi.batchMovePairs({
+                table_keys: keys,
+                target_link_id: prevLinkId,
+              });
+              await this.loadOverview({ linkId: prevLinkId });
+            },
+            redo: async () => {
+              await comparatorApi.batchMovePairs({
+                table_keys: keys,
+                target_link_id: targetLinkId,
+              });
+              await this.loadOverview({ linkId: prevLinkId });
+            },
+          });
+        }
         this.batchSelected.clear();
         this.batchMode = false;
-        await this.loadOverview({ linkId: this.activeLink?.link_id || "" });
+        this.pasteFilterKeys = null;
+        this.pasteSummary = null;
+        await this.loadOverview({ linkId: prevLinkId });
       },
     });
   }
@@ -620,18 +1152,26 @@ export class ComparatorView {
             onClick: () => {
               this.batchMode = !this.batchMode;
               this.batchSelected.clear();
+              if (!this.batchMode) {
+                this.pasteFilterKeys = null;
+                this.pasteSummary = null;
+              }
               this.renderSidebar();
             },
           })
         : null
     );
     this.pairSearchInput.value = this.pairKeyword;
+    this._renderPasteBar();
     this._renderSidebarListAndFoot();
   }
 
   _renderSidebarListAndFoot() {
     const kw = this.pairKeyword.trim().toLowerCase();
     const visiblePairs = this.linkPairs.filter((p) => {
+      if (this.pasteFilterKeys && !this.pasteFilterKeys.has(p.std_table_key)) {
+        return false;
+      }
       if (!kw) return true;
       return `${p.source_schema}.${p.source_table} ${p.target_schema}.${p.target_table} ${p.std_table_key}`
         .toLowerCase()
@@ -679,12 +1219,18 @@ export class ComparatorView {
               const sameTbl =
                 String(p.source_table || "").toLowerCase() === String(p.target_table || "").toLowerCase();
 
+              const isPasteHit = Boolean(this.pasteFilterKeys?.has(p.std_table_key));
               return el(
                 "div",
                 {
-                  className: `cmp-pair-item ${isActive ? "is-active" : ""} ${isBatchChk ? "is-batch-checked" : ""}`,
+                  className: `cmp-pair-item ${isActive ? "is-active" : ""} ${isBatchChk ? "is-batch-checked" : ""} ${isPasteHit ? "is-paste-hit" : ""}`.trim(),
                   role: "button",
                   tabindex: "0",
+                  onContextmenu: (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._openPairContextMenu(e, p, e.currentTarget);
+                  },
                   onClick: () => {
                     if (this.batchMode) {
                       if (this.batchSelected.has(p.std_table_key)) this.batchSelected.delete(p.std_table_key);
@@ -737,16 +1283,7 @@ export class ComparatorView {
                           title: "删除该映射表对",
                           onClick: async (e) => {
                             e.stopPropagation();
-                            const confirmed = await Modal.confirm({
-                              title: "删除映射表对",
-                              message: `确定移除表对「${p.source_table} → ${p.target_table}」吗？`,
-                              confirmText: "删除",
-                              danger: true,
-                            });
-                            if (!confirmed) return;
-                            await comparatorApi.deletePair(p.std_table_key);
-                            Toast.success("已删除表对");
-                            await this.loadOverview({ linkId: this.activeLink?.link_id || "" });
+                            await this._confirmDeleteSinglePair(p);
                           },
                         },
                         svgIcon("trash", 11)

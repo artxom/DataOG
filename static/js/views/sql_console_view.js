@@ -8,7 +8,10 @@ import { isAbortError } from "../core/http.js";
 import { platformApi } from "../core/platform_api.js";
 import { badge, clearEl, el, statusDot, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { DataGrid } from "../ui/data_grid.js";
+
+const SQL_DRAFT_STORAGE_KEY = "dataog:explorer:sql_draft";
 import { DatabaseTree, openIgnoredSchemasModal } from "../ui/database_tree.js";
 import { Modal } from "../ui/modal.js";
 import { ObjectPicker } from "../ui/object_picker.js";
@@ -53,6 +56,8 @@ export class SqlConsoleView {
     };
     this.refreshHeader = null;
     this._ignoredSchemaSaving = false;
+    this._lastBoxRunTs = 0;
+    this._lastShortcutRunTs = 0;
 
     this.root = el("div", { className: "mac-split-view" });
     this.treeHost = el("aside", { className: "mac-sidebar mac-sidebar-wide is-resizable" });
@@ -63,11 +68,37 @@ export class SqlConsoleView {
       defaultWidth: 248,
       minWidth: 180,
       maxWidth: 560,
+      onCollapseChange: (collapsed) => {
+        this.sidebarVisible = !collapsed;
+        this.render();
+        this.refreshHeader?.();
+      },
     });
+    this.sidebarVisible = !this._sidebarResizerCtrl.isCollapsed();
     this.sidebarResizer = this._sidebarResizerCtrl.el;
 
     this.dbTree = new DatabaseTree(this.treeHost, {
       selectionMode: "single",
+      scopeAppId: "explorer",
+      scopeLabel: "数据探查",
+      getContextMenuItems: (ctx) => this._getTreeContextMenuItems(ctx),
+      onRefreshTable: async (arg1, arg2, arg3) => {
+        const connectionId = typeof arg1 === "object" && arg1 ? arg1.connectionId : arg1;
+        const schemaName = typeof arg1 === "object" && arg1 ? arg1.schemaName : arg2;
+        const tableName = typeof arg1 === "object" && arg1 ? arg1.tableName : arg3;
+        if (!connectionId || !tableName) return;
+        try {
+          if (
+            connectionId === this.connectionId &&
+            String(schemaName || "").toLowerCase() === String(this.schemaName || "").toLowerCase() &&
+            String(tableName || "").toLowerCase() === String(this.tableName || "").toLowerCase()
+          ) {
+            await this.previewSelectedTable({ resetFilter: false, skipGuard: false });
+          }
+        } catch (err) {
+          Toast.error(err?.message || "刷新表预览失败");
+        }
+      },
       onPreviewTable: ({ connectionId, schemaName, tableName }) => {
         if (this.mode === "partition") {
           this._openTablePartitionView({ connectionId, schemaName, tableName });
@@ -99,6 +130,8 @@ export class SqlConsoleView {
       onManageIgnoredSchemas: ({ connectionId }) => {
         openIgnoredSchemasModal({
           connectionId: connectionId || this.connectionId,
+          scopeAppId: "explorer",
+          scopeLabel: "数据探查",
           onChanged: () => this.picker.renderOptions(),
         });
       },
@@ -186,11 +219,15 @@ export class SqlConsoleView {
 
     this.sqlBox = new SqlCodeBox({
       title: "SQL",
-      value: "SELECT 1;",
+      value: this._loadSqlDraft() || "SELECT 1;",
       frameless: true,
       minHeight: "120px",
       filename: "query.sql",
-      onRun: (sql) => this.runSql(sql),
+      onRun: (sql) => {
+        if (this._lastShortcutRunTs && Date.now() - this._lastShortcutRunTs < 120) return;
+        this._lastBoxRunTs = Date.now();
+        this.runSql(sql);
+      },
     });
 
     this.picker = new ObjectPicker({
@@ -255,15 +292,324 @@ export class SqlConsoleView {
 
     this._rowsTabBtn = null;
     this.rightPane = el("div", { className: "mac-pane", style: { overflow: "hidden" } });
+    this._unsubStore = store.subscribe((_state, reason) => {
+      if (["bootstrap", "connections", "catalog"].includes(reason)) {
+        this.picker?.renderOptions?.();
+      }
+    });
   }
 
   destroy() {
+    this._unsubStore?.();
+    this._unsubStore = null;
     this._sidebarResizerCtrl?.destroy();
     this.activityBar?.destroy();
     this.editorGrid?.destroy();
     this.partitionPane?.destroy();
     this.dbTree.destroy();
     this.aiPane.destroy();
+  }
+
+  _loadSqlDraft() {
+    try {
+      return globalThis.localStorage?.getItem?.(SQL_DRAFT_STORAGE_KEY) || "";
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  _saveSqlDraft(sqlText) {
+    try {
+      globalThis.localStorage?.setItem?.(SQL_DRAFT_STORAGE_KEY, String(sqlText ?? ""));
+    } catch (_e) {
+      // 忽略无 localStorage 或受限环境
+    }
+  }
+
+  _getTreeContextMenuItems(ctx) {
+    const nodeType = String(ctx?.type || ctx?.kind || "").toLowerCase();
+    const connectionId =
+      ctx?.connectionId || ctx?.connId || ctx?.conn?.connection_id || this.connectionId || "";
+    const schemaName = ctx?.schemaName ?? ctx?.schema ?? ctx?.table?.schema_name ?? "";
+    const tableName =
+      ctx?.tableName ||
+      (typeof ctx?.table === "string" ? ctx.table : ctx?.table?.table_name || ctx?.table?.name) ||
+      "";
+
+    if (nodeType === "table" && tableName) {
+      const qualified = schemaName ? `${schemaName}.${tableName}` : tableName;
+      return [
+        {
+          label: "预览前 100 行数据",
+          icon: "table",
+          onClick: async () => {
+            if (this.mode !== "sql") {
+              this.mode = "sql";
+              this.dbTree.setSelectionMode("single");
+            }
+            await this._openTablePreviewWithGuard({
+              connectionId,
+              schemaName,
+              tableName,
+              pageSize: 100,
+            });
+          },
+        },
+        {
+          label: "打开分区透视",
+          icon: "layers",
+          onClick: async () => {
+            await this.switchMode("partition");
+            await this._openTablePartitionView({ connectionId, schemaName, tableName });
+          },
+        },
+        {
+          label: "加入 AI 探查焦点表",
+          icon: "sparkles",
+          onClick: async () => {
+            if (connectionId) {
+              this.dbTree.addFocusTable(connectionId, schemaName, tableName);
+            }
+            await this.switchMode("ai");
+            Toast.success(`已将 ${qualified} 加入 AI 探查焦点表`);
+          },
+        },
+        {
+          label: "生成 SELECT * LIMIT 100 到编辑器",
+          icon: "terminal",
+          onClick: async () => {
+            const sql = `SELECT *\nFROM ${qualified}\nLIMIT 100;`;
+            const prevSql = this.sqlBox.getValue();
+            this.connectionId = connectionId;
+            this.schemaName = schemaName;
+            this.tableName = tableName;
+            this.picker.setValue({ connectionId, schemaName, tableName });
+            this.sqlBox.setValue(sql, `${tableName}.sql`);
+            if (this.mode !== "sql") {
+              await this.switchMode("sql");
+            }
+            if (prevSql && prevSql.trim() && prevSql.trim() !== sql.trim()) {
+              undoHub.push({
+                scopeAppId: "explorer",
+                scopeLabel: "数据探查",
+                title: `生成查询 SQL (${tableName})`,
+                summary: qualified,
+                details: [
+                  {
+                    label: "SQL 编辑器",
+                    before: prevSql.trim().slice(0, 60),
+                    after: `SELECT * FROM ${qualified} LIMIT 100;`,
+                    tone: "accent",
+                  },
+                ],
+                undo: async () => {
+                  this.sqlBox.setValue(prevSql);
+                },
+                redo: async () => {
+                  this.sqlBox.setValue(sql, `${tableName}.sql`);
+                },
+              });
+            }
+            this.sqlBox.textarea?.focus?.();
+            Toast.success(`已生成 ${qualified} 查询语句到编辑器`);
+          },
+        },
+        {
+          label: "送入多邻国翻译",
+          icon: "translate",
+          onClick: () => {
+            store.openApp("polyglot", {
+              mode: "dialect",
+              connectionId,
+              schemaName,
+              tableName,
+            });
+          },
+        },
+      ];
+    }
+
+    if (nodeType === "schema" && schemaName) {
+      return [
+        {
+          label: "扫描本 Schema 分区表",
+          icon: "layers",
+          onClick: async () => {
+            this.connectionId = connectionId;
+            this.schemaName = schemaName;
+            await this.switchMode("partition");
+            await this.partitionPane?.scanSchema?.({ connectionId, schemaName });
+          },
+        },
+      ];
+    }
+
+    return [];
+  }
+
+  async onShortcutSave() {
+    if (this.mode === "sql" && this.activeTab === "rows" && this.editorGrid?.hasPendingChanges?.()) {
+      this.editorGrid.commitActiveInlineEditor();
+      await this._handleCommitEdits();
+      return true;
+    }
+    this._saveSqlDraft(this.sqlBox?.getValue?.() || "");
+    return { saved: true, message: "已保存 SQL 探查草稿" };
+  }
+
+  onShortcutEscape() {
+    if (this.mode === "sql" && this.editorGrid?.hasActiveInlineEditor?.()) {
+      this.editorGrid.cancelActiveInlineEditor({ render: true });
+      return true;
+    }
+    if (this.dbTree?.clearSearch?.()) {
+      return true;
+    }
+    if (this.mode === "sql" && this.activeTab !== "rows") {
+      this.activeTab = "rows";
+      this.render();
+      return true;
+    }
+    if (
+      this.mode === "partition" &&
+      (this.partitionPane?.status === "ready" || this.partitionPane?.status === "error")
+    ) {
+      this.partitionPane.status = "idle";
+      this.partitionPane.render();
+      this.refreshHeader?.();
+      return true;
+    }
+    return false;
+  }
+
+  onShortcutRun(e) {
+    if (this.mode === "sql") {
+      if (
+        this.editorGrid?.hasActiveInlineEditor?.() ||
+        e?.target?.dataset?.inlineEditor === "1" ||
+        e?.target?.getAttribute?.("data-inline-editor") === "1" ||
+        e?.target?.closest?.("[data-inline-editor]")
+      ) {
+        return false;
+      }
+      if (e?.defaultPrevented) return true;
+      if (this._lastBoxRunTs && Date.now() - this._lastBoxRunTs < 120) return true;
+      this._lastShortcutRunTs = Date.now();
+      void this.runSql(this.sqlBox.getValue());
+      return true;
+    }
+    if (this.mode === "partition" && this.connectionId) {
+      if (this.tableName) {
+        void this._openTablePartitionView({
+          connectionId: this.connectionId,
+          schemaName: this.schemaName,
+          tableName: this.tableName,
+        });
+      } else {
+        void this.partitionPane?.scanSchema?.({
+          connectionId: this.connectionId,
+          schemaName: this.schemaName,
+        });
+      }
+      return true;
+    }
+    return false;
+  }
+
+  _setSidebarVisible(visible) {
+    const nextVisible = Boolean(visible);
+    this.sidebarVisible = nextVisible;
+    if (this._sidebarResizerCtrl) {
+      this._sidebarResizerCtrl.setCollapsed(!nextVisible, { persist: true });
+    } else {
+      this.render();
+      this.refreshHeader?.();
+    }
+  }
+
+  onShortcutToggleSidebar() {
+    const currentlyVisible = Boolean(
+      this.sidebarVisible && !this._sidebarResizerCtrl?.isCollapsed?.()
+    );
+    this._setSidebarVisible(!currentlyVisible);
+    return true;
+  }
+
+  onShortcutFocusSearch() {
+    if (!this.sidebarVisible || this._sidebarResizerCtrl?.isCollapsed?.()) {
+      this._setSidebarVisible(true);
+    }
+    this.dbTree?.focusSearch?.();
+    return true;
+  }
+
+  async onShortcutRefresh() {
+    if (this.mode === "sql") {
+      if (this.activeTab === "changelog") {
+        await this.changelogPanel?.refresh?.();
+        return true;
+      }
+      if (this.lastQueryMode === "browse" && this.connectionId && this.tableName) {
+        await this.previewSelectedTable({ resetFilter: false });
+        return true;
+      }
+      if (this.lastQueryMode === "sql" && this.lastExecutedSql) {
+        await this.runSql(this.lastExecutedSql);
+        return true;
+      }
+      if (this.connectionId && this.tableName) {
+        await this.previewSelectedTable({ resetFilter: false });
+        return true;
+      }
+      if (this.connectionId) {
+        try {
+          const res = await platformApi.refreshMetadata(this.connectionId);
+          if (res?.catalog_tree) store.updateCatalogTree(this.connectionId, res.catalog_tree);
+          else if (res?.tables) store.updateCatalogTree(this.connectionId, res);
+          Toast.success("已刷新当前数据源元数据");
+        } catch (err) {
+          Toast.error(err?.message || "刷新元数据失败");
+        }
+        return true;
+      }
+      return false;
+    }
+    if (this.mode === "partition") {
+      if (this.partitionPane?.status === "ready" && this.connectionId && this.tableName) {
+        await this._openTablePartitionView({
+          connectionId: this.connectionId,
+          schemaName: this.schemaName,
+          tableName: this.tableName,
+          mode: this.partitionPane.report?.mode || "fast",
+        });
+        return true;
+      }
+      if (this.connectionId) {
+        await this.partitionPane?.scanSchema?.({
+          connectionId: this.connectionId,
+          schemaName: this.schemaName,
+        });
+        return true;
+      }
+      return false;
+    }
+    if (this.mode === "ai" && this.connectionId) {
+      await this.aiPane?.loadSessions?.(this.connectionId);
+      Toast.info("已刷新 AI 探查会话");
+      return true;
+    }
+    return false;
+  }
+
+  getShortcutHints() {
+    return [
+      { combo: "Mod+Enter", label: "执行 SQL", category: "当前页面" },
+      { combo: "Mod+S", label: "提交编辑 / 保存 SQL 草稿", category: "当前页面" },
+      { combo: "Mod+Z", label: "撤销单元格编辑 / 目录树操作", category: "当前页面" },
+      { combo: "Alt+R", label: "刷新当前视图", category: "当前页面" },
+      { combo: "Mod+F", label: "聚焦左侧库表搜索（支持粘贴多表）", category: "当前页面" },
+      { displayKeys: ["Esc"], label: "取消单元格编辑 / 清空搜索 / 返回结果页", category: "当前页面" },
+    ];
   }
 
   _getIgnoredSchemas(connId = this.connectionId) {
@@ -384,7 +730,7 @@ export class SqlConsoleView {
     });
   }
 
-  async _openTablePreviewWithGuard({ connectionId, schemaName, tableName }) {
+  async _openTablePreviewWithGuard({ connectionId, schemaName, tableName, pageSize = null }) {
     const ok = await this._confirmDiscardUnsavedEdits("打开新表预览");
     if (!ok) return;
     this.connectionId = connectionId;
@@ -393,7 +739,7 @@ export class SqlConsoleView {
     this.customKeyColumns = [];
     this.browseState = { whereClause: "", orderBy: "", page: 1 };
     this.picker.setValue({ connectionId, schemaName, tableName });
-    await this.previewSelectedTable({ resetFilter: true, skipGuard: true });
+    await this.previewSelectedTable({ resetFilter: true, skipGuard: true, pageSize });
   }
 
   async _openTablePartitionView({ connectionId, schemaName, tableName, mode = "fast" }) {
@@ -518,11 +864,11 @@ export class SqlConsoleView {
         "button",
         {
           type: "button",
-          className: "mac-btn mac-btn-sm mac-btn-ghost",
+          className: `mac-btn mac-btn-sm mac-btn-ghost ${this.sidebarVisible ? "is-active" : ""}`.trim(),
+          "aria-pressed": String(Boolean(this.sidebarVisible)),
           title: "显示/隐藏数据库清单",
           onClick: () => {
-            this.sidebarVisible = !this.sidebarVisible;
-            this.render();
+            this.onShortcutToggleSidebar();
           },
         },
         svgIcon("sidebar", 14)
@@ -678,7 +1024,7 @@ export class SqlConsoleView {
     await this.previewSelectedTable({ resetFilter: false, skipGuard: true });
   }
 
-  async previewSelectedTable({ resetFilter = false, skipGuard = false } = {}) {
+  async previewSelectedTable({ resetFilter = false, skipGuard = false, pageSize = null } = {}) {
     const { connectionId, schemaName, tableName } = this.picker.getValue();
     if (!connectionId || !tableName) {
       Toast.warn("请选择连接与表名");
@@ -715,7 +1061,7 @@ export class SqlConsoleView {
               where_clause: this.browseState.whereClause,
               order_by: this.browseState.orderBy,
               page: this.browseState.page,
-              page_size: Math.min(this.limit, 2000),
+              page_size: Math.min(pageSize || this.limit, 2000),
               custom_key_columns: this.customKeyColumns,
             },
             { taskId, signal }

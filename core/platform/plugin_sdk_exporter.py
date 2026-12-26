@@ -176,7 +176,7 @@ def _detect_platform_version() -> str:
             return ver
     except Exception:
         pass
-    return "5.4.1"
+    return "5.5.0"
 
 
 def get_plugin_sdk_meta(platform_version: str = "") -> Dict[str, Any]:
@@ -508,7 +508,8 @@ def _build_contract_md(platform_version: str, js_exports_summary: Dict[str, List
 {js_lines}
 
 - **Dock 右侧原生最小化与无损恢复**：底座持久化托管插件窗口 `container` DOM 树、输入内容、滚动位置与顶栏插槽，插件无需强制暴露 `this.root` 即可原生最小化至 Dock 分隔线右侧并无损恢复现场；可选实现 `onMinimize()` / `onRestore()` 生命周期钩子，并通过 `store.setAppSummary(appId, text)` 更新 Dock 缩略窗口摘要提示。
-- **左侧分栏与目录树铁律**：包含左侧栏时一律复用 `/js/ui/sidebar_resizer.js` (`SidebarResizer`) 挂载 `.mac-split-resizer`；挂载 `DatabaseTree` 时须接入「忽略」「忽略其他」与已忽略 Schema 恢复管理。
+- **左侧分栏与目录树铁律**：包含左侧栏时一律复用 `/js/ui/sidebar_resizer.js` (`SidebarResizer`，支持拖拽调宽与 `Mod+B` 折叠/展开) 挂载 `.mac-split-resizer`；挂载 `/js/ui/database_tree.js` (`DatabaseTree`) 时可传入 `scopeAppId`、`scopeLabel`、`getContextMenuItems(ctx)` 自动获得右键上下文菜单、Excel 多行表名粘贴批量勾选与已忽略 Schema 管理恢复能力。
+- **全局快捷键、撤销确认与上下文菜单**：插件视图控制器可按需实现 `onShortcutSave(e)`、`onShortcutEscape(e)`、`onShortcutRun(e)`、`onShortcutFocusSearch(e)`、`onShortcutRefresh(e)` 与 `getShortcutHints()` 鸭子类型钩子自动接入 `Mod+S` 保存、`Esc` 逐层返回/缩略至 Dock 与 `F1` 浮动速查面板；也可直接导入 `/js/core/shortcut_hub.js` (`shortcutHub`)、`/js/core/undo_hub.js` (`undoHub`)、`/js/ui/shortcut_hud.js` (`shortcutHud`)、`/js/ui/context_menu.js` (`contextMenu`) 与 `/js/core/table_paste_parser.js` 复用底座交互能力。
 
 ## 4. macOS HIG 语义化 CSS Tokens
 
