@@ -404,8 +404,9 @@ def create_app(
         http_req_id: Optional[str] = None
         http_req_tok: Any = None
         stream_owns_activity_end = False
-        if activity_hub is not None:
-            http_req_id, http_req_tok = activity_hub.begin_http_request(
+        begin_http_fn = getattr(activity_hub, "begin_http_request", None) if activity_hub is not None else None
+        if callable(begin_http_fn):
+            http_req_id, http_req_tok = begin_http_fn(
                 method=request.method,
                 path=req_path,
                 header_app=request.headers.get("x-dataog-app", ""),
@@ -538,9 +539,12 @@ def create_app(
                 error_redact_ms = (time.perf_counter() - t_red0) * 1000.0
 
             # 若为 StreamingResponse / SSE 流式响应，将活动结束钩子延后至流关闭/断连时释放
+            mark_stream_fn = getattr(activity_hub, "mark_http_streaming", None) if activity_hub is not None else None
+            end_http_fn = getattr(activity_hub, "end_http_request", None) if activity_hub is not None else None
             if (
                 http_req_id is not None
-                and activity_hub is not None
+                and callable(mark_stream_fn)
+                and callable(end_http_fn)
                 and (
                     isinstance(response, StreamingResponse)
                     or (
@@ -551,16 +555,16 @@ def create_app(
                 )
             ):
                 orig_iter = response.body_iterator
-                activity_hub.mark_http_streaming(http_req_id)
+                mark_stream_fn(http_req_id)
                 _captured_req_id = http_req_id
-                _captured_hub = activity_hub
+                _captured_end_fn = end_http_fn
 
                 async def _tracked_stream_body():
                     try:
                         async for chunk in orig_iter:
                             yield chunk
                     finally:
-                        _captured_hub.end_http_request(_captured_req_id, None)
+                        _captured_end_fn(_captured_req_id, None)
 
                 response.body_iterator = _tracked_stream_body()
                 stream_owns_activity_end = True
@@ -572,8 +576,9 @@ def create_app(
             error_text = f"{type(exc).__name__}: {exc}"
             raise
         finally:
-            if activity_hub is not None and (http_req_id is not None or http_req_tok is not None):
-                activity_hub.end_http_request(
+            end_http_fn = getattr(activity_hub, "end_http_request", None) if activity_hub is not None else None
+            if callable(end_http_fn) and (http_req_id is not None or http_req_tok is not None):
+                end_http_fn(
                     None if stream_owns_activity_end else http_req_id,
                     http_req_tok,
                 )

@@ -710,6 +710,7 @@ class ActivityHub:
         now = time.monotonic()
         eff_ttl = max(3.0, min(120.0, float(ttl_sec or 15.0)))
 
+        now_wall = time.time()
         norm_leases: List[Dict[str, Any]] = []
         has_blocking_fe = False
         for raw in (active_leases or ()):
@@ -722,6 +723,20 @@ class ActivityHub:
             blk = bool(raw.get("blocking", True))
             if blk:
                 has_blocking_fe = True
+            raw_started = raw.get("started_at")
+            elapsed_val = raw.get("elapsed_sec")
+            if elapsed_val is not None:
+                eff_elapsed = round(max(0.0, float(elapsed_val)), 2)
+            elif isinstance(raw_started, (int, float)) and raw_started > 0:
+                started_sec = float(raw_started) / 1000.0 if float(raw_started) > 1e11 else float(raw_started)
+                eff_elapsed = round(max(0.0, now_wall - started_sec), 2)
+            else:
+                eff_elapsed = 0.0
+            if isinstance(raw_started, (int, float)) and raw_started > 0:
+                started_sec = float(raw_started) / 1000.0 if float(raw_started) > 1e11 else float(raw_started)
+                started_iso = datetime.datetime.fromtimestamp(started_sec).isoformat(timespec="seconds")
+            else:
+                started_iso = str(raw_started or _now_iso())
             norm_leases.append(
                 {
                     "id": lid,
@@ -731,8 +746,8 @@ class ActivityHub:
                     "stage": str(raw.get("stage") or "执行中").strip(),
                     "detail": str(raw.get("detail") or "").strip(),
                     "percent": raw.get("percent"),
-                    "started_at": str(raw.get("started_at") or _now_iso()),
-                    "elapsed_sec": max(0.0, float(raw.get("elapsed_sec") or 0.0)),
+                    "started_at": started_iso,
+                    "elapsed_sec": eff_elapsed,
                     "category": str(raw.get("category") or "frontend").strip() or "frontend",
                     "blocking": blk,
                     "cancellable": bool(raw.get("cancellable", False)),
@@ -747,11 +762,22 @@ class ActivityHub:
             app_id = str(raw.get("app_id") or raw.get("id") or "").strip()
             if not app_id:
                 continue
+            focused = bool(raw.get("focused", False))
+            minimized = bool(raw.get("minimized", False))
+            raw_state = str(raw.get("state") or "").strip()
+            if not raw_state:
+                raw_state = "active" if focused else ("minimized" if minimized else "open")
+            elif raw_state == "active":
+                focused = True
+            elif raw_state == "minimized":
+                minimized = True
             norm_apps.append(
                 {
                     "app_id": app_id,
                     "title": str(raw.get("title") or self.resolve_source_label(app_id)),
-                    "state": str(raw.get("state") or "open"),
+                    "state": raw_state,
+                    "focused": focused,
+                    "minimized": minimized,
                     "summary": str(raw.get("summary") or ""),
                     "opened_at": raw.get("opened_at"),
                     "elapsed_sec": max(0.0, float(raw.get("elapsed_sec") or 0.0)),
@@ -1177,7 +1203,7 @@ class ActivityHub:
                         "category": fl.get("category") or "frontend",
                         "blocking": bool(fl.get("blocking", True)),
                         "cancellable": False,
-                        "metadata": {"client_id": cid, **dict(fl.get("metadata") or {})},
+                        "metadata": {"client_id": cid, "local_id": fl["id"], **dict(fl.get("metadata") or {})},
                     }
                 )
             for app_item in cli.get("open_apps") or ():

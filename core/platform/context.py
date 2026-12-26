@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import os
 import secrets
 from typing import Any, Dict, List, Optional
@@ -158,27 +157,16 @@ class PlatformContext:
             verifier_pubkey=verifier_pubkey,
         )
         self.activity_hub.set_plugin_hub(self.plugin_hub)
-        vcs_kwargs: Dict[str, Any] = {
-            "vcs_dir": eff_vcs_dir,
-            "tmp_dir": eff_tmp_dir,
-            "update_hub": self.update_hub,
-            "plugin_hub": self.plugin_hub,
-        }
-        try:
-            if "activity_hub" in inspect.signature(VcsSyncHub.__init__).parameters:
-                vcs_kwargs["activity_hub"] = self.activity_hub
-        except Exception:
-            pass
         self.vcs_sync_hub = VcsSyncHub(
             self.store,
             self.workspace_hub,
-            **vcs_kwargs,
+            vcs_dir=eff_vcs_dir,
+            tmp_dir=eff_tmp_dir,
+            update_hub=self.update_hub,
+            plugin_hub=self.plugin_hub,
+            activity_hub=self.activity_hub,
         )
-        vcs_guard_fn = getattr(self.vcs_sync_hub, "get_guard_summary", None)
-        if callable(vcs_guard_fn):
-            self.activity_hub.set_vcs_guard_provider(vcs_guard_fn)
-        else:
-            self.activity_hub.set_vcs_guard_provider(self.vcs_sync_hub.get_bootstrap_summary)
+        self.activity_hub.set_vcs_guard_provider(self.vcs_sync_hub.get_guard_summary)
         self.wiki_hub = WikiHub(
             install_dir=install_dir,
             tmp_dir=eff_tmp_dir,

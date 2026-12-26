@@ -717,36 +717,57 @@ export class ActivityHub {
       ? this._backendSummary.items
       : [];
 
+    const selfFePrefix = `fe:${this.clientId}:`;
     for (const raw of backendTasks) {
       if (!raw || !raw.id) continue;
-      const id = String(raw.id);
+      const rawId = String(raw.id);
+      const isOwnFrontendEcho =
+        raw.layer === "frontend" &&
+        (raw.metadata?.client_id === this.clientId || rawId.startsWith(selfFePrefix));
+      const id = isOwnFrontendEcho
+        ? String(
+            raw.metadata?.local_id ||
+              (rawId.startsWith(selfFePrefix) ? rawId.slice(selfFePrefix.length) : rawId)
+          )
+        : rawId;
       const localRun = this._taskBarRuns.get(id);
       const localLease = this._leases.get(id);
+      // 若为本标签页心跳回显但本地已结束，避免在下次刷新前残留僵尸行
+      if (isOwnFrontendEcho && !localRun && !localLease && !this._httpInFlight.has(id)) {
+        continue;
+      }
+      if (byId.has(id) && isOwnFrontendEcho) {
+        continue;
+      }
       byId.set(id, {
         id,
-        layer: String(raw.layer || (localRun ? "task" : localLease ? "frontend" : "task")),
+        layer: String(
+          localRun ? "task" : raw.layer || (localLease ? "frontend" : "task")
+        ),
         source: String(raw.source || localRun?.source || localLease?.source || "platform"),
         source_label: String(
           raw.source_label ||
             resolveSourceLabel(raw.source || localRun?.source || localLease?.source, "", this._hooks.getAppTitle)
         ),
-        title: String(raw.title || localRun?.title || localLease?.title || "运行中任务"),
-        stage: String(raw.stage || localRun?.stage || localLease?.stage || ""),
-        detail: String(raw.detail || raw.message || localRun?.detail || localLease?.detail || ""),
+        title: String(localRun?.title || localLease?.title || raw.title || "运行中任务"),
+        stage: String(localRun?.stage || localLease?.stage || raw.stage || ""),
+        detail: String(localRun?.detail || localLease?.detail || raw.detail || raw.message || ""),
         percent:
           raw.percent !== null && raw.percent !== undefined && Number.isFinite(Number(raw.percent))
             ? Number(raw.percent)
             : localRun?.percent ?? localLease?.percent ?? null,
         elapsed_sec:
-          raw.elapsed_sec !== null && raw.elapsed_sec !== undefined && Number.isFinite(Number(raw.elapsed_sec))
-            ? Number(raw.elapsed_sec)
-            : localRun
+          localRun
             ? Math.max(0, (now - localRun.startedAt) / 1000)
+            : localLease
+            ? Math.max(0, (now - localLease.startedAt) / 1000)
+            : raw.elapsed_sec !== null && raw.elapsed_sec !== undefined && Number.isFinite(Number(raw.elapsed_sec))
+            ? Number(raw.elapsed_sec)
             : 0,
         blocking: raw.blocking !== false,
         cancellable: Boolean(raw.cancellable || localRun?.cancellable || localLease?.cancellable),
         category: String(raw.category || ""),
-        backend: true,
+        backend: !isOwnFrontendEcho,
         localCancel: localRun?.onCancel || localLease?.onCancel || null,
       });
     }
@@ -797,7 +818,10 @@ export class ActivityHub {
       if (byId.has(dedupKey)) continue;
       // 若后端已有同源的更具体任务或 HTTP 项，避免重复展示纯路径
       const hasBackendSameSource = [...byId.values()].some(
-        (it) => it.backend && it.source === req.source && (it.layer === "http" || it.layer === "sse" || it.layer === "task")
+        (it) =>
+          it.backend &&
+          it.source === req.source &&
+          (it.layer === "http" || it.layer === "sse" || it.layer === "stream" || it.layer === "task")
       );
       if (hasBackendSameSource && !req.isStreaming) continue;
       byId.set(dedupKey, {

@@ -289,6 +289,9 @@ class VcsSyncHub:
 
     def set_activity_hub(self, activity_hub: Optional[Any]) -> None:
         """延迟绑定或替换 ActivityHub（供上下文装配与单元测试使用）."""
+        prev = self.activity_hub
+        if prev is not None and prev is not activity_hub:
+            self._detach_activity_idle_listener(prev)
         self.activity_hub = activity_hub
         self._attach_activity_idle_listener(activity_hub)
 
@@ -299,6 +302,16 @@ class VcsSyncHub:
         if callable(add_fn):
             try:
                 add_fn(self._on_activity_idle)
+            except Exception:
+                pass
+
+    def _detach_activity_idle_listener(self, activity_hub: Optional[Any]) -> None:
+        if activity_hub is None:
+            return
+        rem_fn = getattr(activity_hub, "remove_idle_listener", None)
+        if callable(rem_fn):
+            try:
+                rem_fn(self._on_activity_idle)
             except Exception:
                 pass
 
@@ -958,6 +971,7 @@ class VcsSyncHub:
 
     def close(self) -> None:
         """应用退出时优雅停止后台定时同步线程."""
+        self._detach_activity_idle_listener(self.activity_hub)
         self._stop_event.set()
         self._wake_event.set()
         t = self._worker_thread

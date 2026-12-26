@@ -20,7 +20,12 @@ import {
 import { store } from "../core/state.js";
 import { Modal } from "../ui/modal.js";
 import { Toast } from "../ui/toast.js";
+import { confirmProceedWithActiveTasks } from "../ui/activity_monitor.js";
 import { openWorkspaceMergeWizard } from "./workspace_merge_wizard.js";
+
+function isActiveTaskConflict(err) {
+  return Boolean(err && (err.status === 409 || err.code === "ACTIVE_TASKS_RUNNING"));
+}
 
 export { openWorkspaceMergeWizard };
 
@@ -171,36 +176,49 @@ function openCreateWorkspaceDialog(activeWs, onSuccess) {
     text: "取消",
     onClick: () => Modal.close("cancel"),
   });
+  const executeCreate = async (force = false) => {
+    const trimmed = wsName.trim();
+    if (!trimmed) {
+      Toast.warn("请输入工作区名称");
+      nameInput.focus();
+      return;
+    }
+    createBtn.disabled = true;
+    createBtn.textContent = "创建中...";
+    try {
+      const res = await workspaceApi.create({
+        name: trimmed,
+        description: wsDesc.trim(),
+        clone_from_workspace_id: cloneCurrent && activeWs ? activeWs.workspace_id : null,
+        switch_immediately: true,
+        ...(force ? { force: true } : {}),
+      });
+      store.updateWorkspaces(res.active_workspace, res.workspaces, res.bootstrap);
+      Modal.close("done");
+      Toast.success(res.message || "已创建并切换工作区");
+      onSuccess?.();
+    } catch (err) {
+      if (!force && isActiveTaskConflict(err)) {
+        const confirmed = await confirmProceedWithActiveTasks(err, {
+          title: "新建并切换工作区",
+          actionLabel: "仍要创建并切换",
+          consequence: "切换至新工作区将重置已打开的应用窗口并可能中断运行中的任务。",
+        });
+        if (confirmed) {
+          await executeCreate(true);
+        }
+        return;
+      }
+      createBtn.disabled = false;
+      createBtn.textContent = "创建并切换";
+      Toast.error(err.message);
+    }
+  };
   const createBtn = el("button", {
     type: "button",
     className: "mac-btn mac-btn-primary",
     text: "创建并切换",
-    onClick: async () => {
-      const trimmed = wsName.trim();
-      if (!trimmed) {
-        Toast.warn("请输入工作区名称");
-        nameInput.focus();
-        return;
-      }
-      createBtn.disabled = true;
-      createBtn.textContent = "创建中...";
-      try {
-        const res = await workspaceApi.create({
-          name: trimmed,
-          description: wsDesc.trim(),
-          clone_from_workspace_id: cloneCurrent && activeWs ? activeWs.workspace_id : null,
-          switch_immediately: true,
-        });
-        store.updateWorkspaces(res.active_workspace, res.workspaces, res.bootstrap);
-        Modal.close("done");
-        Toast.success(res.message || "已创建并切换工作区");
-        onSuccess?.();
-      } catch (err) {
-        createBtn.disabled = false;
-        createBtn.textContent = "创建并切换";
-        Toast.error(err.message);
-      }
-    },
+    onClick: () => executeCreate(false),
   });
 
   Modal.open({
@@ -344,39 +362,52 @@ async function openImportAsNewWorkspaceFlow(onSuccess) {
   );
 
   const cancelBtn = el("button", { type: "button", className: "mac-btn", text: "取消", onClick: () => Modal.close("cancel") });
+  const executeImport = async (force = false) => {
+    importBtn.disabled = true;
+    importBtn.textContent = "安全解析导入中...";
+    Modal.setCloseLocked(true);
+    try {
+      const res = await workspaceApi.importAsNew(file, {
+        name: wsName.trim(),
+        description: wsDesc.trim(),
+        switchImmediately: switchNow,
+        force,
+      });
+      store.updateWorkspaces(res.active_workspace, res.workspaces, switchNow ? res.bootstrap : null);
+      Modal.setCloseLocked(false);
+      Modal.close("done");
+      const cs = res.credential_summary || {};
+      const extraNote =
+        cs.needs_credentials_count > 0
+          ? `（已自动匹配 ${cs.auto_matched_count || 0} 个库凭据，另有 ${cs.needs_credentials_count} 个库待补充个人账号密码）`
+          : cs.auto_matched_count > 0
+          ? `（已自动匹配 ${cs.auto_matched_count} 个数据库个人凭据）`
+          : "";
+      Toast.success(`${res.message || "工作区导入成功"}${extraNote}`);
+      onSuccess?.();
+    } catch (err) {
+      Modal.setCloseLocked(false);
+      if (!force && isActiveTaskConflict(err)) {
+        const confirmed = await confirmProceedWithActiveTasks(err, {
+          title: "导入并切换工作区",
+          actionLabel: "仍要导入并切换",
+          consequence: "导入并切换工作区将重置已打开的应用窗口并可能中断运行中的任务。",
+        });
+        if (confirmed) {
+          await executeImport(true);
+        }
+        return;
+      }
+      importBtn.disabled = false;
+      importBtn.textContent = "导入工作区";
+      Toast.error(err.message);
+    }
+  };
   const importBtn = el("button", {
     type: "button",
     className: "mac-btn mac-btn-primary",
     text: "导入工作区",
-    onClick: async () => {
-      importBtn.disabled = true;
-      importBtn.textContent = "安全解析导入中...";
-      Modal.setCloseLocked(true);
-      try {
-        const res = await workspaceApi.importAsNew(file, {
-          name: wsName.trim(),
-          description: wsDesc.trim(),
-          switchImmediately: switchNow,
-        });
-        store.updateWorkspaces(res.active_workspace, res.workspaces, switchNow ? res.bootstrap : null);
-        Modal.setCloseLocked(false);
-        Modal.close("done");
-        const cs = res.credential_summary || {};
-        const extraNote =
-          cs.needs_credentials_count > 0
-            ? `（已自动匹配 ${cs.auto_matched_count || 0} 个库凭据，另有 ${cs.needs_credentials_count} 个库待补充个人账号密码）`
-            : cs.auto_matched_count > 0
-            ? `（已自动匹配 ${cs.auto_matched_count} 个数据库个人凭据）`
-            : "";
-        Toast.success(`${res.message || "工作区导入成功"}${extraNote}`);
-        onSuccess?.();
-      } catch (err) {
-        Modal.setCloseLocked(false);
-        importBtn.disabled = false;
-        importBtn.textContent = "导入工作区";
-        Toast.error(err.message);
-      }
-    },
+    onClick: () => executeImport(false),
   });
 
   Modal.open({
@@ -579,23 +610,41 @@ export class WorkspaceView {
                     text: "切换",
                     onClick: async (e) => {
                       const btn = e.currentTarget;
-                      if (btn) {
-                        btn.disabled = true;
-                        btn.textContent = "切换中...";
-                      }
-                      try {
-                        const res = await workspaceApi.switchTo(w.workspace_id);
-                        store.updateWorkspaces(res.active_workspace, res.workspaces, res.bootstrap);
-                        Toast.success(res.message || `已切换至「${w.name}」`);
-                        this.render();
-                        this.onChange?.();
-                      } catch (err) {
+                      const doSwitch = async (force = false) => {
                         if (btn) {
-                          btn.disabled = false;
-                          btn.textContent = "切换";
+                          btn.disabled = true;
+                          btn.textContent = "切换中...";
                         }
-                        Toast.error(err.message);
-                      }
+                        try {
+                          const res = await workspaceApi.switchTo(w.workspace_id, force);
+                          store.updateWorkspaces(res.active_workspace, res.workspaces, res.bootstrap);
+                          Toast.success(res.message || `已切换至「${w.name}」`);
+                          this.render();
+                          this.onChange?.();
+                        } catch (err) {
+                          if (!force && isActiveTaskConflict(err)) {
+                            if (btn) {
+                              btn.disabled = false;
+                              btn.textContent = "切换";
+                            }
+                            const confirmed = await confirmProceedWithActiveTasks(err, {
+                              title: `切换至工作区「${w.name}」`,
+                              actionLabel: "仍要切换",
+                              consequence: "切换工作区将重置已打开的应用窗口并可能中断运行中的任务。",
+                            });
+                            if (confirmed) {
+                              await doSwitch(true);
+                            }
+                            return;
+                          }
+                          if (btn) {
+                            btn.disabled = false;
+                            btn.textContent = "切换";
+                          }
+                          Toast.error(err.message);
+                        }
+                      };
+                      await doSwitch(false);
                     },
                   })
                 : null,
