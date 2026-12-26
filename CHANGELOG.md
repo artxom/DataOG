@@ -8,6 +8,34 @@
 
 ---
 
+## [5.5.0] - 2026-12-26
+
+> **平台级全局快捷键中枢、带确认弹窗的跨模块撤销栈 (`Mod+Z`)、半透明毛玻璃快捷键浮动速查面板 (`F1`)、macOS 逐层 `Esc` 返回、目录树右键上下文菜单与 Excel 多行表名批量粘贴勾选**：全面升级六大核心应用与底座共享 UI 的桌面级键盘与效率体验，所有新增底座模块同步纳入 4.0 插件 SDK 自动类型派生。
+
+### Added
+- **全局快捷键调度中枢与半透明毛玻璃浮动速查面板 (`static/js/core/shortcut_hub.js`, `static/js/ui/shortcut_hud.js`, `static/js/main.js`, `static/index.html`, `static/css/workbench.css`)**：
+  - Capture 阶段拦截浏览器易冲突快捷键并按 Mac (`⌘ ⌥ ⇧ ↵`) / Windows (`Ctrl Alt Shift Enter`) 自适应展示键帽：`F1` / `Mod+/` / `?`（及顶部菜单栏 `#btn-menubar-shortcuts` 入口）随时呼出半透明毛玻璃浮动 `ShortcutHUD`（`z-index: 98`，背景画布隐约可见、顶部高亮「当前页面」上下文分组、实时搜索过滤、点击高亮条目直接执行）；
+  - 统一落地主流工作台快捷键：`Mod+S` 保存进度/提交编辑草稿（兼容带 `data-shortcut-modal-save="1"` 的编辑弹窗且防重复 Toast 提示）、`Mod+Z` / `Mod+Shift+Z`（Win 兼容 `Ctrl+Y`）高价值操作撤销/重做（文本框内严格保留浏览器原生文本撤销绝不劫持）、`Mod+K` Spotlight 检索、`Mod+B` 左侧边栏折叠/展开、`Mod+Enter` 执行当前主操作（自动放行在线编辑网格行内编辑器）、`/` 与 `Mod+F` 聚焦检索、`Alt+1..9` 快速切换 Dock 应用、`Alt+M` 缩略最小化、`Alt+R` 刷新当前视图、`Alt+Shift+F` 切换全屏最大化及 `Mod+Shift+D` 切换深浅外观；
+  - 落地 10 层严格优先级的 **macOS 逐层 `Esc` 级联**：IME 组词放行 → 叠加浮层按优先级关闭（`ContextMenu 100` → `ShortcutHUD 90`）→ 原生 `<dialog open>` 放行 → 左上角系统菜单收起 → 行内编辑器取消 → 搜索框一键清空 → 普通输入失焦 → 视图 `onShortcutEscape` 退层 → 退出全屏最大化 → 缩略最小化至 Dock（附轻提示）。
+- **带 Apple HIG 变更明细确认弹窗的跨模块撤销/重做中枢 (`static/js/core/undo_hub.js`)**：
+  - 提供按 `scopeAppId` 隔离且支持 `mergeKey` 时间窗合并的 `UndoManager` / `undoHub`；发起 `Mod+Z` 撤销时弹出 Apple HIG 确认弹窗，清晰呈现作用域徽标、时间戳与完整 Inset Grouped 变更明细（`原值 ← 当前值` 差异胶囊），支持 `Esc` 取消不回滚、默认聚焦 `确认撤销`（按 `Enter` 确认）及执行失败保留栈顶保护，撤销后可通过 `Mod+Shift+Z` / `Ctrl+Y` 重做。
+- **macOS 毛玻璃右键上下文菜单与 Excel 多行表名粘贴批量勾选引擎 (`static/js/ui/context_menu.js`, `static/js/core/table_paste_parser.js`, `static/js/ui/database_tree.js`, `static/js/ui/object_picker.js`)**：
+  - 新增单例 Portal 组件 `ContextMenu`（`z-index: 95`，视口边缘防裁切、`.is-context-target` 锚点高亮、`ArrowUp`/`ArrowDown`/`Home`/`End`/`Enter`/`Esc` 键盘导航，自注册叠加层 `priority: 100`）；
+  - `DatabaseTree` 全面内置数据源 / Schema / 表 / 字段 / 空白区 5 类节点右键菜单（支持各业务视图通过 `getContextMenuItems(ctx)` 扩展专属动作），并将忽略 Schema、忽略其他、恢复忽略（含 `openIgnoredSchemasModal`）、Schema 全选/取消、仅选单表与批量粘贴全量接入 `undoHub`；`ObjectPicker` 同步过滤已忽略 Schema；
+  - 新增纯函数解析匹配引擎 `table_paste_parser.js`（兼容 Excel 单列、两列 `schema\ttable`、三列含序号与中文注释、`schema.table`/`catalog.schema.table`、引号/方括号、中英文逗号/分号/顿号、自动跳过中英文表头、大小写不敏感去重，精确识别同名跨 Schema 与 `in_ignored_schema`）；在 `DatabaseTree` 搜索框及树容器直接粘贴多行表名时，`multi` 模式绕过 300 表渲染上限批量勾选并高亮 `.is-paste-hit`，`single` 模式跨 Schema OR 筛选，配套紧凑 `.tree-paste-bar`、未命中明细弹窗与一键恢复对应忽略 Schema 重配。
+- **全平台六大应用视图深度接入与 4.0 插件 SDK 自动契约导出 (`static/js/views/*`, `static/js/apps/*`, `core/platform/plugin_sdk_{exporter,templates}.py`, `tests/test_shortcuts_and_tree_ux.py`)**：
+  - **数据探查 (`sql_console_view.js`, `data_editor_grid.js`)**：接入表/Schema 专属右键菜单（预览前 100 行、打开分区透视、加入 AI 探查焦点表、生成 `SELECT * LIMIT 100`、送入多邻国、扫描 Schema 分区表）、SQL 草稿本地持久化、行内编辑标记与单元格/增删/批量粘贴全草稿 `undoHub`、`ObjectPicker` 撤销后实时同步及与顶栏按钮单源统一的 `Mod+B` 侧栏折叠；
+  - **数据标准 (`standard_view.js`, `standard_dict_view.js`, `standard_migrator_view.js`, `code_adjust_view.js`) & 多邻国 (`ddl_translator_view.js`)**：全量实现 6 项视图快捷键钩子、落标专属表/Schema 右键菜单、标准字典编辑弹窗 `Mod+S` 快捷保存，以及字典增改删、字段绑标/自动匹配/入队/格式与适配策略、代码改写补丁勾选/清脚本与多邻国清输入/载示例全覆盖 `undoHub`；
+  - **数据比对 (`comparator/{view,mapping_pane}.js`)、智能助手 (`ai_assistant/{view,drawer_pane}.js`) 与系统配置 (`settings/connections/vcs_sync/knowledge_view.js`)**：比对侧栏与智能助手抽屉接入 Excel 多行表名粘贴批量勾选与 `.tree-paste-bar` / `.is-paste-hit`，比对侧栏接入表对右键菜单与 8 层 `Esc` 级联（绝不静默中止运行中的核对），字段配对/主键/忽略核对/批量转移、焦点表/待发附件/草稿与系统配置外观/连接/AI/VCS/知识文档启停均接入 `undoHub`，智能助手注册作用域 `Mod+Shift+I` / `Mod+Shift+N` 并统一 `Mod+B` 侧栏折叠；
+  - `SidebarResizer` 新增 `toggleCollapse()` / `setCollapsed()` / `isCollapsed()` 持久化折叠状态；`plugin_sdk_exporter.py` 与 `plugin_sdk_templates.py` 自动派生全部新增 `core/` & `ui/` 导出符号至 `frontend_api.d.ts` 与 `CONTRACT.md`。
+
+### Changed
+- **全仓版本声明与自动化测试回归同步 (`tests/test_shortcuts_and_tree_ux.py`)**：
+  - 升级主程序版本 `5.4.1 -> 5.5.0`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变）；
+  - 新增 `tests/test_shortcuts_and_tree_ux.py`（7 大项覆盖 `UndoManager`、`ShortcutHub` 10 层 `Esc` 级联、`ShortcutHUD`、`ContextMenu`、`TablePasteParser`、`DatabaseTree` >300 表粘贴绕过与 5 类右键菜单、全应用视图集成联调、零 XSS/隔离防线及 SDK DTS 派生），全仓 **239** 项主仓单测 100% 通过并完成真实 Chromium 浅/深双色端到端视觉验收。
+
+---
+
 ## [5.4.1] - 2026-12-21
 
 > **星环 Inceptor 超向量大包并发引擎、自适应大内存+本机硬盘中转与 `AcidOutputFormat` (`Error 10221`) 彻底修复**：同步发布官方外置插件 **`data_migrator v1.5.0`**（Rust Sidecar `v1.5.0` + Python 内置双轨超向量引擎）、**`toolkit v1.2.5`**（日期数据复制星环 ACID 事务表防 `10221` 规划与四轮链式自愈）及主程序 **`v5.4.1`**（`InceptorThriftClient` `TColumn.nulls` 位图/`TBinaryColumn` 精确解码、零重分配 `recv_into` 帧读取与无结果集 `execute_statement` 加速）。
