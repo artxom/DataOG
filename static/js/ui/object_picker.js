@@ -133,6 +133,19 @@ export class ObjectPicker {
     this.onChange?.(this.getValue());
   }
 
+  _getIgnoredSchemaSet() {
+    const connObj = (store.state.connections || []).find(
+      (x) => x.connection_id === this.connectionId
+    );
+    const tree = store.state.catalogTrees[this.connectionId] || {};
+    const list = Array.isArray(connObj?.ignored_schemas)
+      ? connObj.ignored_schemas
+      : Array.isArray(tree.ignored_schemas)
+      ? tree.ignored_schemas
+      : [];
+    return new Set(list.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean));
+  }
+
   renderOptions() {
     const conns = store.state.connections || [];
     if (!this.connectionId && conns.length > 0) {
@@ -151,26 +164,35 @@ export class ObjectPicker {
     clearEl(this.connSelect, opts);
 
     const connObj = conns.find((x) => x.connection_id === this.connectionId);
-    if (!this.schemaName && connObj && connObj.default_schema) {
+    const ignoredSet = this._getIgnoredSchemaSet();
+    if (
+      !this.schemaName &&
+      connObj &&
+      connObj.default_schema &&
+      !ignoredSet.has(String(connObj.default_schema).trim().toLowerCase())
+    ) {
       this.schemaName = connObj.default_schema;
       this.schemaInput.value = this.schemaName;
     }
 
     const tree = store.state.catalogTrees[this.connectionId] || { schemas: [], tables: [] };
-    const schemaOpts = (tree.schemas || []).map((s) => {
-      const name = typeof s === "string" ? s : s.schema_name;
-      return el("option", { value: name });
-    });
+    const schemaOpts = (tree.schemas || [])
+      .map((s) => (typeof s === "string" ? s : s.schema_name))
+      .filter((name) => name && !ignoredSet.has(String(name).trim().toLowerCase()))
+      .map((name) => el("option", { value: name }));
     clearEl(this.schemaDatalist, schemaOpts);
     this._renderTableDatalist();
   }
 
   _renderTableDatalist() {
+    const ignoredSet = this._getIgnoredSchemaSet();
     const tree = store.state.catalogTrees[this.connectionId] || { tables: [] };
-    const curSchema = (this.schemaName || "").toLowerCase();
-    const filtered = (tree.tables || []).filter(
-      (t) => !curSchema || (t.schema_name || "").toLowerCase() === curSchema
-    );
+    const curSchema = (this.schemaName || "").trim().toLowerCase();
+    const filtered = (tree.tables || []).filter((t) => {
+      const schLow = String(t.schema_name || "").trim().toLowerCase();
+      if (schLow && ignoredSet.has(schLow)) return false;
+      return !curSchema || schLow === curSchema;
+    });
     clearEl(
       this.tableDatalist,
       filtered.slice(0, 500).map((t) =>
