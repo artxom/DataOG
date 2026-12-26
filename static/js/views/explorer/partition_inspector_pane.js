@@ -9,7 +9,7 @@
 
 import { explorerApi } from "../../api/explorer_api.js";
 import { isAbortError } from "../../core/http.js";
-import { platformApi } from "../../core/platform_api.js";
+import { platformApi, tasksApi } from "../../core/platform_api.js";
 import { badge, clearEl, copyText, el, statusDot, svgIcon } from "../../core/dom.js";
 import { store } from "../../core/state.js";
 import { Modal } from "../../ui/modal.js";
@@ -212,7 +212,7 @@ export class PartitionInspectorPane {
         return;
       }
       try {
-        const snap = await platformApi.getTaskProgress(taskId);
+        const snap = await tasksApi.get(taskId);
         const p = snap?.progress;
         if (!p || this.status !== "loading") return;
         this._progressState = {

@@ -187,6 +187,11 @@ export const platformApi = {
       method: "PUT",
       body: { ignored_schemas: Array.isArray(ignoredSchemas) ? ignoredSchemas : [] },
     }),
+  updateIgnoredSchemas: (connId, ignoredSchemas) =>
+    requestJson(`/api/platform/connections/${encodeURIComponent(connId)}/ignored-schemas`, {
+      method: "PUT",
+      body: { ignored_schemas: Array.isArray(ignoredSchemas) ? ignoredSchemas : [] },
+    }),
   updateConnectionAdaptationPolicy: (connId, adaptationPolicy) =>
     requestJson(`/api/platform/connections/${encodeURIComponent(connId)}/adaptation-policy`, {
       method: "PUT",

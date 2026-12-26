@@ -512,8 +512,14 @@ export class PluginView {
       const conn = (store.state.connections || []).find((c) => c.connection_id === connectionId);
       const existing = Array.isArray(conn?.ignored_schemas) ? conn.ignored_schemas : [];
       const merged = Array.from(new Set([...existing, ...clean]));
-      await platformApi.updateIgnoredSchemas(connectionId, merged);
-      if (conn) conn.ignored_schemas = merged;
+      const res = await platformApi.updateConnectionIgnoredSchemas(connectionId, merged);
+      if (Array.isArray(res?.connections)) {
+        store.updateConnections(res.connections, res.catalog_tree || null, connectionId);
+      } else {
+        if (conn) conn.ignored_schemas = merged;
+        if (res?.catalog_tree) store.updateCatalogTree(connectionId, res.catalog_tree);
+        store.emit("connections");
+      }
 
       const ignoredSet = new Set(clean.map((s) => s.toLowerCase()));
       const curFocus = this.databaseTree.getFocusTables(connectionId) || [];
@@ -533,7 +539,6 @@ export class PluginView {
         }
       }
 
-      store.emit("connections");
       this.databaseTree.renderTreeBody();
       Toast.success(keepSchemaName ? `仅保留 ${keepSchemaName}` : `已忽略 ${clean.join("、")}`);
     } catch (err) {

@@ -1801,6 +1801,229 @@ console.log("CROSS_APP_INTEGRATION_OK");
         ):
             self.assertIn(kw, md, f"SDK CONTRACT.md 缺少契约说明: {kw}")
 
+    def test_08_platform_api_ignored_schemas_alias_and_tree_undo(self) -> None:
+        """8. platformApi.updateIgnoredSchemas 向后兼容别名、tasksApi.get 与 DatabaseTree 忽略+撤销端到端回归."""
+        body = r"""
+const env = setupDomEnv({ platform: "MacIntel" });
+const { platformApi, tasksApi } = await imp("static/js/core/platform_api.js");
+const { store } = await imp("static/js/core/state.js");
+const { undoHub } = await imp("static/js/core/undo_hub.js");
+const { DatabaseTree } = await imp("static/js/ui/database_tree.js");
+
+undoHub.clearAll();
+
+// 1. 两个方法均存在，且支持解构调用，发出完全一致的 PUT /ignored-schemas 请求与载荷
+assertEq(typeof platformApi.updateConnectionIgnoredSchemas, "function", "updateConnectionIgnoredSchemas exists");
+assertEq(typeof platformApi.updateIgnoredSchemas, "function", "updateIgnoredSchemas backward-compat alias exists");
+
+const calls = [];
+const mockConn = {
+  connection_id: "conn/1",
+  name: "生产DWS",
+  db_type: "DWS",
+  default_schema: "dwd",
+  ignored_schemas: [],
+};
+
+globalThis.fetch = async (url, opts = {}) => {
+  const parsedBody = opts.body ? JSON.parse(opts.body) : null;
+  calls.push({ url: String(url), method: String(opts.method || "GET"), body: parsedBody, cache: opts.cache || "" });
+  if (String(url).includes("/ignored-schemas")) {
+    const nextList = Array.isArray(parsedBody?.ignored_schemas) ? [...parsedBody.ignored_schemas] : [];
+    mockConn.ignored_schemas = nextList;
+    const treeSnap = {
+      schemas: ["dwd", "ods", "stg"],
+      tables: [
+        { schema_name: "dwd", table_name: "t_ord", object_type: "TABLE" },
+        { schema_name: "ods", table_name: "t_raw", object_type: "TABLE" },
+        { schema_name: "stg", table_name: "t_tmp", object_type: "TABLE" },
+      ],
+      ignored_schemas: nextList,
+    };
+    const payload = { ok: true, connections: [mockConn], catalog_tree: treeSnap, message: "ok" };
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "application/json" : null) },
+      json: async () => payload,
+      text: async () => JSON.stringify(payload),
+    };
+  }
+  const taskPayload = { ok: true, found: true, progress: { percent: 65, stage: "计算倾斜", detail: "3/4" } };
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "application/json" : null) },
+    json: async () => taskPayload,
+    text: async () => JSON.stringify(taskPayload),
+  };
+};
+
+const { updateConnectionIgnoredSchemas, updateIgnoredSchemas } = platformApi;
+await updateConnectionIgnoredSchemas("conn/1", ["ods", "stg"]);
+await updateIgnoredSchemas("conn/1", ["ods", "stg"]);
+await updateIgnoredSchemas("conn/1", null);
+await tasksApi.get("prt_123");
+
+assertEq(calls.length, 4, "4 fetch calls recorded");
+assertEq(calls[0].url, "/api/platform/connections/conn%2F1/ignored-schemas", "canonical url");
+assertEq(calls[1].url, calls[0].url, "alias url identical to canonical");
+assertEq(calls[0].method, "PUT", "canonical method PUT");
+assertEq(calls[1].method, "PUT", "alias method PUT");
+assertEq(JSON.stringify(calls[1].body), JSON.stringify(calls[0].body), "alias payload identical to canonical");
+assertEq(JSON.stringify(calls[2].body), JSON.stringify({ ignored_schemas: [] }), "non-array coerced to []");
+assertEq(calls[3].url, "/api/platform/tasks/prt_123", "tasksApi.get hits /api/platform/tasks/<id>");
+assertEq(calls[3].cache, "no-store", "tasksApi.get disables cache");
+
+// 2. 端到端模拟旧版已安装 toolkit 插件回调（仍调用 platformApi.updateIgnoredSchemas）+ DatabaseTree + Ctrl/⌘+Z 撤销
+mockConn.ignored_schemas = [];
+store.state.activeApp = "toolkit";
+store.state.connections = [mockConn];
+store.state.catalogTrees = {
+  "conn/1": {
+    schemas: ["dwd", "ods", "stg"],
+    tables: [
+      { schema_name: "dwd", table_name: "t_ord", object_type: "TABLE" },
+      { schema_name: "ods", table_name: "t_raw", object_type: "TABLE" },
+      { schema_name: "stg", table_name: "t_tmp", object_type: "TABLE" },
+    ],
+    ignored_schemas: [],
+  },
+};
+
+const hostLegacy = env.documentObj.createElement("div");
+env.body.appendChild(hostLegacy);
+const legacyTree = new DatabaseTree(hostLegacy, {
+  selectionMode: "multi",
+  scopeAppId: "toolkit",
+  scopeLabel: "便利工具箱",
+  onIgnoreSchema: async ({ connectionId, schemaName }) => {
+    const conn = store.state.connections.find((c) => c.connection_id === connectionId);
+    const merged = Array.from(new Set([...(conn?.ignored_schemas || []), schemaName]));
+    await platformApi.updateIgnoredSchemas(connectionId, merged);
+    if (conn) conn.ignored_schemas = merged;
+    store.emit("connections");
+  },
+  onIgnoreOtherSchemas: async ({ connectionId, otherSchemas }) => {
+    const conn = store.state.connections.find((c) => c.connection_id === connectionId);
+    const merged = Array.from(new Set([...(conn?.ignored_schemas || []), ...(otherSchemas || [])]));
+    await platformApi.updateIgnoredSchemas(connectionId, merged);
+    if (conn) conn.ignored_schemas = merged;
+    store.emit("connections");
+  },
+});
+
+await legacyTree._invokeIgnoreSchema(mockConn, "ods");
+assert(mockConn.ignored_schemas.includes("ods"), "legacy toolkit ignore via alias succeeded");
+assertEq(await undoHub.requestUndo("toolkit", { skipConfirm: true }), true, "Mod+Z undo after legacy alias ignore");
+assert(!mockConn.ignored_schemas.includes("ods"), "ods restored after Mod+Z undo");
+
+await legacyTree._invokeIgnoreOtherSchemas(mockConn, "dwd", ["ods", "stg"]);
+assert(mockConn.ignored_schemas.includes("ods") && mockConn.ignored_schemas.includes("stg"), "legacy ignore-others succeeded");
+assertEq(await undoHub.requestUndo("toolkit", { skipConfirm: true }), true, "Mod+Z undo after legacy ignore-others");
+assertEq(mockConn.ignored_schemas.length, 0, "all ignored schemas restored after undo");
+legacyTree.destroy();
+
+// 3. 默认标准路径（直接走 platformApi.updateConnectionIgnoredSchemas）+ Undo/Redo 端到端
+const hostStd = env.documentObj.createElement("div");
+env.body.appendChild(hostStd);
+const stdTree = new DatabaseTree(hostStd, {
+  selectionMode: "multi",
+  scopeAppId: "explorer",
+  scopeLabel: "数据探查",
+});
+await stdTree._invokeIgnoreSchema(mockConn, "stg");
+assert(mockConn.ignored_schemas.includes("stg"), "standard DatabaseTree ignore succeeded");
+assertEq(await undoHub.requestUndo("explorer", { skipConfirm: true }), true, "undo standard ignore");
+assert(!mockConn.ignored_schemas.includes("stg"), "stg restored after standard undo");
+assertEq(await undoHub.requestRedo("explorer"), true, "redo standard ignore");
+assert(mockConn.ignored_schemas.includes("stg"), "stg re-ignored after standard redo");
+stdTree.destroy();
+
+console.log("IGNORED_SCHEMAS_ALIAS_OK");
+"""
+        _run_node_test(body, "IGNORED_SCHEMAS_ALIAS_OK")
+
+    def test_09_static_audit_platform_api_calls_and_update_pack_entries(self) -> None:
+        """9. 全量静态审计：确认 static/js 与 plugins/*/frontend 中所有 platformApi 等底座方法调用均真实存在，且增量更新包完整打包 v5.5.x 静态资产."""
+        pa_text = (REPO_ROOT / "static" / "js" / "core" / "platform_api.js").read_text("utf-8")
+
+        def _extract_exported_methods(obj_name: str) -> set[str]:
+            m = re.search(rf"export const {obj_name}\s*=\s*\{{(.*?)\n\}};", pa_text, re.S)
+            self.assertIsNotNone(m, f"platform_api.js 缺少导出对象 {obj_name}")
+            return set(re.findall(r"^\s{2}([A-Za-z_]\w*)\s*:", m.group(1), re.M))
+
+        api_objects = (
+            "authApi",
+            "tasksApi",
+            "platformApi",
+            "workspaceApi",
+            "vcsApi",
+            "standardsApi",
+            "knowledgeApi",
+            "diagnosticsApi",
+        )
+        exported_map = {obj: _extract_exported_methods(obj) for obj in api_objects}
+        self.assertIn("updateConnectionIgnoredSchemas", exported_map["platformApi"])
+        self.assertIn("updateIgnoredSchemas", exported_map["platformApi"])
+        self.assertIn("get", exported_map["tasksApi"])
+
+        scan_files: list[Path] = sorted((REPO_ROOT / "static" / "js").rglob("*.js"))
+        for required_plugin in ("toolkit", "cbhb"):
+            p_fe = REPO_ROOT / "plugins" / required_plugin / "frontend"
+            self.assertTrue(p_fe.is_dir(), f"缺少官方插件前端目录: {p_fe}")
+        plugins_root = REPO_ROOT / "plugins"
+        if plugins_root.is_dir():
+            for fe_dir in sorted(plugins_root.glob("*/frontend")):
+                scan_files.extend(sorted(fe_dir.rglob("*.js")))
+
+        undefined_calls: list[str] = []
+        for jf in scan_files:
+            txt = jf.read_text("utf-8")
+            rel = jf.relative_to(REPO_ROOT).as_posix()
+            for obj in api_objects:
+                for m in re.finditer(rf"\b{obj}\.([A-Za-z_]\w*)\s*\(", txt):
+                    method_name = m.group(1)
+                    if method_name not in exported_map[obj]:
+                        line_no = txt[: m.start()].count("\n") + 1
+                        undefined_calls.append(f"{rel}:{line_no} -> {obj}.{method_name}()")
+
+        self.assertEqual(
+            undefined_calls,
+            [],
+            f"发现未定义的平台底座 API 调用:\n" + "\n".join(undefined_calls),
+        )
+
+        # toolkit 源码统一迁移至规范方法 updateConnectionIgnoredSchemas 并同步 store.updateConnections
+        toolkit_view = (REPO_ROOT / "plugins" / "toolkit" / "frontend" / "view.js").read_text("utf-8")
+        self.assertIn("platformApi.updateConnectionIgnoredSchemas(", toolkit_view)
+        self.assertIn("store.updateConnections(", toolkit_view)
+        self.assertNotIn("platformApi.updateIgnoredSchemas(", toolkit_view)
+
+        # partition_inspector_pane 使用 tasksApi.get 轮询任务进度
+        part_pane = (
+            REPO_ROOT / "static" / "js" / "views" / "explorer" / "partition_inspector_pane.js"
+        ).read_text("utf-8")
+        self.assertIn("tasksApi.get(taskId)", part_pane)
+        self.assertNotIn("platformApi.getTaskProgress(", part_pane)
+
+        # build_update_pack 静态采集清单覆盖全部 v5.5.x 核心前端资产
+        import build_update_pack
+
+        static_entries = dict(build_update_pack._collect_static_entries(str(REPO_ROOT)))
+        for req_rel in (
+            "index.html",
+            "css/workbench.css",
+            "js/core/platform_api.js",
+            "js/core/shortcut_hub.js",
+            "js/core/undo_hub.js",
+            "js/core/table_paste_parser.js",
+            "js/ui/database_tree.js",
+            "js/ui/context_menu.js",
+            "js/ui/shortcut_hud.js",
+        ):
+            self.assertIn(req_rel, static_entries, f"增量更新包静态清单缺失: {req_rel}")
+
 
 if __name__ == "__main__":
     unittest.main()
