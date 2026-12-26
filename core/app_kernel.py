@@ -37,7 +37,7 @@ import psycopg2  # noqa: F401
 import pymysql  # noqa: F401
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -223,6 +223,7 @@ class _QuietImportProgressAccessFilter(logging.Filter):
             if (
                 "/api/platform/import-progress/" in msg
                 or "/api/platform/tasks/" in msg
+                or "/api/platform/activity" in msg
                 or "/api/platform/diagnostics/ping" in msg
                 or "/api/platform/vcs/status" in msg
                 or "/api/platform/vcs/progress" in msg
@@ -399,6 +400,17 @@ def create_app(
             is_api=req_path.startswith("/api/"),
         )
         request.state.diag_trace = trace_obj
+        activity_hub = getattr(ctx, "activity_hub", None)
+        http_req_id: Optional[str] = None
+        http_req_tok: Any = None
+        stream_owns_activity_end = False
+        if activity_hub is not None:
+            http_req_id, http_req_tok = activity_hub.begin_http_request(
+                method=request.method,
+                path=req_path,
+                header_app=request.headers.get("x-dataog-app", ""),
+                trace_id=trace_obj.trace_id,
+            )
         finished = False
         status_code = 500
         auth_gate1_ms = 0.0
@@ -525,6 +537,34 @@ def create_app(
                     pass
                 error_redact_ms = (time.perf_counter() - t_red0) * 1000.0
 
+            # 若为 StreamingResponse / SSE 流式响应，将活动结束钩子延后至流关闭/断连时释放
+            if (
+                http_req_id is not None
+                and activity_hub is not None
+                and (
+                    isinstance(response, StreamingResponse)
+                    or (
+                        hasattr(response, "body_iterator")
+                        and response.body_iterator is not None
+                        and not hasattr(response, "body")
+                    )
+                )
+            ):
+                orig_iter = response.body_iterator
+                activity_hub.mark_http_streaming(http_req_id)
+                _captured_req_id = http_req_id
+                _captured_hub = activity_hub
+
+                async def _tracked_stream_body():
+                    try:
+                        async for chunk in orig_iter:
+                            yield chunk
+                    finally:
+                        _captured_hub.end_http_request(_captured_req_id, None)
+
+                response.body_iterator = _tracked_stream_body()
+                stream_owns_activity_end = True
+
             return _apply_security_headers(
                 _apply_frontend_no_cache_headers(req_path, _finalize_and_attach_headers(response))
             )
@@ -532,6 +572,11 @@ def create_app(
             error_text = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            if activity_hub is not None and (http_req_id is not None or http_req_tok is not None):
+                activity_hub.end_http_request(
+                    None if stream_owns_activity_end else http_req_id,
+                    http_req_tok,
+                )
             if not finished:
                 diag_hub.finish_request(
                     trace_obj,

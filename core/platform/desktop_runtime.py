@@ -1245,6 +1245,12 @@ def _launch_chromium_workbench(
     )
     pre_hwnds = _snapshot_windows_visible_hwnds() if icon_path else set()
     proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        from core.platform.resource_sampler import register_global_benign_pid
+
+        register_global_benign_pid(proc.pid)
+    except Exception:
+        pass
     if icon_path:
         _apply_windows_app_window_icon_async(
             proc.pid,
@@ -1283,6 +1289,12 @@ def _launch_firefox_workbench(
     )
     pre_hwnds = _snapshot_windows_visible_hwnds() if icon_path else set()
     proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        from core.platform.resource_sampler import register_global_benign_pid
+
+        register_global_benign_pid(proc.pid)
+    except Exception:
+        pass
     if icon_path:
         _apply_windows_app_window_icon_async(
             proc.pid,

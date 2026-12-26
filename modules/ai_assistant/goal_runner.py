@@ -60,33 +60,123 @@ def _now_str() -> str:
 class _RunRuntimeHub:
     """绑定于单个 PlatformContext 的线程安全运行态注册表（支持多线程后台 Run 与多路 SSE 订阅者）."""
 
-    def __init__(self) -> None:
+    def __init__(self, activity_hub: Any = None) -> None:
         self._lock = threading.Lock()
         self._cancel_events: Dict[str, threading.Event] = {}
         self._active_runs: Set[str] = set()
+        self._run_meta: Dict[str, Dict[str, Any]] = {}
+        self._activity_hub: Any = activity_hub
         self._subscribers: Dict[str, List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Optional[Dict[str, Any]]]]]] = {}
 
-    def register_run(self, run_id: str) -> threading.Event:
+    def register_run(self, run_id: str, *, title: str = "AI 深度目标分析", stage: str = "初始化") -> threading.Event:
+        now = time.monotonic()
         with self._lock:
             ev = threading.Event()
             self._cancel_events[run_id] = ev
             self._active_runs.add(run_id)
-            return ev
+            self._run_meta[run_id] = {
+                "title": str(title or "AI 深度目标分析")[:120],
+                "stage": str(stage or "执行中")[:120],
+                "detail": "",
+                "percent": 0.0,
+                "started_mono": now,
+                "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "thread_ident": None,
+            }
+        if self._activity_hub is not None and hasattr(self._activity_hub, "notify_activity_started"):
+            try:
+                self._activity_hub.notify_activity_started("ai_goal")
+            except Exception:
+                pass
+        return ev
 
-    def try_register_run(self, run_id: str) -> Optional[threading.Event]:
+    def try_register_run(self, run_id: str, *, title: str = "AI 深度目标分析", stage: str = "恢复执行") -> Optional[threading.Event]:
         """原子性检查并注册运行中任务，防止并发 /resume 重复拉起同一 run_id 的两个工作线程."""
+        now = time.monotonic()
         with self._lock:
             if run_id in self._active_runs:
                 return None
             ev = threading.Event()
             self._cancel_events[run_id] = ev
             self._active_runs.add(run_id)
-            return ev
+            self._run_meta[run_id] = {
+                "title": str(title or "AI 深度目标分析")[:120],
+                "stage": str(stage or "恢复执行")[:120],
+                "detail": "",
+                "percent": 0.0,
+                "started_mono": now,
+                "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "thread_ident": None,
+            }
+        if self._activity_hub is not None and hasattr(self._activity_hub, "notify_activity_started"):
+            try:
+                self._activity_hub.notify_activity_started("ai_goal")
+            except Exception:
+                pass
+        return ev
+
+    def update_run_meta(
+        self,
+        run_id: str,
+        *,
+        title: Optional[str] = None,
+        stage: Optional[str] = None,
+        detail: Optional[str] = None,
+        percent: Optional[float] = None,
+        thread_ident: Optional[int] = None,
+    ) -> None:
+        with self._lock:
+            meta = self._run_meta.get(run_id)
+            if meta is None:
+                return
+            if title is not None:
+                meta["title"] = str(title)[:120]
+            if stage is not None:
+                meta["stage"] = str(stage)[:120]
+            if detail is not None:
+                meta["detail"] = str(detail)[:240]
+            if percent is not None:
+                meta["percent"] = round(max(0.0, min(100.0, float(percent))), 1)
+            if thread_ident is not None:
+                meta["thread_ident"] = int(thread_ident)
 
     def unregister_run(self, run_id: str) -> None:
         with self._lock:
             self._active_runs.discard(run_id)
             self._cancel_events.pop(run_id, None)
+            self._run_meta.pop(run_id, None)
+        if self._activity_hub is not None and hasattr(self._activity_hub, "notify_activity_ended"):
+            try:
+                self._activity_hub.notify_activity_ended()
+            except Exception:
+                pass
+
+    def list_active_activities(self) -> List[Dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            out: List[Dict[str, Any]] = []
+            for rid in sorted(self._active_runs):
+                meta = self._run_meta.get(rid) or {}
+                out.append(
+                    {
+                        "id": rid,
+                        "layer": "task",
+                        "source": "ai_assistant",
+                        "source_label": "AI 助手",
+                        "title": str(meta.get("title") or "AI 深度目标分析"),
+                        "stage": str(meta.get("stage") or "执行中"),
+                        "detail": str(meta.get("detail") or ""),
+                        "percent": meta.get("percent"),
+                        "started_at": str(meta.get("started_at") or ""),
+                        "elapsed_sec": round(max(0.0, now - float(meta.get("started_mono", now))), 2),
+                        "category": "ai_goal",
+                        "blocking": True,
+                        "cancellable": True,
+                        "thread_ident": meta.get("thread_ident"),
+                        "metadata": {"run_id": rid, "thread_ident": meta.get("thread_ident")},
+                    }
+                )
+            return out
 
     def is_running(self, run_id: str) -> bool:
         with self._lock:
@@ -161,8 +251,15 @@ def get_run_runtime_hub(ctx: PlatformContext) -> _RunRuntimeHub:
     with _HUB_INIT_LOCK:
         hub = getattr(ctx, "_ai_assistant_run_hub", None)
         if not isinstance(hub, _RunRuntimeHub):
-            hub = _RunRuntimeHub()
+            act_hub = getattr(ctx, "activity_hub", None)
+            hub = _RunRuntimeHub(activity_hub=act_hub)
             setattr(ctx, "_ai_assistant_run_hub", hub)
+            if act_hub is not None and hasattr(act_hub, "register_provider"):
+                act_hub.register_provider(
+                    "ai_assistant_runs",
+                    hub.list_active_activities,
+                    cancel_fn=hub.request_cancel,
+                )
     return hub
 
 
@@ -434,7 +531,11 @@ class GoalRunner:
         )
         run_id = run_rec["run_id"]
         # 立即在内存运行态注册，防止并发查询在线程启动前将其误判为孤儿任务
-        cancel_ev = self.hub.register_run(run_id)
+        cancel_ev = self.hub.register_run(
+            run_id,
+            title=f"AI 分析 · {session_title_seed[:28]}",
+            stage="准备执行",
+        )
         try:
             # 持久化初始 session_init 事件
             ev_init = self.svc.append_run_event(
@@ -658,6 +759,7 @@ class GoalRunner:
 
     def _run_worker(self, run_id: str, cancel_ev: threading.Event, is_resume: bool) -> None:
         t_start = time.perf_counter()
+        self.hub.update_run_meta(run_id, thread_ident=threading.get_ident(), stage="分析执行中")
         plan: Dict[str, Any] = {}
         checkpoint: Dict[str, Any] = {}
         progress_pct = 0

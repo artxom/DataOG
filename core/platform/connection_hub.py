@@ -33,19 +33,32 @@ class ConnectionHub:
         driver_manager: DriverManager,
         *,
         warm_ttl_sec: float = 60.0,
+        activity_hub: Any = None,
     ) -> None:
         self.store = store
         self.driver_manager = driver_manager
         self.warm_ttl_sec = max(0.0, float(warm_ttl_sec))
+        self._activity_hub: Any = activity_hub
         self._warm_lock = threading.Lock()
         self._warm_pool: Dict[str, Dict[str, Any]] = {}
         self._pool_hits = 0
         self._pool_misses = 0
+        self._active_sessions = 0
+
+    def set_activity_hub(self, activity_hub: Any) -> None:
+        self._activity_hub = activity_hub
+
+    def _io_scope(self, detail: str, metadata: Optional[Dict[str, Any]] = None):
+        hub = self._activity_hub
+        if hub is not None and hasattr(hub, "io_scope"):
+            return hub.io_scope("db", detail=detail, metadata=metadata)
+        return contextlib.nullcontext()
 
     def get_pool_stats(self) -> Dict[str, Any]:
         with self._warm_lock:
             return {
                 "warm_ttl_sec": self.warm_ttl_sec,
+                "active_sessions": int(self._active_sessions),
                 "active_pooled_connections": len(self._warm_pool),
                 "pool_hits": int(self._pool_hits),
                 "pool_misses": int(self._pool_misses),
@@ -347,15 +360,23 @@ class ConnectionHub:
     def session(self, connection_id: str, timeout_sec: int = 12) -> Generator[Any, None, None]:
         """按 connection_id 获取安全托管的数据库连接上下文，退出时自动关闭."""
         profile = self.require_profile(connection_id)
-        with trace_span("db", "session_open", {"connection_id": connection_id, "db_type": profile.db_type}):
-            conn = self.driver_manager.open_connection(profile, timeout_sec=timeout_sec)
-        try:
-            yield conn
-        finally:
+        with self._io_scope(
+            f"{profile.name} ({profile.db_type})",
+            {"connection_id": connection_id, "db_type": profile.db_type, "mode": "rw"},
+        ):
+            with trace_span("db", "session_open", {"connection_id": connection_id, "db_type": profile.db_type}):
+                conn = self.driver_manager.open_connection(profile, timeout_sec=timeout_sec)
+            with self._warm_lock:
+                self._active_sessions += 1
             try:
-                conn.close()
-            except Exception:
-                pass
+                yield conn
+            finally:
+                with self._warm_lock:
+                    self._active_sessions = max(0, self._active_sessions - 1)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     @contextlib.contextmanager
     def probe_session(self, connection_id: str, timeout_sec: int = 15) -> Generator[Any, None, None]:
@@ -366,83 +387,92 @@ class ConnectionHub:
                 yield conn
             return
 
-        with trace_span(
-            "db",
-            "probe_session_acquire",
-            {"connection_id": connection_id, "db_type": profile.db_type},
+        with self._io_scope(
+            f"探查 {profile.name} ({profile.db_type})",
+            {"connection_id": connection_id, "db_type": profile.db_type, "mode": "probe"},
         ):
-            fp = self._profile_fingerprint(profile)
-            cur_open_fn = self.driver_manager.open_connection
-            now = time.monotonic()
-            stale_conns: List[Any] = []
-            pooled_conn: Any = None
+            with trace_span(
+                "db",
+                "probe_session_acquire",
+                {"connection_id": connection_id, "db_type": profile.db_type},
+            ):
+                fp = self._profile_fingerprint(profile)
+                cur_open_fn = self.driver_manager.open_connection
+                now = time.monotonic()
+                stale_conns: List[Any] = []
+                pooled_conn: Any = None
+
+                with self._warm_lock:
+                    expired_ids = [
+                        cid
+                        for cid, entry in self._warm_pool.items()
+                        if (now - float(entry.get("last_used", 0.0))) > self.warm_ttl_sec
+                    ]
+                    for cid in expired_ids:
+                        exp_entry = self._warm_pool.pop(cid, None)
+                        if exp_entry and exp_entry.get("conn") is not None:
+                            stale_conns.append(exp_entry["conn"])
+
+                    entry = self._warm_pool.pop(connection_id, None)
+                    if entry is not None:
+                        if entry.get("fingerprint") == fp and entry.get("open_fn") == cur_open_fn:
+                            pooled_conn = entry.get("conn")
+                        elif entry.get("conn") is not None:
+                            stale_conns.append(entry["conn"])
+
+                for stale in stale_conns:
+                    self._safe_close_conn(stale)
+
+                conn = pooled_conn
+                if conn is not None and not self._is_conn_alive(conn):
+                    self._safe_close_conn(conn)
+                    conn = None
+
+                pool_hit = conn is not None
+                with self._warm_lock:
+                    if pool_hit:
+                        self._pool_hits += 1
+                    else:
+                        self._pool_misses += 1
+                annotate_current_span(pool_hit=pool_hit)
+
+                if conn is None:
+                    conn = cur_open_fn(profile, timeout_sec=timeout_sec)
 
             with self._warm_lock:
-                expired_ids = [
-                    cid
-                    for cid, entry in self._warm_pool.items()
-                    if (now - float(entry.get("last_used", 0.0))) > self.warm_ttl_sec
-                ]
-                for cid in expired_ids:
-                    exp_entry = self._warm_pool.pop(cid, None)
-                    if exp_entry and exp_entry.get("conn") is not None:
-                        stale_conns.append(exp_entry["conn"])
-
-                entry = self._warm_pool.pop(connection_id, None)
-                if entry is not None:
-                    if entry.get("fingerprint") == fp and entry.get("open_fn") == cur_open_fn:
-                        pooled_conn = entry.get("conn")
-                    elif entry.get("conn") is not None:
-                        stale_conns.append(entry["conn"])
-
-            for stale in stale_conns:
-                self._safe_close_conn(stale)
-
-            conn = pooled_conn
-            if conn is not None and not self._is_conn_alive(conn):
+                self._active_sessions += 1
+            try:
+                yield conn
+            except BaseException:
                 self._safe_close_conn(conn)
-                conn = None
+                raise
+            finally:
+                with self._warm_lock:
+                    self._active_sessions = max(0, self._active_sessions - 1)
 
-            pool_hit = conn is not None
+            try:
+                if hasattr(conn, "rollback") and not getattr(conn, "autocommit", False):
+                    conn.rollback()
+            except Exception:
+                self._safe_close_conn(conn)
+                return
+
+            if not self._is_conn_alive(conn):
+                self._safe_close_conn(conn)
+                return
+
+            put_back = False
             with self._warm_lock:
-                if pool_hit:
-                    self._pool_hits += 1
-                else:
-                    self._pool_misses += 1
-            annotate_current_span(pool_hit=pool_hit)
-
-            if conn is None:
-                conn = cur_open_fn(profile, timeout_sec=timeout_sec)
-
-        try:
-            yield conn
-        except BaseException:
-            self._safe_close_conn(conn)
-            raise
-
-        try:
-            if hasattr(conn, "rollback") and not getattr(conn, "autocommit", False):
-                conn.rollback()
-        except Exception:
-            self._safe_close_conn(conn)
-            return
-
-        if not self._is_conn_alive(conn):
-            self._safe_close_conn(conn)
-            return
-
-        put_back = False
-        with self._warm_lock:
-            if connection_id not in self._warm_pool:
-                self._warm_pool[connection_id] = {
-                    "conn": conn,
-                    "fingerprint": fp,
-                    "open_fn": cur_open_fn,
-                    "last_used": time.monotonic(),
-                }
-                put_back = True
-        if not put_back:
-            self._safe_close_conn(conn)
+                if connection_id not in self._warm_pool:
+                    self._warm_pool[connection_id] = {
+                        "conn": conn,
+                        "fingerprint": fp,
+                        "open_fn": cur_open_fn,
+                        "last_used": time.monotonic(),
+                    }
+                    put_back = True
+            if not put_back:
+                self._safe_close_conn(conn)
 
     @contextlib.contextmanager
     def readonly_session(
@@ -450,26 +480,34 @@ class ConnectionHub:
     ) -> Generator[Any, None, None]:
         """按 connection_id 获取硬件级只读隔离会话上下文，退出时无条件执行 rollback() 并关闭连接."""
         profile = self.require_profile(connection_id)
-        with trace_span(
-            "db",
-            "readonly_session_open",
-            {"connection_id": connection_id, "db_type": profile.db_type},
+        with self._io_scope(
+            f"只读 {profile.name} ({profile.db_type})",
+            {"connection_id": connection_id, "db_type": profile.db_type, "mode": "ro"},
         ):
-            conn = self.driver_manager.open_connection(
-                profile, timeout_sec=timeout_sec, readonly=True
-            )
-        try:
-            yield conn
-        finally:
-            if hasattr(conn, "rollback"):
+            with trace_span(
+                "db",
+                "readonly_session_open",
+                {"connection_id": connection_id, "db_type": profile.db_type},
+            ):
+                conn = self.driver_manager.open_connection(
+                    profile, timeout_sec=timeout_sec, readonly=True
+                )
+            with self._warm_lock:
+                self._active_sessions += 1
+            try:
+                yield conn
+            finally:
+                with self._warm_lock:
+                    self._active_sessions = max(0, self._active_sessions - 1)
+                if hasattr(conn, "rollback"):
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 try:
-                    conn.rollback()
+                    conn.close()
                 except Exception:
                     pass
-            try:
-                conn.close()
-            except Exception:
-                pass
 
     def test_profile(self, profile: ConnectionProfile) -> Dict[str, Any]:
         """执行真实数据库握手与版本/探针查询（绝不记录或返回明文密码）."""

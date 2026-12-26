@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import quote
 
@@ -18,6 +19,11 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from core.platform.activity_hub import (
+    get_current_activity_source,
+    get_current_http_request_id,
+    infer_source_from_path,
+)
 from core.platform.context import PlatformContext
 from core.platform.diagnostics_hub import record_instant_metric, trace_span
 from core.platform.import_progress import ImportProgressHub
@@ -87,16 +93,35 @@ async def run_tracked_task(
 ) -> Any:
     """统一包装支持 task_id 实时进度与取消生命周期的模块/平台端点."""
     tid = extract_task_id(request, task_id)
+    auto_tid = False
+    if not tid:
+        tid = f"_auto_{uuid.uuid4().hex[:12]}"
+        auto_tid = True
+    req_path = str(getattr(getattr(request, "url", None), "path", "") or "")
+    header_app = ""
     try:
-        if tid:
-            ctx.task_progress.start(tid, title, detail=start_detail)
+        header_app = str(request.headers.get("x-dataog-app", "") or "")
+    except Exception:
+        header_app = ""
+    eff_source = infer_source_from_path(req_path, header_app)
+    http_req_id = get_current_http_request_id()
+    try:
+        ctx.task_progress.start(
+            tid,
+            title,
+            detail=start_detail,
+            source=eff_source,
+            metadata={
+                "http_req_id": http_req_id or "",
+                "auto_generated": auto_tid,
+                "path": req_path,
+            },
+        )
         call_kwargs = dict(kwargs or {})
         if inject_progress_cb:
             call_kwargs["progress_cb"] = ctx.task_progress.make_reporter(tid)
         if inject_cancel_check:
-            call_kwargs["cancel_check"] = (
-                (lambda: ctx.task_progress.is_cancelled(tid)) if tid else None
-            )
+            call_kwargs["cancel_check"] = lambda: ctx.task_progress.is_cancelled(tid)
         dispatch_t0 = time.perf_counter()
 
         def _timed_worker():
@@ -108,7 +133,7 @@ async def run_tracked_task(
                 return fn(*args, **call_kwargs)
 
         res = await run_in_threadpool(_timed_worker)
-        if tid and not ctx.task_progress.is_cancelled(tid):
+        if not ctx.task_progress.is_cancelled(tid):
             processed, total = count_fn(res) if count_fn else (0, 0)
             if detail_fn is not None:
                 detail = detail_fn(res)
@@ -132,7 +157,7 @@ async def run_tracked_task(
             )
         return response_fn(res) if response_fn is not None else res
     except Exception as exc:
-        if tid and not ctx.task_progress.is_cancelled(tid):
+        if not ctx.task_progress.is_cancelled(tid):
             ctx.task_progress.fail(tid, str(exc))
         return json_error(str(exc), error_status)
 
@@ -151,9 +176,26 @@ async def run_tracked_upload(
     error_status: int = 400,
 ) -> Any:
     """统一包装支持 progress_id 进度轮询的文件导入异步端点."""
-    pid = (progress_id or "").strip()
+    raw_pid = (progress_id or "").strip()
+    auto_pid = not ImportProgressHub.is_valid_id(raw_pid)
+    pid = f"_auto_{uuid.uuid4().hex[:12]}" if auto_pid else raw_pid
+    http_req_id = get_current_http_request_id()
+    eff_source = get_current_activity_source() or ""
+    if not eff_source and http_req_id and getattr(ctx, "activity_hub", None) is not None:
+        with ctx.activity_hub._lock:
+            hrec = ctx.activity_hub._http_requests.get(http_req_id)
+            if hrec is not None:
+                eff_source = str(hrec.get("source") or "")
     try:
-        ctx.import_progress.start(pid, title)
+        ctx.import_progress.start(
+            pid,
+            title,
+            source=eff_source or "platform",
+            metadata={
+                "http_req_id": http_req_id or "",
+                "auto_generated": auto_pid,
+            },
+        )
         reporter = ctx.import_progress.make_reporter(pid)
         call_kwargs = dict(kwargs or {})
         call_kwargs["progress_cb"] = reporter

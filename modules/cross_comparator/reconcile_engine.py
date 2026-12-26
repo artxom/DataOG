@@ -118,25 +118,97 @@ def _combine_where(base_where: str, extra_pred: str) -> str:
 class _ReconcileRuntimeHub:
     """绑定于 PlatformContext 的数据核对任务运行态注册表（支持协同取消与多路 SSE 广播）."""
 
-    def __init__(self) -> None:
+    def __init__(self, activity_hub: Any = None) -> None:
         self._lock = threading.Lock()
         self._cancel_events: Dict[str, threading.Event] = {}
         self._active_runs: Set[str] = set()
+        self._run_meta: Dict[str, Dict[str, Any]] = {}
+        self._activity_hub: Any = activity_hub
         self._subscribers: Dict[
             str, List[Tuple[asyncio.AbstractEventLoop, asyncio.Queue[Optional[Dict[str, Any]]]]]
         ] = {}
 
-    def register(self, run_id: str) -> threading.Event:
+    def register(self, run_id: str, *, title: str = "多维数据核对", stage: str = "初始化核对任务") -> threading.Event:
+        now = time.monotonic()
         with self._lock:
             ev = threading.Event()
             self._cancel_events[run_id] = ev
             self._active_runs.add(run_id)
-            return ev
+            self._run_meta[run_id] = {
+                "title": str(title or "多维数据核对")[:120],
+                "stage": str(stage or "核对中")[:120],
+                "detail": "",
+                "percent": 2.0,
+                "started_mono": now,
+                "started_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "thread_ident": None,
+            }
+        if self._activity_hub is not None and hasattr(self._activity_hub, "notify_activity_started"):
+            try:
+                self._activity_hub.notify_activity_started("reconcile")
+            except Exception:
+                pass
+        return ev
+
+    def update_meta(
+        self,
+        run_id: str,
+        *,
+        stage: Optional[str] = None,
+        detail: Optional[str] = None,
+        percent: Optional[float] = None,
+        thread_ident: Optional[int] = None,
+    ) -> None:
+        with self._lock:
+            meta = self._run_meta.get(run_id)
+            if meta is None:
+                return
+            if stage is not None:
+                meta["stage"] = str(stage)[:120]
+            if detail is not None:
+                meta["detail"] = str(detail)[:240]
+            if percent is not None:
+                meta["percent"] = round(max(0.0, min(100.0, float(percent))), 1)
+            if thread_ident is not None:
+                meta["thread_ident"] = int(thread_ident)
 
     def unregister(self, run_id: str) -> None:
         with self._lock:
             self._active_runs.discard(run_id)
             self._cancel_events.pop(run_id, None)
+            self._run_meta.pop(run_id, None)
+        if self._activity_hub is not None and hasattr(self._activity_hub, "notify_activity_ended"):
+            try:
+                self._activity_hub.notify_activity_ended()
+            except Exception:
+                pass
+
+    def list_active_activities(self) -> List[Dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            out: List[Dict[str, Any]] = []
+            for rid in sorted(self._active_runs):
+                meta = self._run_meta.get(rid) or {}
+                out.append(
+                    {
+                        "id": rid,
+                        "layer": "task",
+                        "source": "cross_comparator",
+                        "source_label": "多维比对",
+                        "title": str(meta.get("title") or "多维数据核对"),
+                        "stage": str(meta.get("stage") or "核对中"),
+                        "detail": str(meta.get("detail") or ""),
+                        "percent": meta.get("percent"),
+                        "started_at": str(meta.get("started_at") or ""),
+                        "elapsed_sec": round(max(0.0, now - float(meta.get("started_mono", now))), 2),
+                        "category": "reconcile",
+                        "blocking": True,
+                        "cancellable": True,
+                        "thread_ident": meta.get("thread_ident"),
+                        "metadata": {"run_id": rid, "thread_ident": meta.get("thread_ident")},
+                    }
+                )
+            return out
 
     def is_running(self, run_id: str) -> bool:
         with self._lock:
@@ -210,8 +282,15 @@ def get_reconcile_hub(ctx: PlatformContext) -> _ReconcileRuntimeHub:
     with _HUB_LOCK:
         hub = getattr(ctx, "_cmp_reconcile_hub", None)
         if not isinstance(hub, _ReconcileRuntimeHub):
-            hub = _ReconcileRuntimeHub()
+            act_hub = getattr(ctx, "activity_hub", None)
+            hub = _ReconcileRuntimeHub(activity_hub=act_hub)
             setattr(ctx, "_cmp_reconcile_hub", hub)
+            if act_hub is not None and hasattr(act_hub, "register_provider"):
+                act_hub.register_provider(
+                    "cross_comparator_reconcile",
+                    hub.list_active_activities,
+                    cancel_fn=hub.request_cancel,
+                )
     return hub
 
 
@@ -350,7 +429,11 @@ class DataReconcileEngine:
             "key_overrides": key_overrides,
         }
 
-        cancel_ev = self.hub.register(run_id)
+        cancel_ev = self.hub.register(
+            run_id,
+            title=f"全量核对 · {link.get('name') or '默认链路'} ({len(prepared_specs)} 表)",
+            stage="初始化核对任务",
+        )
         if sync:
             self._worker(run_ctx, cancel_ev)
             return {"ok": True, "run": self.service.get_reconcile_run(run_id)}
@@ -413,6 +496,7 @@ class DataReconcileEngine:
         }
         if extra:
             payload.update(extra)
+        self.hub.update_meta(run_id, stage=stage, detail=detail or table, percent=pct)
         self.hub.publish(run_id, payload)
 
     def _save_item(self, run_id: str, std_table_key: str, data: Dict[str, Any]) -> None:
@@ -476,6 +560,7 @@ class DataReconcileEngine:
 
     def _worker(self, run_ctx: Dict[str, Any], cancel_ev: threading.Event) -> None:
         run_id = run_ctx["run_id"]
+        self.hub.update_meta(run_id, thread_ident=threading.get_ident())
         specs = run_ctx["specs"]
         total_tables = len(specs)
         t_run0 = time.perf_counter()
