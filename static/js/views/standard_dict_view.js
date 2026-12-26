@@ -8,10 +8,34 @@ import { isAbortError } from "../core/http.js";
 import { standardsApi } from "../core/platform_api.js";
 import { badge, clearEl, el, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { DataGrid } from "../ui/data_grid.js";
 import { Modal } from "../ui/modal.js";
 import { Toast } from "../ui/toast.js";
 import { openUploadWizardModal } from "../ui/upload_wizard_modal.js";
+
+const STD_DIFF_FIELD_LABELS = [
+  ["std_code", "数据项编号"],
+  ["cn_name", "中文名称"],
+  ["en_abbr", "英文简称"],
+  ["en_name", "英文全称"],
+  ["reg_category", "监管分类"],
+  ["data_category", "数据类别"],
+  ["domain_name", "引用域中文名"],
+  ["domain_code", "引用域编码"],
+  ["max_length", "最大长度"],
+  ["min_scale", "最小精度"],
+  ["type_ob_oracle", "OB-Oracle 格式"],
+  ["type_ob_mysql", "OB-MySQL 格式"],
+  ["type_argodb", "ArgoDB 格式"],
+  ["type_oceanbase", "OceanBase 格式"],
+  ["type_dw_mart", "数仓集市格式"],
+  ["type_dws", "仓库 DWS 格式"],
+  ["source_system", "依据系统"],
+  ["biz_definition", "业务定义"],
+  ["biz_rule", "业务规则"],
+  ["remark", "备注"],
+];
 
 // 严格对齐标准模板 AN (40) ~ AS (45) 列
 const TEMPLATE_AN_AS_TYPE_FIELDS = [
@@ -91,6 +115,7 @@ export class StandardDictView {
     this._heroNode = null;
     this._lastSummarySig = "";
     this._lastHasItems = null;
+    this._activeEditSaveBtn = null;
 
     this.root = el("div", {
       style: { flex: "1", minHeight: "0", display: "flex", flexDirection: "column", overflow: "hidden" },
@@ -278,8 +303,58 @@ export class StandardDictView {
     this._grid?.destroy?.();
     this._grid = null;
     this._heroNode = null;
+    this._activeEditSaveBtn = null;
     this.items = [];
     clearEl(this.bodyMount);
+  }
+
+  onShortcutSave() {
+    if (this._activeEditSaveBtn && !this._activeEditSaveBtn.disabled) {
+      const dialog =
+        typeof document !== "undefined" ? document.getElementById?.("global-modal") : null;
+      if (!dialog || dialog.open !== false) {
+        this._activeEditSaveBtn.click?.();
+        return true;
+      }
+      this._activeEditSaveBtn = null;
+    }
+    return { saved: true, message: "标准字典变更均实时落盘" };
+  }
+
+  onShortcutEscape() {
+    if (this.keyword) {
+      this.keyword = "";
+      this.searchInput.value = "";
+      this.page = 1;
+      this.loadList({ includeSummary: false });
+      return true;
+    }
+    return false;
+  }
+
+  onShortcutFocusSearch() {
+    if (this.searchInput && typeof this.searchInput.focus === "function") {
+      this.searchInput.focus();
+      if (typeof this.searchInput.select === "function") this.searchInput.select();
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRefresh() {
+    await this.loadList({ includeSummary: true });
+    Toast.info("已刷新标准字典");
+    return true;
+  }
+
+  getShortcutHints() {
+    return [
+      { combo: "Mod+F", label: "聚焦标准字典搜索框", category: "当前页面" },
+      { combo: "Mod+S", label: "保存编辑弹窗 / 确认已实时落盘", category: "当前页面" },
+      { combo: "Mod+Z", label: "撤销标准条目的编辑或删除", category: "当前页面" },
+      { combo: "Alt+R", label: "刷新标准字典列表", category: "当前页面" },
+      { displayKeys: ["Esc"], label: "清空搜索或最小化窗口", category: "当前页面" },
+    ];
   }
 
   _scheduleSearch() {
@@ -483,7 +558,74 @@ export class StandardDictView {
           const res = isEdit
             ? await standardsApi.updateItem(existing.std_code, payload)
             : await standardsApi.createItem(payload);
+          if (isEdit) {
+            const origCode = String(existing.std_code);
+            const nextCode = String(payload.std_code || origCode);
+            const prevSnapshot = { ...baseExisting };
+            const nextSnapshot = { ...payload };
+            const details = [];
+            for (const [k, fieldLabel] of STD_DIFF_FIELD_LABELS) {
+              const prevVal = String(prevSnapshot[k] ?? "").trim();
+              const nextVal = String(nextSnapshot[k] ?? "").trim();
+              if (prevVal !== nextVal) {
+                details.push({
+                  label: `${origCode} · ${fieldLabel}`,
+                  before: prevVal || "(空)",
+                  after: nextVal || "(空)",
+                  tone: "accent",
+                });
+              }
+            }
+            if (!details.length) {
+              details.push({
+                label: origCode,
+                before: String(prevSnapshot.cn_name || origCode),
+                after: String(nextSnapshot.cn_name || nextCode),
+                tone: "neutral",
+              });
+            }
+            undoHub.push({
+              scopeAppId: "standard",
+              scopeLabel: "数据标准",
+              title: `编辑标准条目 ${origCode}`,
+              summary: `${origCode} · ${nextSnapshot.cn_name || prevSnapshot.cn_name || ""}`,
+              details,
+              undo: async () => {
+                await standardsApi.updateItem(nextCode, prevSnapshot);
+                if (!this._destroyed) await this.loadList({ includeSummary: true });
+              },
+              redo: async () => {
+                await standardsApi.updateItem(origCode, nextSnapshot);
+                if (!this._destroyed) await this.loadList({ includeSummary: true });
+              },
+            });
+          } else if (payload.std_code) {
+            const createdSnapshot = { ...payload };
+            undoHub.push({
+              scopeAppId: "standard",
+              scopeLabel: "数据标准",
+              title: `新增标准条目 ${createdSnapshot.std_code}`,
+              summary: `${createdSnapshot.std_code} · ${createdSnapshot.cn_name || ""}`,
+              details: [
+                {
+                  label: `${createdSnapshot.std_code} · ${createdSnapshot.cn_name || ""}`,
+                  before: "(不存在)",
+                  after: `${createdSnapshot.en_abbr || "-"}${createdSnapshot.type_dws ? ` (${createdSnapshot.type_dws})` : ""}`,
+                  tone: "accent",
+                },
+              ],
+              undo: async () => {
+                await standardsApi.deleteItem(createdSnapshot.std_code);
+                if (!this._destroyed) await this.loadList({ includeSummary: true });
+              },
+              redo: async () => {
+                await standardsApi.createItem(createdSnapshot);
+                if (!this._destroyed) await this.loadList({ includeSummary: true });
+              },
+            });
+          }
           Toast.success(res.message || "已保存");
+          this._activeEditSaveBtn = null;
           Modal.close("saved");
           await this.loadList({ includeSummary: true });
         } catch (err) {
@@ -494,6 +636,7 @@ export class StandardDictView {
       },
     });
 
+    this._activeEditSaveBtn = saveBtn;
     Modal.open({
       title: isEdit ? `编辑标准 · ${existing.std_code}` : "新增数据标准条目",
       width: "min(680px, 94vw)",
@@ -502,6 +645,11 @@ export class StandardDictView {
         el("button", { type: "button", className: "mac-btn", text: "取消", onClick: () => Modal.close() }),
         saveBtn,
       ],
+      onClose: () => {
+        if (this._activeEditSaveBtn === saveBtn) {
+          this._activeEditSaveBtn = null;
+        }
+      },
     });
   }
 
@@ -705,7 +853,31 @@ export class StandardDictView {
                   danger: true,
                 });
                 if (!ok || this._destroyed) return;
+                const deletedSnapshot = { ...r };
+                delete deletedSnapshot.updated_at;
                 await standardsApi.deleteItem(r.std_code);
+                undoHub.push({
+                  scopeAppId: "standard",
+                  scopeLabel: "数据标准",
+                  title: `删除标准条目 ${deletedSnapshot.std_code}`,
+                  summary: `${deletedSnapshot.std_code} · ${deletedSnapshot.cn_name || ""}`,
+                  details: [
+                    {
+                      label: `${deletedSnapshot.std_code} · ${deletedSnapshot.cn_name || ""}`,
+                      before: `${deletedSnapshot.en_abbr || "-"}${deletedSnapshot.type_dws ? ` (${deletedSnapshot.type_dws})` : ""}`,
+                      after: "已删除",
+                      tone: "danger",
+                    },
+                  ],
+                  undo: async () => {
+                    await standardsApi.createItem(deletedSnapshot);
+                    if (!this._destroyed) await this.loadList({ includeSummary: true });
+                  },
+                  redo: async () => {
+                    await standardsApi.deleteItem(deletedSnapshot.std_code);
+                    if (!this._destroyed) await this.loadList({ includeSummary: true });
+                  },
+                });
                 Toast.success("已删除");
                 await this.loadList({ includeSummary: true });
               },

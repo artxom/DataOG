@@ -10,6 +10,7 @@ import { isAbortError } from "../core/http.js";
 import { platformApi } from "../core/platform_api.js";
 import { badge, clearEl, el, statusDot, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { DataGrid } from "../ui/data_grid.js";
 import { DatabaseTree } from "../ui/database_tree.js";
 import { Modal } from "../ui/modal.js";
@@ -252,6 +253,18 @@ export class StandardMigratorView {
 
     this.tree = new DatabaseTree(this.treeMount, {
       selectionMode: "single",
+      scopeAppId: "standard",
+      scopeLabel: "数据标准",
+      getContextMenuItems: (ctx) => this._getTreeContextMenuItems(ctx),
+      onRefreshTable: async (arg1, arg2, arg3) => {
+        const connectionId = typeof arg1 === "object" && arg1 ? arg1.connectionId : arg1;
+        const schemaName = typeof arg1 === "object" && arg1 ? arg1.schemaName : arg2;
+        const tableName = typeof arg1 === "object" && arg1 ? arg1.tableName : arg3;
+        if (!connectionId || !tableName) return;
+        await this._selectTableAndRun({ connectionId, schemaName, tableName }, () =>
+          this.loadTableCompliance(true)
+        );
+      },
       renderConnectionBadge: (conn) => {
         const fmt = conn.standard_format || "AUTO";
         const shortTxt = SHORT_FORMAT_LABELS[fmt] || fmt;
@@ -431,6 +444,234 @@ export class StandardMigratorView {
     this.tree?.destroy();
   }
 
+  async _selectTableAndRun({ connectionId, schemaName, tableName }, actionFn) {
+    const cid = connectionId || this.activeConnId;
+    if (!cid || !tableName) return;
+    const switchedConn = cid !== this.activeConnId;
+    this.activeConnId = cid;
+    this.activeSchema = schemaName || "";
+    this.selectedSchema = schemaName || "";
+    this.activeTable = tableName;
+    this.selectedBindCols.clear();
+    if (this.subMode !== "bindings") {
+      this.subMode = "bindings";
+    }
+    if (switchedConn) {
+      this.schemaRefreshTarget = "__AUTO__";
+      this._lastSchemaRefreshSummary = null;
+      this._syncFormatFromConnection(cid);
+      await this.loadBindingsOverview({ skipRender: true });
+    }
+    if (typeof actionFn === "function") {
+      await actionFn();
+    }
+  }
+
+  _getTreeContextMenuItems(ctx) {
+    const nodeType = String(ctx?.type || ctx?.kind || "").toLowerCase();
+    const connectionId =
+      ctx?.connectionId || ctx?.connId || ctx?.conn?.connection_id || this.activeConnId || "";
+    const schemaName = ctx?.schemaName ?? ctx?.schema ?? ctx?.table?.schema_name ?? "";
+    const tableName =
+      ctx?.tableName ||
+      (typeof ctx?.table === "string" ? ctx.table : ctx?.table?.table_name || ctx?.table?.name) ||
+      "";
+
+    if (nodeType === "table" && tableName) {
+      return [
+        {
+          label: "加载落标核验",
+          icon: "check",
+          onClick: () =>
+            this._selectTableAndRun({ connectionId, schemaName, tableName }, () =>
+              this.loadTableCompliance(false)
+            ),
+        },
+        {
+          label: "强制刷新表结构",
+          icon: "refresh",
+          onClick: () =>
+            this._selectTableAndRun({ connectionId, schemaName, tableName }, () =>
+              this.loadTableCompliance(true)
+            ),
+        },
+        {
+          label: "自动匹配本表字段",
+          icon: "sparkles",
+          onClick: () =>
+            this._selectTableAndRun({ connectionId, schemaName, tableName }, async () => {
+              await this.loadTableCompliance(false);
+              await this.runAutoMatch();
+            }),
+        },
+        {
+          label: "Schema 批量刷新落标",
+          icon: "layers",
+          onClick: async () => {
+            if (connectionId && connectionId !== this.activeConnId) {
+              this.activeConnId = connectionId;
+              this._syncFormatFromConnection(connectionId);
+            }
+            if (schemaName) {
+              this.selectedSchema = schemaName;
+              this.schemaRefreshTarget = schemaName;
+            }
+            await this.runSchemaRefreshCompliance();
+          },
+        },
+        {
+          label: "在数据探查预览数据",
+          icon: "explorer",
+          onClick: () => {
+            store.openApp("explorer", {
+              action: "preview_table",
+              connectionId,
+              schemaName,
+              tableName,
+            });
+          },
+        },
+      ];
+    }
+
+    if (nodeType === "schema" && schemaName) {
+      return [
+        {
+          label: "Schema 批量刷新落标",
+          icon: "refresh",
+          onClick: async () => {
+            if (connectionId && connectionId !== this.activeConnId) {
+              this.activeConnId = connectionId;
+              this._syncFormatFromConnection(connectionId);
+            }
+            this.selectedSchema = schemaName;
+            this.schemaRefreshTarget = schemaName;
+            await this.runSchemaRefreshCompliance();
+          },
+        },
+        {
+          label: "打开对标设置",
+          icon: "settings",
+          onClick: () => {
+            if (connectionId && connectionId !== this.activeConnId) {
+              this.activeConnId = connectionId;
+              this._syncFormatFromConnection(connectionId);
+            }
+            this.selectedSchema = schemaName;
+            this.toggleSettingsDrawer(true);
+          },
+        },
+      ];
+    }
+
+    return [];
+  }
+
+  async onShortcutSave() {
+    if (this.subMode === "bindings") {
+      if (this.selectedBindCols.size > 0) {
+        await this.stageSelectedToQueue();
+      } else {
+        await this.runCheckCompliance();
+      }
+      return true;
+    }
+    if (this.subMode === "queue") {
+      await this.runSyncItems();
+      return true;
+    }
+    return { saved: true, message: "变更日志已实时持久化" };
+  }
+
+  onShortcutEscape() {
+    if (this.drawerOpen) {
+      this.toggleSettingsDrawer(false);
+      return true;
+    }
+    if (this.tree?.clearSearch?.()) {
+      return true;
+    }
+    if (this.subMode !== "bindings") {
+      this.subMode = "bindings";
+      if (this._bindingsDirtyAfterMigration && this.activeConnId && this.activeTable) {
+        const forceReload = Boolean(this._bindingsForceRefreshOnReturn);
+        this._bindingsDirtyAfterMigration = false;
+        this._bindingsForceRefreshOnReturn = false;
+        this.loadTableCompliance(forceReload);
+      } else {
+        this.render();
+        this.onStateUpdate?.();
+      }
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRun() {
+    if (this.subMode === "bindings" && this.activeConnId) {
+      await this.runCheckCompliance();
+      return true;
+    }
+    if (this.subMode === "queue" && this.selectedIds.size > 0) {
+      await this.executeSelectedBatch();
+      return true;
+    }
+    return false;
+  }
+
+  onShortcutFocusSearch() {
+    if (this.subMode === "bindings" && this.tableCheck && this.bindingSearchInput) {
+      this.bindingSearchInput.focus?.();
+      this.bindingSearchInput.select?.();
+      return true;
+    }
+    if (this.subMode === "queue" && this.searchInput) {
+      this.searchInput.focus?.();
+      this.searchInput.select?.();
+      return true;
+    }
+    this._sidebarResizerCtrl?.setCollapsed?.(false);
+    this.tree?.focusSearch?.();
+    return true;
+  }
+
+  async onShortcutRefresh() {
+    if (this.subMode === "bindings") {
+      if (this.activeTable) {
+        await this.loadTableCompliance(true);
+        return true;
+      }
+      if (this.activeConnId) {
+        await this.loadBindingsOverview();
+        return true;
+      }
+      return false;
+    }
+    if (this.subMode === "queue") {
+      await this.runSyncItems();
+      return true;
+    }
+    if (this.subMode === "changelog") {
+      await this.changelogPanel?.load?.();
+      return true;
+    }
+    return false;
+  }
+
+  getShortcutHints() {
+    return [
+      {
+        combo: "Mod+S",
+        label: this.subMode === "queue" ? "实时核验目标库状态" : "纳入勾选字段贯标 / 检查落标",
+        category: "当前页面",
+      },
+      { combo: "Mod+Z", label: "撤销字段绑标 / 自动匹配 / 入队 / 适配变更", category: "当前页面" },
+      { combo: "Alt+R", label: "强制刷新当前表落标核验", category: "当前页面" },
+      { combo: "Mod+F", label: "聚焦字段检索或左侧库表搜索", category: "当前页面" },
+      { displayKeys: ["Esc"], label: "收起对标设置抽屉 / 清空搜索 / 返回绑定页", category: "当前页面" },
+    ];
+  }
+
   _applySidebarWidth(widthPx, opts = {}) {
     return this._sidebarResizerCtrl?.applyWidth(widthPx, opts);
   }
@@ -555,16 +796,21 @@ export class StandardMigratorView {
     return fmtShort;
   }
 
-  async _updateActiveConnectionAdaptationPolicy(nextPolicy) {
+  async _updateActiveConnectionAdaptationPolicy(nextPolicy, { recordUndo = true } = {}) {
     if (!this.activeConnId) {
       Toast.warn("请先选择一个数据源连接");
       return;
     }
+    const targetConnId = this.activeConnId;
+    const conn = this._findConnection(targetConnId);
     const prevPol = this.adaptationPolicy;
     const prevSum = this.adaptationSummary;
+    const prevPolClone = prevPol
+      ? JSON.parse(JSON.stringify(prevPol))
+      : { enabled: false, preset_id: "passthrough" };
     try {
       const res = await platformApi.updateConnectionAdaptationPolicy(
-        this.activeConnId,
+        targetConnId,
         nextPolicy || {}
       );
       if (Array.isArray(res.connections)) {
@@ -574,6 +820,31 @@ export class StandardMigratorView {
       this.adaptationPolicy = res.adaptation_policy || res.connection?.adaptation_policy || null;
       this.adaptationSummary = res.adaptation_summary || res.connection?.adaptation_summary || prevSum;
       this._adaptationDirtyForTree = Object.keys(this.tableStats || {}).length > 0;
+      const nextPolClone = this.adaptationPolicy
+        ? JSON.parse(JSON.stringify(this.adaptationPolicy))
+        : JSON.parse(JSON.stringify(nextPolicy || {}));
+      if (recordUndo && JSON.stringify(prevPolClone) !== JSON.stringify(nextPolClone)) {
+        undoHub.push({
+          scopeAppId: "standard",
+          scopeLabel: "数据标准",
+          title: `调整动态落标适配 (${conn?.name || targetConnId})`,
+          summary: `${prevSum?.name || "原样直通"} → ${this.adaptationSummary?.name || "自定义策略"}`,
+          details: [
+            {
+              label: conn?.name || targetConnId,
+              before: prevSum?.name || "原样直通（官方标准）",
+              after: this.adaptationSummary?.name || "自定义适配策略",
+              tone: "accent",
+            },
+          ],
+          undo: async () => {
+            await this._applyConnectionAdaptationPolicyForUndo(targetConnId, prevPolClone);
+          },
+          redo: async () => {
+            await this._applyConnectionAdaptationPolicyForUndo(targetConnId, nextPolClone);
+          },
+        });
+      }
       Toast.success(res.message || "动态落标适配策略已保存");
       await this.loadBindingsOverview({ skipRender: Boolean(this.activeTable) });
       if (this.activeTable) {
@@ -586,6 +857,20 @@ export class StandardMigratorView {
       this._syncDrawerToggleButton();
       Toast.error(err.message);
       throw err;
+    }
+  }
+
+  async _applyConnectionAdaptationPolicyForUndo(connId, policy) {
+    const res = await platformApi.updateConnectionAdaptationPolicy(connId, policy || {});
+    if (Array.isArray(res.connections)) {
+      store.updateConnections(res.connections);
+      if (this.ws) this.ws.connections = res.connections;
+    }
+    if (!this._destroyed && connId === this.activeConnId) {
+      this.adaptationPolicy = res.adaptation_policy || res.connection?.adaptation_policy || null;
+      this.adaptationSummary = res.adaptation_summary || res.connection?.adaptation_summary || this.adaptationSummary;
+      await this.loadBindingsOverview({ skipRender: Boolean(this.activeTable) });
+      if (this.activeTable) await this.loadTableCompliance(false);
     }
   }
 
@@ -613,18 +898,45 @@ export class StandardMigratorView {
     });
   }
 
-  async _updateActiveConnectionFormat(nextFormat) {
+  async _updateActiveConnectionFormat(nextFormat, { recordUndo = true } = {}) {
     if (!this.activeConnId) {
       Toast.warn("请先选择一个数据源连接");
       return;
     }
+    const targetConnId = this.activeConnId;
+    const conn = this._findConnection(targetConnId);
     const prev = this.formatProfile;
-    this.formatProfile = nextFormat || "AUTO";
+    const nextVal = nextFormat || "AUTO";
+    this.formatProfile = nextVal;
     try {
-      const res = await platformApi.updateConnectionStandardFormat(this.activeConnId, this.formatProfile);
+      const res = await platformApi.updateConnectionStandardFormat(targetConnId, this.formatProfile);
       if (Array.isArray(res.connections)) {
         store.updateConnections(res.connections);
         if (this.ws) this.ws.connections = res.connections;
+      }
+      if (recordUndo && prev !== nextVal) {
+        const labelOf = (v) =>
+          this.formatProfiles.find((p) => p.value === v)?.label || SHORT_FORMAT_LABELS[v] || v;
+        undoHub.push({
+          scopeAppId: "standard",
+          scopeLabel: "数据标准",
+          title: `切换库级落标标准 (${conn?.name || targetConnId})`,
+          summary: `${labelOf(prev)} → ${labelOf(nextVal)}`,
+          details: [
+            {
+              label: conn?.name || targetConnId,
+              before: labelOf(prev),
+              after: labelOf(nextVal),
+              tone: "accent",
+            },
+          ],
+          undo: async () => {
+            await this._applyConnectionFormatForUndo(targetConnId, prev);
+          },
+          redo: async () => {
+            await this._applyConnectionFormatForUndo(targetConnId, nextVal);
+          },
+        });
       }
       Toast.success(res.message || "当前库落标标准已保存");
       await this.loadBindingsOverview({ skipRender: Boolean(this.activeTable) });
@@ -636,6 +948,19 @@ export class StandardMigratorView {
       this._renderSettingsDrawer();
       this._syncDrawerToggleButton();
       Toast.error(err.message);
+    }
+  }
+
+  async _applyConnectionFormatForUndo(connId, fmt) {
+    const res = await platformApi.updateConnectionStandardFormat(connId, fmt);
+    if (Array.isArray(res.connections)) {
+      store.updateConnections(res.connections);
+      if (this.ws) this.ws.connections = res.connections;
+    }
+    if (!this._destroyed && connId === this.activeConnId) {
+      this.formatProfile = fmt;
+      await this.loadBindingsOverview({ skipRender: Boolean(this.activeTable) });
+      if (this.activeTable) await this.loadTableCompliance(false);
     }
   }
 
@@ -1878,17 +2203,25 @@ export class StandardMigratorView {
       Toast.warn("请先选择数据源");
       return;
     }
-    const title = this.activeTable
-      ? `智能预匹配 ${this.activeTable}`
-      : "智能预匹配数据标准";
+    const connId = this.activeConnId;
+    const sch = this.activeSchema;
+    const tbl = this.activeTable;
+    const fmt = this.formatProfile;
+    const prevBindingsByCol = new Map();
+    if (tbl && Array.isArray(this.tableCheck?.columns)) {
+      for (const c of this.tableCheck.columns) {
+        prevBindingsByCol.set(String(c.column_name || "").toLowerCase(), String(c.std_code || ""));
+      }
+    }
+    const title = tbl ? `智能预匹配 ${tbl}` : "智能预匹配数据标准";
     try {
       const res = await this._runTracked(title, ({ taskId, signal }) =>
         migratorApi.autoMatchBindings(
           {
-            connection_id: this.activeConnId,
-            schema_name: this.activeSchema,
-            table_name: this.activeTable,
-            format_profile: this.formatProfile,
+            connection_id: connId,
+            schema_name: sch,
+            table_name: tbl,
+            format_profile: fmt,
           },
           { taskId, signal }
         )
@@ -1896,6 +2229,80 @@ export class StandardMigratorView {
       if (this._destroyed) return;
       if (res.table_stats) this.tableStats = res.table_stats;
       if (res.columns && res.table) {
+        const actualSch = res.table.schema_name || sch;
+        const actualTbl = res.table.table_name || tbl;
+        const newlyBound = (res.columns || []).filter((c) => {
+          const prevStd = prevBindingsByCol.get(String(c.column_name || "").toLowerCase()) || "";
+          return !prevStd && Boolean(c.std_code);
+        });
+        if (newlyBound.length > 0) {
+          const revertBindings = newlyBound.map((c) => ({
+            schema_name: actualSch,
+            table_name: actualTbl,
+            column_name: c.column_name,
+            std_code: "",
+          }));
+          const redoBindings = newlyBound.map((c) => ({
+            schema_name: actualSch,
+            table_name: actualTbl,
+            column_name: c.column_name,
+            std_code: c.std_code,
+          }));
+          const details = newlyBound.slice(0, 30).map((c) => ({
+            label: `${actualTbl}.${c.column_name}`,
+            before: "(未绑定)",
+            after: `${c.std_code}${c.std_cn_name ? ` · ${c.std_cn_name}` : ""}`,
+            tone: "accent",
+          }));
+          if (newlyBound.length > 30) {
+            details.push(`其余 ${newlyBound.length - 30} 个字段…`);
+          }
+          undoHub.push({
+            scopeAppId: "standard",
+            scopeLabel: "数据标准",
+            title: `智能预匹配 ${actualTbl} (${newlyBound.length} 列)`,
+            summary: `${actualSch}.${actualTbl} 新增 ${newlyBound.length} 条绑定`,
+            details,
+            undo: async () => {
+              const r = await migratorApi.saveBindings({
+                connection_id: connId,
+                format_profile: fmt,
+                active_schema: actualSch,
+                active_table: actualTbl,
+                bindings: revertBindings,
+              });
+              if (!this._destroyed) {
+                if (connId === this.activeConnId && actualSch === this.activeSchema && actualTbl === this.activeTable) {
+                  this.tableCheck = r;
+                  this._pruneSelectedBindCols();
+                }
+                if (r.table_stats && connId === this.activeConnId) this.tableStats = r.table_stats;
+                this.tree?.renderTreeBody?.();
+                this.render();
+                this.onStateUpdate?.();
+              }
+            },
+            redo: async () => {
+              const r = await migratorApi.saveBindings({
+                connection_id: connId,
+                format_profile: fmt,
+                active_schema: actualSch,
+                active_table: actualTbl,
+                bindings: redoBindings,
+              });
+              if (!this._destroyed) {
+                if (connId === this.activeConnId && actualSch === this.activeSchema && actualTbl === this.activeTable) {
+                  this.tableCheck = r;
+                  this._pruneSelectedBindCols();
+                }
+                if (r.table_stats && connId === this.activeConnId) this.tableStats = r.table_stats;
+                this.tree?.renderTreeBody?.();
+                this.render();
+                this.onStateUpdate?.();
+              }
+            },
+          });
+        }
         this.tableCheck = { ...res, ok: true };
         this._pruneSelectedBindCols();
       } else if (this.activeTable) {
@@ -2041,15 +2448,65 @@ export class StandardMigratorView {
 
     this._stagingInFlight = true;
     if (this._bindingStageBtn) this._bindingStageBtn.disabled = true;
+    const connId = this.activeConnId;
+    const sch = this.tableCheck?.table?.schema_name || this.activeSchema;
+    const tbl = this.tableCheck?.table?.table_name || this.activeTable;
+    const fmt = this.tableCheck?.format_profile || this.formatProfile;
+    const prevItemIds = new Set((this.ws?.items || []).map((it) => Number(it.id)));
     try {
       const res = await migratorApi.stageMigration({
-        connection_id: this.activeConnId,
+        connection_id: connId,
         schema_name: this.activeSchema,
         table_name: this.activeTable,
         column_names: targetCols,
-        format_profile: this.tableCheck?.format_profile || this.formatProfile,
+        format_profile: fmt,
         append: true,
       });
+      const newlyAddedItems = (res.items || []).filter((it) => !prevItemIds.has(Number(it.id)));
+      const newlyAddedIds = newlyAddedItems.map((it) => Number(it.id)).filter((n) => n > 0);
+      if (newlyAddedIds.length > 0) {
+        const stagedColNames = newlyAddedItems.map((it) => it.old_col_name).filter(Boolean);
+        const details = newlyAddedItems.slice(0, 30).map((it) => ({
+          label: `${it.schema_name}.${it.table_name}.${it.old_col_name}`,
+          before: "未入队",
+          after: `已入队 → ${it.new_col_name || it.old_col_name}${it.new_col_type ? ` (${it.new_col_type})` : ""}`,
+          tone: "accent",
+        }));
+        if (newlyAddedItems.length > 30) {
+          details.push(`其余 ${newlyAddedItems.length - 30} 个字段…`);
+        }
+        undoHub.push({
+          scopeAppId: "standard",
+          scopeLabel: "数据标准",
+          title: `纳入贯标队列 ${tbl} (${newlyAddedIds.length} 列)`,
+          summary: `${sch}.${tbl} 新增 ${newlyAddedIds.length} 条贯标任务`,
+          details,
+          undo: async () => {
+            const delRes = await migratorApi.deleteItems(newlyAddedIds);
+            if (!this._destroyed) {
+              for (const id of newlyAddedIds) this.selectedIds.delete(String(id));
+              this._applyStateResponse(delRes, {
+                inPlaceBindingsStage: this.subMode === "bindings",
+              });
+            }
+          },
+          redo: async () => {
+            const reRes = await migratorApi.stageMigration({
+              connection_id: connId,
+              schema_name: sch,
+              table_name: tbl,
+              column_names: stagedColNames,
+              format_profile: fmt,
+              append: true,
+            });
+            if (!this._destroyed) {
+              this._applyStateResponse(reRes, {
+                inPlaceBindingsStage: this.subMode === "bindings",
+              });
+            }
+          },
+        });
+      }
       if (!explicitCols) {
         this.selectedBindCols.clear();
       } else {
@@ -2545,24 +3002,92 @@ export class StandardMigratorView {
   }
 
   async _saveColumnBinding(colRow, pickedItem) {
+    const connId = this.activeConnId;
+    const sch = this.activeSchema;
+    const tbl = this.activeTable;
+    const fmt = this.formatProfile;
+    const colName = colRow.column_name;
+    const prevStdCode = String(colRow.std_code || "");
+    const prevLabel = prevStdCode
+      ? `${prevStdCode}${colRow.std_cn_name ? ` · ${colRow.std_cn_name}` : ""}`
+      : "(未绑定)";
+    const nextStdCode = pickedItem ? String(pickedItem.std_code || "") : "";
+    const nextLabel = nextStdCode
+      ? `${nextStdCode}${pickedItem.cn_name ? ` · ${pickedItem.cn_name}` : ""}`
+      : "(解除绑定)";
+
     try {
       const res = await migratorApi.saveBindings({
-        connection_id: this.activeConnId,
-        format_profile: this.formatProfile,
-        active_schema: this.activeSchema,
-        active_table: this.activeTable,
+        connection_id: connId,
+        format_profile: fmt,
+        active_schema: sch,
+        active_table: tbl,
         bindings: [
           {
-            schema_name: this.activeSchema,
-            table_name: this.activeTable,
-            column_name: colRow.column_name,
-            std_code: pickedItem ? pickedItem.std_code : "",
+            schema_name: sch,
+            table_name: tbl,
+            column_name: colName,
+            std_code: nextStdCode,
           },
         ],
       });
       this.tableCheck = res;
       if (res.table_stats) this.tableStats = res.table_stats;
       this._pruneSelectedBindCols();
+      if (prevStdCode !== nextStdCode) {
+        undoHub.push({
+          scopeAppId: "standard",
+          scopeLabel: "数据标准",
+          title: nextStdCode ? `绑定字段标准 ${tbl}.${colName}` : `解除字段标准 ${tbl}.${colName}`,
+          summary: `${sch}.${tbl}.${colName}`,
+          details: [
+            {
+              label: `${sch}.${tbl}.${colName}`,
+              before: prevLabel,
+              after: nextLabel,
+              tone: nextStdCode ? "accent" : "warn",
+            },
+          ],
+          undo: async () => {
+            const r = await migratorApi.saveBindings({
+              connection_id: connId,
+              format_profile: fmt,
+              active_schema: sch,
+              active_table: tbl,
+              bindings: [{ schema_name: sch, table_name: tbl, column_name: colName, std_code: prevStdCode }],
+            });
+            if (!this._destroyed) {
+              if (connId === this.activeConnId && sch === this.activeSchema && tbl === this.activeTable) {
+                this.tableCheck = r;
+                this._pruneSelectedBindCols();
+              }
+              if (r.table_stats && connId === this.activeConnId) this.tableStats = r.table_stats;
+              this.tree?.renderTreeBody?.();
+              this.render();
+              this.onStateUpdate?.();
+            }
+          },
+          redo: async () => {
+            const r = await migratorApi.saveBindings({
+              connection_id: connId,
+              format_profile: fmt,
+              active_schema: sch,
+              active_table: tbl,
+              bindings: [{ schema_name: sch, table_name: tbl, column_name: colName, std_code: nextStdCode }],
+            });
+            if (!this._destroyed) {
+              if (connId === this.activeConnId && sch === this.activeSchema && tbl === this.activeTable) {
+                this.tableCheck = r;
+                this._pruneSelectedBindCols();
+              }
+              if (r.table_stats && connId === this.activeConnId) this.tableStats = r.table_stats;
+              this.tree?.renderTreeBody?.();
+              this.render();
+              this.onStateUpdate?.();
+            }
+          },
+        });
+      }
       Toast.success(pickedItem ? `已绑定 [${pickedItem.std_code} · ${pickedItem.cn_name}]` : "已解除绑定");
       this.tree.renderTreeBody();
       this.render();

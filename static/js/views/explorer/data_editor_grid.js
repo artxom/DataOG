@@ -11,6 +11,7 @@
  */
 
 import { badge, clearEl, el, svgIcon } from "../../core/dom.js";
+import { undoHub } from "../../core/undo_hub.js";
 import { Toast } from "../../ui/toast.js";
 import {
   MAX_EDITOR_OPERATIONS,
@@ -105,28 +106,143 @@ export class DataEditorGrid {
     this.editingCell = null; // { rowRef: string, colIdx: number }
 
     this.root = el("div", { className: "de-grid-shell" });
-    this._onKeyDown = (e) => {
-      if ((e.metaKey || e.ctrlKey) && String(e.key || "").toLowerCase() === "s") {
-        if (this.hasPendingChanges()) {
-          e.preventDefault();
-          this.commitActiveInlineEditor();
-          this.callbacks.onCommit?.();
-        }
-      }
-    };
     this._onPaste = (e) => this._handleDocumentPaste(e);
-    this.root.addEventListener("keydown", this._onKeyDown);
     if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
       document.addEventListener("paste", this._onPaste);
     }
   }
 
   destroy() {
-    this.root.removeEventListener("keydown", this._onKeyDown);
     if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
       document.removeEventListener("paste", this._onPaste);
     }
     clearEl(this.root);
+  }
+
+  _tableLabel() {
+    const sch = this.editContext?.schema_name || "";
+    const tbl = this.editContext?.table_name || "";
+    return tbl ? (sch ? `${sch}.${tbl}` : tbl) : "当前结果";
+  }
+
+  _summarizeRowValues(values) {
+    const cols = this.result?.columns || [];
+    const parts = [];
+    for (let i = 0; i < cols.length && parts.length < 3; i += 1) {
+      const v = values?.[i];
+      if (v === null || v === undefined || v === "") continue;
+      const name = this._getColName(i);
+      const valStr = _formatPreviewVal(v);
+      parts.push(`${name}=${valStr.length > 18 ? `${valStr.slice(0, 18)}…` : valStr}`);
+    }
+    return parts.length ? parts.join(", ") : "(空白行)";
+  }
+
+  _snapshotDraftState() {
+    const modifiedCells = new Map();
+    for (const [rIdx, colMap] of this.modifiedCells.entries()) {
+      const clonedCols = new Map();
+      for (const [cIdx, diff] of colMap.entries()) {
+        clonedCols.set(cIdx, { oldVal: diff.oldVal, newVal: diff.newVal });
+      }
+      modifiedCells.set(rIdx, clonedCols);
+    }
+    const deletedRows = new Set(this.deletedRows);
+    const insertedRows = this.insertedRows.map((r) => ({
+      tempId: r.tempId,
+      orderSeq: r.orderSeq,
+      values: [...r.values],
+      explicitNullCols: new Set(r.explicitNullCols),
+    }));
+    const lastPasteBatch = this._lastPasteBatch
+      ? {
+          ...this._lastPasteBatch,
+          tempIds: [...(this._lastPasteBatch.tempIds || [])],
+          options: this._lastPasteBatch.options
+            ? {
+                ...this._lastPasteBatch.options,
+                customMapping: Array.isArray(this._lastPasteBatch.options.customMapping)
+                  ? [...this._lastPasteBatch.options.customMapping]
+                  : this._lastPasteBatch.options.customMapping,
+              }
+            : null,
+        }
+      : null;
+    return {
+      modifiedCells,
+      deletedRows,
+      insertedRows,
+      lastPasteBatch,
+      selectedRowRef: this.selectedRowRef,
+      failedRowRef: this.failedRowRef,
+    };
+  }
+
+  _restoreDraftState(snap) {
+    if (!snap) return;
+    this.cancelActiveInlineEditor();
+    this.modifiedCells = new Map();
+    for (const [rIdx, colMap] of snap.modifiedCells.entries()) {
+      const clonedCols = new Map();
+      for (const [cIdx, diff] of colMap.entries()) {
+        clonedCols.set(cIdx, { oldVal: diff.oldVal, newVal: diff.newVal });
+      }
+      this.modifiedCells.set(rIdx, clonedCols);
+    }
+    this.deletedRows = new Set(snap.deletedRows);
+    this.insertedRows = snap.insertedRows.map((r) => ({
+      tempId: r.tempId,
+      orderSeq: r.orderSeq,
+      values: [...r.values],
+      explicitNullCols: new Set(r.explicitNullCols),
+    }));
+    this._lastPasteBatch = snap.lastPasteBatch
+      ? {
+          ...snap.lastPasteBatch,
+          tempIds: [...(snap.lastPasteBatch.tempIds || [])],
+          options: snap.lastPasteBatch.options
+            ? {
+                ...snap.lastPasteBatch.options,
+                customMapping: Array.isArray(snap.lastPasteBatch.options.customMapping)
+                  ? [...snap.lastPasteBatch.options.customMapping]
+                  : snap.lastPasteBatch.options.customMapping,
+              }
+            : null,
+        }
+      : null;
+    this._freshPasteIds.clear();
+    this.selectedRowRef = snap.selectedRowRef || "";
+    this.failedRowRef = snap.failedRowRef || "";
+    this._notifyDirty();
+    this.render();
+  }
+
+  _pushDraftUndo({ title, summary = "", details = [], prevSnap, nextSnap, resultRef }) {
+    undoHub.push({
+      scopeAppId: "explorer",
+      scopeLabel: "数据探查",
+      title,
+      summary,
+      details,
+      undo: async () => {
+        if (this.result !== resultRef) {
+          Toast.warn("结果集已刷新，该数据编辑草稿已失效");
+          return;
+        }
+        this._restoreDraftState(prevSnap);
+      },
+      redo: async () => {
+        if (this.result !== resultRef) {
+          Toast.warn("结果集已刷新，无法重做该数据编辑草稿");
+          return;
+        }
+        this._restoreDraftState(nextSnap);
+      },
+    });
+  }
+
+  hasActiveInlineEditor() {
+    return Boolean(this.editingCell);
   }
 
   setData(result, editContext) {
@@ -212,8 +328,20 @@ export class DataEditorGrid {
     return mod ? mod.newVal : this._getOrigCellVal(rowIdx, colIdx);
   }
 
-  _setOrigCellValue(rowIdx, colIdx, nextVal) {
+  _setOrigCellValue(rowIdx, colIdx, nextVal, { recordUndo = true } = {}) {
     const oldVal = this._getOrigCellVal(rowIdx, colIdx);
+    const prevVal = this._getCurrentOrigCellVal(rowIdx, colIdx);
+    const sameAsPrev =
+      _valuesEqual(prevVal, nextVal) ||
+      (typeof prevVal === "number" &&
+        typeof nextVal === "string" &&
+        nextVal.trim() !== "" &&
+        Number(nextVal) === prevVal);
+    if (sameAsPrev) return;
+
+    const prevSnap = recordUndo ? this._snapshotDraftState() : null;
+    const resultRef = this.result;
+
     // 比较时若原值是数字而用户输入了相同数字的字符串，视作未改动避免误标脏
     const sameNumeric =
       typeof oldVal === "number" &&
@@ -237,14 +365,42 @@ export class DataEditorGrid {
     }
     this.failedRowRef = "";
     this._notifyDirty();
+
+    if (recordUndo && prevSnap) {
+      const colName = this._getColName(colIdx);
+      const label = `行 #${rowIdx + 1} · 列 ${colName}`;
+      this._pushDraftUndo({
+        title: `编辑单元格 (${this._tableLabel()})`,
+        summary: `${label}: ${_formatPreviewVal(prevVal)} → ${_formatPreviewVal(nextVal)}`,
+        details: [
+          {
+            label,
+            before: _formatPreviewVal(prevVal),
+            after: _formatPreviewVal(nextVal),
+            tone: "accent",
+          },
+        ],
+        prevSnap,
+        nextSnap: this._snapshotDraftState(),
+        resultRef,
+      });
+    }
   }
 
-  _setInsertedCellValue(tempId, colIdx, nextVal, { explicitNull = false } = {}) {
-    const item = this.insertedRows.find((r) => r.tempId === tempId);
-    if (!item) return;
-    item.values[colIdx] = nextVal;
+  _setInsertedCellValue(tempId, colIdx, nextVal, { explicitNull = false, recordUndo = true } = {}) {
+    const insIndex = this.insertedRows.findIndex((r) => r.tempId === tempId);
+    if (insIndex < 0) return;
+    const item = this.insertedRows[insIndex];
     const cm = this._getColMeta(colIdx);
     const srcCol = cm?.source_column || this._getColName(colIdx);
+    const prevVal = item.values[colIdx];
+    const wasExplicitNull = item.explicitNullCols.has(srcCol);
+    if (_valuesEqual(prevVal, nextVal) && wasExplicitNull === Boolean(explicitNull)) return;
+
+    const prevSnap = recordUndo ? this._snapshotDraftState() : null;
+    const resultRef = this.result;
+
+    item.values[colIdx] = nextVal;
     if (explicitNull) {
       item.explicitNullCols.add(srcCol);
     } else {
@@ -252,6 +408,26 @@ export class DataEditorGrid {
     }
     this.failedRowRef = "";
     this._notifyDirty();
+
+    if (recordUndo && prevSnap) {
+      const colName = this._getColName(colIdx);
+      const label = `新增行 #${insIndex + 1} · 列 ${colName}`;
+      this._pushDraftUndo({
+        title: `编辑新增行单元格 (${this._tableLabel()})`,
+        summary: `${label}: ${_formatPreviewVal(prevVal)} → ${_formatPreviewVal(nextVal)}`,
+        details: [
+          {
+            label,
+            before: _formatPreviewVal(prevVal),
+            after: _formatPreviewVal(nextVal),
+            tone: "accent",
+          },
+        ],
+        prevSnap,
+        nextSnap: this._snapshotDraftState(),
+        resultRef,
+      });
+    }
   }
 
   addNewRow(cloneFromRef = "") {
@@ -260,6 +436,8 @@ export class DataEditorGrid {
       return;
     }
     this.commitActiveInlineEditor();
+    const prevSnap = this._snapshotDraftState();
+    const resultRef = this.result;
     const cols = this.result?.columns || [];
     const values = cols.map(() => null);
     const explicitNullCols = new Set();
@@ -292,6 +470,24 @@ export class DataEditorGrid {
     this.insertedRows.unshift({ tempId, orderSeq, values, explicitNullCols });
     this.selectedRowRef = `ins:${tempId}`;
     this.failedRowRef = "";
+
+    const nextSnap = this._snapshotDraftState();
+    const rowPreview = this._summarizeRowValues(values);
+    this._pushDraftUndo({
+      title: cloneFromRef ? `复制新增行 (${this._tableLabel()})` : `新增行 (${this._tableLabel()})`,
+      summary: rowPreview,
+      details: [
+        {
+          label: cloneFromRef ? "复制新增行草稿" : "新增空白行草稿",
+          before: "无",
+          after: `+1 行 · ${rowPreview}`,
+          tone: "accent",
+        },
+      ],
+      prevSnap,
+      nextSnap,
+      resultRef,
+    });
 
     // 自动聚焦第一个可编辑非自增列
     const firstEditCol = cols.findIndex((_c, cIdx) => {
@@ -511,6 +707,9 @@ export class DataEditorGrid {
       return { ok: false, insertedCount: 0, reason: "limit_exceeded" };
     }
 
+    const prevSnap = this._snapshotDraftState();
+    const resultRef = this.result;
+
     const rowRecords = buildInsertedRowRecords(mapping.dataRows, mapping.colMapping, tableColumns, {
       emptyAsNull,
       parseNullTokens,
@@ -554,6 +753,33 @@ export class DataEditorGrid {
       },
     };
 
+    const isBatchReplace =
+      Array.isArray(options.replaceBatchTempIds) && options.replaceBatchTempIds.length > 0;
+    const pasteDetails = [
+      {
+        label: isBatchReplace ? "更新粘贴批次" : "批量粘贴新增",
+        before: isBatchReplace ? `${existingReplacedCount} 行` : "无",
+        after: `${newItems.length} 行 (${parsed.formatLabel})`,
+        tone: "accent",
+      },
+      ...newItems.slice(0, 6).map((it, idx) => ({
+        label: `粘贴行 #${idx + 1}`,
+        after: this._summarizeRowValues(it.values),
+        tone: "neutral",
+      })),
+    ];
+    if (newItems.length > 6) {
+      pasteDetails.push(`其余 ${newItems.length - 6} 行…`);
+    }
+    this._pushDraftUndo({
+      title: `${isBatchReplace ? "更新粘贴行" : "Excel 粘贴新增"} ${newItems.length} 行 (${this._tableLabel()})`,
+      summary: `${isBatchReplace ? "替换更新" : "新增"} ${newItems.length} 行 · ${parsed.formatLabel}`,
+      details: pasteDetails,
+      prevSnap,
+      nextSnap: this._snapshotDraftState(),
+      resultRef,
+    });
+
     this._notifyDirty();
     this.render();
     if (this._tableWrapEl && typeof this._tableWrapEl.scrollTop === "number") {
@@ -594,17 +820,35 @@ export class DataEditorGrid {
     const idSet = new Set(tempIds || []);
     if (!idSet.size) return;
     this.commitActiveInlineEditor();
+    const prevSnap = this._snapshotDraftState();
+    const resultRef = this.result;
     const beforeLen = this.insertedRows.length;
     this.insertedRows = this.insertedRows.filter((r) => !idSet.has(r.tempId));
-    if (this.insertedRows.length === beforeLen) return;
+    const removedCount = beforeLen - this.insertedRows.length;
+    if (removedCount === 0) return;
     if (this.selectedRowRef.startsWith("ins:") && idSet.has(this.selectedRowRef.slice(4))) {
       this.selectedRowRef = "";
     }
     this._getActiveLastPasteBatch();
     this.failedRowRef = "";
+    this._pushDraftUndo({
+      title: `移除 ${removedCount} 行粘贴草稿 (${this._tableLabel()})`,
+      summary: `移除 ${removedCount} 行新增草稿`,
+      details: [
+        {
+          label: "新增行草稿",
+          before: `${beforeLen} 行`,
+          after: `${this.insertedRows.length} 行`,
+          tone: "warn",
+        },
+      ],
+      prevSnap,
+      nextSnap: this._snapshotDraftState(),
+      resultRef,
+    });
     this._notifyDirty();
     this.render();
-    Toast.info(`已撤销 ${beforeLen - this.insertedRows.length} 行粘贴草稿`);
+    Toast.info(`已撤销 ${removedCount} 行粘贴草稿`);
   }
 
   openPasteDialog({ adjustLast = false } = {}) {
@@ -649,19 +893,45 @@ export class DataEditorGrid {
       return;
     }
     this.commitActiveInlineEditor();
+    const prevSnap = this._snapshotDraftState();
+    const resultRef = this.result;
+    let undoTitle = "";
+    let undoDetail = null;
+
     if (this.selectedRowRef.startsWith("ins:")) {
       const tid = this.selectedRowRef.slice(4);
+      const target = this.insertedRows.find((r) => r.tempId === tid);
+      if (!target) return;
+      const preview = this._summarizeRowValues(target.values);
       this.insertedRows = this.insertedRows.filter((r) => r.tempId !== tid);
       this.selectedRowRef = "";
+      undoTitle = `移除新增行草稿 (${this._tableLabel()})`;
+      undoDetail = { label: "新增行草稿", before: preview, after: "已移除", tone: "danger" };
     } else if (this.selectedRowRef.startsWith("orig:")) {
       const rIdx = Number(this.selectedRowRef.slice(5));
+      const rowVals = (this.result?.columns || []).map((_c, cIdx) => this._getCurrentOrigCellVal(rIdx, cIdx));
+      const preview = this._summarizeRowValues(rowVals);
       if (this.deletedRows.has(rIdx)) {
         this.deletedRows.delete(rIdx);
+        undoTitle = `取消删除标记 行 #${rIdx + 1} (${this._tableLabel()})`;
+        undoDetail = { label: `行 #${rIdx + 1} (${preview})`, before: "待删除", after: "正常保留", tone: "neutral" };
       } else {
         this.deletedRows.add(rIdx);
+        undoTitle = `标记删除 行 #${rIdx + 1} (${this._tableLabel()})`;
+        undoDetail = { label: `行 #${rIdx + 1} (${preview})`, before: "正常", after: "标记待删除", tone: "danger" };
       }
     }
     this.failedRowRef = "";
+    if (undoTitle && undoDetail) {
+      this._pushDraftUndo({
+        title: undoTitle,
+        summary: undoDetail.label,
+        details: [undoDetail],
+        prevSnap,
+        nextSnap: this._snapshotDraftState(),
+        resultRef,
+      });
+    }
     this._notifyDirty();
     this.render();
   }
@@ -669,21 +939,42 @@ export class DataEditorGrid {
   revertSelectedRow() {
     if (!this.selectedRowRef) return;
     this.commitActiveInlineEditor();
+    const prevSnap = this._snapshotDraftState();
+    const resultRef = this.result;
+    const targetRef = this.selectedRowRef;
+    let changed = false;
+
     if (this.selectedRowRef.startsWith("ins:")) {
       const tid = this.selectedRowRef.slice(4);
+      const beforeLen = this.insertedRows.length;
       this.insertedRows = this.insertedRows.filter((r) => r.tempId !== tid);
+      changed = this.insertedRows.length !== beforeLen;
       this.selectedRowRef = "";
     } else if (this.selectedRowRef.startsWith("orig:")) {
       const rIdx = Number(this.selectedRowRef.slice(5));
+      changed = this.modifiedCells.has(rIdx) || this.deletedRows.has(rIdx);
       this.modifiedCells.delete(rIdx);
       this.deletedRows.delete(rIdx);
     }
     this.failedRowRef = "";
+    if (changed) {
+      this._pushDraftUndo({
+        title: `还原单行草稿 (${this._tableLabel()})`,
+        summary: targetRef,
+        details: [{ label: targetRef.startsWith("orig:") ? `行 #${Number(targetRef.slice(5)) + 1}` : "新增行草稿", before: "已修改/待删", after: "已还原", tone: "warn" }],
+        prevSnap,
+        nextSnap: this._snapshotDraftState(),
+        resultRef,
+      });
+    }
     this._notifyDirty();
     this.render();
   }
 
-  discardAllChanges() {
+  discardAllChanges({ recordUndo = false } = {}) {
+    const prevSummary = this.getPendingSummary();
+    const prevSnap = recordUndo && prevSummary.totalOps > 0 ? this._snapshotDraftState() : null;
+    const resultRef = this.result;
     this.editingCell = null;
     this.modifiedCells.clear();
     this.deletedRows.clear();
@@ -691,6 +982,23 @@ export class DataEditorGrid {
     this._lastPasteBatch = null;
     this._freshPasteIds.clear();
     this.failedRowRef = "";
+    if (prevSnap) {
+      this._pushDraftUndo({
+        title: `清空全部数据编辑草稿 (${this._tableLabel()})`,
+        summary: `+${prevSummary.insertCount} 新增 / ~${prevSummary.updateRowCount} 修改 / -${prevSummary.deleteCount} 删除`,
+        details: [
+          {
+            label: `${this._tableLabel()} 待提交草稿`,
+            before: `${prevSummary.totalOps} 条草稿操作`,
+            after: "已全部清空",
+            tone: "warn",
+          },
+        ],
+        prevSnap,
+        nextSnap: this._snapshotDraftState(),
+        resultRef,
+      });
+    }
     this._notifyDirty();
     this.render();
   }
@@ -805,7 +1113,8 @@ export class DataEditorGrid {
     }
   }
 
-  cancelActiveInlineEditor() {
+  cancelActiveInlineEditor({ render = false } = {}) {
+    const wasEditing = Boolean(this.editingCell);
     if (typeof this._activeCancelFn === "function") {
       const fn = this._activeCancelFn;
       this._activeCancelFn = null;
@@ -815,6 +1124,9 @@ export class DataEditorGrid {
       this._activeCommitFn = null;
     }
     this.editingCell = null;
+    if (render && wasEditing) {
+      this.render();
+    }
   }
 
   _startEditingCell(rowRef, colIdx) {
@@ -905,6 +1217,7 @@ export class DataEditorGrid {
       className: "de-cell-input mono",
       type: isMultiline ? undefined : "text",
       rows: isMultiline ? "3" : undefined,
+      dataset: { inlineEditor: "1" },
       value: draftStr,
       placeholder: isNullChoice ? "NULL" : "",
       onInput: (e) => {
@@ -992,6 +1305,7 @@ export class DataEditorGrid {
       "div",
       {
         className: "de-cell-editor",
+        dataset: { inlineEditor: "1" },
         onClick: (e) => e.stopPropagation(),
         onDblclick: (e) => e.stopPropagation(),
       },
@@ -1294,7 +1608,7 @@ export class DataEditorGrid {
           type: "button",
           className: "mac-btn mac-btn-sm mac-btn-ghost",
           text: "全部撤销",
-          onClick: () => this.discardAllChanges(),
+          onClick: () => this.discardAllChanges({ recordUndo: true }),
         }),
         el(
           "button",

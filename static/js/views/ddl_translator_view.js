@@ -9,7 +9,16 @@ import { ddlApi } from "../api/ddl_api.js";
 import { isAbortError } from "../core/http.js";
 import { badge, clearEl, copyText, downloadBlob, el, statusDot, svgIcon } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { DataGrid } from "../ui/data_grid.js";
+
+function _previewTextSnippet(text) {
+  const s = String(text || "");
+  if (!s.trim()) return "(空)";
+  const lines = s.split(/\r?\n/).filter((l) => l.trim());
+  const first = (lines[0] || s.trim()).slice(0, 48);
+  return lines.length > 1 ? `${first}… (${lines.length} 行)` : first;
+}
 import { Modal } from "../ui/modal.js";
 import { ObjectPicker } from "../ui/object_picker.js";
 import { TaskActivityBar } from "../ui/task_activity_bar.js";
@@ -85,6 +94,7 @@ export class PolyglotView {
     this.refreshHeader = null;
     this.optionsLoaded = false;
     this.busy = false;
+    this._lastRunTs = 0;
 
     // 共享 AI 模型选择: "" (自动取默认已配密钥模型) | "local::dict" (仅本地词根/AST) | "<provider_id>::<model>"
     this.selectedModelKey = "";
@@ -152,6 +162,106 @@ export class PolyglotView {
   destroy() {
     this.activityBar?.destroy();
     this._unsub?.();
+  }
+
+  _replaceInputWithUndo({ field, nextText, title, detailLabel, targetMode = null }) {
+    const prevText = String(this[field] ?? "");
+    const nextStr = String(nextText ?? "");
+    if (prevText === nextStr) return;
+    const prevMode = this.mode;
+    const prevSourceMode = this.sourceMode;
+    this[field] = nextStr;
+    if (targetMode) {
+      this.mode = targetMode;
+      if (targetMode === "dialect") this.sourceMode = "sql_text";
+    }
+    this.render();
+    this.refreshHeader?.();
+
+    undoHub.push({
+      scopeAppId: "polyglot",
+      scopeLabel: "多邻国",
+      title,
+      summary: detailLabel,
+      details: [
+        {
+          label: detailLabel,
+          before: _previewTextSnippet(prevText),
+          after: _previewTextSnippet(nextStr),
+          tone: nextStr.trim() ? "accent" : "warn",
+        },
+      ],
+      undo: async () => {
+        this[field] = prevText;
+        if (targetMode) {
+          this.mode = prevMode;
+          this.sourceMode = prevSourceMode;
+        }
+        this.render();
+        this.refreshHeader?.();
+      },
+      redo: async () => {
+        this[field] = nextStr;
+        if (targetMode) {
+          this.mode = targetMode;
+          if (targetMode === "dialect") this.sourceMode = "sql_text";
+        }
+        this.render();
+        this.refreshHeader?.();
+      },
+    });
+  }
+
+  async onShortcutSave() {
+    if (this.mode === "dialect" && this.translateResult?.target_ddl) {
+      const res = this.translateResult;
+      const fname = `${res.target_table || "translated"}_${(res.target_dialect || this.targetDialect).toLowerCase()}.sql`;
+      downloadBlob(new Blob([res.target_ddl], { type: "text/plain;charset=utf-8" }), fname);
+      return { saved: true, message: `已导出 ${fname}` };
+    }
+    if (this.mode === "naming" && this.namingResult?.ddl_preview) {
+      const res = this.namingResult;
+      const fname = `smart_naming_${(res.target_dialect || this.namingDialect).toLowerCase()}.sql`;
+      downloadBlob(new Blob([res.ddl_preview], { type: "text/plain;charset=utf-8" }), fname);
+      return { saved: true, message: `已导出 ${fname}` };
+    }
+    if (this.mode === "naming" && (this.namingResult?.items || []).length > 0) {
+      const ok = await copyText(this.namingResult.items.map((x) => x.en).join("\n"));
+      return { saved: true, message: ok ? "已复制英文标识符列表" : "当前命名结果已保留" };
+    }
+    return { saved: true, message: "当前输入草稿已保留（生成 DDL 后按保存键可直接导出）" };
+  }
+
+  onShortcutEscape() {
+    if (this.mode === "dialect" && this.mappingExpanded) {
+      this.mappingExpanded = false;
+      this.render();
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRun() {
+    if (this.busy) return true;
+    if (this.mode === "naming") {
+      await this.runSmartNaming();
+      return true;
+    }
+    await this.runDialectTranslate();
+    return true;
+  }
+
+  getShortcutHints() {
+    return [
+      {
+        combo: "Mod+Enter",
+        label: this.mode === "naming" ? "执行智能命名" : "执行跨方言 DDL 翻译",
+        category: "当前页面",
+      },
+      { combo: "Mod+S", label: "导出生成的 DDL (.sql) / 复制命名结果", category: "当前页面" },
+      { combo: "Mod+Z", label: "撤销清空输入或示例替换", category: "当前页面" },
+      { displayKeys: ["Esc"], label: "收起字段映射明细 / 最小化窗口", category: "当前页面" },
+    ];
   }
 
   _resolveModelChoice() {
@@ -360,6 +470,9 @@ export class PolyglotView {
   }
 
   async runSmartNaming() {
+    const now = Date.now();
+    if (this.busy || (this._lastRunTs && now - this._lastRunTs < 150)) return;
+    this._lastRunTs = now;
     const raw = (this.namingInputText || "").trim();
     if (!raw) {
       Toast.warn("请输入中文表名或字段名");
@@ -407,6 +520,9 @@ export class PolyglotView {
   }
 
   async runDialectTranslate() {
+    const now = Date.now();
+    if (this.busy || (this._lastRunTs && now - this._lastRunTs < 150)) return;
+    this._lastRunTs = now;
     const { connectionId, schemaName, tableName } = this.picker.getValue();
     if (this.sourceMode === "connection") {
       this.connectionId = connectionId;
@@ -587,9 +703,14 @@ export class PolyglotView {
           className: "btn btn-xs btn-ghost",
           text: "示例",
           onClick: () => {
-            this.namingInputText =
+            const sample =
               this.namingGranularity === "table" ? SAMPLE_NAMING_TABLE : SAMPLE_NAMING_COLUMN;
-            this.render();
+            this._replaceInputWithUndo({
+              field: "namingInputText",
+              nextText: sample,
+              title: "载入智能命名示例",
+              detailLabel: this.namingGranularity === "table" ? "中文表名输入" : "中文字段名输入",
+            });
           },
         }),
         el("button", {
@@ -597,8 +718,12 @@ export class PolyglotView {
           className: "btn btn-xs btn-ghost",
           text: "清空",
           onClick: () => {
-            this.namingInputText = "";
-            this.render();
+            this._replaceInputWithUndo({
+              field: "namingInputText",
+              nextText: "",
+              title: "清空智能命名输入",
+              detailLabel: "智能命名文本框",
+            });
           },
         })
       )
@@ -692,11 +817,13 @@ export class PolyglotView {
               className: "btn btn-xs btn-ghost",
               text: "转入方言翻译 →",
               onClick: () => {
-                this.mode = "dialect";
-                this.sourceMode = "sql_text";
-                this.sqlText = res.ddl_preview;
-                this.render();
-                this.refreshHeader?.();
+                this._replaceInputWithUndo({
+                  field: "sqlText",
+                  nextText: res.ddl_preview,
+                  title: "将命名 DDL 转入方言翻译",
+                  detailLabel: "方言翻译来源 SQL",
+                  targetMode: "dialect",
+                });
               },
             })
           : null
@@ -965,8 +1092,12 @@ export class PolyglotView {
               className: "btn btn-xs btn-ghost",
               text: "视图示例",
               onClick: () => {
-                this.sqlText = SAMPLE_VIEW_SQL;
-                this.render();
+                this._replaceInputWithUndo({
+                  field: "sqlText",
+                  nextText: SAMPLE_VIEW_SQL,
+                  title: "载入视图 SQL 示例",
+                  detailLabel: "方言翻译来源 SQL",
+                });
               },
             }),
             el("button", {
@@ -974,8 +1105,12 @@ export class PolyglotView {
               className: "btn btn-xs btn-ghost",
               text: "建表示例",
               onClick: () => {
-                this.sqlText = SAMPLE_CREATE_TABLE_SQL;
-                this.render();
+                this._replaceInputWithUndo({
+                  field: "sqlText",
+                  nextText: SAMPLE_CREATE_TABLE_SQL,
+                  title: "载入建表 DDL 示例",
+                  detailLabel: "方言翻译来源 SQL",
+                });
               },
             }),
             el("button", {
@@ -983,8 +1118,12 @@ export class PolyglotView {
               className: "btn btn-xs btn-ghost",
               text: "清空",
               onClick: () => {
-                this.sqlText = "";
-                this.render();
+                this._replaceInputWithUndo({
+                  field: "sqlText",
+                  nextText: "",
+                  title: "清空来源 SQL 输入",
+                  detailLabel: "方言翻译来源 SQL",
+                });
               },
             })
           )
