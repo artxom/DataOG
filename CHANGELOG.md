@@ -8,6 +8,24 @@
 
 ---
 
+## [5.5.1] - 2026-12-26
+
+> **热修复 `v5.5.0` 增量更新后忽略 Schema 报错 `platformApi.updateIgnoredSchemas is not a function` 与分区透视任务进度轮询接口错名**：在底座 `platformApi` 暴露向后兼容别名以零重装修复所有已安装旧版 `toolkit` 插件，同步修正 `toolkit` 源码与 `partition_inspector_pane.js`，并补齐覆盖全仓前端与官方插件的底座 API 静态审计防线。
+
+### Fixed
+- **修复忽略 Schema 触发 `platformApi.updateIgnoredSchemas is not a function` 缺陷 (`static/js/core/platform_api.js`, `plugins/toolkit/frontend/view.js`)**：
+  - 在 `platformApi` 上直接新增 `updateIgnoredSchemas(connId, ignoredSchemas)` 向后兼容别名（直调 `requestJson` 兼容解构调用，与规范方法 `updateConnectionIgnoredSchemas` 共享同一 `PUT /api/platform/connections/{id}/ignored-schemas` 端点及数组参数兜底），确保仅通过 `DataOG-Update-v5.5.1.zip` 增量升级的客户端**无需重装 Setup 或外置插件**即可立即恢复 `DatabaseTree` 悬停/右键「忽略此 Schema」「仅保留此 Schema（忽略其他）」与 `Mod+Z` 撤销闭环；
+  - 同步修正 `plugins/toolkit/frontend/view.js` 源码改调 `platformApi.updateConnectionIgnoredSchemas(connectionId, merged)`，并在返回 `res.connections` 时通过 `store.updateConnections(res.connections, res.catalog_tree || null, connectionId)` 同步目录缓存与连接态（保留降级更新兜底）。
+- **修复「数据探查 · 分区透视」进度轮询调用未定义 `platformApi.getTaskProgress` 缺陷 (`static/js/views/explorer/partition_inspector_pane.js`)**：
+  - 导入 `tasksApi` 并将 `_startTaskPolling(taskId)` 修正为调用 `tasksApi.get(taskId)`（对齐 `/api/platform/tasks/{task_id}` 端点），消除分区探查与精确统计期间每 360ms 静默抛错的问题，恢复实时进度阶段与百分比更新。
+
+### Changed
+- **全仓底座 API 调用静态审计防线、增量包静态核验与版本声明同步 (`tests/test_shortcuts_and_tree_ux.py`, `app.py`, `core/app_kernel.py`, `core/platform/*`, `static/index.html`, `static/js/ui/system_menu.js`, `static/js/views/updates_view.js`)**：
+  - 在 `tests/test_shortcuts_and_tree_ux.py` 新增 2 项回归用例：验证 `updateConnectionIgnoredSchemas` / `updateIgnoredSchemas` 解构一致载荷与 `DatabaseTree` 忽略 + `Mod+Z` 撤销端到端链路，并对 `static/js/**/*.js` 与 `plugins/*/frontend/**/*.js` 中全部 8 个底座 API 导出对象的方法调用及 `build_update_pack._collect_static_entries()` 实施静态强守卫；
+  - 升级主程序版本 `5.5.0 -> 5.5.1`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变），全仓 **241** 项主仓单测 100% 通过。
+
+---
+
 ## [5.5.0] - 2026-12-26
 
 > **平台级全局快捷键中枢、带确认弹窗的跨模块撤销栈 (`Mod+Z`)、半透明毛玻璃快捷键浮动速查面板 (`F1`)、macOS 逐层 `Esc` 返回、目录树右键上下文菜单与 Excel 多行表名批量粘贴勾选**：全面升级六大核心应用与底座共享 UI 的桌面级键盘与效率体验，所有新增底座模块同步纳入 4.0 插件 SDK 自动类型派生。
