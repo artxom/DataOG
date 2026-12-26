@@ -25,6 +25,19 @@ import { Toast } from "./toast.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
+const MODULE_TO_DESKTOP_APP = {
+  standard_migrator: "standard",
+  data_explorer: "explorer",
+  cross_comparator: "comparator",
+  ddl_translator: "polyglot",
+};
+
+export function resolveDesktopAppId(source) {
+  const raw = String(source || "").trim();
+  if (!raw) return "";
+  return MODULE_TO_DESKTOP_APP[raw.toLowerCase()] || raw;
+}
+
 const LAYER_LABELS = {
   task: "任务",
   progress: "任务",
@@ -126,6 +139,7 @@ function childRoleMeta(child) {
 function buildSparklineSvg(values = [], { maxVal = null, strokeVar = "var(--os-accent)", ariaLabel = "趋势" } = {}) {
   const width = 240;
   const height = 42;
+  const padX = 4;
   const padY = 4;
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("class", "am-sparkline-svg");
@@ -140,9 +154,9 @@ function buildSparklineSvg(values = [], { maxVal = null, strokeVar = "var(--os-a
 
   if (nums.length < 2) {
     const line = document.createElementNS(SVG_NS, "line");
-    line.setAttribute("x1", "0");
+    line.setAttribute("x1", String(padX));
     line.setAttribute("y1", String(height - padY));
-    line.setAttribute("x2", String(width));
+    line.setAttribute("x2", String(width - padX));
     line.setAttribute("y2", String(height - padY));
     line.setAttribute("stroke", strokeVar);
     line.setAttribute("stroke-opacity", "0.28");
@@ -157,10 +171,11 @@ function buildSparklineSvg(values = [], { maxVal = null, strokeVar = "var(--os-a
     ...nums,
     1
   );
-  const stepX = width / Math.max(1, nums.length - 1);
+  const usableW = width - padX * 2;
+  const stepX = usableW / Math.max(1, nums.length - 1);
   const usableH = height - padY * 2;
   const pts = nums.map((val, idx) => {
-    const x = idx * stepX;
+    const x = padX + idx * stepX;
     const y = height - padY - (Math.min(val, peak) / peak) * usableH;
     return [x, y];
   });
@@ -168,7 +183,7 @@ function buildSparklineSvg(values = [], { maxVal = null, strokeVar = "var(--os-a
   const lineD = pts
     .map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`)
     .join(" ");
-  const areaD = `${lineD} L${width.toFixed(1)},${height} L0,${height} Z`;
+  const areaD = `${lineD} L${(width - padX).toFixed(1)},${height} L${padX.toFixed(1)},${height} Z`;
 
   const area = document.createElementNS(SVG_NS, "path");
   area.setAttribute("d", areaD);
@@ -635,7 +650,8 @@ export class ActivityMonitorController {
           "div",
           { className: "am-inset-list", role: "list" },
           ...items.map((item) => {
-            const hasApp = Boolean(item.source && getDesktopApp(item.source));
+            const targetAppId = resolveDesktopAppId(item.source);
+            const hasApp = Boolean(targetAppId && getDesktopApp(targetAppId));
             const cancelling = this._cancellingIds.has(item.id);
             const hasPct =
               item.percent !== null &&
@@ -706,7 +722,7 @@ export class ActivityMonitorController {
                       text: "定位",
                       onClick: () => {
                         this.close();
-                        this._onOpenApp(item.source);
+                        this._onOpenApp(targetAppId);
                       },
                     })
                   : null,
@@ -1065,7 +1081,7 @@ export class ActivityMonitorController {
     const activeItems = state.mergedItems || [];
     const taskCountByApp = new Map();
     for (const it of activeItems) {
-      const k = String(it.source || "").toLowerCase();
+      const k = resolveDesktopAppId(it.source).toLowerCase();
       if (!k) continue;
       taskCountByApp.set(k, (taskCountByApp.get(k) || 0) + 1);
     }

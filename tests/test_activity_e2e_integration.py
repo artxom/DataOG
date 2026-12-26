@@ -430,7 +430,9 @@ class ActivityVcsE2EIntegrationTests(unittest.TestCase):
             )
 
             _add_std(ctx_peer, "STD_E2E_L4", "L4远端更新")
-            ctx_peer.vcs_sync_hub.force_commit(message="peer l4 update", force=True)
+            ctx_peer.vcs_sync_hub.force_commit(
+                message="peer l4 update", force=True, force_when_busy=True
+            )
 
             self.assertTrue(
                 _wait_until(
@@ -858,6 +860,239 @@ activityHub.destroy();
 console.log("E2E_FRONTEND_SEAMS_OK");
 """
         _run_node_script(node_script, "E2E_FRONTEND_SEAMS_OK")
+
+    def test_05_verifier_regressions_fast_get_cache_heartbeat_coalesce_and_ui_mapping(self) -> None:
+        """回归验证 verifier 6 项发现：常规 GET 不误标流式/冷却、L4 零盲区与历史隔离、Win32 WinDLL 隔离、心跳合并、模块应用映射与折线点防裁切."""
+        import ctypes
+        from core.platform.resource_sampler import _WindowsBackend
+
+        # 1) 常规快速 GET（5s 冷却期开启）绝不触发 mark_http_streaming 或进入 in_cooldown=True
+        ctx = self._make_ctx("fast_get_reg", cooldown_sec=5.0)
+        app = create_app(ctx=ctx)
+        cli = TestClient(app)
+        child_proc = None
+        try:
+            r_conn = cli.get("/api/platform/connections")
+            self.assertEqual(r_conn.status_code, 200, r_conn.text)
+            r_sum = cli.get("/api/platform/activity/summary")
+            self.assertEqual(r_sum.status_code, 200)
+            s_body = r_sum.json()
+            self.assertFalse(s_body["busy"], f"常规快速 GET 不应触发 busy: {s_body}")
+            self.assertFalse(s_body["in_cooldown"], f"常规快速 GET 不应触发 5s 冷却期: {s_body}")
+            self.assertEqual(s_body["blocking_count"], 0)
+            self.assertEqual(len(ctx.activity_hub._http_requests), 0)
+
+            # 2) L4 分类输入变化即时失效 1.5s 缓存 + get_blocking_summary 实时探查零盲区且不污染历史曲线
+            ctx.activity_hub.resource_sampler._cache_ttl_sec = 5.0
+            s_init = ctx.activity_hub.get_snapshot(include_resources=True, force_sample=True)
+            hist_len_before = len(s_init["resources"]["history"])
+
+            child_proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(15)"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self.assertTrue(
+                _wait_until(
+                    lambda: ctx.activity_hub.has_blocking_activity(include_cooldown=False),
+                    timeout=3.0,
+                    interval=0.05,
+                ),
+                "即使在 5s 采样缓存窗内，has_blocking_activity 也应即时发现新工作子进程",
+            )
+            # 确认守卫高频查询未把历史折线图刷爆
+            self.assertEqual(
+                len(ctx.activity_hub.resource_sampler.get_history()),
+                hist_len_before,
+                "get_blocking_summary 探查不应向资源趋势历史追加噪声点",
+            )
+
+            # 将子进程登记为 vcs_pid 后，即使 force=False（5s 缓存期内）分类输入变化也应即时失效缓存
+            snap_vcs = ctx.activity_hub.resource_sampler.sample(
+                force=False,
+                vcs_pids={child_proc.pid},
+                vcs_active=True,
+                record_history=False,
+            )
+            ch_entry = next((c for c in snap_vcs["children"] if int(c["pid"]) == child_proc.pid), None)
+            self.assertIsNotNone(ch_entry)
+            self.assertEqual(ch_entry["role"], "vcs")
+            self.assertFalse(ch_entry["blocking"])
+
+            child_proc.terminate()
+            child_proc.wait(timeout=5)
+            child_proc = None
+            self.assertFalse(
+                ctx.activity_hub.has_blocking_activity(include_cooldown=False),
+                "工作子进程退出后 has_blocking_activity 应立即恢复空闲，无 1.5s 假 409 残留",
+            )
+        finally:
+            if child_proc is not None:
+                try:
+                    child_proc.kill()
+                    child_proc.wait(timeout=3)
+                except Exception:
+                    pass
+            ctx.close()
+
+        # 3) Windows ctypes 隔离与 32-bit pcPriClassBase 结构体校验
+        pe_fields = dict(_WindowsBackend._PROCESSENTRY32W._fields_)
+        self.assertIs(pe_fields["pcPriClassBase"], ctypes.c_int32)
+        rs_src = (REPO_ROOT / "core" / "platform" / "resource_sampler.py").read_text("utf-8")
+        self.assertNotIn("ctypes.windll", rs_src, "严禁修改全局 ctypes.windll.kernel32/psapi")
+        self.assertIn('ctypes.WinDLL("kernel32", use_last_error=True)', rs_src)
+
+        # 4) 前端 Node.js 验证：心跳合并防丢 endLease、模块 ID→桌面应用 ID 映射、折线末点防裁切
+        node_script = r"""
+const env = setupEnv();
+const { activityHub } = await imp("static/js/core/activity_hub.js");
+const { ActivityMonitorController, resolveDesktopAppId } = await imp("static/js/ui/activity_monitor.js");
+const { registerDesktopApp } = await imp("static/js/core/app_registry.js");
+
+registerDesktopApp({
+  id: "standard",
+  title: "数据落标",
+  order: 20,
+  loader: async () => ({ mount() {}, destroy() {}, getHeaderParts() { return {}; } }),
+});
+
+assertEq(resolveDesktopAppId("standard_migrator"), "standard", "standard_migrator maps to standard");
+assertEq(resolveDesktopAppId("data_explorer"), "explorer", "data_explorer maps to explorer");
+assertEq(resolveDesktopAppId("cross_comparator"), "comparator", "cross_comparator maps to comparator");
+assertEq(resolveDesktopAppId("ddl_translator"), "polyglot", "ddl_translator maps to polyglot");
+
+// 4a. 心跳合并测试：第 1 次含租约的心跳在途期间调用 endLease，必须立即归零计数并在第 1 次完成后自动补发空租约心跳
+const hbBodies = [];
+let releaseFirstHb = null;
+let hbCount = 0;
+
+globalThis.fetch = async (url, opts = {}) => {
+  const u = String(url);
+  const bodyObj = opts.body ? JSON.parse(opts.body) : null;
+  if (u === "/api/platform/activity/heartbeat") {
+    hbCount += 1;
+    hbBodies.push(bodyObj);
+    if (hbCount === 2) {
+      // 模拟含租约的心跳网络在途阻塞
+      await new Promise((resolve) => { releaseFirstHb = resolve; });
+    }
+    const cid = bodyObj?.client_id || "default";
+    const echoed = (bodyObj?.active_leases || []).map((fl) => ({
+      id: `fe:${cid}:${fl.id}`,
+      layer: "frontend",
+      source: fl.source || "frontend",
+      title: fl.title || "任务",
+      blocking: true,
+      metadata: { client_id: cid, local_id: fl.id },
+    }));
+    const payload = {
+      ok: true,
+      busy: echoed.length > 0,
+      blocking_count: echoed.length,
+      active_count: echoed.length,
+      in_cooldown: false,
+      active_tasks: echoed,
+      items: echoed,
+    };
+    return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => payload };
+  }
+  if (u.startsWith("/api/platform/activity/snapshot")) {
+    const snap = {
+      ok: true,
+      busy: true,
+      blocking_count: 1,
+      active_count: 1,
+      in_cooldown: false,
+      active_tasks: [
+        {
+          id: "mig_std_1",
+          layer: "task",
+          source: "standard_migrator",
+          source_label: "数据落标",
+          title: "执行落标 DDL",
+          stage: "执行中",
+          blocking: true,
+          cancellable: false,
+          elapsed_sec: 5.0,
+        },
+      ],
+      recent_tasks: [],
+      db_pool: { active_sessions: 1, active_pooled_connections: 2 },
+      resources: {
+        platform: "darwin",
+        cpu_count: 8,
+        process: { pid: 100, cpu_percent: 10, rss_bytes: 64 * 1024 * 1024, os_threads: 8, python_threads: 4 },
+        aggregate: { cpu_percent: 10, rss_bytes: 64 * 1024 * 1024, worker_child_count: 0, total_child_count: 0 },
+        children: [],
+        host: { cpu_percent: 20, memory_total_bytes: 16 * 1024 * 1024 * 1024, memory_used_bytes: 8 * 1024 * 1024 * 1024, memory_percent: 50 },
+        history: [
+          { ts: 1, app_cpu: 5, app_rss_mb: 60, host_cpu: 18 },
+          { ts: 2, app_cpu: 10, app_rss_mb: 64, host_cpu: 20 },
+        ],
+      },
+    };
+    return { ok: true, status: 200, headers: { get: () => "application/json" }, json: async () => snap };
+  }
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => "application/json" },
+    json: async () => ({ ok: true, busy: false, blocking_count: 0, active_count: 0, active_tasks: [] }),
+  };
+};
+
+activityHub.attach({ getActiveApp: () => "standard", getAppTitle: (id) => id });
+activityHub.setAuthorized(true);
+await new Promise((r) => setTimeout(r, 15));
+
+const lid = activityHub.beginLease({ source: "toolkit", title: "在途心跳测试" });
+await new Promise((r) => setTimeout(r, 15));
+assert(typeof releaseFirstHb === "function", "lease heartbeat is in flight");
+
+// 在途期间结束租约 -> _heartbeatPending=true；同时本地状态不得出现残留计数
+activityHub.endLease(lid);
+assertEq(activityHub.getSummaryState().blockingCount, 0, "local blockingCount immediately 0 after endLease");
+
+// 放行第 1 次在途心跳 -> 其回显的旧租约被去重屏蔽，并立即触发补发空租约心跳
+releaseFirstHb();
+await new Promise((r) => setTimeout(r, 25));
+assert(hbBodies.length >= 3, `expected coalesced follow-up heartbeat, got ${hbBodies.length}`);
+assertEq(hbBodies[hbBodies.length - 1].active_leases.length, 0, "follow-up heartbeat cleared active_leases on backend");
+assertEq(activityHub.getSummaryState().blockingCount, 0, "blockingCount stays 0 after stale echo and follow-up");
+
+// 4b. ActivityMonitor: standard_migrator 任务展示「定位」按钮点击映射至 standard + 已打开应用计数 + 折线末点 cx<=236
+const openedApps = [];
+activityHub.syncOpenApps([
+  { app_id: "standard", title: "数据落标", summary: "贯标", focused: true, minimized: false, opened_at: Date.now() },
+]);
+const monitor = new ActivityMonitorController({
+  onOpenApp: (id) => openedApps.push(id),
+});
+monitor.open("tasks");
+await new Promise((r) => setTimeout(r, 25));
+
+const locateBtn = findNode(monitor._panelEl, (n) => n.tagName === "BUTTON" && collectAllText(n).trim() === "定位");
+assert(Boolean(locateBtn), "standard_migrator task shows 定位 button via resolveDesktopAppId");
+locateBtn.click();
+assertEq(openedApps[0], "standard", "clicking 定位 opens desktop app id 'standard'");
+
+monitor.open("apps");
+assert(collectAllText(monitor._panelEl).includes("1 运行中"), "Open Apps tab shows '1 运行中' badge for standard_migrator task");
+
+monitor.setActiveTab("resources");
+const circles = monitor._bodyEl.querySelectorAll("circle");
+assert(circles.length >= 2, "sparklines render terminal circles");
+for (const c of circles) {
+  const cx = Number(c.getAttribute("cx"));
+  const r = Number(c.getAttribute("r"));
+  assert(cx + r <= 240 && cx - r >= 0, `sparkline dot must not clip viewBox [0,240]: cx=${cx}, r=${r}`);
+}
+
+monitor.destroy();
+activityHub.destroy();
+console.log("VERIFIER_REGRESSIONS_OK");
+"""
+        _run_node_script(node_script, "VERIFIER_REGRESSIONS_OK")
 
 
 if __name__ == "__main__":

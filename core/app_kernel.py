@@ -538,21 +538,29 @@ def create_app(
                     pass
                 error_redact_ms = (time.perf_counter() - t_red0) * 1000.0
 
-            # 若为 StreamingResponse / SSE 流式响应，将活动结束钩子延后至流关闭/断连时释放
+            # 仅在真正流式响应（SSE / NDJSON / 无 Content-Length 的分块流）时将活动结束钩子延后至流关闭/断连时释放
+            # （Starlette BaseHTTPMiddleware 的 call_next 会把常规 JSONResponse 包装为内部 _StreamingResponse，
+            #  带 body_iterator 且无 .body，但带有明确 Content-Length，绝不可误判为流式长连接！）
             mark_stream_fn = getattr(activity_hub, "mark_http_streaming", None) if activity_hub is not None else None
             end_http_fn = getattr(activity_hub, "end_http_request", None) if activity_hub is not None else None
+            resp_ct = (response.headers.get("content-type") or "").lower()
+            resp_status = int(getattr(response, "status_code", 200) or 200)
+            has_body_iter = hasattr(response, "body_iterator") and response.body_iterator is not None
+            is_true_stream = has_body_iter and (
+                "text/event-stream" in resp_ct
+                or "application/x-ndjson" in resp_ct
+                or (
+                    "content-length" not in response.headers
+                    and resp_status < 400
+                    and resp_status not in (204, 304)
+                    and request.method.upper() != "HEAD"
+                )
+            )
             if (
                 http_req_id is not None
                 and callable(mark_stream_fn)
                 and callable(end_http_fn)
-                and (
-                    isinstance(response, StreamingResponse)
-                    or (
-                        hasattr(response, "body_iterator")
-                        and response.body_iterator is not None
-                        and not hasattr(response, "body")
-                    )
-                )
+                and is_true_stream
             ):
                 orig_iter = response.body_iterator
                 mark_stream_fn(http_req_id)

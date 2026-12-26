@@ -118,6 +118,7 @@ export class ActivityHub {
     this._summaryInFlight = false;
     this._snapshotInFlight = false;
     this._heartbeatInFlight = false;
+    this._heartbeatPending = false;
 
     this._hooks = {
       getActiveApp: null,
@@ -477,10 +478,47 @@ export class ActivityHub {
     return false;
   }
 
+  _countStaleOwnFrontendEchoes(tasks) {
+    if (!Array.isArray(tasks) || !tasks.length) return 0;
+    const selfFePrefix = `fe:${this.clientId}:`;
+    let stale = 0;
+    for (const raw of tasks) {
+      if (!raw || !raw.id || raw.blocking === false) continue;
+      const rawId = String(raw.id);
+      const isOwnFrontendEcho =
+        raw.layer === "frontend" &&
+        (raw.metadata?.client_id === this.clientId || rawId.startsWith(selfFePrefix));
+      if (!isOwnFrontendEcho) continue;
+      const localId = String(
+        raw.metadata?.local_id ||
+          (rawId.startsWith(selfFePrefix) ? rawId.slice(selfFePrefix.length) : rawId)
+      );
+      if (
+        !this._taskBarRuns.has(localId) &&
+        !this._leases.has(localId) &&
+        !this._httpInFlight.has(localId)
+      ) {
+        stale += 1;
+      }
+    }
+    return stale;
+  }
+
+  _getEffectiveBackendBlockingCount() {
+    const sum = this._backendSummary;
+    if (!sum || typeof sum !== "object") return 0;
+    const rawCount = Number(sum.blocking_count || 0);
+    const staleOwn = this._countStaleOwnFrontendEchoes(sum.active_tasks);
+    return Math.max(0, rawCount - staleOwn);
+  }
+
   hasBackendBlockingActivity() {
     const sum = this._backendSummary;
     if (!sum || typeof sum !== "object") return false;
-    return Boolean(sum.busy || Number(sum.blocking_count || 0) > 0);
+    const staleOwn = this._countStaleOwnFrontendEchoes(sum.active_tasks);
+    const effCount = this._getEffectiveBackendBlockingCount();
+    if (effCount > 0 || Boolean(sum.in_cooldown)) return true;
+    return Boolean(sum.busy) && staleOwn === 0;
   }
 
   hasBlockingActivity() {
@@ -517,6 +555,7 @@ export class ActivityHub {
     this._authorized = next;
     if (!next) {
       this._stopAllTimers();
+      this._heartbeatPending = false;
       this._backendSummary = null;
       this._backendSnapshot = null;
       this._pendingWorkspaceReload = null;
@@ -614,8 +653,13 @@ export class ActivityHub {
   }
 
   async sendHeartbeat() {
-    if (!this._authorized || this._heartbeatInFlight) return null;
+    if (!this._authorized) return null;
+    if (this._heartbeatInFlight) {
+      this._heartbeatPending = true;
+      return null;
+    }
     this._heartbeatInFlight = true;
+    this._heartbeatPending = false;
     try {
       const payload = {
         client_id: this.clientId,
@@ -642,6 +686,10 @@ export class ActivityHub {
       return null;
     } finally {
       this._heartbeatInFlight = false;
+      if (this._heartbeatPending && this._authorized) {
+        this._heartbeatPending = false;
+        this.sendHeartbeat();
+      }
     }
   }
 
@@ -851,14 +899,16 @@ export class ActivityHub {
   getSummaryState() {
     const merged = this.getMergedActiveItems();
     const blockingMerged = merged.filter((x) => x.blocking !== false);
-    const backendBlockingCount = Number(this._backendSummary?.blocking_count || 0);
+    const staleOwn = this._countStaleOwnFrontendEchoes(this._backendSummary?.active_tasks);
+    const backendBlockingCount = this._getEffectiveBackendBlockingCount();
     const localBlockingCount = this._collectLocalBlockingLeases().length;
     const blockingCount = Math.max(blockingMerged.length, backendBlockingCount, localBlockingCount);
     const busy = this.hasBlockingActivity();
+    const backendActiveCount = Math.max(0, Number(this._backendSummary?.active_count || 0) - staleOwn);
     return {
       busy,
       blockingCount,
-      activeCount: Math.max(merged.length, Number(this._backendSummary?.active_count || 0)),
+      activeCount: Math.max(merged.length, backendActiveCount),
       localBlockingCount,
       backendBlockingCount,
       inCooldown: Boolean(this._backendSummary?.in_cooldown),
@@ -906,6 +956,7 @@ export class ActivityHub {
 
   destroy() {
     this._stopAllTimers();
+    this._heartbeatPending = false;
     for (const timer of this._slowGetTimers.values()) {
       clearTimeout(timer);
     }

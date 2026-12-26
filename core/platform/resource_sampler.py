@@ -7,7 +7,7 @@
    - macOS (`darwin`): `/usr/lib/libSystem.B.dylib` (`proc_pidinfo(PROC_PIDTASKINFO)` +
      `mach_timebase_info` Apple Silicon 精确换算 + `proc_pid_rusage(RUSAGE_INFO_V2)` +
      `proc_listpids(PROC_PPID_ONLY)` + `proc_name`/`proc_pidpath` + `host_statistics`/`host_statistics64`)；
-   - Windows (`nt`): `ctypes.windll.kernel32` (`CreateToolhelp32Snapshot` + `Process32FirstW/NextW` +
+   - Windows (`nt`): `ctypes.WinDLL("kernel32", use_last_error=True)` (`CreateToolhelp32Snapshot` + `Process32FirstW/NextW` +
      `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` + `K32GetProcessMemoryInfo` +
      `GetProcessIoCounters` + `GetSystemTimes` + `GlobalMemoryStatusEx`)；
    - Linux: `/proc` 纯文件读取 + 通用标准库兜底 (`time.process_time` / `resource.getrusage`)；
@@ -441,7 +441,7 @@ class _WindowsBackend:
             ("th32ModuleID", ctypes.c_uint32),
             ("cntThreads", ctypes.c_uint32),
             ("th32ParentProcessID", ctypes.c_uint32),
-            ("pcPriClassBase", ctypes.c_long),
+            ("pcPriClassBase", ctypes.c_int32),
             ("dwFlags", ctypes.c_uint32),
             ("szExeFile", ctypes.c_wchar * 260),
         ]
@@ -490,7 +490,7 @@ class _WindowsBackend:
         if os.name != "nt":
             return
         try:
-            k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
             k32.GetCurrentProcess.argtypes = []
             k32.GetCurrentProcess.restype = ctypes.c_void_p
             k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
@@ -530,7 +530,7 @@ class _WindowsBackend:
             mem_fn = getattr(k32, "K32GetProcessMemoryInfo", None)
             if mem_fn is None:
                 try:
-                    psapi = ctypes.windll.psapi  # type: ignore[attr-defined]
+                    psapi = ctypes.WinDLL("psapi", use_last_error=True)  # type: ignore[attr-defined]
                     mem_fn = getattr(psapi, "GetProcessMemoryInfo", None)
                 except Exception:
                     mem_fn = None
@@ -815,6 +815,7 @@ class SystemResourceSampler:
         self._history: Deque[Dict[str, Any]] = collections.deque(maxlen=max(10, int(history_size)))
         self._last_sample_mono: float = 0.0
         self._last_snapshot: Optional[Dict[str, Any]] = None
+        self._last_sample_key: Optional[Tuple[frozenset, frozenset, bool]] = None
 
         self._prev_pid_cpu: Dict[int, Tuple[float, float]] = {}
         self._prev_host_cpu: Optional[Tuple[int, int]] = None
@@ -832,13 +833,14 @@ class SystemResourceSampler:
     ) -> Tuple[float, float]:
         """基于上次采样差值计算 `(normalized_cpu_pct, raw_cpu_pct)`."""
         prev = self._prev_pid_cpu.get(pid)
-        self._prev_pid_cpu[pid] = (now_mono, cpu_sec)
         if prev is None:
+            self._prev_pid_cpu[pid] = (now_mono, cpu_sec)
             return 0.0, 0.0
         prev_mono, prev_cpu = prev
         dt = now_mono - prev_mono
         if dt < 0.02:
             return 0.0, 0.0
+        self._prev_pid_cpu[pid] = (now_mono, cpu_sec)
         delta_cpu = max(0.0, cpu_sec - prev_cpu)
         raw_pct = min(float(cpu_count) * 100.0, (delta_cpu / dt) * 100.0)
         norm_pct = min(100.0, raw_pct / float(max(1, cpu_count)))
@@ -1001,25 +1003,11 @@ class SystemResourceSampler:
         benign_pids: Optional[Iterable[int]] = None,
         vcs_pids: Optional[Iterable[int]] = None,
         vcs_active: bool = False,
+        record_history: bool = True,
     ) -> Dict[str, Any]:
-        """返回完整系统资源、当前进程、子进程树与趋势历史快照（默认 1.5s 缓存）."""
+        """返回完整系统资源、当前进程、子进程树与趋势历史快照（默认 1.5s 缓存，分类输入变化自动失效）."""
         now_mono = time.monotonic()
         with self._lock:
-            if (
-                not force
-                and self._last_snapshot is not None
-                and (now_mono - self._last_sample_mono) < self._cache_ttl_sec
-            ):
-                snap = dict(self._last_snapshot)
-                snap["children"] = [dict(c) for c in self._last_snapshot["children"]]
-                snap["process"] = dict(self._last_snapshot["process"])
-                snap["aggregate"] = dict(self._last_snapshot["aggregate"])
-                snap["host"] = dict(self._last_snapshot["host"])
-                snap["history"] = [dict(h) for h in self._history]
-                return snap
-
-            self_pid = os.getpid()
-            cpu_count = max(1, int(os.cpu_count() or 1))
             eff_benign: Set[int] = get_global_benign_pids()
             if benign_pids:
                 for p in benign_pids:
@@ -1034,6 +1022,24 @@ class SystemResourceSampler:
                         eff_vcs.add(int(p))
                     except (TypeError, ValueError):
                         pass
+            sample_key = (frozenset(eff_benign), frozenset(eff_vcs), bool(vcs_active))
+
+            if (
+                not force
+                and self._last_snapshot is not None
+                and self._last_sample_key == sample_key
+                and (now_mono - self._last_sample_mono) < self._cache_ttl_sec
+            ):
+                snap = dict(self._last_snapshot)
+                snap["children"] = [dict(c) for c in self._last_snapshot["children"]]
+                snap["process"] = dict(self._last_snapshot["process"])
+                snap["aggregate"] = dict(self._last_snapshot["aggregate"])
+                snap["host"] = dict(self._last_snapshot["host"])
+                snap["history"] = [dict(h) for h in self._history]
+                return snap
+
+            self_pid = os.getpid()
+            cpu_count = max(1, int(os.cpu_count() or 1))
 
             self_raw, descendants_raw, host_ticks, host_mem = self._collect_platform_raw(self_pid)
 
@@ -1116,7 +1122,8 @@ class SystemResourceSampler:
                 "app_rss_mb": round(agg_rss / (1024.0 * 1024.0), 1),
                 "host_cpu": host_cpu,
             }
-            self._history.append(hist_point)
+            if record_history:
+                self._history.append(hist_point)
 
             snapshot: Dict[str, Any] = {
                 "sampled_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -1150,6 +1157,7 @@ class SystemResourceSampler:
                 "history": [dict(h) for h in self._history],
             }
             self._last_sample_mono = now_mono
+            self._last_sample_key = sample_key
             self._last_snapshot = snapshot
 
             return {

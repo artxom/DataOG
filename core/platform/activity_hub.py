@@ -1146,6 +1146,7 @@ class ActivityHub:
             benign_pids=benign_copy,
             vcs_pids=vcs_copy,
             vcs_active=vcs_active,
+            record_history=include_resources,
         )
         worker_child_count = 0
         for ch in res_snap.get("children") or ():
@@ -1264,7 +1265,11 @@ class ActivityHub:
         with self._lock:
             if self._closed or not self._was_busy:
                 return
-        items, _, _, _ = self._collect_all_activities(exclude_current_request=False, include_resources=False)
+        items, _, _, _ = self._collect_all_activities(
+            exclude_current_request=False,
+            include_resources=False,
+            force_sample=True,
+        )
         still_busy = any(
             bool(it.get("blocking")) and str(it.get("category") or "") != "vcs_sync"
             for it in items
@@ -1393,12 +1398,14 @@ class ActivityHub:
         exclude_categories: Optional[Set[str]] = None,
         include_cooldown: bool = True,
         exclude_current_request: bool = True,
+        force_sample: bool = True,
     ) -> Dict[str, Any]:
-        """返回面向版本自动同步守护与人工确认门禁的阻断摘要."""
+        """返回面向版本自动同步守护与人工确认门禁的阻断摘要（默认实时探查子进程，消除 1.5s 缓存盲区）."""
         excl = {str(c) for c in (exclude_categories or set())}
         items, _, _, _ = self._collect_all_activities(
             exclude_current_request=exclude_current_request,
             include_resources=False,
+            force_sample=force_sample,
         )
         blocking_items = [
             it for it in items if bool(it.get("blocking")) and str(it.get("category") or "") not in excl
@@ -1441,6 +1448,7 @@ class ActivityHub:
         exclude_categories: Optional[Set[str]] = None,
         include_cooldown: bool = True,
         exclude_current_request: bool = True,
+        force_sample: bool = True,
     ) -> bool:
         """快速判断当前是否存在应延后版本自动同步的运行中活动."""
         return bool(
@@ -1448,6 +1456,7 @@ class ActivityHub:
                 exclude_categories=exclude_categories,
                 include_cooldown=include_cooldown,
                 exclude_current_request=exclude_current_request,
+                force_sample=force_sample,
             )["busy"]
         )
 
