@@ -10,7 +10,9 @@
 import { badge, clearEl, el, formatBytes, pickLocalFile, statusDot, svgIcon } from "../../core/dom.js";
 import { isAbortError } from "../../core/http.js";
 import { platformApi } from "../../core/platform_api.js";
+import { shortcutHub } from "../../core/shortcut_hub.js";
 import { store } from "../../core/state.js";
+import { undoHub } from "../../core/undo_hub.js";
 import { DataGrid } from "../../ui/data_grid.js";
 import { Modal } from "../../ui/modal.js";
 import { SidebarResizer } from "../../ui/sidebar_resizer.js";
@@ -176,18 +178,21 @@ export class AiAssistantView {
     this._liveState = null;
     this._liveSessionId = "";
     this._streamRenderTimer = null;
+    this._deferredDeleteAttachmentIds = new Set();
+    this._shortcutDisposers = [];
 
     this.activityBar = new TaskActivityBar({ graceMs: 120 });
     this.activityBar.el.style.margin = "8px 18px 0";
 
     this.drawer = new AssistantInspectorDrawer({
       onToggleFocusTable: (fqTable) => this._toggleFocusTable(fqTable),
+      onBatchSetFocusTables: (nextTables, opts) => this._setFocusTables(nextTables, opts),
       onOpenSettingsKnowledge: () => {
         store.openApp("settings", { section: "knowledge" });
       },
       onInsertTablePrompt: (fqTable) => {
         if (!this.focusTables.some((x) => x.toLowerCase() === fqTable.toLowerCase())) {
-          this.focusTables = [...this.focusTables, fqTable];
+          this._setFocusTables([...this.focusTables, fqTable], { title: "勾选 @焦点表" });
         }
         const prefix = this.draftPrompt ? `${this.draftPrompt}\n` : "";
         this.draftPrompt = `${prefix}针对表 ${fqTable}，`;
@@ -214,6 +219,8 @@ export class AiAssistantView {
   }
 
   destroy() {
+    this._disposeAppShortcuts();
+    this._flushDeferredAttachmentDeletes();
     if (this._streamRenderTimer) {
       clearTimeout(this._streamRenderTimer);
       this._streamRenderTimer = null;
@@ -229,6 +236,166 @@ export class AiAssistantView {
     this._sidebarResizerCtrl?.destroy();
     this.activityBar?.destroy();
     this._unsub?.();
+  }
+
+  _registerAppShortcuts() {
+    this._disposeAppShortcuts();
+    if (typeof shortcutHub?.register !== "function") return;
+    this._shortcutDisposers = [
+      shortcutHub.register({
+        id: "ai_assistant.toggle_drawer",
+        combo: "Mod+Shift+I",
+        label: "展开 / 收起库表与智库抽屉",
+        category: "当前页面",
+        scope: "ai_assistant",
+        allowInInput: true,
+        preventDefault: true,
+        handler: () => {
+          this.drawerOpen = !this.drawerOpen;
+          this.render();
+          this.refreshHeader?.();
+        },
+      }),
+      shortcutHub.register({
+        id: "ai_assistant.new_session",
+        combo: "Mod+Shift+N",
+        label: "新建智能对话",
+        category: "当前页面",
+        scope: "ai_assistant",
+        allowInInput: true,
+        preventDefault: true,
+        handler: () => {
+          if (this.loading) {
+            Toast.info("当前正在生成回复，请先停止后再新建对话");
+            return;
+          }
+          this.startNewSession();
+          Toast.info("已新建智能对话");
+        },
+      }),
+    ];
+  }
+
+  _disposeAppShortcuts() {
+    for (const dispose of this._shortcutDisposers || []) {
+      try {
+        dispose?.();
+      } catch (_e) {
+        // ignore
+      }
+    }
+    this._shortcutDisposers = [];
+  }
+
+  _flushDeferredAttachmentDeletes() {
+    if (!this._deferredDeleteAttachmentIds?.size) return;
+    const ids = Array.from(this._deferredDeleteAttachmentIds);
+    this._deferredDeleteAttachmentIds.clear();
+    for (const id of ids) {
+      assistantApi.deleteAttachment(id).catch(() => {});
+    }
+  }
+
+  async onShortcutSave() {
+    if (this.currentSession?.session_id) {
+      try {
+        const { providerId, model } = this._parseSelectedModel();
+        const res = await assistantApi.updateSession(this.currentSession.session_id, {
+          title: this.currentSession.title || undefined,
+          work_mode: this.workMode,
+          connection_id: this.workMode === "connection" ? this.connectionId : "",
+          dialect: this.dialect,
+          schema_name: this.schemaName,
+          focus_tables: this.focusTables,
+          task_mode: this.taskMode,
+          provider_id: providerId || undefined,
+          model: model || undefined,
+          thinking_mode: this.thinkingMode,
+        });
+        if (res?.session) {
+          this.currentSession = { ...this.currentSession, ...res.session };
+        }
+        return { saved: true, message: "会话设置已保存" };
+      } catch (err) {
+        Toast.error(err.message || "保存会话设置失败");
+        return { saved: false };
+      }
+    }
+    return { saved: true, message: "对话内容已实时自动保存" };
+  }
+
+  onShortcutEscape() {
+    if (this.drawerOpen) {
+      if (this.drawer.clearDetail()) {
+        return true;
+      }
+      if (this.drawer.clearPasteSummary()) {
+        return true;
+      }
+      this.drawerOpen = false;
+      this.render();
+      this.refreshHeader?.();
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRun() {
+    if (!this.loading && !this.uploadingAttachment && (this.draftPrompt.trim() || this.pendingAttachments.length)) {
+      await this.sendUserMessage();
+      return true;
+    }
+    return false;
+  }
+
+  onShortcutFocusSearch() {
+    if (this.drawerOpen && this.drawer.focusSearch()) {
+      return true;
+    }
+    if (this.sidebarOpen) {
+      const sInput = this.root.querySelector?.(".ai-asst-sidebar-top input");
+      if (sInput?.focus) {
+        sInput.focus();
+        sInput.select?.();
+        return true;
+      }
+    }
+    const composerInput = this.root.querySelector?.(".ai-asst-composer-input");
+    if (composerInput?.focus) {
+      composerInput.focus();
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRefresh() {
+    try {
+      const sessRes = await assistantApi.listSessions();
+      this.sessions = sessRes?.sessions || this.sessions;
+      if (this.drawerOpen && this.workMode === "connection" && this.connectionId) {
+        const treeRes = await platformApi.refreshMetadataTree(this.connectionId);
+        if (treeRes && (treeRes.tree || treeRes.schemas || treeRes.tables)) {
+          store.updateCatalogTree(this.connectionId, treeRes.tree || treeRes);
+        }
+      }
+      this.render();
+      return true;
+    } catch (err) {
+      Toast.error(err.message || "刷新失败");
+      return false;
+    }
+  }
+
+  getShortcutHints() {
+    return [
+      { combo: "Mod+Shift+I", label: "展开 / 收起右侧库表与智库抽屉" },
+      { combo: "Mod+Shift+N", label: "新建智能对话" },
+      { combo: "Mod+S", label: "保存当前会话配置" },
+      { combo: "Mod+F", label: "聚焦库表搜索或会话检索" },
+      { combo: "Mod+Z", label: "撤销焦点表 / 附件 / 草稿操作" },
+      { displayKeys: ["Enter"], label: "发送提问（Shift+Enter 换行）" },
+      { combo: "Escape", label: "收起表详情 / 关闭抽屉 / 最小化" },
+    ];
   }
 
   _ensureSelectedModel() {
@@ -349,6 +516,7 @@ export class AiAssistantView {
 
     clearEl(container, this.root);
     this._ensureSelectedModel();
+    this._registerAppShortcuts();
     this.render();
     this.refreshHeader?.();
 
@@ -548,17 +716,107 @@ export class AiAssistantView {
     this.refreshHeader?.();
   }
 
+  _setFocusTables(nextTables, { silentUndo = false, title = "" } = {}) {
+    const prev = [...this.focusTables];
+    const next = Array.isArray(nextTables) ? [...nextTables] : [];
+    const same =
+      prev.length === next.length &&
+      prev.every((v, idx) => String(v).toLowerCase() === String(next[idx]).toLowerCase());
+    this.focusTables = next;
+    this.render();
+    if (!silentUndo && !same) {
+      const prevSet = new Set(prev.map((x) => x.toLowerCase()));
+      const nextSet = new Set(next.map((x) => x.toLowerCase()));
+      const added = next.filter((x) => !prevSet.has(x.toLowerCase()));
+      const removed = prev.filter((x) => !nextSet.has(x.toLowerCase()));
+      const details = [
+        ...added.slice(0, 15).map((fq) => ({ label: fq, before: "未挂载", after: "@焦点表", tone: "accent" })),
+        ...removed.slice(0, 15).map((fq) => ({ label: fq, before: "@焦点表", after: "未挂载", tone: "warn" })),
+      ];
+      if (added.length + removed.length > 30) {
+        details.push(`… 共变更 ${added.length + removed.length} 张焦点表`);
+      }
+      undoHub.push({
+        scopeAppId: "ai_assistant",
+        scopeLabel: "智能助手",
+        title: title || `更新 @焦点表 (${prev.length} → ${next.length})`,
+        details,
+        undo: async () => {
+          this.focusTables = [...prev];
+          this.render();
+        },
+        redo: async () => {
+          this.focusTables = [...next];
+          this.render();
+        },
+      });
+    }
+  }
+
   _toggleFocusTable(fqTable) {
     const low = fqTable.toLowerCase();
-    if (this.focusTables.some((x) => x.toLowerCase() === low)) {
-      this.focusTables = this.focusTables.filter((x) => x.toLowerCase() !== low);
-    } else {
-      this.focusTables = [...this.focusTables, fqTable];
-    }
+    const prev = [...this.focusTables];
+    const removing = prev.some((x) => x.toLowerCase() === low);
+    const next = removing
+      ? prev.filter((x) => x.toLowerCase() !== low)
+      : [...prev, fqTable];
+    this.focusTables = next;
     this.render();
+    undoHub.push({
+      scopeAppId: "ai_assistant",
+      scopeLabel: "智能助手",
+      title: removing ? "移除 @焦点表" : "勾选 @焦点表",
+      details: [
+        {
+          label: fqTable,
+          before: removing ? "已挂载" : "未挂载",
+          after: removing ? "未挂载" : "已挂载",
+          tone: removing ? "warn" : "accent",
+        },
+      ],
+      undo: async () => {
+        this.focusTables = [...prev];
+        this.render();
+      },
+      redo: async () => {
+        this.focusTables = [...next];
+        this.render();
+      },
+    });
+  }
+
+  clearDraftPrompt() {
+    const prev = this.draftPrompt;
+    if (!prev || !prev.trim()) return false;
+    this.draftPrompt = "";
+    this.render();
+    const preview = prev.trim().length > 60 ? `${prev.trim().slice(0, 60)}…` : prev.trim();
+    undoHub.push({
+      scopeAppId: "ai_assistant",
+      scopeLabel: "智能助手",
+      title: "清空草稿提问",
+      details: [
+        {
+          label: "提问草稿",
+          before: preview,
+          after: "（已清空）",
+          tone: "warn",
+        },
+      ],
+      undo: async () => {
+        this.draftPrompt = prev;
+        this.render();
+      },
+      redo: async () => {
+        this.draftPrompt = "";
+        this.render();
+      },
+    });
+    return true;
   }
 
   startNewSession() {
+    this._flushDeferredAttachmentDeletes();
     if (this._activeRunAbort) {
       try {
         this._activeRunAbort.abort();
@@ -808,13 +1066,36 @@ export class AiAssistantView {
   }
 
   async removePendingAttachment(attachmentId) {
-    this.pendingAttachments = this.pendingAttachments.filter((a) => a.attachment_id !== attachmentId);
+    const prev = [...this.pendingAttachments];
+    const removed = prev.find((a) => a.attachment_id === attachmentId);
+    if (!removed) return;
+    const next = prev.filter((a) => a.attachment_id !== attachmentId);
+    this.pendingAttachments = next;
+    this._deferredDeleteAttachmentIds.add(attachmentId);
     this.render();
-    try {
-      await assistantApi.deleteAttachment(attachmentId);
-    } catch (_e) {
-      // 忽略已清理异常
-    }
+    undoHub.push({
+      scopeAppId: "ai_assistant",
+      scopeLabel: "智能助手",
+      title: "移除待发附件",
+      details: [
+        {
+          label: removed.filename || attachmentId,
+          before: `已附加 (~${removed.estimated_tokens || 0} tok)`,
+          after: "已移除",
+          tone: "warn",
+        },
+      ],
+      undo: async () => {
+        this._deferredDeleteAttachmentIds.delete(attachmentId);
+        this.pendingAttachments = [...prev];
+        this.render();
+      },
+      redo: async () => {
+        this._deferredDeleteAttachmentIds.add(attachmentId);
+        this.pendingAttachments = [...next];
+        this.render();
+      },
+    });
   }
 
   async openAttachmentPreviewModal(attSummary) {
@@ -2979,6 +3260,15 @@ export class AiAssistantView {
           "上传 / 查阅参考知识库"
         ),
         el("span", { className: "muted", style: { fontSize: "11px", marginRight: "auto" }, text: "CSV ≤ 2MB / 文本 ≤ 5MB · 写操作需二次确认" }),
+        !this.loading && this.draftPrompt.trim().length > 0
+          ? el("button", {
+              type: "button",
+              className: "btn btn-xs btn-ghost",
+              title: "清空当前输入草稿（可 Ctrl/⌘+Z 撤销）",
+              text: "清空草稿",
+              onClick: () => this.clearDraftPrompt(),
+            })
+          : null,
         this.loading
           ? el(
               "button",

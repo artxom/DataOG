@@ -9,15 +9,23 @@
 import { knowledgeApi, platformApi } from "../../core/platform_api.js";
 import { badge, clearEl, el, pickLocalFile, svgIcon } from "../../core/dom.js";
 import { store } from "../../core/state.js";
+import {
+  isMultiTablePasteText,
+  matchPastedTables,
+  parseTablePasteList,
+} from "../../core/table_paste_parser.js";
+import { undoHub } from "../../core/undo_hub.js";
 import { Toast } from "../../ui/toast.js";
 
 export class AssistantInspectorDrawer {
   constructor({
     onToggleFocusTable = null,
+    onBatchSetFocusTables = null,
     onOpenSettingsKnowledge = null,
     onInsertTablePrompt = null,
   } = {}) {
     this.onToggleFocusTable = onToggleFocusTable;
+    this.onBatchSetFocusTables = onBatchSetFocusTables;
     this.onOpenSettingsKnowledge = onOpenSettingsKnowledge;
     this.onInsertTablePrompt = onInsertTablePrompt;
 
@@ -26,6 +34,7 @@ export class AssistantInspectorDrawer {
     this.dialect = "DWS";
     this.focusTables = [];
     this.tableKeyword = "";
+    this.pasteSummary = null; // { matchedCount, newlyCheckedCount, unmatchedCount, unmatchedList, matchedKeys }
     this.selectedTableDetail = null;
     this.loadingTable = false;
 
@@ -35,6 +44,35 @@ export class AssistantInspectorDrawer {
     this.activeChunkId = "";
     this.loadingKb = false;
 
+    this.tableSearchInput = el("input", {
+      className: "mac-input mac-input-sm",
+      type: "search",
+      dataset: { escClear: "1" },
+      style: { flex: "1" },
+      placeholder: "搜索或粘贴多行表名...",
+      onInput: (e) => {
+        this.tableKeyword = e.target.value;
+        this._renderTablesListOnly();
+      },
+      onPaste: (e) => this._handleTablePaste(e),
+    });
+    this.tablePasteBarSlot = el("div");
+    this.tableListSlot = el("div", { className: "ai-asst-drawer-list" });
+
+    this.kbSearchInput = el("input", {
+      className: "mac-input mac-input-sm",
+      type: "search",
+      dataset: { escClear: "1" },
+      style: { flex: "1" },
+      placeholder: "检索参考资料...",
+      onInput: (e) => {
+        this.kbQuery = e.target.value;
+      },
+      onKeydown: (e) => {
+        if (e.key === "Enter") this.searchKb();
+      },
+    });
+
     this.root = el("aside", { className: "ai-asst-drawer" });
   }
 
@@ -42,12 +80,286 @@ export class AssistantInspectorDrawer {
     if (connectionId !== undefined) {
       if (connectionId !== this.connectionId) {
         this.selectedTableDetail = null;
+        this.pasteSummary = null;
       }
       this.connectionId = connectionId;
     }
     if (dialect !== undefined) this.dialect = dialect || "DWS";
     if (Array.isArray(focusTables)) this.focusTables = [...focusTables];
     this.render();
+  }
+
+  focusSearch() {
+    if (this.activeTab === "tables" && this.connectionId && this.tableSearchInput?.focus) {
+      this.tableSearchInput.focus();
+      this.tableSearchInput.select?.();
+      return true;
+    }
+    if (this.activeTab === "knowledge" && this.kbSearchInput?.focus) {
+      this.kbSearchInput.focus();
+      this.kbSearchInput.select?.();
+      return true;
+    }
+    return false;
+  }
+
+  clearDetail() {
+    if (this.selectedTableDetail) {
+      this.selectedTableDetail = null;
+      this.render();
+      return true;
+    }
+    if (this.activeSectionData) {
+      this.activeSectionData = null;
+      this.render();
+      return true;
+    }
+    return false;
+  }
+
+  clearPasteSummary() {
+    if (!this.pasteSummary) return false;
+    this.pasteSummary = null;
+    this._renderPasteBar();
+    this._renderTablesListOnly();
+    return true;
+  }
+
+  _handleTablePaste(e) {
+    const rawText = e?.clipboardData?.getData?.("text/plain") || "";
+    if (!isMultiTablePasteText(rawText)) return;
+    e.preventDefault?.();
+    this.applyTablePasteText(rawText);
+  }
+
+  applyTablePasteText(rawText) {
+    if (!this.connectionId) return;
+    const tree = store.state.catalogTrees?.[this.connectionId] || {};
+    const tables = tree.tables || [];
+    const conn = (store.state.connections || []).find((c) => c.connection_id === this.connectionId);
+    const ignoredSchemas = conn?.ignored_schemas || tree.ignored_schemas || [];
+
+    const parsed = parseTablePasteList(rawText);
+    const entries = parsed?.entries || [];
+    if (!entries.length) return;
+
+    const res = matchPastedTables(entries, tables, { ignoredSchemas });
+    const matchedFqs = [];
+    const seenFq = new Set();
+    const collectMatch = (schema, table, key) => {
+      const fq = key || (schema ? `${schema}.${table}` : table);
+      const low = String(fq || "").toLowerCase();
+      if (!low || seenFq.has(low)) return;
+      seenFq.add(low);
+      matchedFqs.push(fq);
+    };
+
+    for (const m of res?.matched || []) {
+      collectMatch(m.schema, m.table, m.key);
+    }
+    for (const amb of res?.ambiguous || []) {
+      for (const m of amb.matches || []) {
+        collectMatch(m.schema, m.table, m.key);
+      }
+    }
+
+    const unmatchedRaw = res?.unmatched || [];
+    const unmatchedList = unmatchedRaw.map((u) =>
+      u.reason === "in_ignored_schema" ? `${u.raw} (已忽略 Schema)` : u.raw
+    );
+
+    if (!matchedFqs.length) {
+      this.pasteSummary = {
+        matchedCount: 0,
+        newlyCheckedCount: 0,
+        unmatchedCount: unmatchedRaw.length,
+        unmatchedList,
+        matchedKeys: new Set(),
+      };
+      this.render();
+      Toast.warn(`粘贴的 ${entries.length} 张表均未命中当前库表`);
+      return;
+    }
+
+    const prevFocus = [...this.focusTables];
+    const prevSet = new Set(prevFocus.map((x) => x.toLowerCase()));
+    const newlyAdded = matchedFqs.filter((fq) => !prevSet.has(fq.toLowerCase()));
+    const nextFocus = [...prevFocus, ...newlyAdded];
+
+    this.tableKeyword = "";
+    this.tableSearchInput.value = "";
+    this.pasteSummary = {
+      matchedCount: matchedFqs.length,
+      newlyCheckedCount: newlyAdded.length,
+      unmatchedCount: unmatchedRaw.length,
+      unmatchedList,
+      matchedKeys: seenFq,
+    };
+
+    const applyList = (list) => {
+      if (typeof this.onBatchSetFocusTables === "function") {
+        this.onBatchSetFocusTables([...list], { silentUndo: true });
+      } else {
+        this.focusTables = [...list];
+        this.render();
+      }
+    };
+
+    if (typeof this.onBatchSetFocusTables === "function") {
+      this.onBatchSetFocusTables(nextFocus, { silentUndo: true });
+    } else {
+      this.focusTables = nextFocus;
+      for (const fq of newlyAdded) {
+        this.onToggleFocusTable?.(fq);
+      }
+      this.render();
+    }
+
+    if (newlyAdded.length > 0) {
+      const details = newlyAdded.slice(0, 20).map((fq) => ({
+        label: fq,
+        before: "未勾选",
+        after: "@焦点表",
+        tone: "accent",
+      }));
+      if (newlyAdded.length > 20) {
+        details.push(`… 另有 ${newlyAdded.length - 20} 张表`);
+      }
+      undoHub.push({
+        scopeAppId: "ai_assistant",
+        scopeLabel: "智能助手",
+        title: `批量粘贴勾选 ${newlyAdded.length} 张焦点表`,
+        summary: `已选焦点表 ${prevFocus.length} → ${nextFocus.length} 张`,
+        details,
+        undo: async () => {
+          this.pasteSummary = null;
+          applyList(prevFocus);
+        },
+        redo: async () => {
+          this.pasteSummary = {
+            matchedCount: matchedFqs.length,
+            newlyCheckedCount: newlyAdded.length,
+            unmatchedCount: unmatchedRaw.length,
+            unmatchedList,
+            matchedKeys: new Set(seenFq),
+          };
+          applyList(nextFocus);
+        },
+      });
+    }
+
+    Toast.success(
+      unmatchedRaw.length
+        ? `已勾选 ${matchedFqs.length} 张焦点表（新增 ${newlyAdded.length}，未命中 ${unmatchedRaw.length}）`
+        : newlyAdded.length > 0
+        ? `已批量勾选 ${newlyAdded.length} 张焦点表`
+        : `粘贴的 ${matchedFqs.length} 张表均已勾选`
+    );
+  }
+
+  _renderPasteBar() {
+    if (!this.pasteSummary) {
+      clearEl(this.tablePasteBarSlot);
+      return;
+    }
+    const { matchedCount, newlyCheckedCount, unmatchedCount, unmatchedList = [] } = this.pasteSummary;
+    const hitText =
+      matchedCount > 0
+        ? newlyCheckedCount > 0
+          ? `命中 ${matchedCount} · +${newlyCheckedCount}`
+          : `命中 ${matchedCount} 张`
+        : "未命中";
+
+    clearEl(
+      this.tablePasteBarSlot,
+      el(
+        "div",
+        { className: "tree-paste-bar" },
+        el(
+          "div",
+          { className: "tree-paste-summary" },
+          el("span", {
+            className: `tree-paste-chip ${matchedCount > 0 ? "is-active" : "is-warn"}`,
+            text: hitText,
+          }),
+          unmatchedCount > 0
+            ? el("span", {
+                className: "tree-paste-chip is-warn",
+                title: unmatchedList.slice(0, 15).join("\n"),
+                text: `未命中 ${unmatchedCount}`,
+              })
+            : null
+        ),
+        el(
+          "div",
+          { className: "tree-paste-actions" },
+          el("button", {
+            type: "button",
+            className: "tree-paste-clear",
+            text: "清除",
+            onClick: () => this.clearPasteSummary(),
+          })
+        )
+      )
+    );
+  }
+
+  _renderTablesListOnly() {
+    const tree = store.state.catalogTrees?.[this.connectionId] || {};
+    const tables = tree.tables || [];
+    const kw = this.tableKeyword.trim().toLowerCase();
+    let filtered = kw
+      ? tables.filter((t) => `${t.schema_name}.${t.table_name} ${t.table_comment || ""}`.toLowerCase().includes(kw))
+      : tables;
+
+    const focusSet = new Set(this.focusTables.map((x) => x.toLowerCase()));
+    const hitSet = this.pasteSummary?.matchedKeys || null;
+    if (hitSet && hitSet.size > 0 && !kw) {
+      const hits = [];
+      const rest = [];
+      for (const t of filtered) {
+        const fq = t.schema_name ? `${t.schema_name}.${t.table_name}` : t.table_name;
+        if (hitSet.has(fq.toLowerCase()) || hitSet.has(String(t.table_name || "").toLowerCase())) {
+          hits.push(t);
+        } else {
+          rest.push(t);
+        }
+      }
+      filtered = [...hits, ...rest];
+    }
+
+    const sliceLimit = hitSet && hitSet.size > 80 ? Math.min(filtered.length, hitSet.size + 20) : 80;
+    clearEl(
+      this.tableListSlot,
+      ...filtered.slice(0, sliceLimit).map((t) => {
+        const fq = t.schema_name ? `${t.schema_name}.${t.table_name}` : t.table_name;
+        const lowFq = fq.toLowerCase();
+        const checked = focusSet.has(lowFq) || focusSet.has(String(t.table_name || "").toLowerCase());
+        const isHit = Boolean(hitSet && (hitSet.has(lowFq) || hitSet.has(String(t.table_name || "").toLowerCase())));
+        return el(
+          "div",
+          { className: `ai-asst-drawer-item ${checked ? "is-focused" : ""} ${isHit ? "is-paste-hit" : ""}`.trim() },
+          el("input", {
+            type: "checkbox",
+            checked,
+            title: "设为 @焦点表 注入上下文",
+            onChange: () => this.onToggleFocusTable?.(fq),
+          }),
+          el(
+            "button",
+            {
+              type: "button",
+              className: "ai-asst-drawer-item-btn",
+              onClick: () => this.inspectTable(t.schema_name, t.table_name),
+            },
+            el("span", { className: "mono", style: { fontSize: "12px" }, text: fq }),
+            t.table_comment
+              ? el("span", { className: "muted", style: { fontSize: "11px" }, text: t.table_comment })
+              : null
+          )
+        );
+      })
+    );
   }
 
   async openCitation(chunkId) {
@@ -137,26 +449,14 @@ export class AssistantInspectorDrawer {
 
     const tree = store.state.catalogTrees?.[this.connectionId] || {};
     const tables = tree.tables || [];
-    const kw = this.tableKeyword.trim().toLowerCase();
-    const filtered = kw
-      ? tables.filter((t) => `${t.schema_name}.${t.table_name} ${t.table_comment || ""}`.toLowerCase().includes(kw))
-      : tables;
 
-    const focusSet = new Set(this.focusTables.map((x) => x.toLowerCase()));
+    this.tableSearchInput.placeholder = `搜索或粘贴多行表名 (${tables.length} 个对象)...`;
+    this.tableSearchInput.value = this.tableKeyword;
 
     const searchRow = el(
       "div",
       { style: { display: "flex", gap: "6px" } },
-      el("input", {
-        className: "mac-input mac-input-sm",
-        style: { flex: "1" },
-        placeholder: `搜索库表 (${tables.length} 个对象)...`,
-        value: this.tableKeyword,
-        onInput: (e) => {
-          this.tableKeyword = e.target.value;
-          this.render();
-        },
-      }),
+      this.tableSearchInput,
       el(
         "button",
         {
@@ -180,36 +480,8 @@ export class AssistantInspectorDrawer {
       )
     );
 
-    const listEl = el(
-      "div",
-      { className: "ai-asst-drawer-list" },
-      filtered.slice(0, 80).map((t) => {
-        const fq = t.schema_name ? `${t.schema_name}.${t.table_name}` : t.table_name;
-        const checked = focusSet.has(fq.toLowerCase()) || focusSet.has(t.table_name.toLowerCase());
-        return el(
-          "div",
-          { className: `ai-asst-drawer-item ${checked ? "is-focused" : ""}` },
-          el("input", {
-            type: "checkbox",
-            checked,
-            title: "设为 @焦点表 注入上下文",
-            onChange: () => this.onToggleFocusTable?.(fq),
-          }),
-          el(
-            "button",
-            {
-              type: "button",
-              className: "ai-asst-drawer-item-btn",
-              onClick: () => this.inspectTable(t.schema_name, t.table_name),
-            },
-            el("span", { className: "mono", style: { fontSize: "12px" }, text: fq }),
-            t.table_comment
-              ? el("span", { className: "muted", style: { fontSize: "11px" }, text: t.table_comment })
-              : null
-          )
-        );
-      })
-    );
+    this._renderPasteBar();
+    this._renderTablesListOnly();
 
     let detailEl = null;
     if (this.loadingTable) {
@@ -255,32 +527,31 @@ export class AssistantInspectorDrawer {
 
     return el(
       "div",
-      { style: { display: "flex", flexDirection: "column", gap: "10px", height: "100%", minHeight: "0" } },
+      {
+        style: { display: "flex", flexDirection: "column", gap: "10px", height: "100%", minHeight: "0" },
+        onPaste: (e) => {
+          if (e.target !== this.tableSearchInput) {
+            this._handleTablePaste(e);
+          }
+        },
+      },
       searchRow,
-      listEl,
+      this.tablePasteBarSlot,
+      this.tableListSlot,
       detailEl
     );
   }
 
   _renderKnowledgeTab() {
+    this.kbSearchInput.placeholder = `按 ${this.dialect} 检索参考资料...`;
+    this.kbSearchInput.value = this.kbQuery;
     const controls = el(
       "div",
       { style: { display: "flex", flexDirection: "column", gap: "8px" } },
       el(
         "div",
         { style: { display: "flex", gap: "6px" } },
-        el("input", {
-          className: "mac-input mac-input-sm",
-          style: { flex: "1" },
-          placeholder: `按 ${this.dialect} 检索参考资料...`,
-          value: this.kbQuery,
-          onInput: (e) => {
-            this.kbQuery = e.target.value;
-          },
-          onKeydown: (e) => {
-            if (e.key === "Enter") this.searchKb();
-          },
-        }),
+        this.kbSearchInput,
         el("button", { type: "button", className: "mac-btn mac-btn-sm mac-btn-primary", text: "检索", onClick: () => this.searchKb() })
       ),
       el(

@@ -18,6 +18,7 @@ import {
   svgIcon,
 } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { Modal } from "../ui/modal.js";
 import {
   promptRestartAfterInstall,
@@ -264,6 +265,67 @@ export class VcsSyncView {
       this.refreshHistory(true);
     }
     this.render();
+  }
+
+  _nonSecretConfigPayload(cfg) {
+    if (!cfg) return null;
+    const rawInt = Number(cfg.auto_commit_interval_minutes);
+    const intervalMins =
+      Number.isFinite(rawInt) && rawInt >= 1 && rawInt <= 1440 ? Math.floor(rawInt) : 15;
+    return {
+      enabled: Boolean(cfg.enabled),
+      provider: cfg.provider || "git",
+      repo_url: String(cfg.repo_url || "").trim(),
+      branch: String(cfg.branch || "").trim(),
+      remote_path: String(cfg.remote_path || "").trim(),
+      auth_mode: cfg.auth_mode || "none",
+      username: String(cfg.username || "").trim(),
+      clear_password: false,
+      ssh_key_path: (cfg.provider || "git") === "git" ? String(cfg.ssh_key_path || "").trim() : "",
+      author_name: String(cfg.author_name || "").trim(),
+      author_email: String(cfg.author_email || "").trim(),
+      auto_sync_enabled: cfg.auto_sync_enabled !== false,
+      auto_commit_interval_minutes: intervalMins,
+      auto_pull_on_startup: cfg.auto_pull_on_startup !== false,
+      include_metadata_cache: cfg.include_metadata_cache !== false,
+      conflict_strategy: cfg.conflict_strategy || "merge_newer",
+      ssl_verify: cfg.ssl_verify !== false,
+      cli_path: String(cfg.cli_path || "").trim(),
+      sync_immediately: false,
+    };
+  }
+
+  async onShortcutSave() {
+    const enableFlag =
+      this.statusData?.config?.enabled !== undefined
+        ? Boolean(this.statusData.config.enabled)
+        : Boolean(this.draft.enabled);
+    return await this.handleSaveAndSync({
+      syncImmediately: false,
+      enable: enableFlag,
+    });
+  }
+
+  onShortcutEscape() {
+    if (this.activeTab !== "overview") {
+      this.setActiveTab("overview");
+      return true;
+    }
+    return false;
+  }
+
+  async onShortcutRefresh() {
+    const cfg = this.statusData?.config || this.draft;
+    if (this.activeTab === "history") {
+      await this.refreshHistory(true);
+      return true;
+    }
+    if (this.activeTab === "distribution") {
+      await this.refreshDistribution(Boolean(cfg.enabled && cfg.repo_url));
+      return true;
+    }
+    await this.refreshFromServer();
+    return true;
   }
 
   _scheduleDeferredRender() {
@@ -1292,12 +1354,16 @@ export class VcsSyncView {
   }
 
   async handleSaveAndSync({ syncImmediately = true, enable = true } = {}) {
-    if (this.busyAction) return;
+    if (this.busyAction) return { saved: false };
     const repo = String(this.draft.repo_url || "").trim();
     if (enable && !repo) {
       Toast.warn("请填写 Git 或 SVN 仓库地址");
-      return;
+      return { saved: false };
     }
+    const prevCfg = this.statusData?.config
+      ? this._nonSecretConfigPayload(this.statusData.config)
+      : null;
+
     this.busyAction = syncImmediately ? "save_sync" : "save";
     this.lastTestResult = null;
     this.render();
@@ -1312,12 +1378,68 @@ export class VcsSyncView {
       const res = await vcsApi.saveConfig(payload);
       this.lastTestResult = null;
       this._applyStatusResponse(res, { forceDraft: true, ackDesktopSync: true });
-      Toast.success(res.message || "版本同步已启用");
+
+      if (prevCfg) {
+        const nextCfg = this._nonSecretConfigPayload(res?.config || payload);
+        const diffFields = [
+          ["enabled", "同步开关", (v) => (v ? "已启用" : "已停用")],
+          ["provider", "仓库类型", (v) => String(v || "git").toUpperCase()],
+          ["repo_url", "仓库地址", (v) => compactRepoLabel(v)],
+          ["branch", "分支", (v) => v || "自动"],
+          ["remote_path", "存放子目录", (v) => v || "仓库根"],
+          ["auth_mode", "认证方式", (v) => v || "none"],
+          ["username", "用户名", (v) => v || "空"],
+          ["auto_sync_enabled", "定时自动保存", (v) => (v ? "开启" : "关闭")],
+          ["auto_commit_interval_minutes", "自动保存间隔", (v) => `${v} 分钟`],
+          ["conflict_strategy", "冲突策略", (v) => v || "merge_newer"],
+          ["auto_pull_on_startup", "启动自动拉取", (v) => (v ? "开启" : "关闭")],
+          ["include_metadata_cache", "同步元数据缓存", (v) => (v ? "开启" : "关闭")],
+          ["ssl_verify", "SSL 校验", (v) => (v ? "开启" : "关闭")],
+          ["cli_path", "命令路径", (v) => v || "自动探测"],
+        ];
+        const details = [];
+        for (const [key, label, fmt] of diffFields) {
+          if (String(prevCfg[key] ?? "") !== String(nextCfg[key] ?? "")) {
+            details.push({
+              label,
+              before: fmt(prevCfg[key]),
+              after: fmt(nextCfg[key]),
+              tone: "accent",
+            });
+          }
+        }
+        if (details.length > 0) {
+          undoHub.push({
+            scopeAppId: "settings",
+            scopeLabel: "系统配置",
+            title: "保存版本同步配置",
+            summary: `${String(nextCfg.provider || "git").toUpperCase()} · ${compactRepoLabel(nextCfg.repo_url)}`,
+            details,
+            undo: async () => {
+              const r = await vcsApi.saveConfig({ ...prevCfg, sync_immediately: false });
+              this._applyStatusResponse(r, { forceDraft: true, ackDesktopSync: true });
+              this.render();
+              this.onChange?.();
+            },
+            redo: async () => {
+              const r = await vcsApi.saveConfig({ ...nextCfg, sync_immediately: false });
+              this._applyStatusResponse(r, { forceDraft: true, ackDesktopSync: true });
+              this.render();
+              this.onChange?.();
+            },
+          });
+        }
+      }
+
+      const okMsg = res.message || (syncImmediately ? "版本同步已启用" : "版本同步配置已保存");
+      Toast.success(okMsg);
       this.onChange?.();
+      return { saved: true, message: okMsg };
     } catch (err) {
       this.lastTestResult = null;
       Toast.error(err.message || "保存配置失败");
       await this.refreshFromServer({ forceDraft: false });
+      return { saved: false };
     } finally {
       this._stopProgressPoller();
       this.busyAction = "";

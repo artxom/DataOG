@@ -23,6 +23,7 @@ import {
   renderBrandMark,
 } from "../core/dom.js";
 import { DESKTOP_APPS, store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { Modal } from "../ui/modal.js";
 import { SidebarResizer } from "../ui/sidebar_resizer.js";
 import { Toast } from "../ui/toast.js";
@@ -141,6 +142,270 @@ export class SettingsView {
     this._unsub?.();
   }
 
+  _getActivePane() {
+    switch (this.activeSection) {
+      case "connections":
+        return this.connectionsPane;
+      case "workspaces":
+      case "workspace":
+        return this.workspacePane;
+      case "vcs_sync":
+        return this.vcsSyncPane;
+      case "knowledge":
+        return this.knowledgePane;
+      case "plugins":
+        return this.pluginsPane;
+      case "updates":
+        return this.updatesPane;
+      case "diagnostics":
+        return this.diagnosticsPane;
+      default:
+        return null;
+    }
+  }
+
+  async onShortcutSave(e) {
+    if (this.activeSection === "llm") {
+      return await this._saveLlmProvider();
+    }
+    const pane = this._getActivePane();
+    if (typeof pane?.onShortcutSave === "function") {
+      return await pane.onShortcutSave(e);
+    }
+    return { saved: true, message: "系统配置已自动保存" };
+  }
+
+  onShortcutEscape(e) {
+    const pane = this._getActivePane();
+    if (typeof pane?.onShortcutEscape === "function") {
+      return Boolean(pane.onShortcutEscape(e));
+    }
+    return false;
+  }
+
+  onShortcutFocusSearch(e) {
+    const pane = this._getActivePane();
+    if (typeof pane?.onShortcutFocusSearch === "function") {
+      return Boolean(pane.onShortcutFocusSearch(e));
+    }
+    return false;
+  }
+
+  async onShortcutRefresh(e) {
+    const pane = this._getActivePane();
+    if (typeof pane?.onShortcutRefresh === "function") {
+      return Boolean(await pane.onShortcutRefresh(e));
+    }
+    if (typeof pane?.refreshFromServer === "function") {
+      await pane.refreshFromServer();
+      return true;
+    }
+    if (this.activeSection === "llm") {
+      const res = await platformApi.listLlmProviders();
+      if (res?.providers) {
+        store.updateLlmState(res.providers, res.available_models);
+        this._syncLlmDraftFromStore();
+      }
+      this.render();
+      return true;
+    }
+    if (this.activeSection === "drivers") {
+      const res = await platformApi.listDrivers();
+      if (res?.drivers) store.updateDrivers(res.drivers);
+      this.render();
+      return true;
+    }
+    if (this.activeSection === "appearance") {
+      const res = await platformApi.getAppearance();
+      if (res?.appearance) store.updateAppearance(res.appearance);
+      this.render();
+      return true;
+    }
+    return false;
+  }
+
+  getShortcutHints() {
+    const pane = this._getActivePane();
+    if (typeof pane?.getShortcutHints === "function") {
+      return pane.getShortcutHints();
+    }
+    const saveLabels = {
+      connections: "保存当前数据库连接",
+      llm: "保存当前 AI 模型配置",
+      vcs_sync: "保存版本同步草稿",
+      knowledge: "保存 Embedding 配置",
+    };
+    const hints = [
+      { combo: "Mod+S", label: saveLabels[this.activeSection] || "确认配置已保存" },
+      { combo: "Mod+Z", label: "撤销外观 / 连接 / AI / 同步 / 智库变更" },
+      { combo: "Alt+R", label: "刷新当前配置分区" },
+    ];
+    if (this.activeSection === "knowledge") {
+      hints.push({ combo: "Mod+F", label: "聚焦知识文档筛选" });
+    }
+    hints.push({ combo: "Escape", label: "返回概览 / 收起折叠 / 最小化" });
+    return hints;
+  }
+
+  _getWallpaperLabel(wpId) {
+    if (wpId === "custom") return "本地图片";
+    return WALLPAPER_PRESETS.find((p) => p.id === wpId)?.label || wpId || "默认壁纸";
+  }
+
+  async _updateAppearanceWithUndo(patch, title, detailItem) {
+    const cur = store.state.appearance || {};
+    const prevPatch = {};
+    let changed = false;
+    for (const [k, v] of Object.entries(patch || {})) {
+      const prevVal = k === "wallpaper_id" ? cur.wallpaper_id || "default" : k === "wallpaper_fit" ? cur.wallpaper_fit || "cover" : cur[k];
+      prevPatch[k] = prevVal;
+      if (prevVal !== v) changed = true;
+    }
+    if (!changed) return;
+    try {
+      const res = await platformApi.updateAppearance(patch);
+      store.updateAppearance(res.appearance);
+      undoHub.push({
+        scopeAppId: "settings",
+        scopeLabel: "系统配置",
+        title,
+        summary: "外观与图标",
+        details: detailItem ? [detailItem] : [],
+        undo: async () => {
+          const r = await platformApi.updateAppearance(prevPatch);
+          store.updateAppearance(r.appearance);
+        },
+        redo: async () => {
+          const r = await platformApi.updateAppearance(patch);
+          store.updateAppearance(r.appearance);
+        },
+      });
+    } catch (err) {
+      Toast.error(err.message);
+    }
+  }
+
+  _buildLlmPayload(extra = {}) {
+    const d = this.llmDraft;
+    if (!d) return { ...extra };
+    const rawCw = String(d.context_window ?? "").trim();
+    const cwNum = rawCw === "" ? 0 : Number(rawCw);
+    return {
+      provider_id: d.provider_id || undefined,
+      name: String(d.name || "").trim(),
+      provider_type: d.provider_type || "OPENAI_COMPATIBLE",
+      enabled: Boolean(d.enabled),
+      base_url: String(d.base_url || "").trim(),
+      api_key: d.api_key || undefined,
+      default_model: String(d.default_model || "").trim(),
+      models: Array.isArray(d.models) ? d.models : [],
+      is_default: Boolean(d.is_default),
+      context_window: Number.isFinite(cwNum) && cwNum >= 0 ? Math.floor(cwNum) : 0,
+      model_tier: d.model_tier || "",
+      ...extra,
+    };
+  }
+
+  _toNonSecretLlmPayload(p) {
+    if (!p) return null;
+    const rawCw = p.extra?.context_window ?? p.context_window ?? 0;
+    const cwNum = Number(rawCw);
+    return {
+      provider_id: p.provider_id,
+      name: p.name || "",
+      provider_type: p.provider_type || "OPENAI_COMPATIBLE",
+      enabled: Boolean(p.enabled),
+      base_url: p.base_url || "",
+      default_model: p.default_model || "",
+      models: [...(p.models || [])],
+      is_default: Boolean(p.is_default),
+      context_window: Number.isFinite(cwNum) && cwNum >= 0 ? Math.floor(cwNum) : 0,
+      model_tier: p.extra?.model_tier ?? p.model_tier ?? "",
+    };
+  }
+
+  async _saveLlmProvider() {
+    if (!this.llmDraft) {
+      this._syncLlmDraftFromStore();
+    }
+    const d = this.llmDraft;
+    if (!d) return { saved: false };
+    try {
+      const payload = this._buildLlmPayload();
+      const prevProv = d.provider_id
+        ? (store.state.llmProviders || []).find((p) => p.provider_id === d.provider_id)
+        : null;
+      const prevNonSecret = prevProv ? this._toNonSecretLlmPayload(prevProv) : null;
+
+      const res = d.provider_id
+        ? await platformApi.updateLlmProvider(d.provider_id, payload)
+        : await platformApi.saveLlmProvider(payload);
+      store.updateLlmState(res.providers, res.available_models);
+      this._syncLlmDraftFromStore(res.provider.provider_id);
+
+      if (prevNonSecret && res?.provider?.provider_id) {
+        const nextNonSecret = this._toNonSecretLlmPayload(res.provider);
+        const diffFields = [
+          ["name", "服务商名称", (v) => v || "未命名"],
+          ["enabled", "启用状态", (v) => (v ? "已启用" : "已停用")],
+          ["is_default", "默认服务商", (v) => (v ? "是" : "否")],
+          ["base_url", "API 地址", (v) => v || "空"],
+          ["default_model", "默认模型", (v) => v || "未指定"],
+          ["context_window", "上下文窗口", (v) => (Number(v) > 0 ? `${v}` : "自动")],
+          ["model_tier", "推理档位", (v) => v || "自动"],
+        ];
+        const details = [];
+        for (const [key, label, fmt] of diffFields) {
+          if (String(prevNonSecret[key] ?? "") !== String(nextNonSecret[key] ?? "")) {
+            details.push({
+              label,
+              before: fmt(prevNonSecret[key]),
+              after: fmt(nextNonSecret[key]),
+              tone: "accent",
+            });
+          }
+        }
+        if ((prevNonSecret.models || []).join(",") !== (nextNonSecret.models || []).join(",")) {
+          details.push({
+            label: "可用模型数",
+            before: `${(prevNonSecret.models || []).length} 个`,
+            after: `${(nextNonSecret.models || []).length} 个`,
+            tone: "neutral",
+          });
+        }
+        if (details.length > 0) {
+          const provId = prevNonSecret.provider_id;
+          undoHub.push({
+            scopeAppId: "settings",
+            scopeLabel: "系统配置",
+            title: `修改 AI 服务商「${nextNonSecret.name || prevNonSecret.name}」`,
+            summary: nextNonSecret.base_url || provId,
+            details,
+            undo: async () => {
+              const r = await platformApi.updateLlmProvider(provId, prevNonSecret);
+              store.updateLlmState(r.providers, r.available_models);
+              this._syncLlmDraftFromStore(provId);
+              this.render();
+            },
+            redo: async () => {
+              const r = await platformApi.updateLlmProvider(provId, nextNonSecret);
+              store.updateLlmState(r.providers, r.available_models);
+              this._syncLlmDraftFromStore(provId);
+              this.render();
+            },
+          });
+        }
+      }
+
+      Toast.success("已保存");
+      this.render();
+      return { saved: true, message: "AI 模型配置已保存" };
+    } catch (err) {
+      Toast.error(err.message);
+      return { saved: false };
+    }
+  }
+
   getHeaderParts() {
     const secTitle = SECTIONS.find((s) => s.id === this.activeSection)?.label || "系统配置";
     store.setAppSummary("settings", secTitle);
@@ -245,14 +510,13 @@ export class SettingsView {
           type: "button",
           className: `wp-swatch ${wpId === p.id ? "is-active" : ""}`,
           style: { backgroundImage: p.bg },
-          onClick: async () => {
-            try {
-              const res = await platformApi.updateAppearance({ wallpaper_id: p.id });
-              store.updateAppearance(res.appearance);
-            } catch (err) {
-              Toast.error(err.message);
-            }
-          },
+          onClick: () =>
+            this._updateAppearanceWithUndo({ wallpaper_id: p.id }, "切换桌面壁纸", {
+              label: "桌面壁纸",
+              before: this._getWallpaperLabel(wpId),
+              after: p.label,
+              tone: "accent",
+            }),
         },
         el("span", { className: "wp-swatch-label", text: p.label })
       )
@@ -270,14 +534,13 @@ export class SettingsView {
               backgroundSize: "cover",
               backgroundPosition: "center",
             },
-            onClick: async () => {
-              try {
-                const res = await platformApi.updateAppearance({ wallpaper_id: "custom" });
-                store.updateAppearance(res.appearance);
-              } catch (err) {
-                Toast.error(err.message);
-              }
-            },
+            onClick: () =>
+              this._updateAppearanceWithUndo({ wallpaper_id: "custom" }, "切换桌面壁纸", {
+                label: "桌面壁纸",
+                before: this._getWallpaperLabel(wpId),
+                after: "本地图片",
+                tone: "accent",
+              }),
           },
           el("span", { className: "wp-swatch-label", text: "本地图片" })
         )
@@ -295,14 +558,13 @@ export class SettingsView {
           type: "button",
           className: `seg-btn ${wpFit === opt.id ? "is-active" : ""}`,
           text: opt.label,
-          onClick: async () => {
-            try {
-              const res = await platformApi.updateAppearance({ wallpaper_fit: opt.id });
-              store.updateAppearance(res.appearance);
-            } catch (err) {
-              Toast.error(err.message);
-            }
-          },
+          onClick: () =>
+            this._updateAppearanceWithUndo({ wallpaper_fit: opt.id }, "调整壁纸适配模式", {
+              label: "壁纸显示",
+              before: wpFit === "contain" ? "适应" : "铺满",
+              after: opt.label,
+              tone: "accent",
+            }),
         })
       )
     );
@@ -434,19 +696,25 @@ export class SettingsView {
     if (!this.llmDraft && providers.length) {
       this._syncLlmDraftFromStore();
     }
-    const d = this.llmDraft || {
-      provider_id: "",
-      name: "新服务商",
-      provider_type: "OPENAI_COMPATIBLE",
-      enabled: true,
-      base_url: "https://api.openai.com/v1",
-      api_key: "",
-      has_api_key: false,
-      api_key_masked: "",
-      default_model: "",
-      models: [],
-      is_default: false,
-    };
+    if (!this.llmDraft) {
+      this.llmDraft = {
+        provider_id: "",
+        name: "新服务商",
+        provider_type: "OPENAI_COMPATIBLE",
+        enabled: true,
+        base_url: "https://api.openai.com/v1",
+        api_key: "",
+        has_api_key: false,
+        api_key_masked: "",
+        default_model: "",
+        models: [],
+        is_default: false,
+        context_window: "",
+        model_tier: "",
+        model_probes: {},
+      };
+    }
+    const d = this.llmDraft;
     const isBuiltin = ["deepseek", "gemini", "custom"].includes(d.provider_id);
 
     const providerList = el(
@@ -509,24 +777,7 @@ export class SettingsView {
       })
     );
 
-    const buildPayload = (extra = {}) => {
-      const rawCw = String(d.context_window ?? "").trim();
-      const cwNum = rawCw === "" ? 0 : Number(rawCw);
-      return {
-        provider_id: d.provider_id || undefined,
-        name: d.name.trim(),
-        provider_type: d.provider_type,
-        enabled: Boolean(d.enabled),
-        base_url: d.base_url.trim(),
-        api_key: d.api_key || undefined,
-        default_model: d.default_model.trim(),
-        models: d.models,
-        is_default: Boolean(d.is_default),
-        context_window: Number.isFinite(cwNum) && cwNum >= 0 ? Math.floor(cwNum) : 0,
-        model_tier: d.model_tier || "",
-        ...extra,
-      };
-    };
+    const buildPayload = (extra = {}) => this._buildLlmPayload(extra);
 
     const modelChips = (d.models || []).map((m) =>
       el(
@@ -818,19 +1069,7 @@ export class SettingsView {
           type: "button",
           className: "mac-btn mac-btn-primary",
           text: "保存配置",
-          onClick: async () => {
-            try {
-              const res = d.provider_id
-                ? await platformApi.updateLlmProvider(d.provider_id, buildPayload())
-                : await platformApi.saveLlmProvider(buildPayload());
-              store.updateLlmState(res.providers, res.available_models);
-              this._syncLlmDraftFromStore(res.provider.provider_id);
-              Toast.success("已保存");
-              this.render();
-            } catch (err) {
-              Toast.error(err.message);
-            }
-          },
+          onClick: () => this._saveLlmProvider(),
         })
       )
     );

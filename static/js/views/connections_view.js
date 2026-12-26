@@ -5,6 +5,7 @@
 import { platformApi } from "../core/platform_api.js";
 import { badge, clearEl, el, formatBytes, pickLocalFile, statusDot } from "../core/dom.js";
 import { store } from "../core/state.js";
+import { undoHub } from "../core/undo_hub.js";
 import { Modal } from "../ui/modal.js";
 import { Toast } from "../ui/toast.js";
 
@@ -27,7 +28,59 @@ export class ConnectionsView {
     this.onChange = onChange;
     this.editingId = "";
     this.formState = this._emptyForm();
+    this._baselineFormSnap = this._serializeFormWithoutSecret(this.formState);
     this.root = el("div", { className: "mac-section" });
+  }
+
+  _serializeFormWithoutSecret(form) {
+    const { password: _pwd, ...rest } = form || {};
+    return JSON.stringify(rest);
+  }
+
+  _hasFormEdits() {
+    if (this.formState?.password) return true;
+    return this._serializeFormWithoutSecret(this.formState) !== this._baselineFormSnap;
+  }
+
+  _nonSecretProfilePayload(prof) {
+    if (!prof) return null;
+    return {
+      connection_id: prof.connection_id,
+      name: prof.name || "",
+      driver_track: prof.driver_track || "NATIVE",
+      db_type: prof.db_type || "DWS",
+      host: prof.host || "",
+      port: Number(prof.port || 0),
+      dbname: prof.dbname || "",
+      default_schema: prof.default_schema || "",
+      user: prof.user || "",
+      sslmode: prof.sslmode || "prefer",
+      auth_mode: prof.auth_mode || "LDAP",
+      sqlite_path: prof.sqlite_path || "",
+      jdbc_driver_id: prof.jdbc_driver_id || "",
+      jdbc_url: prof.jdbc_url || "",
+      jdbc_driver_class: prof.jdbc_driver_class || "",
+      ignored_schemas: Array.isArray(prof.ignored_schemas) ? [...prof.ignored_schemas] : [],
+      auto_refresh_metadata: false,
+    };
+  }
+
+  async onShortcutSave() {
+    return await this._handleSave();
+  }
+
+  async onShortcutRefresh() {
+    try {
+      const res = await platformApi.listConnections();
+      if (res?.connections) {
+        store.updateConnections(res.connections);
+      }
+      this.render();
+      return true;
+    } catch (err) {
+      Toast.error(err.message || "刷新连接列表失败");
+      return false;
+    }
   }
 
   _emptyForm() {
@@ -55,9 +108,40 @@ export class ConnectionsView {
     };
   }
 
-  resetToNew() {
+  resetToNew({ recordUndo = false } = {}) {
+    if (recordUndo && this._hasFormEdits()) {
+      const prevEditingId = this.editingId;
+      const prevForm = { ...this.formState };
+      const prevBaseline = this._baselineFormSnap;
+      const labelName = prevForm.name || prevForm.host || prevForm.sqlite_path || "未命名连接";
+      undoHub.push({
+        scopeAppId: "settings",
+        scopeLabel: "系统配置",
+        title: "清空连接编辑草稿",
+        summary: labelName,
+        details: [
+          {
+            label: "连接表单",
+            before: prevEditingId ? `编辑「${labelName}」` : `草稿「${labelName}」`,
+            after: "空白新建表单",
+            tone: "warn",
+          },
+        ],
+        undo: async () => {
+          this.editingId = prevEditingId;
+          this.formState = { ...prevForm };
+          this._baselineFormSnap = prevBaseline;
+          this.render();
+        },
+        redo: async () => {
+          this.resetToNew({ recordUndo: false });
+          this.render();
+        },
+      });
+    }
     this.editingId = "";
     this.formState = this._emptyForm();
+    this._baselineFormSnap = this._serializeFormWithoutSecret(this.formState);
   }
 
   _getTemplates() {
@@ -125,6 +209,7 @@ export class ConnectionsView {
       has_saved_password: Boolean(prof.has_saved_password),
       credential_status: prof.credential_status || "BOUND",
     };
+    this._baselineFormSnap = this._serializeFormWithoutSecret(this.formState);
     this.render();
   }
 
@@ -180,13 +265,79 @@ export class ConnectionsView {
   }
 
   async _handleSave(e) {
-    e.preventDefault();
+    e?.preventDefault?.();
     try {
       const payload = this._buildPayload();
+      const prevProf = this.editingId
+        ? (store.state.connections || []).find((c) => c.connection_id === this.editingId)
+        : null;
+      const prevNonSecret = prevProf ? this._nonSecretProfilePayload(prevProf) : null;
+
       const res = this.editingId
         ? await platformApi.updateConnection(this.editingId, payload)
         : await platformApi.saveConnection(payload);
       store.updateConnections(res.connections, res.catalog_tree, res.connection?.connection_id);
+
+      if (prevNonSecret && res?.connection?.connection_id) {
+        const nextNonSecret = this._nonSecretProfilePayload(res.connection);
+        const diffFields = [
+          ["name", "名称"],
+          ["db_type", "类型"],
+          ["host", "主机"],
+          ["port", "端口"],
+          ["dbname", "数据库"],
+          ["default_schema", "默认 Schema"],
+          ["user", "用户名"],
+          ["jdbc_url", "JDBC URL"],
+          ["jdbc_driver_class", "Driver 类名"],
+          ["sqlite_path", "SQLite 路径"],
+          ["auth_mode", "认证模式"],
+        ];
+        const details = [];
+        for (const [k, label] of diffFields) {
+          const bv = String(prevNonSecret[k] ?? "");
+          const av = String(nextNonSecret[k] ?? "");
+          if (bv !== av) {
+            details.push({ label, before: bv || "空", after: av || "空", tone: "accent" });
+          }
+        }
+        const prevIgn = (prevNonSecret.ignored_schemas || []).join(", ");
+        const nextIgn = (nextNonSecret.ignored_schemas || []).join(", ");
+        if (prevIgn !== nextIgn) {
+          details.push({ label: "忽略 Schema", before: prevIgn || "无", after: nextIgn || "无", tone: "neutral" });
+        }
+        if (details.length > 0) {
+          const connId = prevNonSecret.connection_id;
+          const summary =
+            nextNonSecret.db_type === "SQLITE"
+              ? nextNonSecret.sqlite_path || nextNonSecret.name
+              : nextNonSecret.driver_track === "JDBC"
+              ? nextNonSecret.jdbc_url || nextNonSecret.name
+              : `${nextNonSecret.host}:${nextNonSecret.port}/${nextNonSecret.dbname}`;
+          undoHub.push({
+            scopeAppId: "settings",
+            scopeLabel: "系统配置",
+            title: `修改连接「${nextNonSecret.name || prevNonSecret.name}」`,
+            summary,
+            details,
+            undo: async () => {
+              const r = await platformApi.updateConnection(connId, prevNonSecret);
+              store.updateConnections(r.connections, r.catalog_tree, r.connection?.connection_id);
+              if (r.connection) this.loadProfile(r.connection);
+              else this.render();
+              this.onChange?.();
+            },
+            redo: async () => {
+              const r = await platformApi.updateConnection(connId, nextNonSecret);
+              store.updateConnections(r.connections, r.catalog_tree, r.connection?.connection_id);
+              if (r.connection) this.loadProfile(r.connection);
+              else this.render();
+              this.onChange?.();
+            },
+          });
+        }
+      }
+
       if (res.warning) Toast.warn(res.warning);
       else Toast.success("连接已保存");
       if (res.connection) {
@@ -195,8 +346,10 @@ export class ConnectionsView {
         this.render();
       }
       this.onChange?.();
+      return { saved: true, message: "连接已保存" };
     } catch (err) {
       Toast.error(err.message);
+      return { saved: false };
     }
   }
 
@@ -321,7 +474,7 @@ export class ConnectionsView {
               className: "mac-btn mac-btn-sm",
               text: "+ 新建",
               onClick: () => {
-                this.resetToNew();
+                this.resetToNew({ recordUndo: true });
                 this.render();
               },
             })
