@@ -189,6 +189,8 @@ class WorkspaceCreatePayload(BaseModel):
     description: str = Field(default="", max_length=240)
     clone_from_workspace_id: Optional[str] = None
     switch_immediately: bool = True
+    force: bool = False
+    force_when_busy: bool = False
 
 
 class WorkspaceUpdatePayload(BaseModel):
@@ -196,10 +198,17 @@ class WorkspaceUpdatePayload(BaseModel):
     description: Optional[str] = Field(default=None, max_length=240)
 
 
+class WorkspaceSwitchPayload(BaseModel):
+    force: bool = False
+    force_when_busy: bool = False
+
+
 class WorkspaceMergeExecutePayload(BaseModel):
     merge_token: str = Field(..., min_length=24, max_length=64)
     selected_modules: List[str] = Field(default_factory=list)
     strategy: str = Field(default="supplement")
+    force: bool = False
+    force_when_busy: bool = False
 
 
 class KnowledgeTextDocPayload(BaseModel):
@@ -286,6 +295,13 @@ class VcsSyncConfigPayload(BaseModel):
     ssl_verify: Optional[bool] = None
     cli_path: Optional[str] = None
     sync_immediately: bool = False
+    force: bool = False
+    force_when_busy: bool = False
+
+
+class VcsSyncRequest(BaseModel):
+    force: bool = False
+    force_when_busy: bool = False
 
 
 class VcsSyncTestPayload(BaseModel):
@@ -305,12 +321,21 @@ class VcsSyncTestPayload(BaseModel):
 class VcsSyncCommitPayload(BaseModel):
     message: str = Field(default="", max_length=240)
     force: bool = True
+    force_when_busy: bool = False
+
+
+VcsCommitRequest = VcsSyncCommitPayload
 
 
 class VcsSyncRollbackPayload(BaseModel):
     revision: str = Field(..., min_length=1, max_length=64)
     push_as_new_commit: bool = True
     message: str = Field(default="", max_length=240)
+    force: bool = False
+    force_when_busy: bool = False
+
+
+VcsRollbackRequest = VcsSyncRollbackPayload
 
 
 class VcsSyncDetectToolPayload(BaseModel):

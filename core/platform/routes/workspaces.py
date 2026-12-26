@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Optional
+from typing import Any, Dict, Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, Query, Response, UploadFile
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -15,6 +15,7 @@ from core.platform.http_utils import json_error as _err
 from core.platform.schemas import (
     WorkspaceCreatePayload,
     WorkspaceMergeExecutePayload,
+    WorkspaceSwitchPayload,
     WorkspaceUpdatePayload,
 )
 from core.platform.storage_paths import redact_private_storage_paths
@@ -40,6 +41,58 @@ def _safe_workspace_err(
     return _err(msg, status_code)
 
 
+def _check_workspace_activity_guard(
+    ctx: PlatformContext,
+    *,
+    force: bool = False,
+) -> Optional[JSONResponse]:
+    """在执行工作区热切换/导入覆盖/合并前拦截运行中的活动任务（手动操作使用 include_cooldown=False）."""
+    if force:
+        return None
+    activity_hub = getattr(ctx, "activity_hub", None)
+    if activity_hub is None:
+        return None
+    has_fn = getattr(activity_hub, "has_blocking_activity", None)
+    get_sum = getattr(activity_hub, "get_blocking_summary", None)
+    is_busy = False
+    summary: Dict[str, Any] = {}
+    try:
+        if callable(has_fn):
+            is_busy = bool(has_fn(exclude_categories={"vcs_sync"}, include_cooldown=False))
+            if is_busy and callable(get_sum):
+                raw = get_sum(exclude_categories={"vcs_sync"}, include_cooldown=False)
+                if isinstance(raw, dict):
+                    summary = raw
+        elif callable(get_sum):
+            raw = get_sum(exclude_categories={"vcs_sync"}, include_cooldown=False)
+            if isinstance(raw, dict):
+                summary = raw
+                is_busy = bool(raw.get("busy")) or int(raw.get("blocking_count") or 0) > 0
+    except Exception:
+        return None
+    if not is_busy:
+        return None
+    items = [dict(it) for it in (summary.get("items") or []) if isinstance(it, dict)]
+    cnt = int(summary.get("blocking_count") or len(items) or 1)
+    reason = str(summary.get("reason") or "").strip()
+    reason_suffix = f"（{reason}）" if reason else ""
+    msg = redact_private_storage_paths(
+        f"当前有 {cnt} 项运行中任务{reason_suffix}，切换或修改工作区将重置应用现场；如需继续请确认强制执行。",
+        ctx=ctx,
+    )
+    return JSONResponse(
+        status_code=409,
+        content={
+            "ok": False,
+            "error": msg,
+            "detail": msg,
+            "code": "ACTIVE_TASKS_RUNNING",
+            "blocking_count": cnt,
+            "active_tasks": items,
+        },
+    )
+
+
 @router.get("/workspaces")
 def api_list_workspaces(ctx: PlatformContext = Depends(get_platform_context)):
     return {
@@ -55,6 +108,12 @@ def api_create_workspace(
     payload: WorkspaceCreatePayload,
     ctx: PlatformContext = Depends(get_platform_context),
 ):
+    if payload.switch_immediately:
+        blocked = _check_workspace_activity_guard(
+            ctx, force=bool(payload.force or payload.force_when_busy)
+        )
+        if blocked is not None:
+            return blocked
     try:
         created = ctx.workspace_hub.create_workspace(
             name=payload.name,
@@ -104,8 +163,18 @@ def api_update_workspace(
 @router.post("/workspaces/{workspace_id}/switch")
 def api_switch_workspace(
     workspace_id: str,
+    payload: Optional[WorkspaceSwitchPayload] = Body(default=None),
+    force: bool = Query(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
+    eff_force = bool(
+        force
+        or (payload.force if payload is not None else False)
+        or (payload.force_when_busy if payload is not None else False)
+    )
+    blocked = _check_workspace_activity_guard(ctx, force=eff_force)
+    if blocked is not None:
+        return blocked
     try:
         active = ctx.workspace_hub.switch_workspace(workspace_id)
         return {
@@ -175,8 +244,13 @@ async def api_import_workspace_as_new(
     name: str = Form(default=""),
     description: str = Form(default=""),
     switch_immediately: bool = Form(default=True),
+    force: bool = Form(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
+    if switch_immediately:
+        blocked = _check_workspace_activity_guard(ctx, force=bool(force))
+        if blocked is not None:
+            return blocked
     try:
         raw_bytes = await file.read()
         res = await run_in_threadpool(
@@ -219,8 +293,13 @@ async def api_inspect_workspace_merge(
 @router.post("/workspaces/merge/execute")
 async def api_execute_workspace_merge(
     payload: WorkspaceMergeExecutePayload,
+    force: bool = Query(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
+    eff_force = bool(force or payload.force or payload.force_when_busy)
+    blocked = _check_workspace_activity_guard(ctx, force=eff_force)
+    if blocked is not None:
+        return blocked
     try:
         res = await run_in_threadpool(
             ctx.workspace_hub.execute_merge,

@@ -209,6 +209,31 @@ def _format_stats_brief(stats: Dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
+class ActiveTasksBlockingError(RuntimeError):
+    """当前存在运行中的任务，为保护工作现场而拦截手动同步/提交/回退操作."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        blocking_count: int = 0,
+        active_tasks: Optional[Sequence[Dict[str, Any]]] = None,
+        reason: str = "",
+    ) -> None:
+        self.blocking_count = max(0, int(blocking_count or 0))
+        self.active_tasks = [dict(it) for it in (active_tasks or ()) if isinstance(it, dict)]
+        self.reason = str(reason or "").strip()
+        if not message:
+            count_txt = self.blocking_count or len(self.active_tasks) or 1
+            reason_suffix = f"（{self.reason}）" if self.reason else ""
+            message = (
+                f"当前有 {count_txt} 项运行中任务{reason_suffix}，"
+                f"为避免打断任务现场已暂停本次操作；如需继续请确认强制执行。"
+            )
+        self.message = str(message)
+        super().__init__(self.message)
+
+
 class VcsSyncHub:
     """管理 Git / SVN 配置、工作区自动发现、15 分钟定时自动保存、强制提交与版本回退."""
 
@@ -222,11 +247,13 @@ class VcsSyncHub:
         auto_start: bool = True,
         update_hub: Optional[Any] = None,
         plugin_hub: Optional[Any] = None,
+        activity_hub: Optional[Any] = None,
     ) -> None:
         self.store = store
         self.workspace_hub = workspace_hub
         self.update_hub = update_hub
         self.plugin_hub = plugin_hub
+        self.activity_hub = activity_hub
         self.vcs_dir = os.path.realpath(os.path.abspath(vcs_dir))
         self.tmp_dir = os.path.realpath(os.path.abspath(tmp_dir))
 
@@ -242,14 +269,305 @@ class VcsSyncHub:
         self._startup_sync_pending = False
         self._next_auto_sync_mono: Optional[float] = None
         self._next_auto_sync_wall: str = ""
+        self._deferred_auto_sync: bool = False
+        self._deferred_since: Optional[str] = None
+        self._deferred_trigger: Optional[str] = None
+        self._deferred_reason: str = ""
+        self._deferred_blocking_count: int = 0
+        self._deferred_tasks: List[Dict[str, Any]] = []
+        self._last_has_local_changes: bool = False
         # 测试钩子：允许单元测试覆写秒级周期以极速验证自动保存调度
         self._interval_seconds_override: Optional[float] = None
         self._poll_sleep_sec: float = 2.0
+
+        self._attach_activity_idle_listener(self.activity_hub)
 
         cfg = self._load_config()
         if auto_start and cfg.get("enabled") and cfg.get("repo_url"):
             self._startup_sync_pending = bool(cfg.get("auto_pull_on_startup", True))
             self._ensure_worker_started()
+
+    def set_activity_hub(self, activity_hub: Optional[Any]) -> None:
+        """延迟绑定或替换 ActivityHub（供上下文装配与单元测试使用）."""
+        self.activity_hub = activity_hub
+        self._attach_activity_idle_listener(activity_hub)
+
+    def _attach_activity_idle_listener(self, activity_hub: Optional[Any]) -> None:
+        if activity_hub is None:
+            return
+        add_fn = getattr(activity_hub, "add_idle_listener", None)
+        if callable(add_fn):
+            try:
+                add_fn(self._on_activity_idle)
+            except Exception:
+                pass
+
+    def _activity_category_scope(self, category: str = "vcs_sync"):
+        hub = self.activity_hub
+        if hub is not None:
+            fn = getattr(hub, "category_scope", None)
+            if callable(fn):
+                return fn(category)
+        return contextlib.nullcontext()
+
+    def _query_blocking_activity(self, *, include_cooldown: bool) -> Dict[str, Any]:
+        """按 duck-typed 协议查询运行中任务守护摘要（永不将 vcs_sync 自身视为阻塞）."""
+        empty: Dict[str, Any] = {
+            "busy": False,
+            "in_cooldown": False,
+            "cooldown_remaining_sec": 0.0,
+            "blocking_count": 0,
+            "reason": "",
+            "items": [],
+        }
+        hub = self.activity_hub
+        if hub is None:
+            return empty
+        has_fn = getattr(hub, "has_blocking_activity", None)
+        get_sum = getattr(hub, "get_blocking_summary", None)
+        try:
+            if callable(has_fn):
+                is_busy = bool(
+                    has_fn(
+                        exclude_categories={"vcs_sync"},
+                        include_cooldown=include_cooldown,
+                    )
+                )
+                if not is_busy:
+                    return empty
+                if callable(get_sum):
+                    raw = get_sum(
+                        exclude_categories={"vcs_sync"},
+                        include_cooldown=include_cooldown,
+                    )
+                    if isinstance(raw, dict):
+                        items = [dict(it) for it in (raw.get("items") or []) if isinstance(it, dict)]
+                        cnt = int(raw.get("blocking_count") or len(items) or 0)
+                        in_cd = bool(raw.get("in_cooldown"))
+                        return {
+                            "busy": True,
+                            "in_cooldown": in_cd,
+                            "cooldown_remaining_sec": float(raw.get("cooldown_remaining_sec") or 0.0),
+                            "blocking_count": cnt,
+                            "reason": str(
+                                raw.get("reason")
+                                or ("任务刚结束，等待空闲稳定" if in_cd else "检测到运行中任务")
+                            ),
+                            "items": items,
+                        }
+                return {
+                    "busy": True,
+                    "in_cooldown": False,
+                    "cooldown_remaining_sec": 0.0,
+                    "blocking_count": 1,
+                    "reason": "检测到运行中任务",
+                    "items": [],
+                }
+            if callable(get_sum):
+                raw = get_sum(
+                    exclude_categories={"vcs_sync"},
+                    include_cooldown=include_cooldown,
+                )
+                if isinstance(raw, dict):
+                    items = [dict(it) for it in (raw.get("items") or []) if isinstance(it, dict)]
+                    cnt = int(raw.get("blocking_count") or len(items) or 0)
+                    in_cd = bool(raw.get("in_cooldown"))
+                    busy = bool(raw.get("busy")) or cnt > 0 or (include_cooldown and in_cd)
+                    if not busy:
+                        return empty
+                    return {
+                        "busy": True,
+                        "in_cooldown": in_cd,
+                        "cooldown_remaining_sec": float(raw.get("cooldown_remaining_sec") or 0.0),
+                        "blocking_count": cnt,
+                        "reason": str(
+                            raw.get("reason")
+                            or ("任务刚结束，等待空闲稳定" if in_cd else "检测到运行中任务")
+                        ),
+                        "items": items,
+                    }
+        except Exception:
+            return empty
+        return empty
+
+    def _get_blocking_for_auto(self) -> Dict[str, Any]:
+        return self._query_blocking_activity(include_cooldown=True)
+
+    def _get_blocking_for_manual(self) -> Dict[str, Any]:
+        return self._query_blocking_activity(include_cooldown=False)
+
+    def _guard_manual_action(self, *, force: bool = False) -> None:
+        if force:
+            return
+        blocking = self._get_blocking_for_manual()
+        if blocking["busy"]:
+            raise ActiveTasksBlockingError(
+                blocking_count=blocking["blocking_count"],
+                active_tasks=blocking["items"],
+                reason=blocking["reason"],
+            )
+
+    def _record_deferred_locked(
+        self,
+        *,
+        trigger: str,
+        blocking_info: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        items = [dict(it) for it in (blocking_info.get("items") or [])[:5] if isinstance(it, dict)]
+        cnt = int(blocking_info.get("blocking_count") or len(items) or 0)
+        in_cd = bool(blocking_info.get("in_cooldown"))
+        reason = str(blocking_info.get("reason") or "").strip()
+        if not reason:
+            if items:
+                titles = [
+                    str(it.get("title") or it.get("source_label") or it.get("source") or "运行任务")
+                    for it in items[:2]
+                ]
+                reason = "、".join(titles)
+            elif in_cd:
+                reason = "任务刚结束，等待空闲稳定"
+            else:
+                reason = "检测到运行中任务"
+
+        if not self._deferred_auto_sync:
+            self._deferred_since = _now_str()
+        self._deferred_auto_sync = True
+        norm_trig = "startup" if trigger == "startup" else "auto"
+        if self._deferred_trigger != "startup" or norm_trig == "startup":
+            self._deferred_trigger = norm_trig
+        self._deferred_reason = reason
+        self._deferred_blocking_count = cnt
+        self._deferred_tasks = items
+        return {
+            "deferred_due_to_activity": True,
+            "deferred_since": self._deferred_since,
+            "deferred_trigger": self._deferred_trigger,
+            "deferred_reason": self._deferred_reason,
+            "deferred_blocking_count": self._deferred_blocking_count,
+            "deferred_tasks": [dict(it) for it in self._deferred_tasks],
+        }
+
+    def _record_deferred(self, *, trigger: str, blocking_info: Dict[str, Any]) -> Dict[str, Any]:
+        with self._state_lock:
+            return self._record_deferred_locked(trigger=trigger, blocking_info=blocking_info)
+
+    def _clear_deferred_locked(self) -> None:
+        self._deferred_auto_sync = False
+        self._deferred_since = None
+        self._deferred_trigger = None
+        self._deferred_reason = ""
+        self._deferred_blocking_count = 0
+        self._deferred_tasks = []
+
+    def _clear_deferred(self) -> None:
+        with self._state_lock:
+            self._clear_deferred_locked()
+
+    def _deferred_snapshot_locked(self, cfg: Dict[str, Any], local_rb_rev: str) -> Dict[str, Any]:
+        active = bool(self._deferred_auto_sync) and bool(cfg.get("enabled")) and not local_rb_rev
+        return {
+            "deferred_due_to_activity": active,
+            "deferred_since": self._deferred_since if active else None,
+            "deferred_trigger": self._deferred_trigger if active else None,
+            "deferred_reason": self._deferred_reason if active else "",
+            "deferred_blocking_count": int(self._deferred_blocking_count) if active else 0,
+            "deferred_tasks": [dict(it) for it in self._deferred_tasks] if active else [],
+        }
+
+    def _on_activity_idle(self) -> None:
+        """ActivityHub 广播全部任务空闲且冷却完毕：立即唤醒调度线程补跑被延后的同步."""
+        should_wake = False
+        with self._state_lock:
+            if self._worker_thread is not None and (
+                self._deferred_auto_sync or self._startup_sync_pending
+            ):
+                should_wake = True
+        if should_wake and not self._stop_event.is_set():
+            self._wake_event.set()
+
+    def _make_deferred_sync_result(
+        self,
+        *,
+        trigger: str,
+        blocking: Dict[str, Any],
+        st: Dict[str, Any],
+        provider: str,
+    ) -> Dict[str, Any]:
+        snap = self._record_deferred(trigger=trigger, blocking_info=blocking)
+        cnt = int(snap["deferred_blocking_count"] or 0)
+        reason = str(snap["deferred_reason"] or "")
+        if cnt > 0:
+            msg = (
+                f"检测到 {cnt} 项运行中任务（{reason}），已延后自动同步，空闲后自动补同步"
+                if reason
+                else f"检测到 {cnt} 项运行中任务，已延后自动同步，空闲后自动补同步"
+            )
+        else:
+            msg = (
+                f"自动同步已安全延后（{reason}），空闲后自动补同步"
+                if reason
+                else "自动同步已安全延后，空闲后自动补同步"
+            )
+        cur_rev = str(st.get("last_synced_revision") or "")
+        return {
+            "ok": True,
+            "action": "deferred_busy",
+            "deferred": True,
+            "changed": False,
+            "workspace_changed": False,
+            "pushed": False,
+            "revision": cur_rev,
+            "short_revision": format_short_revision(cur_rev, provider),
+            "tracked_rel_path": str(st.get("tracked_rel_path") or ""),
+            "blocking_count": cnt,
+            "active_tasks": list(snap["deferred_tasks"]),
+            "reason": reason,
+            "message": msg,
+        }
+
+    def _check_auto_defer_gate(
+        self,
+        *,
+        trigger: str,
+        force_commit: bool,
+        st: Dict[str, Any],
+        provider: str,
+    ) -> Optional[Dict[str, Any]]:
+        if trigger not in ("auto", "startup") or force_commit:
+            return None
+        blocking = self._get_blocking_for_auto()
+        if not blocking["busy"]:
+            return None
+        return self._make_deferred_sync_result(
+            trigger=trigger,
+            blocking=blocking,
+            st=st,
+            provider=provider,
+        )
+
+    def get_guard_summary(self) -> Dict[str, Any]:
+        """供 ActivityHub 与前端活动监视器读取的轻量零网络 VCS 自动同步守护摘要."""
+        cfg = self._load_config()
+        st = self._load_state()
+        local_rb_rev = str(st.get("local_rollback_revision") or "").strip()
+        with self._state_lock:
+            busy = self._busy
+            cur_op = self._current_op
+            deferred_snap = self._deferred_snapshot_locked(cfg, local_rb_rev)
+            next_wall = (
+                self._next_auto_sync_wall
+                if cfg.get("enabled") and cfg.get("auto_sync_enabled") and not local_rb_rev
+                else ""
+            )
+        return {
+            "enabled": bool(cfg.get("enabled") and cfg.get("repo_url")),
+            "auto_sync_enabled": bool(cfg.get("auto_sync_enabled", True)),
+            "busy": bool(busy),
+            "current_op": str(cur_op or ""),
+            **deferred_snap,
+            "next_auto_sync_at": next_wall,
+            "last_synced_revision": str(st.get("last_synced_revision") or ""),
+        }
 
     # =========================================================================
     # 配置与状态持久化（严格归属 Layer 2 私有库 app_meta，绝不进入 .dataog.db）
@@ -356,6 +674,12 @@ class VcsSyncHub:
         provider = normalize_provider(str(cfg.get("provider") or "git"))
         repo_url = validate_repo_url(str(cfg.get("repo_url") or ""), provider)
         wt_dir = self._worktree_dir_for(provider, repo_url)
+        pid_hooks = None
+        if self.activity_hub is not None:
+            reg_fn = getattr(self.activity_hub, "register_vcs_pid", None)
+            unreg_fn = getattr(self.activity_hub, "unregister_pid", None)
+            if callable(reg_fn) or callable(unreg_fn):
+                pid_hooks = (reg_fn, unreg_fn)
         common_kwargs = dict(
             repo_url=repo_url,
             worktree_dir=wt_dir,
@@ -368,6 +692,7 @@ class VcsSyncHub:
             ssl_verify=bool(cfg.get("ssl_verify", True)),
             cli_path=str(cfg.get("cli_path") or ""),
             extra_redact_paths=(self.vcs_dir, self.tmp_dir),
+            pid_hooks=pid_hooks,
         )
         return GitBackend(**common_kwargs) if provider == "git" else SvnBackend(**common_kwargs)
 
@@ -524,6 +849,7 @@ class VcsSyncHub:
                             cfg_recheck = self._load_config()
                             if not cfg_recheck.get("enabled") or not cfg_recheck.get("repo_url"):
                                 self._startup_sync_pending = False
+                                self._clear_deferred_locked()
                                 self._next_auto_sync_mono = None
                                 self._next_auto_sync_wall = ""
                                 if self._worker_thread is cur_thread:
@@ -531,19 +857,45 @@ class VcsSyncHub:
                                 return
                             cfg = cfg_recheck
 
+                    st = self._load_state()
+                    local_rb_rev = str(st.get("local_rollback_revision") or "").strip()
+
+                    # 本地回退审阅态优先级最高：严格暂停一切后台自动同步与延迟补同步
+                    if local_rb_rev:
+                        with self._state_lock:
+                            self._clear_deferred_locked()
+                            self._startup_sync_pending = False
+                        self._wake_event.wait(timeout=self._poll_sleep_sec)
+                        self._wake_event.clear()
+                        continue
+
                     run_startup = False
                     with self._state_lock:
                         if self._startup_sync_pending:
                             run_startup = True
 
                     if run_startup:
+                        blocking = self._get_blocking_for_auto()
+                        if blocking["busy"]:
+                            # 保留 _startup_sync_pending，待全部任务空闲+冷却结束由 _on_activity_idle 立即唤醒补跑
+                            self._record_deferred(trigger="startup", blocking_info=blocking)
+                            self._wake_event.wait(timeout=self._poll_sleep_sec)
+                            self._wake_event.clear()
+                            continue
+
+                        deferred_mid_sync = False
                         try:
-                            self.sync_now(trigger="startup")
+                            res = self.sync_now(trigger="startup")
+                            deferred_mid_sync = bool(isinstance(res, dict) and res.get("deferred"))
                         except Exception:
                             pass
-                        finally:
-                            with self._state_lock:
-                                self._startup_sync_pending = False
+                        if deferred_mid_sync:
+                            self._wake_event.wait(timeout=self._poll_sleep_sec)
+                            self._wake_event.clear()
+                            continue
+                        with self._state_lock:
+                            self._startup_sync_pending = False
+                            self._clear_deferred_locked()
                         self._schedule_next_auto_sync()
                         continue
 
@@ -551,22 +903,43 @@ class VcsSyncHub:
                         with self._state_lock:
                             self._next_auto_sync_mono = None
                             self._next_auto_sync_wall = ""
+                            self._clear_deferred_locked()
                         self._wake_event.wait(timeout=self._poll_sleep_sec)
                         self._wake_event.clear()
                         continue
 
                     with self._state_lock:
+                        deferred_pending = bool(self._deferred_auto_sync)
+                        deferred_trig = self._deferred_trigger or "auto"
                         target_mono = self._next_auto_sync_mono
-                        if target_mono is None:
+                        if target_mono is None and not deferred_pending:
                             self._schedule_next_auto_sync_locked(cfg)
                             target_mono = self._next_auto_sync_mono
 
                     now_mono = time.monotonic()
-                    if target_mono is not None and now_mono >= target_mono:
+                    due_now = deferred_pending or (target_mono is not None and now_mono >= target_mono)
+                    if due_now:
+                        trig = deferred_trig if deferred_pending else "auto"
+                        blocking = self._get_blocking_for_auto()
+                        if blocking["busy"]:
+                            # 绝不将 _next_auto_sync_mono 推迟 15 分钟：标记延后，空闲后即刻补同步
+                            self._record_deferred(trigger=trig, blocking_info=blocking)
+                            self._wake_event.wait(timeout=self._poll_sleep_sec)
+                            self._wake_event.clear()
+                            continue
+
+                        deferred_mid_sync = False
                         try:
-                            self.sync_now(trigger="auto")
+                            res = self.sync_now(trigger=trig)
+                            deferred_mid_sync = bool(isinstance(res, dict) and res.get("deferred"))
                         except Exception:
                             pass
+                        if deferred_mid_sync:
+                            self._wake_event.wait(timeout=self._poll_sleep_sec)
+                            self._wake_event.clear()
+                            continue
+                        with self._state_lock:
+                            self._clear_deferred_locked()
                         self._schedule_next_auto_sync()
                         continue
 
@@ -606,17 +979,25 @@ class VcsSyncHub:
 
     def _compute_has_local_changes(self, cfg: Dict[str, Any], st: Dict[str, Any]) -> bool:
         if not cfg.get("enabled") or not cfg.get("repo_url"):
+            with self._state_lock:
+                self._last_has_local_changes = False
             return False
         last_digest = str(st.get("last_synced_digest") or "").strip()
         if not last_digest:
-            return not self.workspace_hub.is_workspace_effectively_empty()
+            dirty = not self.workspace_hub.is_workspace_effectively_empty()
+            with self._state_lock:
+                self._last_has_local_changes = dirty
+            return dirty
         ws_id, _ = self._resolve_target_workspace_id(st)
         try:
             cur_digest = self.workspace_hub.compute_workspace_content_digest(
                 ws_id,
                 include_metadata_cache=bool(cfg.get("include_metadata_cache", True)),
             )
-            return cur_digest != last_digest
+            dirty = cur_digest != last_digest
+            with self._state_lock:
+                self._last_has_local_changes = dirty
+            return dirty
         except Exception:
             return False
 
@@ -625,15 +1006,23 @@ class VcsSyncHub:
         cfg = self._load_config()
         st = self._load_state()
         provider = str(cfg.get("provider") or "git")
+        local_rb_rev = str(st.get("local_rollback_revision") or "").strip()
         with self._state_lock:
             busy = self._busy
             cur_op = self._current_op
             startup_pending = self._startup_sync_pending
             next_mono = self._next_auto_sync_mono
             next_wall = self._next_auto_sync_wall
+            cached_dirty = self._last_has_local_changes
+            deferred_snap = self._deferred_snapshot_locked(cfg, local_rb_rev)
 
-        has_dirty = self._compute_has_local_changes(cfg, st) if cfg.get("enabled") else False
-        local_rb_rev = str(st.get("local_rollback_revision") or "").strip()
+        if cfg.get("enabled"):
+            if self._get_blocking_for_manual()["busy"]:
+                has_dirty = cached_dirty
+            else:
+                has_dirty = self._compute_has_local_changes(cfg, st)
+        else:
+            has_dirty = False
         if not cfg.get("enabled"):
             status_code = "disabled"
         elif busy:
@@ -689,6 +1078,7 @@ class VcsSyncHub:
             ),
             "next_auto_sync_in_sec": next_in,
             "last_error": str(st.get("last_error") or ""),
+            **deferred_snap,
             "distribution": self._get_fast_distribution_summary(cfg),
         }
 
@@ -769,6 +1159,11 @@ class VcsSyncHub:
             if detail:
                 self._progress["detail"] = self._redact(detail)
 
+    def _reset_progress_idle(self) -> None:
+        with self._state_lock:
+            self._progress = _idle_progress()
+            self._progress_started_mono = 0.0
+
     def get_status(self, *, include_dirty_check: bool = True) -> Dict[str, Any]:
         cfg = self._load_config()
         st = self._load_state()
@@ -777,19 +1172,25 @@ class VcsSyncHub:
             custom_git=str(cfg.get("cli_path") or "") if provider == "git" else "",
             custom_svn=str(cfg.get("cli_path") or "") if provider == "svn" else "",
         )
+        local_rb_rev = str(st.get("local_rollback_revision") or "").strip()
         with self._state_lock:
             busy = self._busy
             cur_op = self._current_op
             startup_pending = self._startup_sync_pending
             next_mono = self._next_auto_sync_mono
             next_wall = self._next_auto_sync_wall
+            cached_dirty = self._last_has_local_changes
+            deferred_snap = self._deferred_snapshot_locked(cfg, local_rb_rev)
 
-        local_rb_rev = str(st.get("local_rollback_revision") or "").strip()
-        has_dirty = (
-            self._compute_has_local_changes(cfg, st)
-            if (include_dirty_check and cfg.get("enabled"))
-            else False
-        )
+        dirty_check_skipped_busy = False
+        if include_dirty_check and cfg.get("enabled"):
+            if self._get_blocking_for_manual()["busy"]:
+                has_dirty = cached_dirty
+                dirty_check_skipped_busy = True
+            else:
+                has_dirty = self._compute_has_local_changes(cfg, st)
+        else:
+            has_dirty = False
         if local_rb_rev:
             has_dirty = True
         ws_id, ws_name = self._resolve_target_workspace_id(st)
@@ -842,6 +1243,7 @@ class VcsSyncHub:
                     format_short_revision(local_rb_rev, provider) if local_rb_rev else ""
                 ),
                 "has_local_changes": has_dirty,
+                "dirty_check_skipped_busy": dirty_check_skipped_busy,
                 "last_sync_at": str(st.get("last_sync_at") or ""),
                 "last_commit_at": str(st.get("last_commit_at") or ""),
                 "last_pull_at": str(st.get("last_pull_at") or ""),
@@ -855,8 +1257,10 @@ class VcsSyncHub:
                 ),
                 "next_auto_sync_in_sec": next_in,
                 "discovered_workspaces": list(st.get("discovered_workspaces") or []),
+                **deferred_snap,
                 "distribution": self._get_fast_distribution_summary(cfg),
             },
+            "dirty_check_skipped_busy": dirty_check_skipped_busy,
             "tools": tools,
             "recent_events": self._load_events(),
         }
@@ -893,13 +1297,14 @@ class VcsSyncHub:
         merged = self._merge_config_payload(draft_payload or {}, require_repo=True)
         if not merged.get("repo_url"):
             raise ValueError("请先填写 Git 或 SVN 仓库地址")
-        backend = self._build_backend(merged)
-        res = backend.test_connection()
-        res["tools"] = detect_vcs_tools(
-            custom_git=str(merged.get("cli_path") or "") if merged["provider"] == "git" else "",
-            custom_svn=str(merged.get("cli_path") or "") if merged["provider"] == "svn" else "",
-            force_refresh=True,
-        )
+        with self._activity_category_scope("vcs_sync"):
+            backend = self._build_backend(merged)
+            res = backend.test_connection()
+            res["tools"] = detect_vcs_tools(
+                custom_git=str(merged.get("cli_path") or "") if merged["provider"] == "git" else "",
+                custom_svn=str(merged.get("cli_path") or "") if merged["provider"] == "svn" else "",
+                force_refresh=True,
+            )
         return res
 
     def save_config(
@@ -907,6 +1312,7 @@ class VcsSyncHub:
         payload: Dict[str, Any],
         *,
         sync_immediately: bool = False,
+        force: bool = False,
     ) -> Dict[str, Any]:
         with self._sync_lock:
             prev_cfg = self._load_config()
@@ -971,10 +1377,13 @@ class VcsSyncHub:
                 if sync_immediately:
                     with self._state_lock:
                         self._startup_sync_pending = False
+                if not new_cfg.get("auto_sync_enabled"):
+                    self._clear_deferred()
                 self._schedule_next_auto_sync(new_cfg)
             else:
                 with self._state_lock:
                     self._startup_sync_pending = False
+                    self._clear_deferred_locked()
                     self._next_auto_sync_mono = None
                     self._next_auto_sync_wall = ""
                 self._wake_event.set()
@@ -993,7 +1402,40 @@ class VcsSyncHub:
             sync_result = None
             try:
                 if sync_immediately and new_cfg.get("enabled") and new_cfg.get("repo_url"):
-                    sync_result = self.sync_now(trigger="config_save")
+                    blocking = self._get_blocking_for_manual() if not force else {"busy": False}
+                    if blocking["busy"]:
+                        prov = str(new_cfg.get("provider") or "git")
+                        if new_cfg.get("auto_sync_enabled"):
+                            sync_result = self._make_deferred_sync_result(
+                                trigger="auto",
+                                blocking=blocking,
+                                st=st,
+                                provider=prov,
+                            )
+                            sync_result["message"] = (
+                                f"版本同步配置已保存；检测到 {sync_result['blocking_count']} 项运行中任务，"
+                                f"已延后立即同步并在任务空闲后自动执行"
+                            )
+                        else:
+                            items = [dict(it) for it in (blocking.get("items") or [])[:5] if isinstance(it, dict)]
+                            cnt = int(blocking.get("blocking_count") or len(items) or 1)
+                            sync_result = {
+                                "ok": True,
+                                "action": "deferred_busy",
+                                "deferred": True,
+                                "changed": False,
+                                "workspace_changed": False,
+                                "pushed": False,
+                                "blocking_count": cnt,
+                                "active_tasks": items,
+                                "reason": str(blocking.get("reason") or ""),
+                                "message": (
+                                    f"版本同步配置已保存；当前有 {cnt} 项运行中任务，"
+                                    f"本次立即同步已跳过，请待任务完成后手动同步"
+                                ),
+                            }
+                    else:
+                        sync_result = self.sync_now(trigger="config_save", force=True)
             finally:
                 if new_cfg.get("enabled") and new_cfg.get("repo_url"):
                     self._ensure_worker_started()
@@ -1026,6 +1468,8 @@ class VcsSyncHub:
             self._save_state_raw(st)
             with self._state_lock:
                 self._startup_sync_pending = False
+                self._clear_deferred_locked()
+                self._last_has_local_changes = False
                 self._next_auto_sync_mono = None
                 self._next_auto_sync_wall = ""
             self._wake_event.set()
@@ -1250,16 +1694,28 @@ class VcsSyncHub:
             self._busy = busy
             self._current_op = op if busy else ""
 
-    def sync_now(self, *, trigger: str = "manual") -> Dict[str, Any]:
+    def sync_now(self, *, trigger: str = "manual", force: bool = False) -> Dict[str, Any]:
         """立即执行一次完整同步：自动发现远端最新工作区 -> 拉取/合并/提交推送."""
-        return self._perform_sync(trigger=trigger, commit_message="", force_commit=False)
+        return self._perform_sync(
+            trigger=trigger,
+            commit_message="",
+            force_commit=False,
+            force_when_busy=bool(force),
+        )
 
-    def force_commit(self, *, message: str = "", force: bool = True) -> Dict[str, Any]:
+    def force_commit(
+        self,
+        *,
+        message: str = "",
+        force: bool = True,
+        force_when_busy: bool = False,
+    ) -> Dict[str, Any]:
         """手动强制提交：立即导出并提交推送至 Git / SVN，同时重置 15 分钟自动保存倒计时."""
         return self._perform_sync(
             trigger="manual_commit",
             commit_message=(message or "").strip(),
             force_commit=bool(force),
+            force_when_busy=bool(force_when_busy),
         )
 
     def _perform_sync(
@@ -1268,11 +1724,19 @@ class VcsSyncHub:
         trigger: str,
         commit_message: str = "",
         force_commit: bool = False,
+        force_when_busy: bool = False,
     ) -> Dict[str, Any]:
-        with self._sync_lock:
+        is_manual_trigger = trigger in ("manual", "manual_commit", "config_save")
+        if is_manual_trigger:
+            self._guard_manual_action(force=force_when_busy)
+
+        with self._activity_category_scope("vcs_sync"), self._sync_lock:
             cfg = self._load_config()
             if not cfg.get("enabled") or not cfg.get("repo_url"):
                 raise ValueError("尚未启用 Git / SVN 版本同步，请先完成仓库配置")
+
+            if is_manual_trigger:
+                self._guard_manual_action(force=force_when_busy)
 
             provider = str(cfg.get("provider") or "git")
             op_label = "正在强制提交..." if force_commit else "正在同步工作区..."
@@ -1291,9 +1755,22 @@ class VcsSyncHub:
                     force_commit=force_commit,
                     retries_left=1,
                 )
-                self._schedule_next_auto_sync(cfg)
-                self._finish_progress(ok=True, detail=str(res.get("message") or "同步完成"))
+                is_deferred = bool(isinstance(res, dict) and res.get("deferred"))
+                if is_deferred:
+                    self._reset_progress_idle()
+                else:
+                    if not (isinstance(res, dict) and res.get("action") == "paused_local_rollback"):
+                        self._clear_deferred()
+                    self._schedule_next_auto_sync(cfg)
+                    self._finish_progress(ok=True, detail=str(res.get("message") or "同步完成"))
+                    with self._state_lock:
+                        self._last_has_local_changes = bool(
+                            isinstance(res, dict) and res.get("action") == "paused_local_rollback"
+                        )
                 return res
+            except ActiveTasksBlockingError:
+                self._reset_progress_idle()
+                raise
             except Exception as exc:
                 safe_err = self._redact(str(exc or "同步失败"))
                 self._finish_progress(ok=False, detail=safe_err)
@@ -1386,6 +1863,7 @@ class VcsSyncHub:
 
         # 若当前处于「仅本地版本回退」审阅态：后台定时/启动自动同步严禁静默覆盖远端或冲掉本地回退现场
         if local_rb_rev and not force_commit and trigger in ("auto", "startup"):
+            self._clear_deferred()
             short_rb = format_short_revision(local_rb_rev, provider)
             msg = f"本地已回退至 {short_rb}，已暂停自动同步（请确认后点击「立即强制提交」或「立即同步」）"
             st["last_message"] = msg
@@ -1401,6 +1879,16 @@ class VcsSyncHub:
                 "tracked_rel_path": str(st.get("tracked_rel_path") or ""),
                 "message": msg,
             }
+
+        # Phase 1 入口硬门禁（auto / startup）：若存在运行中任务或处于空闲冷却期，立刻优雅延后，零错误污染
+        deferred_entry = self._check_auto_defer_gate(
+            trigger=trigger,
+            force_commit=force_commit,
+            st=st,
+            provider=provider,
+        )
+        if deferred_entry is not None:
+            return deferred_entry
 
         self._update_progress(
             stage="remote",
@@ -1482,6 +1970,15 @@ class VcsSyncHub:
                 else latest_cand
             ) or latest_cand
             if init_cand is not None:
+                # Phase 2 落盘前竞态复核：若远端拉取期间用户启动了新任务，在替换/新建工作区前干净中止并延后
+                deferred_pre_init_pull = self._check_auto_defer_gate(
+                    trigger=trigger,
+                    force_commit=force_commit,
+                    st=st,
+                    provider=provider,
+                )
+                if deferred_pre_init_pull is not None:
+                    return deferred_pre_init_pull
                 _, latest_bytes, latest_insp = entry_by_path[init_cand.rel_path]
                 self._update_progress(
                     stage="merge",
@@ -1499,6 +1996,16 @@ class VcsSyncHub:
                     remote_head=remote_head,
                     trigger=trigger,
                 )
+
+            # Phase 2 落盘/导出前竞态复核
+            deferred_pre_init_push = self._check_auto_defer_gate(
+                trigger=trigger,
+                force_commit=force_commit,
+                st=st,
+                provider=provider,
+            )
+            if deferred_pre_init_push is not None:
+                return deferred_pre_init_push
 
             # 远端仓库尚无任何工作区：按分支名拆分多小文件初始化推送至仓库
             active_ws = self.workspace_hub.get_active_workspace_summary()
@@ -1665,6 +2172,16 @@ class VcsSyncHub:
             )
         )
 
+        # Phase 2 竞态复核（拉取网络耗时后、触碰 SQLite store._lock 计算全库摘要前）
+        deferred_pre_digest = self._check_auto_defer_gate(
+            trigger=trigger,
+            force_commit=force_commit,
+            st=st,
+            provider=provider,
+        )
+        if deferred_pre_digest is not None:
+            return deferred_pre_digest
+
         local_digest = self.workspace_hub.compute_workspace_content_digest(
             ws_id, include_metadata_cache=include_meta
         )
@@ -1744,6 +2261,16 @@ class VcsSyncHub:
                 )
             )
         ):
+            # Phase 2 落盘前竞态硬门禁：替换本地 SQLite 工作区并关闭温连接前二次复核，严防拉取期间新起任务被打断
+            deferred_pre_replace = self._check_auto_defer_gate(
+                trigger=trigger,
+                force_commit=force_commit,
+                st=st,
+                provider=provider,
+            )
+            if deferred_pre_replace is not None:
+                return deferred_pre_replace
+
             self._update_progress(
                 stage="merge",
                 percent=65,
@@ -1807,6 +2334,16 @@ class VcsSyncHub:
         merged_from_remote = False
         merge_summary: Optional[Dict[str, Any]] = None
         if remote_changed and remote_bytes and conflict_strategy == "merge_newer" and not local_rb_rev:
+            # Phase 2 合并前竞态硬门禁：严防 switch_workspace / execute_merge 持锁或切库打断并发任务
+            deferred_pre_merge = self._check_auto_defer_gate(
+                trigger=trigger,
+                force_commit=force_commit,
+                st=st,
+                provider=provider,
+            )
+            if deferred_pre_merge is not None:
+                return deferred_pre_merge
+
             self._update_progress(
                 stage="merge",
                 percent=55,
@@ -1835,6 +2372,17 @@ class VcsSyncHub:
                         self.workspace_hub.switch_workspace(active_id_before)
                     except Exception:
                         pass
+
+        # 若仅本地改动待提交且未发生远端合并，写分片/WAL checkpoint 前同样复核一次竞态门禁
+        if not merged_from_remote:
+            deferred_pre_export = self._check_auto_defer_gate(
+                trigger=trigger,
+                force_commit=force_commit,
+                st=st,
+                provider=provider,
+            )
+            if deferred_pre_export is not None:
+                return deferred_pre_export
 
         force_seq = int(st.get("force_commit_seq") or 0) + (1 if force_commit else 0)
         diff_summary: Optional[Dict[str, Any]] = None
@@ -2126,7 +2674,7 @@ class VcsSyncHub:
     # =========================================================================
 
     def list_history(self, *, limit: int = 30, refresh: bool = True) -> Dict[str, Any]:
-        with self._sync_lock:
+        with self._activity_category_scope("vcs_sync"), self._sync_lock:
             cfg = self._load_config()
             if not cfg.get("repo_url"):
                 return {
@@ -2197,12 +2745,15 @@ class VcsSyncHub:
         *,
         push_as_new_commit: bool = True,
         message: str = "",
+        force: bool = False,
     ) -> Dict[str, Any]:
         """手动版本回退：精准提取指定历史版本工作区并恢复，支持自动提交推送为新版本以同步团队."""
-        with self._sync_lock:
+        self._guard_manual_action(force=force)
+        with self._activity_category_scope("vcs_sync"), self._sync_lock:
             cfg = self._load_config()
             if not cfg.get("enabled") or not cfg.get("repo_url"):
                 raise ValueError("尚未启用 Git / SVN 版本同步，无法执行版本回退")
+            self._guard_manual_action(force=force)
 
             provider = str(cfg.get("provider") or "git")
             clean_rev = validate_revision(revision, provider)
@@ -2418,6 +2969,9 @@ class VcsSyncHub:
                     }
                 )
                 self._save_state_raw(st)
+                self._clear_deferred()
+                with self._state_lock:
+                    self._last_has_local_changes = not bool(push_as_new_commit)
                 self._schedule_next_auto_sync(cfg)
                 self._append_event(
                     action="rollback",
@@ -2440,6 +2994,9 @@ class VcsSyncHub:
                     "receipt": receipt,
                     "message": summary_msg,
                 }
+            except ActiveTasksBlockingError:
+                self._reset_progress_idle()
+                raise
             except Exception as exc:
                 safe_err = self._redact(str(exc or "版本回退失败"))
                 self._finish_progress(ok=False, detail=safe_err)
@@ -2560,7 +3117,7 @@ class VcsSyncHub:
         """获取团队分发清单（refresh=True 时先拉取远端 SVN/Git 最新提交再扫描）."""
         cfg = self._load_config()
         if refresh and cfg.get("enabled") and cfg.get("repo_url"):
-            with self._sync_lock:
+            with self._activity_category_scope("vcs_sync"), self._sync_lock:
                 cfg = self._load_config()
                 if cfg.get("enabled") and cfg.get("repo_url"):
                     backend = self._build_backend(cfg)
@@ -2635,7 +3192,7 @@ class VcsSyncHub:
         commit_message: str = "",
     ) -> Dict[str, Any]:
         """验签后将增量更新包或应用插件推送至 SVN/Git 团队分发目录 `_dataog_dist/`."""
-        with self._sync_lock:
+        with self._activity_category_scope("vcs_sync"), self._sync_lock:
             cfg = self._load_config()
             if not cfg.get("enabled") or not cfg.get("repo_url"):
                 raise ValueError("尚未启用 Git / SVN 版本同步，请先在「同步与配置」中绑定仓库")
@@ -2789,7 +3346,7 @@ class VcsSyncHub:
         if not ok_rel or not clean_rel:
             raise ValueError("仅允许移除 _dataog_dist/ 目录内的分发包文件")
 
-        with self._sync_lock:
+        with self._activity_category_scope("vcs_sync"), self._sync_lock:
             cfg = self._load_config()
             if not cfg.get("enabled") or not cfg.get("repo_url"):
                 raise ValueError("尚未启用 Git / SVN 版本同步")
@@ -2890,7 +3447,7 @@ class VcsSyncHub:
         if len(items) > 20:
             raise ValueError("单次最多批量安装 20 个分发包")
 
-        with self._sync_lock:
+        with self._activity_category_scope("vcs_sync"), self._sync_lock:
             cfg = self._load_config()
             if not cfg.get("enabled") or not cfg.get("repo_url"):
                 raise ValueError("尚未启用 Git / SVN 版本同步")
