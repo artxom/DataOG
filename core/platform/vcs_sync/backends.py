@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
@@ -928,6 +928,9 @@ class VcsBackendBase:
         ssl_verify: bool = True,
         cli_path: str = "",
         extra_redact_paths: Sequence[str] = (),
+        pid_hooks: Optional[
+            Tuple[Optional[Callable[[int], None]], Optional[Callable[[int], None]]]
+        ] = None,
     ) -> None:
         self.repo_url = validate_repo_url(repo_url, self.provider)
         self.worktree_dir = os.path.abspath(worktree_dir)
@@ -940,6 +943,82 @@ class VcsBackendBase:
         self.ssl_verify = bool(ssl_verify)
         self.cli_path = _validate_single_line_text(str(cli_path or "").strip(), "命令行工具路径")
         self.extra_redact_paths = tuple(extra_redact_paths or ()) + (self.worktree_dir,)
+        self._pid_hooks = pid_hooks
+
+    def set_pid_hooks(
+        self,
+        on_start: Optional[Callable[[int], None]],
+        on_end: Optional[Callable[[int], None]],
+    ) -> None:
+        """注册/更新 VCS 子进程 PID 生命周期回调（用于 ActivityHub 排除自身 git/svn 进程）."""
+        if on_start is None and on_end is None:
+            self._pid_hooks = None
+        else:
+            self._pid_hooks = (on_start, on_end)
+
+    def _run_subprocess(
+        self,
+        cmd: Sequence[str],
+        *,
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        input_bytes: Optional[bytes] = None,
+        timeout: int = 120,
+    ) -> subprocess.CompletedProcess:
+        """执行受管 Git / SVN 子进程：启动即登记 PID，退出或超时后严格清理并反注册."""
+        cmd_list = list(cmd)
+        proc = subprocess.Popen(
+            cmd_list,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_subprocess_creationflags(),
+        )
+        pid = int(getattr(proc, "pid", 0) or 0)
+        on_start, on_end = self._pid_hooks if self._pid_hooks else (None, None)
+        if pid > 0 and callable(on_start):
+            try:
+                on_start(pid)
+            except Exception:
+                pass
+        try:
+            stdout_b, stderr_b = proc.communicate(input=input_bytes, timeout=timeout)
+            return subprocess.CompletedProcess(
+                args=cmd_list,
+                returncode=int(proc.returncode or 0),
+                stdout=stdout_b,
+                stderr=stderr_b,
+            )
+        except subprocess.TimeoutExpired as exc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                stdout_b, stderr_b = proc.communicate(timeout=5)
+            except Exception:
+                stdout_b, stderr_b = b"", b""
+            raise subprocess.TimeoutExpired(
+                cmd=cmd_list,
+                timeout=timeout,
+                output=stdout_b,
+                stderr=stderr_b,
+            ) from exc
+        except BaseException:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+            raise
+        finally:
+            if pid > 0 and callable(on_end):
+                try:
+                    on_end(pid)
+                except Exception:
+                    pass
 
     def _effective_repo_url(self) -> str:
         if self.repo_url.startswith("~") and not _SAFE_URL_SCHEME_RE.match(self.repo_url):
@@ -1069,13 +1148,11 @@ class GitBackend(VcsBackendBase):
         prefix, env = self._build_env_and_prefix()
         full_cmd = prefix + list(args)
         try:
-            proc = subprocess.run(
+            proc = self._run_subprocess(
                 full_cmd,
                 cwd=cwd,
                 env=env,
-                capture_output=True,
                 timeout=timeout,
-                creationflags=_subprocess_creationflags(),
             )
         except subprocess.TimeoutExpired as exc:
             raise VcsBackendError(f"Git 命令执行超时（>{timeout}s），请检查网络连接或仓库权限") from exc
@@ -1802,14 +1879,12 @@ class SvnBackend(VcsBackendBase):
             else:
                 cmd = [exe, *auth_args]
             try:
-                proc = subprocess.run(
+                proc = self._run_subprocess(
                     cmd,
                     cwd=cwd,
                     env=env,
-                    input=stdin_bytes,
-                    capture_output=True,
+                    input_bytes=stdin_bytes,
                     timeout=timeout,
-                    creationflags=_subprocess_creationflags(),
                 )
             except subprocess.TimeoutExpired as exc:
                 raise VcsBackendError(f"SVN 命令执行超时（>{timeout}s），请检查网络连接或仓库权限") from exc

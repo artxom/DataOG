@@ -8,6 +8,7 @@
  * - 明确提供三态选择：「立即更新 / 安装」、「现在不安装（本次暂不提醒）」、「不再提示（持久化静默）」。
  */
 
+import { activityHub } from "../core/activity_hub.js";
 import { badge, clearEl, el, formatBytes, svgIcon } from "../core/dom.js";
 import { vcsApi } from "../core/platform_api.js";
 import { store } from "../core/state.js";
@@ -497,6 +498,7 @@ export function openVcsDistributionPromptModal({
 export function maybeAutoPromptVcsDistribution(vcsSummary) {
   if (!vcsSummary?.enabled) return false;
   if (promptOpen || isAnyBlockingDialogOpen()) return false;
+  if (activityHub.hasBlockingActivity()) return false;
   const unseen = getUnseenPendingItems(vcsSummary.distribution);
   if (!unseen.length) return false;
   return openVcsDistributionPromptModal({

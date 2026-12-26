@@ -7,6 +7,7 @@ import { badge, clearEl, el, formatBytes, pickLocalFile, svgIcon } from "../core
 import { store } from "../core/state.js";
 import { Modal } from "../ui/modal.js";
 import { Toast } from "../ui/toast.js";
+import { confirmProceedWithActiveTasks } from "../ui/activity_monitor.js";
 
 const MERGE_MODULE_META = [
   { id: "standard_dictionary", label: "企业数据标准字典", desc: "按数据项编号 (std_code) 合并标准定义与多库物理类型" },
@@ -112,7 +113,16 @@ export function openWorkspaceMergeWizard(onMerged = null) {
     }
   };
 
-  const handleExecuteMerge = async () => {
+  const reopenWizardModal = () => {
+    Modal.open({
+      title: "合并同事工作区进度",
+      width: "min(860px, 94vw)",
+      body: bodyHost,
+      footer: [footerHost],
+    });
+  };
+
+  const handleExecuteMerge = async (force = false) => {
     if (!state.inspect?.merge_token) return;
     if (state.selectedModules.size === 0) {
       Toast.warn("请至少勾选一个要合并的业务模块");
@@ -121,11 +131,13 @@ export function openWorkspaceMergeWizard(onMerged = null) {
     state.loading = true;
     renderWizard();
     Modal.setCloseLocked(true);
+    let retryForced = false;
     try {
       const res = await workspaceApi.executeMerge({
         merge_token: state.inspect.merge_token,
         selected_modules: Array.from(state.selectedModules),
         strategy: state.strategy,
+        ...(force ? { force: true } : {}),
       });
       state.result = res;
       state.step = 3;
@@ -133,11 +145,29 @@ export function openWorkspaceMergeWizard(onMerged = null) {
       Toast.success(res.message || "增量合并完成");
       onMerged?.();
     } catch (err) {
-      Toast.error(err.message);
+      Modal.setCloseLocked(false);
+      if (!force && (err?.status === 409 || err?.code === "ACTIVE_TASKS_RUNNING")) {
+        const confirmed = await confirmProceedWithActiveTasks(err, {
+          title: "执行工作区增量合并",
+          actionLabel: "仍要合并",
+          consequence: "合并工作区数据将刷新工作台状态并可能中断运行中的任务。",
+        });
+        reopenWizardModal();
+        if (confirmed) {
+          retryForced = true;
+        }
+      } else {
+        Toast.error(err.message);
+      }
     } finally {
       state.loading = false;
       Modal.setCloseLocked(false);
-      renderWizard();
+      if (!retryForced) {
+        renderWizard();
+      }
+    }
+    if (retryForced) {
+      await handleExecuteMerge(true);
     }
   };
 
@@ -527,7 +557,7 @@ export function openWorkspaceMergeWizard(onMerged = null) {
             className: "mac-btn mac-btn-primary",
             text: state.loading ? "正在原子合并..." : `确认合并 (${state.selectedModules.size} 个模块)`,
             disabled: state.loading || state.selectedModules.size === 0,
-            onClick: handleExecuteMerge,
+            onClick: () => handleExecuteMerge(false),
           })
         )
       );

@@ -876,18 +876,21 @@ btn.click();
 if (!ctrl.isOpen || menu.hidden) throw new Error("Menu did not open on click");
 
 const items = findAll(menu, (n) => n.attributes?.role === "menuitem");
-if (items.length !== 8) throw new Error("Expected 8 menu items, got " + items.length);
+if (items.length !== 9) throw new Error("Expected 9 menu items, got " + items.length);
 if (!collectText(items[1]).join(" ").includes("功能演示手册")) {
   throw new Error("Expected 2nd menu item to be 功能演示手册");
 }
 if (!collectText(items[2]).join(" ").includes("指定 Wiki 压缩包")) {
   throw new Error("Expected 3rd menu item to be 指定 Wiki 压缩包");
 }
-if (!collectText(items[6]).join(" ").includes("重启后台服务")) {
-  throw new Error("Expected 7th menu item to be 重启后台服务");
+if (!collectText(items[5]).join(" ").includes("活动监视器")) {
+  throw new Error("Expected 6th menu item to be 活动监视器");
 }
-if (!collectText(items[7]).join(" ").includes("退出 Data.O.G")) {
-  throw new Error("Expected 8th menu item to be 退出 Data.O.G");
+if (!collectText(items[7]).join(" ").includes("重启后台服务")) {
+  throw new Error("Expected 8th menu item to be 重启后台服务");
+}
+if (!collectText(items[8]).join(" ").includes("退出 Data.O.G")) {
+  throw new Error("Expected 9th menu item to be 退出 Data.O.G");
 }
 
 // 触发「关于 Data.O.G」

@@ -6,6 +6,7 @@
  * - 支持排他任务自动中止、用户手动取消、可折叠毛玻璃步骤明细气泡
  */
 
+import { activityHub } from "../core/activity_hub.js";
 import { isAbortError } from "../core/http.js";
 import { tasksApi } from "../core/platform_api.js";
 import { badge, clearEl, el } from "../core/dom.js";
@@ -461,6 +462,11 @@ export class TaskActivityBar {
     if (run.revealed) {
       this._renderRun(run);
     }
+    activityHub.updateTaskBarRun(run.taskId, {
+      stage: run.stage,
+      detail: run.summary,
+      percent: run.hasServerPercent ? run.serverPercent : run.displayPercent,
+    });
   }
 
   _startTicker(run) {
@@ -584,6 +590,7 @@ export class TaskActivityBar {
     if (exclusive && this._activeRun && this._activeRun.running) {
       const prev = this._activeRun;
       prev.running = false;
+      activityHub.unregisterTaskBarRun(prev.taskId);
       try {
         prev.abortController.abort();
       } catch (_e) {
@@ -631,6 +638,20 @@ export class TaskActivityBar {
     };
 
     this._activeRun = run;
+    activityHub.registerTaskBarRun({
+      taskId: run.taskId,
+      title: run.title,
+      stage: run.stage,
+      detail: run.summary,
+      percent: 0,
+      cancellable: run.cancellable,
+      blocking: true,
+      onCancel: () => {
+        if (this._activeRun === run && run.running) {
+          this.cancel();
+        }
+      },
+    });
 
     if (this.graceMs <= 0) {
       this._beginVisibleExecution(run);
@@ -638,12 +659,14 @@ export class TaskActivityBar {
       run.graceTimer = setTimeout(() => {
         this._beginVisibleExecution(run);
       }, this.graceMs);
+      run.graceTimer?.unref?.();
     }
 
     try {
       const result = await asyncFn({ taskId: run.taskId, signal: run.abortController.signal });
       this._cleanupRun(run);
       run.running = false;
+      activityHub.unregisterTaskBarRun(run.taskId);
       run.finalElapsedSec = Math.max(0, (performance.now() - run.startedAt) / 1000);
 
       if (!this._isCurrentRun(run) || run.cancelled) {
@@ -687,6 +710,7 @@ export class TaskActivityBar {
     } catch (err) {
       this._cleanupRun(run);
       run.running = false;
+      activityHub.unregisterTaskBarRun(run.taskId);
       run.finalElapsedSec = Math.max(0, (performance.now() - run.startedAt) / 1000);
 
       if (isAbortError(err) || run.cancelled || run.abortController.signal.aborted) {
@@ -733,6 +757,7 @@ export class TaskActivityBar {
     if (!run || !run.running) return;
     run.cancelled = true;
     run.running = false;
+    activityHub.unregisterTaskBarRun(run.taskId);
     tasksApi.cancel(run.taskId).catch(() => {});
     try {
       run.abortController.abort();
@@ -757,6 +782,7 @@ export class TaskActivityBar {
     if (this._activeRun) {
       const run = this._activeRun;
       run.running = false;
+      activityHub.unregisterTaskBarRun(run.taskId);
       try {
         run.abortController.abort();
       } catch (_e) {

@@ -176,7 +176,7 @@ def _detect_platform_version() -> str:
             return ver
     except Exception:
         pass
-    return "5.5.1"
+    return "5.6.0"
 
 
 def get_plugin_sdk_meta(platform_version: str = "") -> Dict[str, Any]:
@@ -501,6 +501,7 @@ def _build_contract_md(platform_version: str, js_exports_summary: Dict[str, List
 - **三层隔离存储**：`ctx.store.register_table_schema(table_name, create_sql, expected_cols, scope="workspace"|"private")`、`ctx.store.module_db(scope=...)`、`ctx.store.get_meta` / `save_meta`
 - **标准字典与 AI**：`ctx.standard_catalog`、`ctx.llm_hub.chat_completion(...)`、`ctx.knowledge_hub.search(...)`
 - **HTTP 与任务追踪 (`core.platform.http_utils`)**：`json_error`、`extract_task_id`、`file_download_response`、`run_tracked_task`、`run_tracked_upload`
+- **全局运行时活动守护 (`core.platform.activity_hub`)**：`ctx.activity_hub.acquire_lease(...)`、`heartbeat(...)`、`release_lease(...)`、`track(...)`、`register_provider(...)`、`io_scope(...)`、`category_scope(...)`（自动保护长任务免受版本自动同步打断）
 - **插件注册 (`core.platform.module_registry`)**：`ModuleSpec(module_id, title, subtitle, api_prefix, router, desktop_app_id, workspace_tables, private_tables, workspace_meta_keys, init_hook, order)`
 
 ## 3. 前端零构建底座能力 (`/js/core/*` & `/js/ui/*`)
@@ -613,6 +614,7 @@ def export_plugin_sdk(
         ("core/platform/standard_catalog.py", "core.platform.standard_catalog", "standard_catalog.pyi"),
         ("core/platform/excel_io.py", "core.platform.excel_io", "excel_io.pyi"),
         ("core/platform/sql_risk_guard.py", "core.platform.sql_risk_guard", "sql_risk_guard.pyi"),
+        ("core/platform/activity_hub.py", "core.platform.activity_hub", "activity_hub.pyi"),
     ]
     is_frozen = bool(getattr(sys, "frozen", False))
     root_dir = _repo_root()

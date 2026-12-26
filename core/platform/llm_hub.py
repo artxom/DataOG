@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import http.client
 import json
@@ -1006,10 +1007,22 @@ class LLMHub:
         self,
         store: PlatformStateStore,
         client_factory: Optional[Callable[[LLMProviderProfile, float], Any]] = None,
+        *,
+        activity_hub: Any = None,
     ) -> None:
         self.store = store
         self._client_factory = client_factory
+        self._activity_hub: Any = activity_hub
         self._ensure_builtin_presets()
+
+    def set_activity_hub(self, activity_hub: Any) -> None:
+        self._activity_hub = activity_hub
+
+    def _llm_io_scope(self, detail: str, metadata: Optional[Dict[str, Any]] = None):
+        hub = self._activity_hub
+        if hub is not None and hasattr(hub, "io_scope"):
+            return hub.io_scope("llm", detail=detail, metadata=metadata)
+        return contextlib.nullcontext()
 
     def _ensure_builtin_presets(self) -> None:
         existing_ids = {p.provider_id for p in self.store.list_llm_providers()}
@@ -1750,23 +1763,27 @@ class LLMHub:
         )
         assert resolved is not None
         prof, eff_model = resolved
-        return self._execute_chat_with_profile(
-            prof,
-            messages=messages,
-            model=eff_model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout_sec=timeout_sec,
-            thinking_mode=thinking_mode,
-            reasoning_effort=reasoning_effort,
-            retry_on_transient=retry_on_transient,
-            max_retries=max_retries,
-            retry_delays=retry_delays,
-            on_retry=on_retry,
-            cancel_check=cancel_check,
-            auto_continue_on_length=auto_continue_on_length,
-            max_continuations=max_continuations,
-        )
+        with self._llm_io_scope(
+            f"{prof.name} · {eff_model}",
+            {"provider_id": prof.provider_id, "model": eff_model, "stream": False},
+        ):
+            return self._execute_chat_with_profile(
+                prof,
+                messages=messages,
+                model=eff_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout_sec=timeout_sec,
+                thinking_mode=thinking_mode,
+                reasoning_effort=reasoning_effort,
+                retry_on_transient=retry_on_transient,
+                max_retries=max_retries,
+                retry_delays=retry_delays,
+                on_retry=on_retry,
+                cancel_check=cancel_check,
+                auto_continue_on_length=auto_continue_on_length,
+                max_continuations=max_continuations,
+            )
 
     def _execute_chat_with_profile(
         self,
@@ -1949,23 +1966,27 @@ class LLMHub:
         )
         assert resolved is not None
         profile, eff_model = resolved
-        yield from self._stream_chat_with_profile(
-            profile,
-            messages=messages,
-            model=eff_model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout_sec=timeout_sec,
-            thinking_mode=thinking_mode,
-            reasoning_effort=reasoning_effort,
-            cancel_check=cancel_check,
-            retry_on_transient=retry_on_transient,
-            max_retries=max_retries,
-            retry_delays=retry_delays,
-            auto_continue_on_length=auto_continue_on_length,
-            max_continuations=max_continuations,
-            include_usage=include_usage,
-        )
+        with self._llm_io_scope(
+            f"流式 {profile.name} · {eff_model}",
+            {"provider_id": profile.provider_id, "model": eff_model, "stream": True},
+        ):
+            yield from self._stream_chat_with_profile(
+                profile,
+                messages=messages,
+                model=eff_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout_sec=timeout_sec,
+                thinking_mode=thinking_mode,
+                reasoning_effort=reasoning_effort,
+                cancel_check=cancel_check,
+                retry_on_transient=retry_on_transient,
+                max_retries=max_retries,
+                retry_delays=retry_delays,
+                auto_continue_on_length=auto_continue_on_length,
+                max_continuations=max_continuations,
+                include_usage=include_usage,
+            )
 
     def _stream_chat_with_profile(
         self,
@@ -2843,9 +2864,13 @@ class LLMHub:
             "model": eff_model,
             "input": clean_inputs,
         }
-        data = self._request_openai_json(
-            "POST", endpoint, eff_api_key, body, max(1.0, float(timeout_sec))
-        )
+        with self._llm_io_scope(
+            f"向量生成 · {eff_model}",
+            {"model": eff_model, "batch_size": len(clean_inputs)},
+        ):
+            data = self._request_openai_json(
+                "POST", endpoint, eff_api_key, body, max(1.0, float(timeout_sec))
+            )
         items = data.get("data")
         if not isinstance(items, list):
             raise RuntimeError("Embedding 服务端返回的 data 字段格式异常")

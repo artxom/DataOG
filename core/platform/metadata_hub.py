@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import threading
@@ -44,12 +45,28 @@ logger = logging.getLogger("dataog")
 class MetadataHub:
     """跨数据源统一元数据探查、四层视图血缘补全与 SQLite 本地索引中心."""
 
-    def __init__(self, store: PlatformStateStore, connection_hub: ConnectionHub) -> None:
+    def __init__(
+        self,
+        store: PlatformStateStore,
+        connection_hub: ConnectionHub,
+        *,
+        activity_hub: Any = None,
+    ) -> None:
         self.store = store
         self.connection_hub = connection_hub
+        self._activity_hub: Any = activity_hub
         self._neg_lock = threading.Lock()
         self._missing_table_cache: Dict[Tuple[str, str, str], float] = {}
         self._neg_ttl_sec = 120.0
+
+    def set_activity_hub(self, activity_hub: Any) -> None:
+        self._activity_hub = activity_hub
+
+    def _meta_io_scope(self, detail: str, metadata: Optional[Dict[str, Any]] = None):
+        hub = self._activity_hub
+        if hub is not None and hasattr(hub, "io_scope"):
+            return hub.io_scope("metadata", detail=detail, metadata=metadata)
+        return contextlib.nullcontext()
 
     def invalidate_negative_cache(self, connection_id: Optional[str] = None) -> None:
         with self._neg_lock:
@@ -286,7 +303,10 @@ class MetadataHub:
         *,
         invalidate_table_cache: bool = True,
     ) -> Dict[str, Any]:
-        with trace_span(
+        with self._meta_io_scope(
+            f"刷新目录缓存 ({schema_name or '全部模式'})",
+            {"connection_id": connection_id, "schema_name": schema_name or ""},
+        ), trace_span(
             "metadata",
             "refresh_catalog",
             {"connection_id": connection_id, "schema_name": schema_name or ""},

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import re
 import threading
 import time
@@ -51,6 +52,29 @@ class ImportProgressHub:
         self._items: Dict[str, Dict[str, Any]] = {}
         self._max_entries = max(16, int(max_entries))
         self._ttl_seconds = max(60.0, float(ttl_seconds))
+        self._listeners: List[Callable[[str, Dict[str, Any]], None]] = []
+
+    def add_listener(self, callback: Callable[[str, Dict[str, Any]], None]) -> None:
+        """注册任务状态变更监听回调 `callback(event_name, snapshot)`（在锁外安全调用）."""
+        if not callable(callback):
+            return
+        with self._cond:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Callable[[str, Dict[str, Any]], None]) -> None:
+        with self._cond:
+            if callback in self._listeners:
+                self._listeners.remove(callback)
+
+    def _emit_listeners(self, event_name: str, snapshot: Dict[str, Any]) -> None:
+        with self._cond:
+            cbs = list(self._listeners)
+        for cb in cbs:
+            try:
+                cb(event_name, snapshot)
+            except Exception:
+                pass
 
     @staticmethod
     def is_valid_id(progress_id: str) -> bool:
@@ -128,15 +152,24 @@ class ImportProgressHub:
     @staticmethod
     def _snapshot_locked(cur: Dict[str, Any], now: float) -> Dict[str, Any]:
         started = float(cur.get("started_ts", now))
+        end_ref = float(cur.get("finished_ts") or now) if cur.get("status") != "running" else now
+        elapsed_ms = round(max(0.0, (end_ref - started) * 1000.0), 1)
         return {
             "progress_id": cur["progress_id"],
             "status": cur["status"],
             "percent": float(cur.get("percent", 0.0)),
+            "title": str(cur.get("title") or cur.get("stage") or ""),
             "stage": str(cur.get("stage", "")),
             "detail": str(cur.get("detail", "")),
+            "source": str(cur.get("source", "")),
+            "category": str(cur.get("category") or "task"),
+            "metadata": dict(cur.get("metadata") or {}),
+            "started_at": str(cur.get("started_at") or ""),
+            "finished_at": str(cur.get("finished_at") or ""),
             "processed": int(cur.get("processed", 0)),
             "total": int(cur.get("total", 0)),
-            "elapsed_ms": round(max(0.0, (now - started) * 1000.0), 1),
+            "elapsed_ms": elapsed_ms,
+            "elapsed_sec": round(elapsed_ms / 1000.0, 2),
             "error": str(cur.get("error", "")),
             "seq": int(cur.get("seq", 1)),
             "warning": str(cur.get("warning", "")),
@@ -148,12 +181,18 @@ class ImportProgressHub:
         progress_id: str,
         title: str = "正在解析导入",
         detail: str = "文件已接收，准备安全校验与解析...",
+        *,
+        source: str = "",
+        category: str = "task",
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         pid = (progress_id or "").strip()
         if not self.is_valid_id(pid):
             return
         now = time.monotonic()
+        now_iso = datetime.datetime.now().isoformat(timespec="seconds")
         init_detail = str(detail or "任务已启动，准备执行...")
+        snap: Optional[Dict[str, Any]] = None
         with self._cond:
             prev = self._items.get(pid)
             next_seq = int(prev.get("seq", 0)) + 1 if prev is not None else 1
@@ -162,8 +201,15 @@ class ImportProgressHub:
                 "progress_id": pid,
                 "status": "running",
                 "percent": 12.0,
+                "title": str(title or ""),
                 "stage": title,
                 "detail": init_detail,
+                "source": str(source or "").strip(),
+                "category": str(category or "task").strip() or "task",
+                "metadata": dict(metadata or {}),
+                "started_at": now_iso,
+                "finished_at": "",
+                "finished_ts": None,
                 "processed": 0,
                 "total": 0,
                 "error": "",
@@ -184,7 +230,10 @@ class ImportProgressHub:
                 force=True,
             )
             self._items[pid] = cur
+            snap = self._snapshot_locked(cur, now)
             self._cond.notify_all()
+        if snap is not None:
+            self._emit_listeners("start", snap)
 
     def update(
         self,
@@ -310,7 +359,9 @@ class ImportProgressHub:
         if not self.is_valid_id(pid):
             return False
         now = time.monotonic()
+        now_iso = datetime.datetime.now().isoformat(timespec="seconds")
         clean_reason = str(reason or "操作已取消")
+        snap: Optional[Dict[str, Any]] = None
         with self._cond:
             cur = self._items.get(pid)
             if cur is None or cur.get("status") in ("completed", "failed", "cancelled"):
@@ -320,6 +371,8 @@ class ImportProgressHub:
             cur["stage"] = "已取消"
             cur["detail"] = clean_reason
             cur["updated_ts"] = now
+            cur["finished_ts"] = now
+            cur["finished_at"] = now_iso
             self._append_log_locked(
                 cur,
                 now=now,
@@ -330,8 +383,11 @@ class ImportProgressHub:
                 total=int(cur.get("total", 0)),
                 force=True,
             )
+            snap = self._snapshot_locked(cur, now)
             self._cond.notify_all()
-            return True
+        if snap is not None:
+            self._emit_listeners("cancel", snap)
+        return True
 
     def is_cancelled(self, progress_id: str) -> bool:
         pid = (progress_id or "").strip()
@@ -355,13 +411,20 @@ class ImportProgressHub:
         if not self.is_valid_id(pid):
             return
         now = time.monotonic()
+        now_iso = datetime.datetime.now().isoformat(timespec="seconds")
         eff_stage = (stage or "").strip() or "导入完成"
+        snap: Optional[Dict[str, Any]] = None
         with self._cond:
             cur = self._items.get(pid)
             if cur is None:
                 self._prune_locked(now)
                 cur = {
                     "progress_id": pid,
+                    "title": eff_stage,
+                    "source": "",
+                    "category": "task",
+                    "metadata": {},
+                    "started_at": now_iso,
                     "seq": 0,
                     "warning": "",
                     "recent_logs": [],
@@ -387,6 +450,8 @@ class ImportProgressHub:
                     "total": eff_total,
                     "seq": int(cur.get("seq", 0)) + 1,
                     "updated_ts": now,
+                    "finished_ts": now,
+                    "finished_at": now_iso,
                 }
             )
             self._append_log_locked(
@@ -399,20 +464,30 @@ class ImportProgressHub:
                 total=eff_total,
                 force=True,
             )
+            snap = self._snapshot_locked(cur, now)
             self._cond.notify_all()
+        if snap is not None:
+            self._emit_listeners("finish", snap)
 
     def fail(self, progress_id: str, error: str) -> None:
         pid = (progress_id or "").strip()
         if not self.is_valid_id(pid):
             return
         now = time.monotonic()
+        now_iso = datetime.datetime.now().isoformat(timespec="seconds")
         err_msg = str(error or "导入失败")
+        snap: Optional[Dict[str, Any]] = None
         with self._cond:
             cur = self._items.get(pid)
             if cur is None:
                 self._prune_locked(now)
                 cur = {
                     "progress_id": pid,
+                    "title": "任务执行",
+                    "source": "",
+                    "category": "task",
+                    "metadata": {},
+                    "started_at": now_iso,
                     "percent": 0.0,
                     "processed": 0,
                     "total": 0,
@@ -435,6 +510,8 @@ class ImportProgressHub:
                     "error": err_msg,
                     "seq": int(cur.get("seq", 0)) + 1,
                     "updated_ts": now,
+                    "finished_ts": now,
+                    "finished_at": now_iso,
                 }
             )
             self._append_log_locked(
@@ -447,7 +524,37 @@ class ImportProgressHub:
                 total=int(cur.get("total", 0)),
                 force=True,
             )
+            snap = self._snapshot_locked(cur, now)
             self._cond.notify_all()
+        if snap is not None:
+            self._emit_listeners("fail", snap)
+
+    def list_active(self) -> List[Dict[str, Any]]:
+        """返回所有处于 running 状态的任务快照列表（按启动时间升序）."""
+        now = time.monotonic()
+        with self._cond:
+            self._prune_locked(now)
+            running = [
+                cur
+                for cur in self._items.values()
+                if cur.get("status") == "running"
+            ]
+            running.sort(key=lambda c: float(c.get("started_ts", 0.0)))
+            return [self._snapshot_locked(cur, now) for cur in running]
+
+    def list_recent(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """返回最近已结束（completed/failed/cancelled）的任务快照列表（按更新时间降序）."""
+        cap = max(1, min(100, int(limit or 20)))
+        now = time.monotonic()
+        with self._cond:
+            self._prune_locked(now)
+            ended = [
+                cur
+                for cur in self._items.values()
+                if cur.get("status") in ("completed", "failed", "cancelled")
+            ]
+            ended.sort(key=lambda c: float(c.get("updated_ts", 0.0)), reverse=True)
+            return [self._snapshot_locked(cur, now) for cur in ended[:cap]]
 
     def get(self, progress_id: str) -> Optional[Dict[str, Any]]:
         pid = (progress_id or "").strip()

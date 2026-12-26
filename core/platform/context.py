@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException, Request
 
+from core.platform.activity_hub import ActivityHub
 from core.platform.asset_store import AssetStore
 from core.platform.connection_hub import ConnectionHub
 from core.platform.diagnostics_hub import DiagnosticsHub, trace_span
@@ -132,9 +133,14 @@ class PlatformContext:
         )
         self.import_progress = ImportProgressHub()
         self.task_progress = self.import_progress
+        self.activity_hub = ActivityHub(task_progress=self.task_progress)
+        self.connection_hub.set_activity_hub(self.activity_hub)
+        self.llm_hub.set_activity_hub(self.activity_hub)
+        self.metadata_hub.set_activity_hub(self.activity_hub)
+        self.activity_hub.set_db_stats_provider(self.connection_hub.get_pool_stats)
         self.module_registry = ModuleRegistry()
         self._registered_modules: List[Dict[str, str]] = []
-        self.app_version = "5.5.1"
+        self.app_version = "5.6.0"
         self.boot_id = secrets.token_hex(8)
         self.update_hub = UpdateHub(
             updates_dir=eff_updates_dir,
@@ -150,6 +156,7 @@ class PlatformContext:
             install_dir=install_dir,
             verifier_pubkey=verifier_pubkey,
         )
+        self.activity_hub.set_plugin_hub(self.plugin_hub)
         self.vcs_sync_hub = VcsSyncHub(
             self.store,
             self.workspace_hub,
@@ -157,7 +164,9 @@ class PlatformContext:
             tmp_dir=eff_tmp_dir,
             update_hub=self.update_hub,
             plugin_hub=self.plugin_hub,
+            activity_hub=self.activity_hub,
         )
+        self.activity_hub.set_vcs_guard_provider(self.vcs_sync_hub.get_guard_summary)
         self.wiki_hub = WikiHub(
             install_dir=install_dir,
             tmp_dir=eff_tmp_dir,
@@ -226,7 +235,7 @@ class PlatformContext:
         return {
             "app_name": "Data.O.G",
             "brand_name": "Data.O.G",
-            "version": "5.5.1",
+            "version": "5.6.0",
             "boot_id": self.boot_id,
             "platform_abi": "4.0",
             "about": {
@@ -265,9 +274,19 @@ class PlatformContext:
         except Exception:
             pass
         try:
+            self.activity_hub.close()
+        except Exception:
+            pass
+        try:
             run_hub = getattr(self, "_ai_assistant_run_hub", None)
             if run_hub is not None and hasattr(run_hub, "cancel_all"):
                 run_hub.cancel_all()
+        except Exception:
+            pass
+        try:
+            rec_hub = getattr(self, "_cmp_reconcile_hub", None)
+            if rec_hub is not None and hasattr(rec_hub, "cancel_all"):
+                rec_hub.cancel_all()
         except Exception:
             pass
         try:

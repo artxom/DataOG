@@ -78,3 +78,24 @@ python3 app.py --dev-plugin plugins/<plugin_id>
 3. **故障隔离与安全卸载**：
    - 任意外置插件启动报错自动隔离 (`quarantined`) 并记录日志，绝不拖垮底座与内置 5 大核心应用；
    - 卸载默认保留插件在工作区与私有库中创建的业务表，可在确认框主动勾选清理（系统内建表受硬白名单保护，绝不可删）。
+
+---
+
+## 5. 全局运行态活动守护 (`ActivityHub`) 与版本自动同步防打断契约
+
+Data.O.G 底座内建 **6 层插件无关运行态活动守护 (`ctx.activity_hub`)**，与桌面「活动监视器」及版本自动同步深度联动：
+
+1. **零改动自动保护（已封装插件同样开箱即享）**：
+   - 使用 `core.platform.http_utils.run_tracked_task` / `run_tracked_upload`（即使未显式传 `task_id` 也会自动生成追踪标识）；
+   - 任意写操作 HTTP 请求 (`POST`/`PUT`/`PATCH`/`DELETE`)、长耗时 GET 请求 (`>= 0.5s`) 与 `StreamingResponse` / SSE 长连接；
+   - 经由 `ctx.connection_hub` / `ctx.llm_hub` / `ctx.metadata_hub` 发起的数据库、大模型或元数据会话；
+   - 插件拉起的独立子进程（如 Rust Sidecar、`cargo` 等工作子进程）或后台 `dataog_plugins.<plugin_id>` 线程。
+   上述任意一层处于运行态期间，平台将**自动安全延后后台版本自动同步**并在任务结束与静默冷却窗后自动补跑，彻底杜绝运行中工作区热替换打断任务。
+
+2. **可选显式租约与心跳 API（推荐用于异步作业 / Sidecar 编排）**：
+   - **后端 (`ctx.activity_hub`)**：
+     - `with ctx.activity_hub.track(source=plugin_id, title="数据迁移", stage="分片写入", cancel_fn=stop_cb) as lease_id:`
+     - 或手动管理：`lease_id = ctx.activity_hub.acquire_lease(source=plugin_id, title=..., ttl_sec=60.0, cancel_fn=...)`、`ctx.activity_hub.heartbeat(lease_id, stage=..., percent=...)`、`ctx.activity_hub.release_lease(lease_id)`；
+     - 自定义运行态调度器也可通过 `ctx.activity_hub.register_provider(name, list_fn, cancel_fn=...)` 将异步作业直接接入「活动监视器」并支持一键终止。
+   - **前端 (`/js/core/activity_hub.js` & REST `/api/platform/activity/*`)**：
+     - 前端多步向导或轮询任务可调用 `activityHub.beginLease({ source, title, stage, blocking: true })` / `updateLease` / `endLease`，底座自动维护心跳并在活动监视器与菜单栏胶囊中实时呈现。

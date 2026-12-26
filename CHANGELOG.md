@@ -8,6 +8,33 @@
 
 ---
 
+## [5.6.0] - 2026-12-26
+
+> **全局 6 层插件无关运行态活动守护、零依赖原生系统资源采样、版本自动同步两阶段硬守护与 Apple HIG macOS「活动监视器」**：彻底杜绝版本自动同步与工作区切换打断正在执行的内置模块或外置插件长任务（含 Rust Sidecar / 后台线程 / 长 HTTP / SSE 流），同步开放顶部菜单栏实时活动胶囊与 `Alt+Shift+A` 毛玻璃「活动监视器」工作台。
+
+### Added
+- **全局 6 层运行态活动守护中枢与零依赖跨平台系统资源采样器 (`core/platform/activity_hub.py`, `core/platform/resource_sampler.py`, `core/platform/routes/activity.py`, `core/app_kernel.py`, `core/platform/{import_progress,http_utils,connection_hub,llm_hub,metadata_hub,desktop_runtime,context}.py`)**：
+  - **6 层纵深无死角感知（即使外置 `.dogapp` 插件完全不配合也能可靠拦截）**：L1 显式任务与带 TTL 心跳保活的租约（含 `ImportProgressHub.list_active()`、`run_tracked_task`/`run_tracked_upload` 自动生成 `_auto_<hex>` 追踪 ID、`GoalRunner` 与 `DataReconcileEngine` 运行态 Provider 及统一终止回调）→ L2 ASGI 自动在途 HTTP 写请求/长读请求 (≥0.5s)/真实 SSE 与分块流追踪（基于 `ContextVar` 实现当前请求自排除与 `category_scope("vcs_sync")` 杜绝自我阻断）→ L3 数据库/大模型/元数据 `io_scope` 共享钩子与连接池活跃会话计数 → L4 原生 OS 子进程树递归发现（自动识别 Rust Sidecar 等 `worker` 阻塞进程，智能豁免浏览器、系统与 `vcs` 子进程）→ L5 `sys._current_frames()` 脱管插件/模块后台线程归因（0.5s 缓存、零误报）→ L6 前端心跳租约（TTL 自动过期）与信息展示型 `open_apps`（绝不阻断自动同步）；
+  - **纯标准库 + OS 原生 `ctypes` 零第三方依赖资源采样 (`SystemResourceSampler`)**：macOS 走 `libSystem.B.dylib`（`proc_pidinfo` + Apple Silicon `mach_timebase_info` + `proc_pid_rusage` + `proc_listpids` + `host_statistics64`），Windows 走隔离 `ctypes.WinDLL("kernel32"|"psapi", use_last_error=True)`（64 位 `c_void_p` 句柄安全、`CloseHandle` 严格成对释放、`c_int32` 结构对齐、零轮询子进程拉起防 EDR 卡顿与黑框闪烁），Linux 走 `/proc` 并配通用标准库兜底；提供 1.5s 分类键控缓存（守卫探测实时采样零盲区且不污染趋势曲线）与 60 点内存环形历史；
+  - 暴露受 Gate 1 / Gate 2 双重鉴权且携带 `Cache-Control: no-store` 的 `/api/platform/activity/{summary,snapshot,heartbeat,leases,leases/{id}/heartbeat,leases/{id},tasks/{id}/cancel}` REST 端点，内置忙碌转空闲后的静默观察冷却窗 (`idle_cooldown_sec`) 与 `idle_listeners` 自动唤醒机制。
+- **版本自动同步两阶段硬守护、空闲自动补同步与手动操作 HTTP 409 确认拦截 (`core/platform/vcs_sync/{hub,backends}.py`, `core/platform/routes/{vcs_sync,workspaces}.py`, `core/platform/schemas.py`)**：
+  - **调度器与落盘前两阶段硬门禁**：后台启动拉取与 15 分钟定时自动同步在检测到任意非 `vcs_sync` 阻断活动或处于冷却窗时立刻进入安全延后态 (`deferred_due_to_activity=True`，零 `last_error`、不把下次周期推迟 15 分钟、保留 `_startup_sync_pending`），并在远端拉取后、替换/合并工作区 SQLite 前实施第二阶段竞态复核；待任务结束并度过冷却窗后由 `ActivityHub.on_idle` 立即唤醒 `_wake_event` 自动补跑同步（本地回退审阅态保持最高暂停优先级）；
+  - **消除任务期锁风暴与自身子进程自阻断**：活跃任务期间 `get_status(include_dirty_check=True)` 与 `get_bootstrap_summary()` 自动跳过全库 SHA-256 哈希并返回缓存脏态 (`dirty_check_skipped_busy=True`)；`GitBackend`/`SvnBackend` 统一经 `_run_subprocess` 对称注册/反注册子进程 PID 至 `ActivityHub` 且全流程包入 `category_scope("vcs_sync")`，确保同步绝不自我死锁；
+  - **手动破坏性操作 409 拦截与强制确认放行**：`POST /vcs/{sync,commit,rollback}` 及 `POST /workspaces{,/{id}/switch,/import,/merge/execute}` 在活跃任务运行期间（冷却窗不拦截手动操作）返回标准 HTTP `409` (`code="ACTIVE_TASKS_RUNNING"`, `blocking_count`, `active_tasks`)，经用户确认后携带 `force=true`（提交接口为 `force_when_busy=true` 完整保留空提交 `force=true` 语义）放行；`PUT /vcs/config` 在 `sync_immediately=true` 遇忙碌时安全保存配置并优雅延后同步。
+- **Apple HIG macOS「活动监视器」、顶部菜单栏实时胶囊与前端延后工作区重载守卫 (`static/js/core/activity_hub.js`, `static/js/ui/activity_monitor.js`, `static/css/activity_monitor.css`, `static/js/core/{http,platform_api}.js`, `static/js/ui/{task_activity_bar,system_menu,vcs_dist_prompt}.js`, `static/js/views/{vcs_sync_view,workspace_view,workspace_merge_wizard}.js`, `static/js/main.js`, `static/index.html`)**：
+  - 顶部菜单栏新增实时活动胶囊 `#btn-menubar-activity`（空闲 / 蓝点 `N 运行中` / 琥珀 `同步延后`）与系统菜单「活动监视器」入口及 `Alt+Shift+A` 全局快捷键，唤起非阻塞毛玻璃浮动面板（`z-index: 92`，注册 `shortcutHub` `priority: 85` 融入逐层 `Esc` 级联，完美适配浅/深双主题）；
+  - 面板采用单一顶栏分段控件（**`运行任务` | `系统资源` | `已打开应用`**）与条件单行版本同步守卫条：支持任务进度条、按 `resolveDesktopAppId` 一键 `定位` 跳转、`<dialog>` 二次确认 `终止`、折叠 `最近完成`、等宽 `tabular-nums` 四卡 KPI、纯 `createElementNS` 防裁切双 SVG CPU/内存趋势图、子进程与 DB 连接池内嵌列表及已打开应用切换/安全关闭；
+  - `activityHub` 统一收敛前端在途 HTTP/SSE、`TaskActivityBar` 追踪任务与显式租约（支持心跳合并 `_heartbeatPending`、本端回显 1:1 去重与排除 `/vcs/*`·`/workspaces/*` 杜绝前端心跳自我阻断）；`main.js` 轮询同步在忙碌期传 `include_dirty_check=false` 并暂存 `pendingWorkspaceReload` 绝不销毁活跃窗口，待空闲自动刷新；`vcs_dist_prompt.js` 在任务忙碌时自动延后分发提醒；`VcsSyncView` / `WorkspaceView` / `workspace_merge_wizard.js` / 快捷切工作区全链路接入 `confirmProceedWithActiveTasks` 409 确认重试。
+- **4.0 插件 SDK 契约与全链路自动化测试 (`docs/PLUGIN_SDK_4_0.md`, `core/platform/plugin_sdk_{exporter,templates}.py`, `tests/test_activity_{hub,monitor_ui,e2e_integration}.py`, `tests/test_vcs_activity_guard.py`)**：
+  - `plugin_sdk_exporter.py` 自动派生 `stubs/core/platform/activity_hub.pyi`、前端 `activityHub`/`activityMonitor`/`activityApi`/`confirmProceedWithActiveTasks` 类型声明与 `CONTRACT.md` 契约说明，`dev_host.py` 同步内置 `_DevActivityHub` 与模拟 `/api/platform/activity/*` 路由；
+  - 新增 4 个专项与全链路集成测试文件共 **27** 项新用例（覆盖 6 层活动感知、原生资源采样、两阶段同步守护、409 拦截与无自我死锁、真实 bare Git 仓库端到端自动补拉及 Node.js 前端 UI/心跳/去重验收）。
+
+### Changed
+- **全仓版本声明与文档同步 (`app.py`, `core/app_kernel.py`, `core/platform/*`, `static/index.html`, `static/js/ui/system_menu.js`, `static/js/views/updates_view.js`, `README.md`, `AGENTS.md`)**：
+  - 升级主程序版本 `5.5.1 -> 5.6.0`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变），全仓 **268** 项主仓单测 100% 通过并通过浅/深双色真机无头 Edge 浏览器视觉与交互验收。
+
+---
+
 ## [5.5.1] - 2026-12-26
 
 > **热修复 `v5.5.0` 增量更新后忽略 Schema 报错 `platformApi.updateIgnoredSchemas is not a function` 与分区透视任务进度轮询接口错名**：在底座 `platformApi` 暴露向后兼容别名以零重装修复所有已安装旧版 `toolkit` 插件，同步修正 `toolkit` 源码与 `partition_inspector_pane.js`，并补齐覆盖全仓前端与官方插件的底座 API 静态审计防线。

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from typing import Optional
+
+from fastapi import APIRouter, Body, Depends, File, Form, Query, UploadFile
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -15,11 +17,13 @@ from core.platform.schemas import (
     VcsSyncConfigPayload,
     VcsSyncDetectToolPayload,
     VcsSyncDisconnectPayload,
+    VcsSyncRequest,
     VcsSyncRollbackPayload,
     VcsSyncTestPayload,
 )
 from core.platform.storage_paths import redact_private_storage_paths
 from core.platform.vcs_sync.distribution import MAX_DIST_PACKAGE_BYTES
+from core.platform.vcs_sync.hub import ActiveTasksBlockingError
 
 router = APIRouter()
 
@@ -35,6 +39,24 @@ def _safe_vcs_err(
     msg = ctx.vcs_sync_hub._redact(raw, extra_secrets=extra_secrets)
     msg = redact_private_storage_paths(msg, ctx=ctx)
     return _err(msg, status_code)
+
+
+def _active_tasks_409(ctx: PlatformContext, exc: ActiveTasksBlockingError) -> JSONResponse:
+    msg = redact_private_storage_paths(
+        ctx.vcs_sync_hub._redact(str(exc.message or exc)),
+        ctx=ctx,
+    )
+    return JSONResponse(
+        status_code=409,
+        content={
+            "ok": False,
+            "error": msg,
+            "detail": msg,
+            "code": "ACTIVE_TASKS_RUNNING",
+            "blocking_count": int(exc.blocking_count or len(exc.active_tasks) or 1),
+            "active_tasks": list(exc.active_tasks or []),
+        },
+    )
 
 
 @router.get("/vcs/status")
@@ -67,10 +89,12 @@ async def api_vcs_save_config(
     try:
         raw = payload.model_dump(exclude_unset=True)
         sync_now = bool(raw.pop("sync_immediately", False))
+        eff_force = bool(raw.pop("force", False) or raw.pop("force_when_busy", False))
         res = await run_in_threadpool(
             ctx.vcs_sync_hub.save_config,
             raw,
             sync_immediately=sync_now,
+            force=eff_force,
         )
         sync_res = res.get("sync_result")
         out = {
@@ -86,6 +110,8 @@ async def api_vcs_save_config(
         if isinstance(sync_res, dict) and sync_res.get("workspace_changed"):
             out["bootstrap"] = await run_in_threadpool(ctx.build_platform_bootstrap)
         return out
+    except ActiveTasksBlockingError as exc:
+        return _active_tasks_409(ctx, exc)
     except Exception as exc:
         extra = (str(payload.password),) if payload.password else ()
         return _safe_vcs_err(ctx, exc, 400, extra_secrets=extra)
@@ -123,10 +149,21 @@ async def api_vcs_test_connection(
 
 @router.post("/vcs/sync")
 async def api_vcs_sync_now(
+    payload: Optional[VcsSyncRequest] = Body(default=None),
+    force: bool = Query(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
+    eff_force = bool(
+        force
+        or (payload.force if payload is not None else False)
+        or (payload.force_when_busy if payload is not None else False)
+    )
     try:
-        sync_res = await run_in_threadpool(ctx.vcs_sync_hub.sync_now, trigger="manual")
+        sync_res = await run_in_threadpool(
+            ctx.vcs_sync_hub.sync_now,
+            trigger="manual",
+            force=eff_force,
+        )
         status_data = await run_in_threadpool(ctx.vcs_sync_hub.get_status)
         out = {
             "ok": True,
@@ -137,20 +174,26 @@ async def api_vcs_sync_now(
         if sync_res.get("workspace_changed"):
             out["bootstrap"] = await run_in_threadpool(ctx.build_platform_bootstrap)
         return out
+    except ActiveTasksBlockingError as exc:
+        return _active_tasks_409(ctx, exc)
     except Exception as exc:
         return _safe_vcs_err(ctx, exc, 400)
 
 
 @router.post("/vcs/commit")
 async def api_vcs_force_commit(
-    payload: VcsSyncCommitPayload,
+    payload: Optional[VcsSyncCommitPayload] = Body(default=None),
+    force_when_busy: bool = Query(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
+    eff_payload = payload if payload is not None else VcsSyncCommitPayload()
+    eff_override = bool(force_when_busy or eff_payload.force_when_busy)
     try:
         res = await run_in_threadpool(
             ctx.vcs_sync_hub.force_commit,
-            message=payload.message,
-            force=payload.force,
+            message=eff_payload.message,
+            force=eff_payload.force,
+            force_when_busy=eff_override,
         )
         status_data = await run_in_threadpool(ctx.vcs_sync_hub.get_status)
         out = {
@@ -163,6 +206,8 @@ async def api_vcs_force_commit(
         if res.get("workspace_changed"):
             out["bootstrap"] = await run_in_threadpool(ctx.build_platform_bootstrap)
         return out
+    except ActiveTasksBlockingError as exc:
+        return _active_tasks_409(ctx, exc)
     except Exception as exc:
         return _safe_vcs_err(ctx, exc, 400)
 
@@ -187,14 +232,17 @@ async def api_vcs_history(
 @router.post("/vcs/rollback")
 async def api_vcs_rollback(
     payload: VcsSyncRollbackPayload,
+    force: bool = Query(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ):
+    eff_force = bool(force or payload.force or payload.force_when_busy)
     try:
         res = await run_in_threadpool(
             ctx.vcs_sync_hub.rollback_to_revision,
             payload.revision,
             push_as_new_commit=payload.push_as_new_commit,
             message=payload.message,
+            force=eff_force,
         )
         status_data = await run_in_threadpool(ctx.vcs_sync_hub.get_status)
         boot = await run_in_threadpool(ctx.build_platform_bootstrap)
@@ -206,6 +254,8 @@ async def api_vcs_rollback(
             "bootstrap": boot,
             "message": res.get("message") or "版本回退完成",
         }
+    except ActiveTasksBlockingError as exc:
+        return _active_tasks_409(ctx, exc)
     except LookupError as exc:
         return _safe_vcs_err(ctx, exc, 404)
     except Exception as exc:

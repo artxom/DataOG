@@ -124,7 +124,7 @@ export function openAboutDialog() {
     typeof document !== "undefined"
       ? document.querySelector?.('meta[name="dataog-ui-version"]')?.getAttribute?.("content")
       : "";
-  const ver = String(store.state.version || metaVer || "5.5.1");
+  const ver = String(store.state.version || metaVer || "5.6.0");
   const abi = String(store.state.platformAbi || "4.0");
   const about = store.state.about || {};
   const author = String(about.author || "artxom");
@@ -859,7 +859,7 @@ export function openWikiPackageDialog({
   const body = el("div", { className: "wiki-pkg-body" });
   const footerWrap = el("div", { className: "wiki-pkg-footer-row" });
 
-  const appVer = String(store.state.version || "5.5.1");
+  const appVer = String(store.state.version || "5.6.0");
   const expectedPkg = `DataOG-Wiki-Offline-v${appVer}.zip`;
 
   const renderReceipt = () => {
@@ -1155,10 +1155,16 @@ export function openWikiPackageDialog({
 }
 
 export class SystemMenuController {
-  constructor({ buttonEl, menuEl, isAuthorizedFn = () => true } = {}) {
+  constructor({
+    buttonEl,
+    menuEl,
+    isAuthorizedFn = () => true,
+    onOpenActivityMonitor = null,
+  } = {}) {
     this.buttonEl = buttonEl;
     this.menuEl = menuEl;
     this.isAuthorizedFn = isAuthorizedFn;
+    this.onOpenActivityMonitor = onOpenActivityMonitor;
     this.isOpen = false;
 
     this._onDocPointerDown = (e) => {
@@ -1262,6 +1268,19 @@ export class SystemMenuController {
         icon: "layers",
         requiresAuth: true,
         onSelect: () => store.showDesktop(),
+      }),
+      this._makeItem({
+        label: "活动监视器",
+        hint: "Activity",
+        icon: "activity",
+        requiresAuth: true,
+        onSelect: () => {
+          if (typeof this.onOpenActivityMonitor === "function") {
+            this.onOpenActivityMonitor();
+          } else if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+            window.dispatchEvent(new CustomEvent("dataog:open-activity-monitor"));
+          }
+        },
       }),
       this._makeItem({
         label: "管理应用插件",

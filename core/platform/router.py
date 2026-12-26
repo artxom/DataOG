@@ -8,6 +8,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from core.platform.http_utils import extract_task_id
+from core.platform.routes.activity import router as activity_router
 from core.platform.routes.appearance_and_llm import router as appearance_and_llm_router
 from core.platform.routes.auth_and_system import router as auth_and_system_router
 from core.platform.routes.data_sources import router as data_sources_router
@@ -32,5 +33,6 @@ router.include_router(diagnostics_router)
 router.include_router(updates_router)
 router.include_router(wiki_router)
 router.include_router(plugins_router)
+router.include_router(activity_router)
 
 __all__ = ["extract_task_id", "router"]

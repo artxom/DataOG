@@ -619,6 +619,150 @@ class DevModuleSpec:
         }
 
 
+class _DevActivityHub:
+    """离线 SDK 沙箱版全局活动感知与心跳租约中枢（API 兼容 ActivityHub）."""
+
+    def __init__(self, task_progress: _DevProgressHub) -> None:
+        self._lock = threading.Lock()
+        self.task_progress = task_progress
+        self._leases: Dict[str, Dict[str, Any]] = {}
+        self._providers: Dict[str, Callable[[], List[Dict[str, Any]]]] = {}
+        self._provider_cancels: Dict[str, Callable[[str], bool]] = {}
+
+    @contextlib.contextmanager
+    def category_scope(self, category: str, *, source: str = ""):
+        _ = (category, source)
+        yield
+
+    @contextlib.contextmanager
+    def io_scope(self, kind: str, *, source: str = "", detail: str = "", category: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None):
+        _ = (kind, source, detail, category, metadata)
+        yield f"io:{uuid.uuid4().hex[:8]}"
+
+    def acquire_lease(
+        self,
+        *,
+        source: str,
+        title: str,
+        stage: str = "",
+        detail: str = "",
+        category: str = "lease",
+        blocking: bool = True,
+        ttl_sec: float = 60.0,
+        cancel_fn: Optional[Callable[[], Any]] = None,
+        source_label: str = "",
+        metadata: Optional[Dict[str, Any]] = None,
+        lease_id: str = "",
+    ) -> str:
+        lid = str(lease_id or "").strip() or f"lease_{uuid.uuid4().hex[:12]}"
+        now = time.monotonic()
+        with self._lock:
+            self._leases[lid] = {
+                "id": lid,
+                "layer": "lease",
+                "source": str(source or "plugin"),
+                "source_label": str(source_label or source or "插件"),
+                "title": str(title or "运行中任务"),
+                "stage": str(stage or ""),
+                "detail": str(detail or ""),
+                "percent": None,
+                "category": str(category or "lease"),
+                "blocking": bool(blocking),
+                "cancellable": callable(cancel_fn),
+                "cancel_fn": cancel_fn,
+                "started_mono": now,
+                "expires_mono": now + max(1.0, float(ttl_sec or 60.0)),
+                "metadata": dict(metadata or {}),
+            }
+        return lid
+
+    def heartbeat(
+        self,
+        lease_id: str,
+        *,
+        stage: Optional[str] = None,
+        detail: Optional[str] = None,
+        percent: Optional[float] = None,
+        ttl_sec: Optional[float] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = time.monotonic()
+        with self._lock:
+            rec = self._leases.get(lease_id)
+            if rec is None:
+                return None
+            rec["expires_mono"] = now + max(1.0, float(ttl_sec or 60.0))
+            if stage is not None:
+                rec["stage"] = str(stage)
+            if detail is not None:
+                rec["detail"] = str(detail)
+            if percent is not None:
+                rec["percent"] = float(percent)
+            if metadata:
+                rec["metadata"].update(dict(metadata))
+            return {k: v for k, v in rec.items() if k != "cancel_fn"}
+
+    def release_lease(self, lease_id: str, *, status: str = "completed", detail: str = "", error: str = "") -> bool:
+        _ = (status, detail, error)
+        with self._lock:
+            return self._leases.pop(lease_id, None) is not None
+
+    @contextlib.contextmanager
+    def track(self, **kwargs: Any):
+        lid = self.acquire_lease(**kwargs)
+        try:
+            yield lid
+        finally:
+            self.release_lease(lid)
+
+    def register_provider(self, name: str, fn: Callable[[], List[Dict[str, Any]]], *, cancel_fn: Optional[Callable[[str], bool]] = None) -> None:
+        with self._lock:
+            self._providers[name] = fn
+            if callable(cancel_fn):
+                self._provider_cancels[name] = cancel_fn
+
+    def unregister_provider(self, name: str) -> None:
+        with self._lock:
+            self._providers.pop(name, None)
+            self._provider_cancels.pop(name, None)
+
+    def has_blocking_activity(self, **kwargs: Any) -> bool:
+        _ = kwargs
+        return bool(self.get_summary()["busy"])
+
+    def get_summary(self) -> Dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            active = [
+                {k: v for k, v in rec.items() if k != "cancel_fn"}
+                for rec in self._leases.values()
+                if now < float(rec.get("expires_mono", 0.0))
+            ]
+        blocking = [a for a in active if a.get("blocking", True)]
+        return {
+            "busy": bool(blocking),
+            "in_cooldown": False,
+            "cooldown_remaining_sec": 0.0,
+            "active_count": len(active),
+            "blocking_count": len(blocking),
+            "reason": "",
+            "active_tasks": active,
+            "items": active,
+            "vcs_guard": None,
+            "ts": round(time.time(), 3),
+        }
+
+    def get_snapshot(self, *, include_resources: bool = True, force_sample: bool = False) -> Dict[str, Any]:
+        _ = (include_resources, force_sample)
+        return {
+            **self.get_summary(),
+            "recent_tasks": [],
+            "open_apps": [],
+            "db_pool": {"active_sessions": 0, "active_pooled_connections": 0, "pool_hits": 0, "pool_misses": 0},
+            "resources": None,
+        }
+
+
 class DevPlatformContext:
     """供独立插件工作区使用的 API 兼容 PlatformContext."""
 
@@ -639,6 +783,7 @@ class DevPlatformContext:
         self.asset_store = _DevAssetStore()
         self.import_progress = _DevProgressHub()
         self.task_progress = self.import_progress
+        self.activity_hub = _DevActivityHub(self.task_progress)
         self.module_registry = DevModuleRegistry()
         self._registered_modules: List[Dict[str, str]] = []
         self._frontend_plugins: List[Dict[str, Any]] = []
@@ -956,6 +1101,19 @@ def create_dev_app(plugin_dir: str = ".", *, data_dir: Optional[str] = None) -> 
     @app.get("/api/platform/diagnostics/ping")
     def dev_diag_ping():
         return {"ok": True, "ts": time.time()}
+
+    @app.get("/api/platform/activity/summary")
+    def dev_activity_summary():
+        return {"ok": True, **ctx.activity_hub.get_summary()}
+
+    @app.get("/api/platform/activity/snapshot")
+    def dev_activity_snapshot(include_resources: bool = True, force: bool = False):
+        return {"ok": True, **ctx.activity_hub.get_snapshot(include_resources=include_resources, force_sample=force)}
+
+    @app.post("/api/platform/activity/heartbeat")
+    def dev_activity_heartbeat(payload: Optional[Dict[str, Any]] = None):
+        _ = payload
+        return {"ok": True, **ctx.activity_hub.get_summary()}
 
     backend_dir = os.path.join(abs_plugin, "backend")
     vendor_dir = os.path.join(backend_dir, "vendor")
@@ -1772,7 +1930,7 @@ description: >-
 2. 编辑 `backend/`：
    - 若使用业务表，在 `backend/service.py` 通过 `ctx.store.register_table_schema(..., scope="workspace" | "private")` 建表，用 `ctx.store.module_db(scope=...)` 读写。
    - 查询数据库只用 `ctx.query_engine.execute_readonly_sql(...)` 或 `ctx.connection_hub.readonly_session(...)`。
-   - 长耗时任务使用 `core.platform.http_utils.run_tracked_task`。
+   - 长耗时任务使用 `core.platform.http_utils.run_tracked_task`；若插件自行调度异步后台线程或子进程，推荐额外调用 `ctx.activity_hub.track(...)` / `acquire_lease(...)` / `heartbeat(...)` 汇报精确进度与终止回调（平台底座 6 层活动感知亦会自动保护版本同步不被打断）。
    - 内部文件引用一律使用相对导入（`from .service import ...`）。
 3. 编辑 `frontend/`：
    - `register.js` 调用 `registerDesktopApp({ id, title, iconPath, iconGradient, stylesheets: ["/plugins/<plugin_id>/style.css"], loader: ... })`。

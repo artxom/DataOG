@@ -37,7 +37,7 @@ import psycopg2  # noqa: F401
 import pymysql  # noqa: F401
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -63,7 +63,7 @@ from core.platform.storage_paths import (
     resolve_private_storage_layout,
 )
 
-APP_VERSION = "5.5.1"
+APP_VERSION = "5.6.0"
 _NO_CACHE_FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".css")
 _UI_VERSION_META_RE = re.compile(r'<meta\s+name="dataog-ui-version"\s+content="([^"]+)"')
 
@@ -223,6 +223,7 @@ class _QuietImportProgressAccessFilter(logging.Filter):
             if (
                 "/api/platform/import-progress/" in msg
                 or "/api/platform/tasks/" in msg
+                or "/api/platform/activity" in msg
                 or "/api/platform/diagnostics/ping" in msg
                 or "/api/platform/vcs/status" in msg
                 or "/api/platform/vcs/progress" in msg
@@ -399,6 +400,18 @@ def create_app(
             is_api=req_path.startswith("/api/"),
         )
         request.state.diag_trace = trace_obj
+        activity_hub = getattr(ctx, "activity_hub", None)
+        http_req_id: Optional[str] = None
+        http_req_tok: Any = None
+        stream_owns_activity_end = False
+        begin_http_fn = getattr(activity_hub, "begin_http_request", None) if activity_hub is not None else None
+        if callable(begin_http_fn):
+            http_req_id, http_req_tok = begin_http_fn(
+                method=request.method,
+                path=req_path,
+                header_app=request.headers.get("x-dataog-app", ""),
+                trace_id=trace_obj.trace_id,
+            )
         finished = False
         status_code = 500
         auth_gate1_ms = 0.0
@@ -525,6 +538,45 @@ def create_app(
                     pass
                 error_redact_ms = (time.perf_counter() - t_red0) * 1000.0
 
+            # 仅在真正流式响应（SSE / NDJSON / 无 Content-Length 的分块流）时将活动结束钩子延后至流关闭/断连时释放
+            # （Starlette BaseHTTPMiddleware 的 call_next 会把常规 JSONResponse 包装为内部 _StreamingResponse，
+            #  带 body_iterator 且无 .body，但带有明确 Content-Length，绝不可误判为流式长连接！）
+            mark_stream_fn = getattr(activity_hub, "mark_http_streaming", None) if activity_hub is not None else None
+            end_http_fn = getattr(activity_hub, "end_http_request", None) if activity_hub is not None else None
+            resp_ct = (response.headers.get("content-type") or "").lower()
+            resp_status = int(getattr(response, "status_code", 200) or 200)
+            has_body_iter = hasattr(response, "body_iterator") and response.body_iterator is not None
+            is_true_stream = has_body_iter and (
+                "text/event-stream" in resp_ct
+                or "application/x-ndjson" in resp_ct
+                or (
+                    "content-length" not in response.headers
+                    and resp_status < 400
+                    and resp_status not in (204, 304)
+                    and request.method.upper() != "HEAD"
+                )
+            )
+            if (
+                http_req_id is not None
+                and callable(mark_stream_fn)
+                and callable(end_http_fn)
+                and is_true_stream
+            ):
+                orig_iter = response.body_iterator
+                mark_stream_fn(http_req_id)
+                _captured_req_id = http_req_id
+                _captured_end_fn = end_http_fn
+
+                async def _tracked_stream_body():
+                    try:
+                        async for chunk in orig_iter:
+                            yield chunk
+                    finally:
+                        _captured_end_fn(_captured_req_id, None)
+
+                response.body_iterator = _tracked_stream_body()
+                stream_owns_activity_end = True
+
             return _apply_security_headers(
                 _apply_frontend_no_cache_headers(req_path, _finalize_and_attach_headers(response))
             )
@@ -532,6 +584,12 @@ def create_app(
             error_text = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            end_http_fn = getattr(activity_hub, "end_http_request", None) if activity_hub is not None else None
+            if callable(end_http_fn) and (http_req_id is not None or http_req_tok is not None):
+                end_http_fn(
+                    None if stream_owns_activity_end else http_req_id,
+                    http_req_tok,
+                )
             if not finished:
                 diag_hub.finish_request(
                     trace_obj,
