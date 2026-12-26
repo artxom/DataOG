@@ -37,6 +37,7 @@ export class SidebarResizer {
     maxWidth = DEFAULT_SIDEBAR_MAX,
     ariaLabel = "调整左侧栏宽度",
     onWidthChange = null,
+    onCollapseChange = null,
   }) {
     this.storageKey = String(storageKey || "").trim();
     this.rootEl = rootEl || null;
@@ -45,31 +46,98 @@ export class SidebarResizer {
     this.minWidth = Math.max(120, Math.round(Number(minWidth) || DEFAULT_SIDEBAR_MIN));
     this.maxWidth = Math.max(this.minWidth, Math.round(Number(maxWidth) || DEFAULT_SIDEBAR_MAX));
     this.onWidthChange = typeof onWidthChange === "function" ? onWidthChange : null;
+    this.onCollapseChange = typeof onCollapseChange === "function" ? onCollapseChange : null;
 
     this._cleanup = null;
     this.width = this._loadInitialWidth();
+    this.collapsed = this._loadInitialCollapsed();
 
     this.el = el("div", {
-      className: "mac-split-resizer",
+      className: `mac-split-resizer${this.collapsed ? " is-collapsed" : ""}`,
       role: "separator",
       "aria-orientation": "vertical",
       "aria-label": ariaLabel,
       "aria-valuemin": String(this.minWidth),
       "aria-valuemax": String(this.maxWidth),
-      "aria-valuenow": String(this.width),
+      "aria-valuenow": this.collapsed ? "0" : String(this.width),
+      "aria-expanded": this.collapsed ? "false" : "true",
       tabindex: "0",
-      title: "左右拖拽调整侧栏宽度（双击恢复默认宽度）",
+      title: this.collapsed
+        ? "点击展开左侧栏"
+        : "左右拖拽调整侧栏宽度（双击恢复默认宽度）",
       onPointerdown: (e) => this._startResize(e),
       onDblclick: (e) => {
         e.preventDefault?.();
+        if (this.collapsed) {
+          this.setCollapsed(false, { persist: true });
+          return;
+        }
         this.applyWidth(this.defaultWidth, { persist: true });
       },
       onKeydown: (e) => this._handleKeydown(e),
     });
 
+    this.el._sidebarResizer = this;
+    if (this.rootEl) {
+      this.rootEl._sidebarResizer = this;
+    }
+
     if (this.sidebarEl) {
       this.attach(this.sidebarEl);
     }
+  }
+
+  _collapsedStorageKey() {
+    return this.storageKey ? `${this.storageKey}:collapsed` : "";
+  }
+
+  _loadInitialCollapsed() {
+    const key = this._collapsedStorageKey();
+    if (!key) return false;
+    try {
+      const saved = globalThis.localStorage?.getItem?.(key);
+      return saved === "1" || saved === "true";
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  isCollapsed() {
+    return Boolean(this.collapsed);
+  }
+
+  setCollapsed(collapsed, { persist = true } = {}) {
+    const next = Boolean(collapsed);
+    if (next) {
+      this.stopResize();
+    }
+    this.collapsed = next;
+    this.sidebarEl?.classList?.toggle?.("is-collapsed", next);
+    this.el?.classList?.toggle?.("is-collapsed", next);
+    if (this.sidebarEl && !next) {
+      this.sidebarEl.style.width = `${this.width}px`;
+    }
+    this.el.setAttribute("aria-valuenow", next ? "0" : String(this.width));
+    this.el.setAttribute("aria-expanded", next ? "false" : "true");
+    this.el.setAttribute(
+      "title",
+      next ? "点击展开左侧栏" : "左右拖拽调整侧栏宽度（双击恢复默认宽度）"
+    );
+
+    const key = this._collapsedStorageKey();
+    if (persist && key) {
+      try {
+        globalThis.localStorage?.setItem?.(key, next ? "1" : "0");
+      } catch (_e) {
+        // 忽略受限存储访问异常
+      }
+    }
+    this.onCollapseChange?.(next);
+    return next;
+  }
+
+  toggleCollapse() {
+    return this.setCollapsed(!this.collapsed, { persist: true });
   }
 
   _loadInitialWidth() {
@@ -95,10 +163,14 @@ export class SidebarResizer {
   attach(sidebarEl) {
     this.sidebarEl = sidebarEl || null;
     if (this.sidebarEl) {
+      this.sidebarEl._sidebarResizer = this;
       this.sidebarEl.classList?.add?.("is-resizable");
+      this.sidebarEl.classList?.toggle?.("is-collapsed", this.collapsed);
       this.sidebarEl.style.width = `${this.width}px`;
     }
-    this.el.setAttribute("aria-valuenow", String(this.width));
+    this.el?.classList?.toggle?.("is-collapsed", this.collapsed);
+    this.el.setAttribute("aria-valuenow", this.collapsed ? "0" : String(this.width));
+    this.el.setAttribute("aria-expanded", this.collapsed ? "false" : "true");
     return this.sidebarEl;
   }
 
@@ -134,6 +206,10 @@ export class SidebarResizer {
   _startResize(e) {
     if (e.button !== undefined && e.button !== 0) return;
     e.preventDefault?.();
+    if (this.collapsed) {
+      this.setCollapsed(false, { persist: true });
+      return;
+    }
     this.stopResize();
 
     const startX = Number(e.clientX ?? 0);
@@ -191,6 +267,13 @@ export class SidebarResizer {
   }
 
   _handleKeydown(e) {
+    if (this.collapsed) {
+      if (e.key === "Enter" || e.key === " " || e.key === "ArrowRight") {
+        e.preventDefault?.();
+        this.setCollapsed(false, { persist: true });
+      }
+      return;
+    }
     if (e.key === "ArrowLeft") {
       e.preventDefault?.();
       this.applyWidth(this.width - 16, { persist: true });
@@ -208,8 +291,18 @@ export class SidebarResizer {
 
   destroy() {
     this.stopResize();
+    if (this.rootEl?._sidebarResizer === this) {
+      delete this.rootEl._sidebarResizer;
+    }
+    if (this.sidebarEl?._sidebarResizer === this) {
+      delete this.sidebarEl._sidebarResizer;
+    }
+    if (this.el?._sidebarResizer === this) {
+      delete this.el._sidebarResizer;
+    }
     this.sidebarEl = null;
     this.rootEl = null;
     this.onWidthChange = null;
+    this.onCollapseChange = null;
   }
 }

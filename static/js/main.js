@@ -22,17 +22,21 @@ import {
   badge,
   clearEl,
   el,
+  registerIconPath,
   renderAppSquircle,
   renderBrandMark,
   svgIcon,
 } from "./core/dom.js";
+import { IS_MAC, shortcutHub } from "./core/shortcut_hub.js";
 import { store } from "./core/state.js";
+import { undoHub } from "./core/undo_hub.js";
 import { AuthGateController } from "./ui/auth_gate.js";
 import {
   BROWSER_FULL_NOTICE,
   detectBrowserCompatibility,
 } from "./ui/browser_compat.js";
 import { bindDialogLightDismissFallback } from "./ui/modal.js";
+import { shortcutHud } from "./ui/shortcut_hud.js";
 import { SystemMenuController } from "./ui/system_menu.js";
 import { Toast } from "./ui/toast.js";
 import {
@@ -93,6 +97,15 @@ function applyColorScheme(schemeValue) {
   } catch (_e) {
     // 忽略隐私模式存储异常
   }
+  return valid;
+}
+
+function cycleColorScheme() {
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  const cur = meta?.getAttribute("content") || "light dark";
+  const idx = THEME_MODES.findIndex((m) => m.value === cur);
+  const next = THEME_MODES[(idx + 1) % THEME_MODES.length];
+  return applyColorScheme(next.value);
 }
 
 function initThemeToggle() {
@@ -105,11 +118,7 @@ function initThemeToggle() {
   applyColorScheme(saved);
 
   document.getElementById("btn-toggle-theme")?.addEventListener("click", () => {
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    const cur = meta?.getAttribute("content") || "light dark";
-    const idx = THEME_MODES.findIndex((m) => m.value === cur);
-    const next = THEME_MODES[(idx + 1) % THEME_MODES.length];
-    applyColorScheme(next.value);
+    cycleColorScheme();
   });
 }
 
@@ -702,7 +711,13 @@ function initSpotlightDialog() {
   const input = document.getElementById("spotlight-input");
   const resultsEl = document.getElementById("spotlight-results");
   const closeBtn = document.getElementById("spotlight-close");
-  if (!dialog || !input || !resultsEl) return;
+  if (!dialog || !input || !resultsEl) {
+    return {
+      openSpotlight: () => {},
+      closeSpotlight: () => {},
+      toggleSpotlight: () => {},
+    };
+  }
 
   bindDialogLightDismissFallback(dialog);
   closeBtn?.addEventListener("click", () => dialog.close("cancel"));
@@ -824,6 +839,21 @@ function initSpotlightDialog() {
     triggerSearch();
   };
 
+  const closeSpotlight = () => {
+    if (dialog.open) {
+      dialog.close("toggle");
+    }
+  };
+
+  const toggleSpotlight = () => {
+    if (!isAuthorized) return;
+    if (dialog.open) {
+      closeSpotlight();
+    } else {
+      openSpotlight();
+    }
+  };
+
   input.addEventListener("input", () => {
     clearTimeout(timer);
     timer = setTimeout(triggerSearch, 150);
@@ -831,17 +861,7 @@ function initSpotlightDialog() {
 
   document.getElementById("btn-menubar-search")?.addEventListener("click", openSpotlight);
 
-  window.addEventListener("keydown", (e) => {
-    if (!isAuthorized) return;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      if (dialog.open) {
-        dialog.close("toggle");
-      } else {
-        openSpotlight();
-      }
-    }
-  });
+  return { openSpotlight, closeSpotlight, toggleSpotlight };
 }
 
 function initLogsDialog() {
@@ -972,6 +992,50 @@ async function hardReloadWorkbench(triggerBtn = null) {
   window.location.replace(url.toString());
 }
 
+function toggleActiveSidebar() {
+  const appId = store.state.activeApp || activeWindowAppId;
+  if (!appId) return false;
+  const session = appWindows.get(appId);
+  if (!session) return false;
+
+  if (typeof session.inst?.onShortcutToggleSidebar === "function") {
+    const handled = session.inst.onShortcutToggleSidebar();
+    if (handled) return true;
+  }
+
+  const winBody = session.winBody;
+  if (!winBody) return false;
+
+  const findResizer = () => {
+    if (winBody._sidebarResizer) return winBody._sidebarResizer;
+    const resizers = winBody.querySelectorAll?.(".mac-split-resizer") || [];
+    let fallback = null;
+    for (const node of resizers) {
+      const inst = node?._sidebarResizer;
+      if (!inst) continue;
+      if (!fallback) fallback = inst;
+      if (!node.closest?.("[hidden]")) return inst;
+    }
+    if (fallback) return fallback;
+
+    const splits = winBody.querySelectorAll?.(".mac-split-view") || [];
+    for (const node of splits) {
+      const inst = node?._sidebarResizer;
+      if (!inst) continue;
+      if (!node.closest?.("[hidden]")) return inst;
+      if (!fallback) fallback = inst;
+    }
+    return fallback;
+  };
+
+  const resizer = findResizer();
+  if (resizer && typeof resizer.toggleCollapse === "function") {
+    resizer.toggleCollapse();
+    return true;
+  }
+  return false;
+}
+
 /* =========================================================================
    5. 启动引导 (bootstrapWorkbench)
    ========================================================================= */
@@ -992,15 +1056,37 @@ export async function bootstrapWorkbench() {
     // 忽略受限历史 API 异常
   }
 
-  // 静态挂载菜单栏小图标
+  // 注册键盘图标并静态挂载菜单栏小图标
+  registerIconPath(
+    "keyboard",
+    "M3 7a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zm4 3h.01M10 10h.01M14 10h.01M17 10h.01M7 13h.01M10 13h.01M14 13h.01M17 13h.01M8 16h8"
+  );
   const wsIconSlot = document.getElementById("menubar-icon-workspace");
   if (wsIconSlot) clearEl(wsIconSlot, svgIcon("layers", 12));
   const searchIconSlot = document.getElementById("menubar-icon-search");
   if (searchIconSlot) clearEl(searchIconSlot, svgIcon("search", 13));
+  const shortcutsIconSlot = document.getElementById("menubar-icon-shortcuts");
+  if (shortcutsIconSlot) clearEl(shortcutsIconSlot, svgIcon("keyboard", 13));
   const logsIconSlot = document.getElementById("menubar-icon-logs");
   if (logsIconSlot) clearEl(logsIconSlot, svgIcon("logs", 13));
   const reloadIconSlot = document.getElementById("menubar-icon-reload");
   if (reloadIconSlot) clearEl(reloadIconSlot, svgIcon("refresh", 13));
+
+  const searchBtn = document.getElementById("btn-menubar-search");
+  if (searchBtn) {
+    searchBtn.title = IS_MAC ? "全局检索元数据 (⌘K)" : "全局检索元数据 (Ctrl+K)";
+    const kbdEl = searchBtn.querySelector?.(".menubar-kbd");
+    if (kbdEl) kbdEl.textContent = IS_MAC ? "⌘K" : "Ctrl K";
+  }
+
+  const shortcutsBtn = document.getElementById("btn-menubar-shortcuts");
+  if (shortcutsBtn) {
+    shortcutsBtn.title = IS_MAC ? "快捷键速查 (F1 / ⌘/)" : "快捷键速查 (F1 / Ctrl+/)";
+    shortcutsBtn.addEventListener("click", () => {
+      if (!isAuthorized) return;
+      shortcutHud.toggle();
+    });
+  }
 
   const reloadBtn = document.getElementById("btn-menubar-reload");
   reloadBtn?.addEventListener("click", () => {
@@ -1009,7 +1095,7 @@ export async function bootstrapWorkbench() {
 
   initThemeToggle();
   startMenubarClock();
-  initSpotlightDialog();
+  const spotlightCtrl = initSpotlightDialog();
   initLogsDialog();
   initDockAutoHideHover();
 
@@ -1187,6 +1273,7 @@ export async function bootstrapWorkbench() {
     isAuthorized = false;
     stopVcsWatcher();
     systemMenuController?.close();
+    shortcutHud.close();
     windowMountSeq += 1;
     detachActiveWindow(winHostEl);
     store.state.activeApp = null;
@@ -1265,6 +1352,34 @@ export async function bootstrapWorkbench() {
     menuEl: document.getElementById("menubar-apple-menu"),
     isAuthorizedFn: () => isAuthorized,
   });
+
+  shortcutHub.attach({
+    isAuthorized: () => isAuthorized,
+    getActiveAppId: () => store.state.activeApp || activeWindowAppId || null,
+    getActiveInstance: () => {
+      const id = store.state.activeApp || activeWindowAppId;
+      return id ? appWindows.get(id)?.inst || null : null;
+    },
+    getAppTitle: (appId) => getAppTitle(appId),
+    getDesktopApps: () => getDesktopApps(),
+    openApp: (appId) => store.openApp(appId),
+    minimizeApp: (appId) => store.minimizeApp(appId),
+    toggleMaximize: (appId) => store.toggleMaximize(appId),
+    isAppMaximized: (appId) => Boolean(appId && store.state.maximizedApps.has(appId)),
+    isSystemMenuOpen: () => Boolean(systemMenuController?.isOpen),
+    closeSystemMenu: () => systemMenuController?.close?.(),
+    openSpotlight: () => spotlightCtrl?.openSpotlight?.(),
+    toggleSpotlight: () => spotlightCtrl?.toggleSpotlight?.(),
+    toggleShortcutHud: () => shortcutHud.toggle(),
+    isShortcutHudOpen: () => shortcutHud.isOpen(),
+    closeShortcutHud: () => shortcutHud.close(),
+    toggleActiveSidebar: () => toggleActiveSidebar(),
+    cycleTheme: () => {
+      const next = cycleColorScheme();
+      Toast.info(`外观模式：${next.label}`, 1800);
+      return next;
+    },
+  });
   document.getElementById("btn-menubar-dist")?.addEventListener("click", () => {
     if (!isAuthorized) return;
     const vcs = store.state.vcsSync;
@@ -1293,9 +1408,11 @@ export async function bootstrapWorkbench() {
     authGateController?.openLicenseDetailModal();
   });
 
-  // 红色关闭按钮 (✕) 销毁回调：清理对应模块会话与实例并重置摘要
+  // 红色关闭按钮 (✕) 销毁回调：清理对应模块会话、作用域快捷键与撤销栈并重置摘要
   store.onAppDestroy((appId) => {
     destroyAppSession(appId);
+    shortcutHub.clearScope(appId);
+    undoHub.clearScope(appId);
     const defSummary = getDefaultAppSummary(appId);
     if (defSummary) {
       store.state.appSummaries[appId] = defSummary;
@@ -1313,7 +1430,10 @@ export async function bootstrapWorkbench() {
     } else if (reason === "summary" || reason === "dock") {
       renderMacDock();
     } else if (reason === "workspace_switched") {
-      // 切换或合并工作区后，销毁所有声明为工作区态的已缓存模块实例（自动覆盖全部 2.X / 3.0 / 4.0 业务应用）
+      // 切换或合并工作区后，销毁所有声明为工作区态的已缓存模块实例，并清空撤销栈与作用域快捷键
+      shortcutHud.close();
+      shortcutHub.clearAllScoped();
+      undoHub.clearAll();
       const keptAppIds = new Set();
       for (const appManifest of getDesktopApps()) {
         if (!appManifest.resetOnWorkspaceSwitch) {
@@ -1322,6 +1442,8 @@ export async function bootstrapWorkbench() {
         }
         const staleId = appManifest.id;
         destroyAppSession(staleId);
+        shortcutHub.clearScope(staleId);
+        undoHub.clearScope(staleId);
         const defSummary = getDefaultAppSummary(staleId);
         if (defSummary) {
           store.state.appSummaries[staleId] = defSummary;

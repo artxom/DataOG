@@ -208,12 +208,18 @@ html, body {
 
 #menubar-icon-workspace,
 #menubar-icon-search,
+#menubar-icon-shortcuts,
 #menubar-icon-logs,
 #menubar-icon-reload {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+#btn-menubar-shortcuts {
+  padding: 0 7px;
+  gap: 4px;
 }
 
 #menubar-workspace-label {
@@ -11379,4 +11385,730 @@ dialog::backdrop {
 .part-audit-note {
   font-size: 11.5px;
   color: var(--os-muted);
+}
+
+/* =========================================================================
+   21. 全局快捷键速查浮层 (F1 HUD)、上下文右键菜单、撤销确认、目录树批量粘贴与侧栏折叠
+   ========================================================================= */
+
+/* 左侧栏折叠态 (SidebarResizer + Mod+B) */
+.mac-sidebar.is-collapsed {
+  width: 0 !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  border-right-width: 0 !important;
+  overflow: hidden !important;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.mac-split-resizer.is-collapsed {
+  width: 10px;
+  margin: 0;
+  cursor: pointer;
+  background: var(--os-subtle-bg);
+  border-right: 1px solid var(--os-border);
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.mac-split-resizer.is-collapsed::after {
+  inset: 0;
+  border-radius: 0;
+}
+
+.mac-split-resizer.is-collapsed::before {
+  opacity: 0.72;
+  width: 3px;
+  height: 32px;
+  background: var(--os-muted);
+}
+
+.mac-split-resizer.is-collapsed:hover {
+  background: var(--os-select);
+  border-right-color: color-mix(in srgb, var(--os-accent) 40%, var(--os-border));
+}
+
+.mac-split-resizer.is-collapsed:hover::after {
+  background: transparent;
+}
+
+.mac-split-resizer.is-collapsed:hover::before {
+  opacity: 1;
+  height: 44px;
+  background: var(--os-accent);
+}
+
+/* 原生 macOS 毛玻璃右键上下文菜单 (ContextMenu, z-index: 95) */
+.mac-context-menu {
+  position: fixed;
+  z-index: 95;
+  min-width: 196px;
+  max-width: min(290px, calc(100vw - 20px));
+  max-height: calc(100vh - 20px);
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--os-drawer-bg) 94%, var(--os-win-bg));
+  backdrop-filter: blur(22px) saturate(175%);
+  -webkit-backdrop-filter: blur(22px) saturate(175%);
+  border: 0.5px solid var(--os-border-strong);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.22), 0 2px 6px rgba(0, 0, 0, 0.08);
+  color: var(--os-text);
+  user-select: none;
+  opacity: 0;
+  transform: scale(0.96);
+  transform-origin: top left;
+  transition: opacity 0.11s ease, transform 0.11s cubic-bezier(0.2, 0.85, 0.25, 1);
+  pointer-events: none;
+}
+
+.mac-context-menu.is-open {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
+}
+
+.mac-context-menu-header {
+  padding: 4px 8px 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--os-muted);
+  letter-spacing: 0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mac-context-menu-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--os-border);
+}
+
+.mac-context-menu-item {
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--os-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.08s ease, color 0.08s ease;
+}
+
+.mac-context-menu-item:hover,
+.mac-context-menu-item.is-active {
+  background: var(--os-accent);
+  color: #ffffff;
+  outline: none;
+}
+
+.mac-context-menu-item.is-danger {
+  color: var(--status-danger);
+}
+
+.mac-context-menu-item.is-danger:hover,
+.mac-context-menu-item.is-danger.is-active {
+  background: var(--status-danger);
+  color: #ffffff;
+}
+
+.mac-context-menu-item.is-accent {
+  color: var(--os-accent);
+}
+
+.mac-context-menu-item.is-accent:hover,
+.mac-context-menu-item.is-accent.is-active {
+  background: var(--os-accent);
+  color: #ffffff;
+}
+
+.mac-context-menu-item.is-disabled,
+.mac-context-menu-item:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.mac-context-menu-icon {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.84;
+}
+
+.mac-context-menu-item:hover .mac-context-menu-icon,
+.mac-context-menu-item.is-active .mac-context-menu-icon {
+  opacity: 1;
+}
+
+.mac-context-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mac-context-menu-kbd {
+  margin-left: auto;
+  padding-left: 10px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--os-muted);
+  flex-shrink: 0;
+}
+
+.mac-context-menu-item:hover .mac-context-menu-kbd,
+.mac-context-menu-item.is-active .mac-context-menu-kbd {
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.mac-context-menu-check {
+  width: 13px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--os-accent);
+  flex-shrink: 0;
+}
+
+.mac-context-menu-item:hover .mac-context-menu-check,
+.mac-context-menu-item.is-active .mac-context-menu-check {
+  color: #ffffff;
+}
+
+/* 半透明毛玻璃快捷键浮动速查面板 (ShortcutHUD, z-index: 98) */
+.shortcut-hud-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 98;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 36px 20px 28px;
+  background: rgba(15, 23, 42, 0.16);
+  backdrop-filter: blur(2.5px);
+  -webkit-backdrop-filter: blur(2.5px);
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+
+.shortcut-hud-backdrop.is-open {
+  opacity: 1;
+}
+
+@media (prefers-color-scheme: dark) {
+  .shortcut-hud-backdrop {
+    background: rgba(0, 0, 0, 0.34);
+  }
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .shortcut-hud-backdrop {
+  background: rgba(0, 0, 0, 0.34);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .shortcut-hud-backdrop {
+  background: rgba(15, 23, 42, 0.16);
+}
+
+.shortcut-hud-panel {
+  width: min(860px, 92vw);
+  max-height: min(76vh, 660px);
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--os-drawer-bg) 82%, transparent);
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  border: 0.5px solid var(--os-border-strong);
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.28), inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
+  color: var(--os-text);
+  transform: translateY(6px) scale(0.985);
+  transition: transform 0.16s cubic-bezier(0.2, 0.85, 0.25, 1);
+}
+
+.shortcut-hud-backdrop.is-open .shortcut-hud-panel {
+  transform: translateY(0) scale(1);
+}
+
+.shortcut-hud-header {
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  border-bottom: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-toolbar-bg) 72%, transparent);
+  flex-shrink: 0;
+}
+
+.shortcut-hud-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  color: var(--os-text);
+}
+
+.shortcut-hud-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.shortcut-hud-scope-pill {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--os-accent) 14%, transparent);
+  color: var(--os-accent);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.shortcut-hud-search {
+  flex: 1;
+  min-width: 140px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 0.5px solid var(--os-border-strong);
+  background: color-mix(in srgb, var(--os-input-bg) 78%, transparent);
+  color: var(--os-text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+}
+
+.shortcut-hud-search:focus {
+  background: var(--os-input-bg);
+  border-color: var(--os-accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--os-accent) 24%, transparent);
+}
+
+.shortcut-hud-close-hint {
+  height: 26px;
+  padding: 0 8px;
+  border: 0.5px solid var(--os-border);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--os-win-bg) 52%, transparent);
+  color: var(--os-text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.shortcut-hud-close-hint:hover {
+  background: var(--os-hover);
+  color: var(--os-text);
+}
+
+.shortcut-hud-body {
+  padding: 14px 16px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-content: start;
+}
+
+@media (max-width: 720px) {
+  .shortcut-hud-header {
+    flex-wrap: wrap;
+  }
+  .shortcut-hud-body {
+    grid-template-columns: 1fr;
+  }
+}
+
+.shortcut-hud-group {
+  border-radius: 12px;
+  padding: 10px 10px 8px;
+  background: color-mix(in srgb, var(--os-win-bg) 62%, transparent);
+  border: 0.5px solid var(--os-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.shortcut-hud-group.is-highlight {
+  grid-column: 1 / -1;
+  background: color-mix(in srgb, var(--os-accent) 8%, color-mix(in srgb, var(--os-win-bg) 72%, transparent));
+  border-color: color-mix(in srgb, var(--os-accent) 30%, var(--os-border));
+}
+
+.shortcut-hud-group-title {
+  margin: 0 0 6px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--os-text-secondary);
+  letter-spacing: 0.02em;
+}
+
+.shortcut-hud-group.is-highlight .shortcut-hud-group-title {
+  color: var(--os-accent);
+}
+
+.shortcut-hud-row {
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 7px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--os-text);
+  font-family: inherit;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+}
+
+.shortcut-hud-row.is-actionable {
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.shortcut-hud-row.is-actionable:hover,
+.shortcut-hud-row.is-actionable:focus-visible {
+  background: var(--os-select);
+  color: var(--os-accent);
+  outline: none;
+}
+
+.shortcut-hud-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.shortcut-hud-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.shortcut-kbd {
+  min-width: 21px;
+  height: 21px;
+  padding: 0 5.5px;
+  border-radius: 5.5px;
+  background: color-mix(in srgb, var(--os-win-bg) 88%, var(--os-subtle-bg));
+  border: 0.5px solid var(--os-border-strong);
+  box-shadow: 0 1px 0 var(--os-border-strong), inset 0 0.5px 0 rgba(255, 255, 255, 0.35);
+  color: var(--os-text);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.shortcut-kbd-sep {
+  font-size: 10px;
+  color: var(--os-muted);
+  padding: 0 2px;
+}
+
+.shortcut-hud-empty {
+  grid-column: 1 / -1;
+  padding: 36px 16px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--os-muted);
+}
+
+.shortcut-hud-footer {
+  padding: 9px 16px;
+  border-top: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-subtle-bg) 72%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+/* 撤销确认弹窗 (UndoManager Apple HIG Inset Grouped List) */
+.undo-confirm-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.undo-confirm-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.undo-confirm-scope {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--os-accent) 12%, transparent);
+  color: var(--os-accent);
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+}
+
+.undo-confirm-time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--os-muted);
+}
+
+.undo-confirm-title {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--os-text);
+  line-height: 1.4;
+}
+
+.undo-confirm-section-label {
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+}
+
+.undo-confirm-list {
+  max-height: 250px;
+  overflow-y: auto;
+  border-radius: 10px;
+  border: 0.5px solid var(--os-border-strong);
+  background: var(--os-subtle-bg);
+}
+
+.undo-confirm-item {
+  padding: 8px 11px;
+  border-bottom: 0.5px solid var(--os-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.undo-confirm-item:last-child {
+  border-bottom: none;
+}
+
+.undo-confirm-item.is-warn .undo-confirm-item-label {
+  color: color-mix(in srgb, var(--status-warn) 86%, var(--os-text));
+}
+
+.undo-confirm-item.is-danger .undo-confirm-item-label {
+  color: var(--status-danger);
+}
+
+.undo-confirm-item.is-accent .undo-confirm-item-label {
+  color: var(--os-accent);
+}
+
+.undo-confirm-item-label {
+  flex: 1;
+  min-width: 120px;
+  font-weight: 500;
+  color: var(--os-text);
+  word-break: break-word;
+}
+
+.undo-confirm-diff {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  max-width: 100%;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.undo-confirm-before,
+.undo-confirm-after {
+  padding: 2px 6px;
+  border-radius: 5px;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.undo-confirm-before {
+  background: color-mix(in srgb, var(--status-success) 14%, transparent);
+  color: color-mix(in srgb, var(--status-success) 82%, var(--os-text));
+  font-weight: 600;
+}
+
+.undo-confirm-arrow {
+  color: var(--os-muted);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.undo-confirm-after {
+  background: color-mix(in srgb, var(--status-danger) 11%, transparent);
+  color: var(--os-text-secondary);
+  text-decoration: line-through;
+}
+
+.undo-confirm-footnote {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+
+/* 目录树 Excel 批量粘贴条与右键/命中态 */
+.tree-paste-bar {
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 0.5px solid color-mix(in srgb, var(--os-accent) 28%, var(--os-border));
+  background: color-mix(in srgb, var(--os-accent) 7%, var(--os-subtle-bg));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.tree-paste-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  color: var(--os-text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tree-paste-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.tree-paste-chip {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 0.5px solid var(--os-border-strong);
+  background: var(--os-win-bg);
+  color: var(--os-text-secondary);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.tree-paste-chip:hover {
+  background: var(--os-hover);
+  color: var(--os-text);
+}
+
+.tree-paste-chip.is-active {
+  background: var(--os-accent);
+  border-color: var(--os-accent);
+  color: #ffffff;
+}
+
+.tree-paste-chip.is-warn {
+  border-color: color-mix(in srgb, var(--status-warn) 45%, var(--os-border));
+  background: color-mix(in srgb, var(--status-warn) 14%, var(--os-win-bg));
+  color: color-mix(in srgb, var(--status-warn) 86%, var(--os-text));
+}
+
+.tree-paste-chip.is-warn:hover {
+  background: color-mix(in srgb, var(--status-warn) 22%, var(--os-win-bg));
+}
+
+.tree-paste-clear {
+  margin-left: auto;
+  height: 20px;
+  min-width: 20px;
+  padding: 0 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--os-muted);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tree-paste-clear:hover {
+  background: var(--os-hover);
+  color: var(--os-text);
+}
+
+.tree-node-row.is-context-target {
+  background: var(--os-select);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--os-accent) 65%, transparent);
+}
+
+.tree-node-row.is-paste-hit {
+  background: color-mix(in srgb, var(--os-accent) 10%, transparent);
+  box-shadow: inset 2px 0 0 var(--os-accent);
 }
