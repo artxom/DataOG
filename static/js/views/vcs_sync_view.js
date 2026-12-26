@@ -19,6 +19,7 @@ import {
 } from "../core/dom.js";
 import { store } from "../core/state.js";
 import { undoHub } from "../core/undo_hub.js";
+import { activityMonitor, confirmProceedWithActiveTasks } from "../ui/activity_monitor.js";
 import { Modal } from "../ui/modal.js";
 import {
   promptRestartAfterInstall,
@@ -411,6 +412,7 @@ export class VcsSyncView {
   _formatCountdownSubtext(st, cfg) {
     const localRbShort = st?.local_rollback_short_revision || st?.local_rollback_revision || "";
     if (localRbShort) return "本地回退已暂停";
+    if (st?.deferred_due_to_activity) return "任务运行中 · 已延后";
     if (st?.busy || st?.startup_sync_pending) return st?.current_op || "同步中...";
     if (cfg?.auto_sync_enabled && this._countdownSec !== null && this._countdownSec !== undefined) {
       return this._countdownSec > 0 ? `${formatCountdown(this._countdownSec)} 后` : "即将同步...";
@@ -543,6 +545,12 @@ export class VcsSyncView {
           last_pull_at: st.last_pull_at || "",
           next_auto_sync_at: st.next_auto_sync_at || "",
           next_auto_sync_in_sec: st.next_auto_sync_in_sec ?? null,
+          deferred_due_to_activity: Boolean(st.deferred_due_to_activity),
+          deferred_since: st.deferred_since || "",
+          deferred_trigger: st.deferred_trigger || "",
+          deferred_reason: st.deferred_reason || "",
+          deferred_blocking_count: Number(st.deferred_blocking_count || 0),
+          deferred_tasks: Array.isArray(st.deferred_tasks) ? st.deferred_tasks : [],
           last_error: st.last_error || "",
           distribution: st.distribution || null,
         },
@@ -578,6 +586,8 @@ export class VcsSyncView {
       (cur.last_sync_at || "") !== (summary.last_sync_at || "") ||
       Boolean(cur.has_local_changes) !== Boolean(summary.has_local_changes) ||
       (cur.local_rollback_revision || "") !== (summary.local_rollback_revision || "") ||
+      Boolean(cur.deferred_due_to_activity) !== Boolean(summary.deferred_due_to_activity) ||
+      Number(cur.deferred_blocking_count || 0) !== Number(summary.deferred_blocking_count || 0) ||
       (cur.last_error || "") !== (summary.last_error || "") ||
       Number(cur.distribution?.pending_count || 0) !== Number(summary.distribution?.pending_count || 0);
     if (differs) {
@@ -1447,23 +1457,43 @@ export class VcsSyncView {
     }
   }
 
-  async handleSyncNow() {
+  _isActiveTaskConflict(err) {
+    return Boolean(err && (err.status === 409 || err.code === "ACTIVE_TASKS_RUNNING"));
+  }
+
+  async handleSyncNow(force = false) {
     if (this.busyAction) return;
     this.busyAction = "sync";
     this.render();
     this._startProgressPoller("正在同步分支分片...");
+    let retryForced = false;
     try {
-      const res = await vcsApi.syncNow();
+      const res = await vcsApi.syncNow(Boolean(force));
       this._applyStatusResponse(res, { forceDraft: false, ackDesktopSync: true });
       Toast.success(res.message || "同步完成");
       this.onChange?.();
     } catch (err) {
-      Toast.error(err.message || "同步失败");
-      await this.refreshFromServer();
+      if (!force && this._isActiveTaskConflict(err)) {
+        this._stopProgressPoller();
+        const confirmed = await confirmProceedWithActiveTasks(err, {
+          title: "存在运行中的任务",
+          actionLabel: "仍要同步",
+          consequence: "手动同步若拉取远端新版本，将会重置已打开的应用窗口。",
+        });
+        if (confirmed) {
+          retryForced = true;
+        }
+      } else {
+        Toast.error(err.message || "同步失败");
+        await this.refreshFromServer();
+      }
     } finally {
       this._stopProgressPoller();
       this.busyAction = "";
       this.render();
+    }
+    if (retryForced) {
+      await this.handleSyncNow(true);
     }
   }
 
@@ -1524,6 +1554,53 @@ export class VcsSyncView {
       text: "取消",
       onClick: () => Modal.close("cancel"),
     });
+    const executeCommit = async (forceWhenBusy = false) => {
+      this.busyAction = "commit";
+      this._startProgressPoller("正在按变动分片强制提交...");
+      let retryForced = false;
+      try {
+        const payload = forceWhenBusy
+          ? { message: note.trim(), force: true, force_when_busy: true }
+          : { message: note.trim(), force: true };
+        const res = await vcsApi.forceCommit(payload);
+        this._applyStatusResponse(res, { forceDraft: false, ackDesktopSync: true });
+        Modal.setCloseLocked(false);
+        Modal.close("done");
+        Toast.success(res.message || "已强制提交至远端仓库");
+        if (this.activeTab === "history") {
+          this.refreshHistory(false);
+        }
+        this.render();
+        this.onChange?.();
+        return true;
+      } catch (err) {
+        Modal.setCloseLocked(false);
+        this._stopProgressPoller();
+        if (!forceWhenBusy && this._isActiveTaskConflict(err)) {
+          const confirmed = await confirmProceedWithActiveTasks(err, {
+            title: "存在运行中的任务",
+            actionLabel: "仍要提交",
+            consequence: "强制提交若同时合并远端改动，可能会中断运行中的任务并重置应用窗口。",
+          });
+          if (confirmed) {
+            retryForced = true;
+          }
+        } else {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "强制提交";
+          Toast.error(err.message || "强制提交失败");
+        }
+      } finally {
+        this._stopProgressPoller();
+        this.busyAction = "";
+        if (!retryForced) this.render();
+      }
+      if (retryForced) {
+        return await executeCommit(true);
+      }
+      return false;
+    };
+
     const submitBtn = el("button", {
       type: "button",
       className: "mac-btn mac-btn-primary",
@@ -1532,26 +1609,7 @@ export class VcsSyncView {
         submitBtn.disabled = true;
         submitBtn.textContent = "提交中...";
         Modal.setCloseLocked(true);
-        this._startProgressPoller("正在按变动分片强制提交...");
-        try {
-          const res = await vcsApi.forceCommit({ message: note.trim(), force: true });
-          this._applyStatusResponse(res, { forceDraft: false, ackDesktopSync: true });
-          Modal.setCloseLocked(false);
-          Modal.close("done");
-          Toast.success(res.message || "已强制提交至远端仓库");
-          if (this.activeTab === "history") {
-            this.refreshHistory(false);
-          }
-          this.render();
-          this.onChange?.();
-        } catch (err) {
-          Modal.setCloseLocked(false);
-          submitBtn.disabled = false;
-          submitBtn.textContent = "强制提交";
-          Toast.error(err.message || "强制提交失败");
-        } finally {
-          this._stopProgressPoller();
-        }
+        await executeCommit(false);
       },
     });
 
@@ -1637,6 +1695,55 @@ export class VcsSyncView {
       text: "取消",
       onClick: () => Modal.close("cancel"),
     });
+    const executeRollback = async (force = false) => {
+      this.busyAction = "rollback";
+      this._startProgressPoller(`正在回退至版本 ${rev.short_revision || rev.revision}...`);
+      let retryForced = false;
+      try {
+        const res = await vcsApi.rollback(
+          {
+            revision: rev.revision,
+            push_as_new_commit: pushAsNew,
+            message: note.trim(),
+          },
+          force
+        );
+        this._applyStatusResponse(res, { forceDraft: false });
+        Modal.setCloseLocked(false);
+        Modal.close("done");
+        Toast.success(res.message || "版本回退完成");
+        this.refreshHistory(false);
+        this.render();
+        this.onChange?.();
+        return true;
+      } catch (err) {
+        Modal.setCloseLocked(false);
+        this._stopProgressPoller();
+        if (!force && this._isActiveTaskConflict(err)) {
+          const confirmed = await confirmProceedWithActiveTasks(err, {
+            title: "存在运行中的任务",
+            actionLabel: "仍要回退",
+            consequence: "版本回退将替换本地工作区数据库并重置已打开的应用窗口。",
+          });
+          if (confirmed) {
+            retryForced = true;
+          }
+        } else {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = "确认回退";
+          Toast.error(err.message || "版本回退失败");
+        }
+      } finally {
+        this._stopProgressPoller();
+        this.busyAction = "";
+        if (!retryForced) this.render();
+      }
+      if (retryForced) {
+        return await executeRollback(true);
+      }
+      return false;
+    };
+
     const confirmBtn = el("button", {
       type: "button",
       className: "mac-btn mac-btn-primary",
@@ -1645,28 +1752,7 @@ export class VcsSyncView {
         confirmBtn.disabled = true;
         confirmBtn.textContent = "回退中...";
         Modal.setCloseLocked(true);
-        this._startProgressPoller(`正在回退至版本 ${rev.short_revision || rev.revision}...`);
-        try {
-          const res = await vcsApi.rollback({
-            revision: rev.revision,
-            push_as_new_commit: pushAsNew,
-            message: note.trim(),
-          });
-          this._applyStatusResponse(res, { forceDraft: false });
-          Modal.setCloseLocked(false);
-          Modal.close("done");
-          Toast.success(res.message || "版本回退完成");
-          this.refreshHistory(false);
-          this.render();
-          this.onChange?.();
-        } catch (err) {
-          Modal.setCloseLocked(false);
-          confirmBtn.disabled = false;
-          confirmBtn.textContent = "确认回退";
-          Toast.error(err.message || "版本回退失败");
-        } finally {
-          this._stopProgressPoller();
-        }
+        await executeRollback(false);
       },
     });
 
@@ -1803,14 +1889,28 @@ export class VcsSyncView {
               style: { marginTop: "4px" },
               text: "切回同步工作区",
               onClick: async () => {
-                try {
-                  const res = await workspaceApi.switchTo(st.bound_workspace_id);
-                  store.updateWorkspaces(res.active_workspace, res.workspaces, res.bootstrap);
-                  Toast.success(res.message || "已切换");
-                  this.refreshFromServer();
-                } catch (err) {
-                  Toast.error(err.message);
-                }
+                const doSwitch = async (force = false) => {
+                  try {
+                    const res = await workspaceApi.switchTo(st.bound_workspace_id, force);
+                    store.updateWorkspaces(res.active_workspace, res.workspaces, res.bootstrap);
+                    Toast.success(res.message || "已切换");
+                    this.refreshFromServer();
+                  } catch (err) {
+                    if (!force && this._isActiveTaskConflict(err)) {
+                      const confirmed = await confirmProceedWithActiveTasks(err, {
+                        title: "切换同步工作区",
+                        actionLabel: "仍要切换",
+                        consequence: "切换工作区将重置已打开的应用窗口并可能中断运行中的任务。",
+                      });
+                      if (confirmed) {
+                        await doSwitch(true);
+                      }
+                      return;
+                    }
+                    Toast.error(err.message);
+                  }
+                };
+                await doSwitch(false);
               },
             })
           : el("div", {
@@ -1968,6 +2068,31 @@ export class VcsSyncView {
           )
         : null;
 
+    const deferredBlockingN = Number(st.deferred_blocking_count || 0);
+    const deferredPill = st.deferred_due_to_activity
+      ? el(
+          "div",
+          { className: "vcs-deferred-pill" },
+          el(
+            "div",
+            { className: "vcs-deferred-pill-left" },
+            el("span", { className: "dot dot-warn" }),
+            el("span", {
+              text:
+                deferredBlockingN > 0
+                  ? `已为 ${deferredBlockingN} 个运行任务安全延后 · 空闲后自动补同步`
+                  : "已为运行中任务安全延后 · 空闲后自动补同步",
+            })
+          ),
+          el("button", {
+            type: "button",
+            className: "btn btn-xs",
+            text: "活动监视器",
+            onClick: () => activityMonitor.open("tasks"),
+          })
+        )
+      : null;
+
     const errPill = st.last_error
       ? el(
           "div",
@@ -2042,6 +2167,7 @@ export class VcsSyncView {
       { className: "mac-group-box vcs-hero-card" },
       bridge,
       kpis,
+      deferredPill,
       distBanner,
       localRbPill,
       errPill,

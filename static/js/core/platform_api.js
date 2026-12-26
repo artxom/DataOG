@@ -27,6 +27,49 @@ export const tasksApi = {
   streamUrl: (taskId) => `/api/platform/tasks/${encodeURIComponent(taskId)}/stream`,
 };
 
+export const activityApi = {
+  summary: () =>
+    requestJson("/api/platform/activity/summary", { cache: "no-store", trackInRing: false }),
+  snapshot: (includeResources = true, force = false) =>
+    requestJson(
+      `/api/platform/activity/snapshot?include_resources=${includeResources ? "true" : "false"}&force=${force ? "true" : "false"}`,
+      { cache: "no-store", trackInRing: false }
+    ),
+  heartbeat: (payload) =>
+    requestJson("/api/platform/activity/heartbeat", {
+      method: "POST",
+      body: payload || {},
+      cache: "no-store",
+      trackInRing: false,
+    }),
+  acquireLease: (payload) =>
+    requestJson("/api/platform/activity/leases", {
+      method: "POST",
+      body: payload || {},
+      cache: "no-store",
+      trackInRing: false,
+    }),
+  renewLease: (leaseId, payload = {}) =>
+    requestJson(`/api/platform/activity/leases/${encodeURIComponent(leaseId)}/heartbeat`, {
+      method: "POST",
+      body: payload || {},
+      cache: "no-store",
+      trackInRing: false,
+    }),
+  releaseLease: (leaseId) =>
+    requestJson(`/api/platform/activity/leases/${encodeURIComponent(leaseId)}`, {
+      method: "DELETE",
+      cache: "no-store",
+      trackInRing: false,
+    }),
+  cancelTask: (activityId) =>
+    requestJson(`/api/platform/activity/tasks/${encodeURIComponent(activityId)}/cancel`, {
+      method: "POST",
+      cache: "no-store",
+      trackInRing: false,
+    }),
+};
+
 export const platformApi = {
   bootstrap: () => requestJson("/api/platform/bootstrap", { cache: "no-store" }),
   restartBackend: (reason = "") =>
@@ -280,10 +323,13 @@ export const workspaceApi = {
       method: "PUT",
       body: payload,
     }),
-  switchTo: (workspaceId) =>
-    requestJson(`/api/platform/workspaces/${encodeURIComponent(workspaceId)}/switch`, {
-      method: "POST",
-    }),
+  switchTo: (workspaceId, force = false) =>
+    requestJson(
+      `/api/platform/workspaces/${encodeURIComponent(workspaceId)}/switch`,
+      force ? { method: "POST", body: { force: true } } : { method: "POST" }
+    ),
+  switchWorkspace: (workspaceId, force = false) =>
+    workspaceApi.switchTo(workspaceId, force),
   remove: (workspaceId) =>
     requestJson(`/api/platform/workspaces/${encodeURIComponent(workspaceId)}`, {
       method: "DELETE",
@@ -296,12 +342,13 @@ export const workspaceApi = {
       fallbackName,
     });
   },
-  importAsNew: (file, { name = "", description = "", switchImmediately = true } = {}) => {
+  importAsNew: (file, { name = "", description = "", switchImmediately = true, force = false } = {}) => {
     const fd = new FormData();
     fd.append("file", file);
     if (name) fd.append("name", name);
     if (description) fd.append("description", description);
     fd.append("switch_immediately", switchImmediately ? "true" : "false");
+    if (force) fd.append("force", "true");
     return uploadFormData("/api/platform/workspaces/import", fd);
   },
   inspectMerge: (file) => {
@@ -329,10 +376,28 @@ export const vcsApi = {
     requestJson("/api/platform/vcs/test", { method: "POST", body: payload }),
   detectTool: (payload) =>
     requestJson("/api/platform/vcs/detect-tool", { method: "POST", body: payload }),
-  syncNow: () =>
-    requestJson("/api/platform/vcs/sync", { method: "POST" }),
+  syncNow: (forceOrPayload = false) => {
+    const force =
+      typeof forceOrPayload === "object" && forceOrPayload !== null
+        ? Boolean(forceOrPayload.force || forceOrPayload.force_when_busy)
+        : Boolean(forceOrPayload);
+    return requestJson(
+      "/api/platform/vcs/sync",
+      force ? { method: "POST", body: { force: true } } : { method: "POST" }
+    );
+  },
+  sync: (force = false) => vcsApi.syncNow(force),
   forceCommit: (payload = {}) =>
     requestJson("/api/platform/vcs/commit", { method: "POST", body: payload }),
+  commit: (message = "", forceWhenBusy = false) =>
+    requestJson("/api/platform/vcs/commit", {
+      method: "POST",
+      body: {
+        message: String(message || ""),
+        force: true,
+        force_when_busy: Boolean(forceWhenBusy),
+      },
+    }),
   history: ({ limit = 30, refresh = true } = {}) => {
     const qs = new URLSearchParams({
       limit: String(limit || 30),
@@ -340,8 +405,16 @@ export const vcsApi = {
     });
     return requestJson(`/api/platform/vcs/history?${qs.toString()}`, { cache: "no-store" });
   },
-  rollback: (payload) =>
-    requestJson("/api/platform/vcs/rollback", { method: "POST", body: payload }),
+  rollback: (payloadOrRevision, force = false) => {
+    const body =
+      typeof payloadOrRevision === "string"
+        ? { revision: payloadOrRevision, force: Boolean(force) }
+        : {
+            ...(payloadOrRevision || {}),
+            ...(force ? { force: true } : {}),
+          };
+    return requestJson("/api/platform/vcs/rollback", { method: "POST", body });
+  },
   disconnect: (payload = {}) =>
     requestJson("/api/platform/vcs/disconnect", { method: "POST", body: payload }),
   distribution: ({ refresh = false } = {}) =>

@@ -9,6 +9,154 @@
 import { downloadBlob } from "./dom.js";
 import { perfMonitor } from "./perf_monitor.js";
 
+const _httpActivityHooks = {
+  onStart: null,
+  onEnd: null,
+  getActiveApp: null,
+};
+
+const PASSIVE_ACTIVITY_PATH_PREFIXES = [
+  "/api/platform/activity",
+  "/api/platform/tasks",
+  "/api/platform/import-progress",
+  "/api/platform/vcs/status",
+  "/api/platform/vcs/progress",
+  "/api/platform/diagnostics/ping",
+  "/api/platform/auth/status",
+  "/api/platform/logs",
+  "/api/platform/bootstrap",
+  "/api/platform/wiki/status",
+  "/api/platform/updates/status",
+  "/api/health",
+  "/health",
+];
+
+/**
+ * 注册全局 HTTP 活动感知钩子（零循环依赖，由 activity_hub.js / main.js 注入）
+ * @param {{ onStart?: Function | null, onEnd?: Function | null, getActiveApp?: Function | null }} hooks
+ */
+export function registerHttpActivityHooks(hooks = {}) {
+  if (!hooks || typeof hooks !== "object") return;
+  if ("onStart" in hooks) {
+    _httpActivityHooks.onStart = typeof hooks.onStart === "function" ? hooks.onStart : null;
+  }
+  if ("onEnd" in hooks) {
+    _httpActivityHooks.onEnd = typeof hooks.onEnd === "function" ? hooks.onEnd : null;
+  }
+  if ("getActiveApp" in hooks) {
+    _httpActivityHooks.getActiveApp =
+      typeof hooks.getActiveApp === "function" ? hooks.getActiveApp : null;
+  }
+}
+
+function _normalizePathname(rawUrl) {
+  const s = String(rawUrl || "").trim();
+  if (!s) return "/";
+  try {
+    return new URL(s, "http://127.0.0.1").pathname || "/";
+  } catch (_e) {
+    const q = s.indexOf("?");
+    return q >= 0 ? s.slice(0, q) : s;
+  }
+}
+
+function _shouldTrackHttpActivity(url, trackInRing) {
+  if (trackInRing === false) return false;
+  const pathname = _normalizePathname(url);
+  if (!pathname.startsWith("/api/")) return false;
+  for (const prefix of PASSIVE_ACTIVITY_PATH_PREFIXES) {
+    if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function _inferSourceAppFromUrl(url) {
+  const pathname = _normalizePathname(url);
+  const modMatch = pathname.match(/^\/api\/(?:modules|plugins)\/([a-zA-Z0-9_-]+)/);
+  if (modMatch && modMatch[1]) {
+    return modMatch[1].toLowerCase();
+  }
+  try {
+    const active = _httpActivityHooks.getActiveApp?.();
+    return active ? String(active).trim().toLowerCase() : "";
+  } catch (_e) {
+    return "";
+  }
+}
+
+function _getHeaderCaseInsensitive(headers, targetName) {
+  if (!headers || typeof headers !== "object") return "";
+  const low = targetName.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() === low && v !== undefined && v !== null) {
+      return String(v);
+    }
+  }
+  return "";
+}
+
+function _attachDataogAppHeader(headers, url) {
+  if (!headers || typeof headers !== "object") return;
+  if (_getHeaderCaseInsensitive(headers, "X-DataOG-App")) return;
+  let activeApp = "";
+  try {
+    activeApp = String(_httpActivityHooks.getActiveApp?.() || "").trim().toLowerCase();
+  } catch (_e) {
+    activeApp = "";
+  }
+  if (!activeApp) {
+    activeApp = _inferSourceAppFromUrl(url);
+  }
+  if (activeApp) {
+    headers["X-DataOG-App"] = activeApp;
+  }
+}
+
+function _notifyHttpStart(reqId, { method, url, kind, taskId = "", trackInRing = true }) {
+  if (!_httpActivityHooks.onStart || !_shouldTrackHttpActivity(url, trackInRing)) return false;
+  const upperMethod = String(method || "GET").toUpperCase();
+  const isStreaming = kind === "sse_post" || kind === "sse_get";
+  const isMutating =
+    ["POST", "PUT", "PATCH", "DELETE"].includes(upperMethod) ||
+    kind === "xhr_upload" ||
+    kind === "fetch_upload" ||
+    kind === "download";
+  try {
+    _httpActivityHooks.onStart({
+      reqId,
+      method: upperMethod,
+      url: _normalizePathname(url),
+      rawUrl: String(url || ""),
+      kind,
+      taskId: String(taskId || "").trim(),
+      sourceApp: _inferSourceAppFromUrl(url),
+      isStreaming,
+      isMutating,
+      startedAt: Date.now(),
+    });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function _notifyHttpEnd(reqId, tracked, { ok = true, status = 0, error = "" } = {}) {
+  if (!tracked || !_httpActivityHooks.onEnd) return;
+  try {
+    _httpActivityHooks.onEnd({
+      reqId,
+      ok: Boolean(ok),
+      status: Number(status || 0),
+      error: ok ? "" : String(error || ""),
+      endedAt: Date.now(),
+    });
+  } catch (_e) {
+    // 忽略活动钩子异常，绝不影响业务请求
+  }
+}
+
 async function parseJsonOrThrow(resp) {
   let payload = null;
   const ct = resp.headers.get("content-type") || "";
@@ -39,7 +187,9 @@ async function parseJsonOrThrow(resp) {
     const err = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
     err.status = resp.status;
     err.data = payload;
+    err.payload = payload;
     err.code = payload?.code || "";
+    err.detail = payload?.detail || payload?.error || (typeof msg === "string" ? msg : "");
     err._headers = resp.headers || null;
     throw err;
   }
@@ -68,6 +218,7 @@ export async function requestJson(
   {
     method = "GET",
     body = undefined,
+    headers = undefined,
     cache = undefined,
     signal = undefined,
     taskId = "",
@@ -76,7 +227,7 @@ export async function requestJson(
 ) {
   const opts = {
     method,
-    headers: { Accept: "application/json" },
+    headers: { Accept: "application/json", ...(headers && typeof headers === "object" ? headers : {}) },
   };
   if (cache) {
     opts.cache = cache;
@@ -88,11 +239,21 @@ export async function requestJson(
   if (normalizedTaskId) {
     opts.headers["X-Task-Id"] = normalizedTaskId;
   }
+  _attachDataogAppHeader(opts.headers, url);
   if (body !== undefined) {
-    opts.headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(body);
+    if (!_getHeaderCaseInsensitive(opts.headers, "Content-Type")) {
+      opts.headers["Content-Type"] = "application/json";
+    }
+    opts.body = typeof body === "string" ? body : JSON.stringify(body);
   }
   const reqId = perfMonitor.beginRequest({ method, url, kind: "fetch", trackInRing });
+  const activityTracked = _notifyHttpStart(reqId, {
+    method,
+    url,
+    kind: "fetch",
+    taskId: normalizedTaskId,
+    trackInRing,
+  });
   let fetchDoneMs = null;
   let respHeaders = null;
   let respStatus = 0;
@@ -109,6 +270,7 @@ export async function requestJson(
       bodyDoneMs: perfMonitor.now(),
       headers: respHeaders,
     });
+    _notifyHttpEnd(reqId, activityTracked, { ok: true, status: respStatus });
     return parsed;
   } catch (err) {
     perfMonitor.finishRequest(reqId, {
@@ -119,6 +281,11 @@ export async function requestJson(
       bodyDoneMs: perfMonitor.now(),
       headers: err?._headers || respHeaders,
     });
+    _notifyHttpEnd(reqId, activityTracked, {
+      ok: false,
+      status: err?.status || respStatus,
+      error: err?.message || String(err),
+    });
     throw err;
   }
 }
@@ -126,6 +293,12 @@ export async function requestJson(
 export async function uploadFormData(url, formData, { onUploadProgress = null } = {}) {
   if (typeof XMLHttpRequest !== "undefined") {
     const reqId = perfMonitor.beginRequest({ method: "POST", url, kind: "xhr_upload" });
+    const activityTracked = _notifyHttpStart(reqId, {
+      method: "POST",
+      url,
+      kind: "xhr_upload",
+      trackInRing: true,
+    });
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       const collectXhrHeaders = () => ({
@@ -139,6 +312,11 @@ export async function uploadFormData(url, formData, { onUploadProgress = null } 
       });
       xhr.open("POST", url, true);
       xhr.setRequestHeader("Accept", "application/json");
+      const xhrHdrs = {};
+      _attachDataogAppHeader(xhrHdrs, url);
+      if (xhrHdrs["X-DataOG-App"]) {
+        xhr.setRequestHeader("X-DataOG-App", xhrHdrs["X-DataOG-App"]);
+      }
       if (typeof onUploadProgress === "function" && xhr.upload) {
         let reportedDone = false;
         xhr.upload.addEventListener("progress", (ev) => {
@@ -191,7 +369,14 @@ export async function uploadFormData(url, formData, { onUploadProgress = null } 
             bodyDoneMs: doneMs,
             headers: hdrs,
           });
-          reject(new Error(errMsg));
+          _notifyHttpEnd(reqId, activityTracked, { ok: false, status: xhr.status, error: errMsg });
+          const err = new Error(errMsg);
+          err.status = xhr.status;
+          err.data = payload;
+          err.payload = payload;
+          err.code = payload?.code || "";
+          err.detail = payload?.detail || payload?.error || errMsg;
+          reject(err);
           return;
         }
         perfMonitor.finishRequest(reqId, {
@@ -201,16 +386,19 @@ export async function uploadFormData(url, formData, { onUploadProgress = null } 
           bodyDoneMs: doneMs,
           headers: hdrs,
         });
+        _notifyHttpEnd(reqId, activityTracked, { ok: true, status: xhr.status });
         resolve(payload);
       });
       xhr.addEventListener("error", () => {
         const errMsg = "网络请求中断，请检查本地服务是否正在运行";
         perfMonitor.finishRequest(reqId, { status: 0, ok: false, error: errMsg });
+        _notifyHttpEnd(reqId, activityTracked, { ok: false, status: 0, error: errMsg });
         reject(new Error(errMsg));
       });
       xhr.addEventListener("abort", () => {
         const errMsg = "上传已取消";
         perfMonitor.finishRequest(reqId, { status: 0, ok: false, error: errMsg });
+        _notifyHttpEnd(reqId, activityTracked, { ok: false, status: 0, error: errMsg });
         reject(new Error(errMsg));
       });
       xhr.send(formData);
@@ -218,12 +406,21 @@ export async function uploadFormData(url, formData, { onUploadProgress = null } 
   }
 
   const reqId = perfMonitor.beginRequest({ method: "POST", url, kind: "fetch_upload" });
+  const activityTracked = _notifyHttpStart(reqId, {
+    method: "POST",
+    url,
+    kind: "fetch_upload",
+    trackInRing: true,
+  });
   let fetchDoneMs = null;
   let respHeaders = null;
   let respStatus = 0;
   try {
+    const uploadHeaders = {};
+    _attachDataogAppHeader(uploadHeaders, url);
     const resp = await fetch(url, {
       method: "POST",
+      headers: uploadHeaders,
       body: formData,
     });
     fetchDoneMs = perfMonitor.now();
@@ -237,6 +434,7 @@ export async function uploadFormData(url, formData, { onUploadProgress = null } 
       bodyDoneMs: perfMonitor.now(),
       headers: respHeaders,
     });
+    _notifyHttpEnd(reqId, activityTracked, { ok: true, status: respStatus });
     return parsed;
   } catch (err) {
     perfMonitor.finishRequest(reqId, {
@@ -246,6 +444,11 @@ export async function uploadFormData(url, formData, { onUploadProgress = null } 
       fetchDoneMs,
       bodyDoneMs: perfMonitor.now(),
       headers: err?._headers || respHeaders,
+    });
+    _notifyHttpEnd(reqId, activityTracked, {
+      ok: false,
+      status: err?.status || respStatus,
+      error: err?.message || String(err),
     });
     throw err;
   }
@@ -265,14 +468,22 @@ export async function downloadApiFile(
   if (taskId) {
     opts.headers["X-Task-Id"] = taskId;
   }
+  _attachDataogAppHeader(opts.headers, url);
   if (signal) {
     opts.signal = signal;
   }
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(body);
+    opts.body = typeof body === "string" ? body : JSON.stringify(body);
   }
   const reqId = perfMonitor.beginRequest({ method, url, kind: "download" });
+  const activityTracked = _notifyHttpStart(reqId, {
+    method,
+    url,
+    kind: "download",
+    taskId,
+    trackInRing: true,
+  });
   let fetchDoneMs = null;
   let respHeaders = null;
   let respStatus = 0;
@@ -302,6 +513,7 @@ export async function downloadApiFile(
       headers: respHeaders,
       responseBytes: Number(blob?.size || 0) || null,
     });
+    _notifyHttpEnd(reqId, activityTracked, { ok: true, status: respStatus });
     downloadBlob(blob, filename);
     return filename;
   } catch (err) {
@@ -312,6 +524,11 @@ export async function downloadApiFile(
       fetchDoneMs,
       bodyDoneMs: perfMonitor.now(),
       headers: err?._headers || respHeaders,
+    });
+    _notifyHttpEnd(reqId, activityTracked, {
+      ok: false,
+      status: err?.status || respStatus,
+      error: err?.message || String(err),
     });
     throw err;
   }
@@ -437,12 +654,20 @@ export async function streamSsePost(
   if (normalizedTaskId) {
     opts.headers["X-Task-Id"] = normalizedTaskId;
   }
+  _attachDataogAppHeader(opts.headers, url);
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
-    opts.body = JSON.stringify(body);
+    opts.body = typeof body === "string" ? body : JSON.stringify(body);
   }
 
   const reqId = perfMonitor.beginRequest({ method: "POST", url, kind: "sse_post", trackInRing });
+  const activityTracked = _notifyHttpStart(reqId, {
+    method: "POST",
+    url,
+    kind: "sse_post",
+    taskId: normalizedTaskId,
+    trackInRing,
+  });
   let fetchDoneMs = null;
   let respHeaders = null;
   let respStatus = 0;
@@ -467,6 +692,7 @@ export async function streamSsePost(
         bodyDoneMs: perfMonitor.now(),
         headers: respHeaders,
       });
+      _notifyHttpEnd(reqId, activityTracked, { ok: true, status: respStatus });
       return { fallbackJson: parsed };
     }
 
@@ -481,6 +707,7 @@ export async function streamSsePost(
       bodyDoneMs: perfMonitor.now(),
       headers: respHeaders,
     });
+    _notifyHttpEnd(reqId, activityTracked, { ok: true, status: respStatus });
     return donePayload || terminalPayload || { ok: true };
   } catch (err) {
     perfMonitor.finishRequest(reqId, {
@@ -490,6 +717,11 @@ export async function streamSsePost(
       fetchDoneMs,
       bodyDoneMs: perfMonitor.now(),
       headers: err?._headers || respHeaders,
+    });
+    _notifyHttpEnd(reqId, activityTracked, {
+      ok: false,
+      status: err?.status || respStatus,
+      error: err?.message || String(err),
     });
     throw err;
   }
@@ -515,8 +747,15 @@ export async function streamSseGet(
   if (parsedInitId > 0) {
     opts.headers["Last-Event-ID"] = String(parsedInitId);
   }
+  _attachDataogAppHeader(opts.headers, url);
 
   const reqId = perfMonitor.beginRequest({ method: "GET", url, kind: "sse_get", trackInRing });
+  const activityTracked = _notifyHttpStart(reqId, {
+    method: "GET",
+    url,
+    kind: "sse_get",
+    trackInRing,
+  });
   let fetchDoneMs = null;
   let respHeaders = null;
   let respStatus = 0;
@@ -541,6 +780,7 @@ export async function streamSseGet(
         bodyDoneMs: perfMonitor.now(),
         headers: respHeaders,
       });
+      _notifyHttpEnd(reqId, activityTracked, { ok: true, status: respStatus });
       return { fallbackJson: parsed, lastEventId: parsedInitId };
     }
 
@@ -559,6 +799,7 @@ export async function streamSseGet(
       bodyDoneMs: perfMonitor.now(),
       headers: respHeaders,
     });
+    _notifyHttpEnd(reqId, activityTracked, { ok: true, status: respStatus });
     return {
       ...(donePayload || terminalPayload || { ok: true }),
       lastEventId: latestEventId,
@@ -572,6 +813,11 @@ export async function streamSseGet(
       fetchDoneMs,
       bodyDoneMs: perfMonitor.now(),
       headers: err?._headers || respHeaders,
+    });
+    _notifyHttpEnd(reqId, activityTracked, {
+      ok: false,
+      status: err?.status || respStatus,
+      error: err?.message || String(err),
     });
     throw err;
   }

@@ -1155,10 +1155,16 @@ export function openWikiPackageDialog({
 }
 
 export class SystemMenuController {
-  constructor({ buttonEl, menuEl, isAuthorizedFn = () => true } = {}) {
+  constructor({
+    buttonEl,
+    menuEl,
+    isAuthorizedFn = () => true,
+    onOpenActivityMonitor = null,
+  } = {}) {
     this.buttonEl = buttonEl;
     this.menuEl = menuEl;
     this.isAuthorizedFn = isAuthorizedFn;
+    this.onOpenActivityMonitor = onOpenActivityMonitor;
     this.isOpen = false;
 
     this._onDocPointerDown = (e) => {
@@ -1262,6 +1268,19 @@ export class SystemMenuController {
         icon: "layers",
         requiresAuth: true,
         onSelect: () => store.showDesktop(),
+      }),
+      this._makeItem({
+        label: "活动监视器",
+        hint: "Activity",
+        icon: "activity",
+        requiresAuth: true,
+        onSelect: () => {
+          if (typeof this.onOpenActivityMonitor === "function") {
+            this.onOpenActivityMonitor();
+          } else if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+            window.dispatchEvent(new CustomEvent("dataog:open-activity-monitor"));
+          }
+        },
       }),
       this._makeItem({
         label: "管理应用插件",

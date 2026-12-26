@@ -1,0 +1,697 @@
+/**
+ * Data.O.G macOS 活动监视器与菜单栏实时状态胶囊样式表 (activity_monitor.css)
+ * 严格遵循 Apple HIG 极简呼吸感、tokens.css 双色语义变量与 tabular-nums 对齐规范。
+ */
+
+/* =========================================================================
+   1. 顶部菜单栏实时活动胶囊 (#btn-menubar-activity)
+   ========================================================================= */
+
+#btn-menubar-activity {
+  gap: 5px;
+  padding: 0 7px;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+#btn-menubar-activity.is-active {
+  background: color-mix(in srgb, var(--os-accent) 16%, transparent);
+  color: var(--os-accent);
+  font-weight: 600;
+}
+
+#btn-menubar-activity.is-active:hover {
+  background: color-mix(in srgb, var(--os-accent) 24%, transparent);
+}
+
+#btn-menubar-activity.is-deferred {
+  background: color-mix(in srgb, var(--status-warn) 18%, transparent);
+  color: var(--os-text);
+  font-weight: 600;
+}
+
+#btn-menubar-activity.is-deferred:hover {
+  background: color-mix(in srgb, var(--status-warn) 26%, transparent);
+}
+
+#menubar-icon-activity {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+#menubar-activity-label {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.menubar-activity-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+/* =========================================================================
+   2. 浮动毛玻璃活动监视器面板 (z-index: 92，位于 <dialog> top-layer 与 ShortcutHUD 之下)
+   ========================================================================= */
+
+.am-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 92;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 20px 28px;
+  background: rgba(15, 23, 42, 0.16);
+  backdrop-filter: blur(2.5px);
+  -webkit-backdrop-filter: blur(2.5px);
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+
+.am-backdrop.is-open {
+  opacity: 1;
+}
+
+@media (prefers-color-scheme: dark) {
+  .am-backdrop {
+    background: rgba(0, 0, 0, 0.36);
+  }
+}
+
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .am-backdrop {
+  background: rgba(0, 0, 0, 0.36);
+}
+
+:root:has(> head > meta[name="color-scheme"][content="light"]) .am-backdrop {
+  background: rgba(15, 23, 42, 0.16);
+}
+
+.am-panel {
+  width: min(760px, 94vw);
+  max-height: min(78vh, 660px);
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--os-drawer-bg) 88%, var(--os-win-bg));
+  backdrop-filter: blur(26px) saturate(180%);
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  border: 0.5px solid var(--os-border-strong);
+  box-shadow: var(--os-win-shadow);
+  color: var(--os-text);
+  transform: translateY(6px) scale(0.988);
+  transition: transform 0.16s cubic-bezier(0.2, 0.85, 0.25, 1);
+}
+
+.am-backdrop.is-open .am-panel {
+  transform: translateY(0) scale(1);
+}
+
+/* =========================================================================
+   3. 顶栏与单行同步守卫条
+   ========================================================================= */
+
+.am-header {
+  padding: 11px 16px;
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) auto minmax(90px, 1fr);
+  align-items: center;
+  gap: 12px;
+  background: color-mix(in srgb, var(--os-toolbar-bg) 78%, transparent);
+  border-bottom: 0.5px solid var(--os-border);
+  flex-shrink: 0;
+}
+
+.am-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.am-header-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--os-accent);
+  flex-shrink: 0;
+}
+
+.am-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.am-header-pill {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.am-header-pill.is-idle {
+  background: var(--os-hover);
+  color: var(--os-muted);
+}
+
+.am-header-pill.is-active {
+  background: color-mix(in srgb, var(--os-accent) 16%, transparent);
+  color: var(--os-accent);
+}
+
+.am-header-pill.is-cooldown {
+  background: color-mix(in srgb, var(--status-warn) 18%, transparent);
+  color: var(--os-text);
+}
+
+.am-seg-group {
+  justify-self: center;
+}
+
+.am-tab-count {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--os-accent) 18%, transparent);
+  color: var(--os-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.am-header-right {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.am-icon-btn {
+  width: 26px;
+  padding: 0;
+}
+
+.am-guard-strip {
+  padding: 8px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 0.5px solid var(--os-border);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.am-guard-strip.is-ready {
+  background: color-mix(in srgb, var(--os-subtle-bg) 76%, transparent);
+}
+
+.am-guard-strip.is-deferred {
+  background: color-mix(in srgb, var(--status-warn) 13%, var(--os-subtle-bg));
+}
+
+.am-guard-strip.is-syncing {
+  background: color-mix(in srgb, var(--os-accent) 11%, var(--os-subtle-bg));
+}
+
+.am-guard-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.am-guard-text {
+  font-weight: 500;
+  color: var(--os-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* =========================================================================
+   4. 内容主体：Apple Inset Grouped Lists、KPI 瓷砖与趋势图
+   ========================================================================= */
+
+.am-body {
+  flex: 1 1 auto;
+  min-height: 240px;
+  overflow-y: auto;
+  padding: 16px 18px 18px;
+}
+
+.am-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.am-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.am-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.am-group-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+}
+
+.am-inset-list {
+  border-radius: 12px;
+  border: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-win-bg) 90%, transparent);
+  overflow: hidden;
+}
+
+.am-inset-empty {
+  border-radius: 12px;
+  border: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-win-bg) 72%, transparent);
+  padding: 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--os-muted);
+}
+
+.am-row {
+  padding: 11px 14px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  border-bottom: 0.5px solid var(--os-border);
+  transition: background 0.12s ease;
+}
+
+.am-row:last-child {
+  border-bottom: none;
+}
+
+.am-row:hover {
+  background: var(--os-hover);
+}
+
+.am-row-compact {
+  padding: 9px 14px;
+}
+
+.am-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.am-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.am-row-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--os-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 340px;
+}
+
+.am-row-sub {
+  font-size: 11.5px;
+  color: var(--os-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.am-guard-pill {
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--status-warn) 18%, transparent);
+  color: var(--os-text);
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.am-progress-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.am-progress-track {
+  flex: 1 1 auto;
+  max-width: 240px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--os-seg-track);
+  overflow: hidden;
+}
+
+.am-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--os-accent);
+  transition: width 0.2s ease;
+}
+
+.am-progress-pct {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--os-text-secondary);
+}
+
+.am-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.am-elapsed,
+.am-time,
+.am-pid {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--os-muted);
+}
+
+.am-metrics-inline {
+  gap: 10px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--os-text-secondary);
+}
+
+.am-btn-stop {
+  color: var(--status-danger);
+}
+
+.am-btn-stop:hover {
+  background: color-mix(in srgb, var(--status-danger) 12%, transparent);
+}
+
+.am-empty {
+  padding: 36px 20px;
+  border-radius: 12px;
+  border: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-win-bg) 74%, transparent);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.am-empty-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--status-success) 14%, transparent);
+  color: var(--status-success);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 4px;
+}
+
+.am-empty-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--os-text);
+}
+
+.am-empty-sub {
+  font-size: 12px;
+  color: var(--os-muted);
+}
+
+.am-disclosure {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.am-disclosure-btn {
+  align-self: flex-start;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-subtle-bg) 80%, transparent);
+  color: var(--os-text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.am-disclosure-btn:hover {
+  background: var(--os-hover);
+  color: var(--os-text);
+}
+
+/* =========================================================================
+   5. 系统资源 KPI 与趋势卡
+   ========================================================================= */
+
+.am-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.am-kpi-card {
+  padding: 12px 13px;
+  border-radius: 12px;
+  border: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-win-bg) 90%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.am-kpi-lbl {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--os-muted);
+}
+
+.am-kpi-val {
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  color: var(--os-text);
+}
+
+.am-kpi-sub {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--os-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.am-spark-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.am-spark-card {
+  padding: 11px 13px 10px;
+  border-radius: 12px;
+  border: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-win-bg) 90%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.am-spark-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.am-spark-lbl {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--os-text-secondary);
+}
+
+.am-spark-val {
+  font-size: 12px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--os-text);
+}
+
+.am-sparkline-svg {
+  width: 100%;
+  height: 42px;
+  display: block;
+}
+
+.am-host-strip {
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 0.5px solid var(--os-border);
+  background: color-mix(in srgb, var(--os-subtle-bg) 78%, transparent);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--os-text-secondary);
+}
+
+.am-host-sep {
+  opacity: 0.45;
+}
+
+.am-host-plat {
+  margin-left: auto;
+  color: var(--os-muted);
+}
+
+/* =========================================================================
+   6. 409 冲突确认弹窗内嵌列表与脉冲动效
+   ========================================================================= */
+
+.am-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.am-confirm-lead {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--os-text);
+}
+
+.am-confirm-list {
+  border-radius: 10px;
+  border: 0.5px solid var(--os-border);
+  background: var(--os-subtle-bg);
+  overflow: hidden;
+}
+
+.am-confirm-task-row {
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 0.5px solid var(--os-border);
+  font-size: 12px;
+}
+
+.am-confirm-task-row:last-child {
+  border-bottom: none;
+}
+
+.am-confirm-task-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.am-confirm-more {
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--os-muted);
+}
+
+/* VCS 延后状态条（供 vcs_sync_view.js 复用） */
+.vcs-deferred-pill {
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 0.5px solid color-mix(in srgb, var(--status-warn) 38%, transparent);
+  background: color-mix(in srgb, var(--status-warn) 12%, var(--os-subtle-bg));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--os-text);
+}
+
+.vcs-deferred-pill-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+@keyframes amPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.86); }
+}
+
+.am-dot-pulse {
+  animation: amPulse 1.6s ease-in-out infinite;
+}
+
+@media (max-width: 720px) {
+  .am-header {
+    grid-template-columns: 1fr auto;
+  }
+  .am-seg-group {
+    grid-column: 1 / -1;
+    order: 3;
+    justify-self: stretch;
+  }
+  .am-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .am-spark-grid {
+    grid-template-columns: 1fr;
+  }
+}

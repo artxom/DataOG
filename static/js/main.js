@@ -9,7 +9,8 @@
  *    - 绿色最大化 (+): 在留白桌面窗口与全屏沉浸画布间平滑切换
  */
 
-import { authApi, diagnosticsApi, platformApi, vcsApi } from "./core/platform_api.js";
+import { activityHub } from "./core/activity_hub.js";
+import { authApi, diagnosticsApi, platformApi, vcsApi, workspaceApi } from "./core/platform_api.js";
 import { perfMonitor } from "./core/perf_monitor.js";
 import {
   getDefaultAppSummary,
@@ -30,6 +31,7 @@ import {
 import { IS_MAC, shortcutHub } from "./core/shortcut_hub.js";
 import { store } from "./core/state.js";
 import { undoHub } from "./core/undo_hub.js";
+import { activityMonitor, confirmProceedWithActiveTasks } from "./ui/activity_monitor.js";
 import { AuthGateController } from "./ui/auth_gate.js";
 import {
   BROWSER_FULL_NOTICE,
@@ -73,9 +75,115 @@ let vcsBusyPollCount = 0;
 let vcsBootstrapRetryCount = 0;
 let vcsLastKnownPullAt = "";
 let vcsLastKnownRev = "";
+let vcsDeferredToastRev = "";
 
 function getAppTitle(appId) {
   return getDesktopApp(appId)?.title || "桌面";
+}
+
+function collectOpenAppSnapshots() {
+  const apps = [];
+  const seen = new Set();
+  const activeId = store.state.activeApp || activeWindowAppId || null;
+  const minimizedList = store.state.minimizedApps || [];
+
+  const pushApp = (appId, focused, minimized) => {
+    if (!appId || seen.has(appId)) return;
+    seen.add(appId);
+    const session = appWindows.get(appId);
+    apps.push({
+      app_id: appId,
+      title: getAppTitle(appId),
+      summary: store.state.appSummaries?.[appId] || getDefaultAppSummary(appId) || "",
+      focused: Boolean(focused),
+      minimized: Boolean(minimized),
+      maximized: Boolean(store.state.maximizedApps?.has(appId)),
+      opened_at: Number(session?.openedAt || Date.now()),
+    });
+  };
+
+  if (activeId) {
+    pushApp(activeId, true, false);
+  }
+  for (const minId of minimizedList) {
+    pushApp(minId, false, true);
+  }
+  for (const [id] of appWindows.entries()) {
+    pushApp(id, id === activeId, id !== activeId);
+  }
+  return apps;
+}
+
+function syncOpenAppsToActivityHub() {
+  activityHub.syncOpenApps(collectOpenAppSnapshots());
+}
+
+function syncActivityMenubarPill() {
+  const btn = document.getElementById("btn-menubar-activity");
+  const dot = document.getElementById("menubar-activity-dot");
+  const label = document.getElementById("menubar-activity-label");
+  if (!btn) return;
+
+  if (!isAuthorized) {
+    btn.hidden = true;
+    btn.classList.remove("is-active", "is-deferred");
+    return;
+  }
+
+  btn.hidden = false;
+  const actState = activityHub.getSummaryState();
+  const vcsGuard = actState.vcsGuard || {};
+  const storeVcs = store.state.vcsSync || {};
+  const pendingReload = actState.pendingWorkspaceReload;
+  const isDeferred = Boolean(
+    pendingReload || vcsGuard.deferred_due_to_activity || storeVcs.deferred_due_to_activity
+  );
+  const count = Number(actState.blockingCount || 0);
+  const shortcutHint = IS_MAC ? "⌥⇧A" : "Alt+Shift+A";
+
+  btn.classList.remove("is-active", "is-deferred");
+  if (isDeferred) {
+    btn.classList.add("is-deferred");
+    if (dot) {
+      dot.hidden = false;
+      dot.className = "menubar-activity-dot dot dot-warn";
+    }
+    if (label) {
+      label.hidden = false;
+      label.textContent = count > 0 ? `${count} · 同步延后` : "同步延后";
+    }
+    btn.title = pendingReload
+      ? `团队工作区已更新，将在当前任务完成后自动刷新 (${shortcutHint})`
+      : `版本自动同步已为运行中任务安全延后 (${shortcutHint})`;
+  } else if (count > 0) {
+    btn.classList.add("is-active");
+    if (dot) {
+      dot.hidden = false;
+      dot.className = "menubar-activity-dot dot dot-info am-dot-pulse";
+    }
+    if (label) {
+      label.hidden = false;
+      label.textContent = `${count} 运行中`;
+    }
+    const topTitles = (actState.mergedItems || [])
+      .filter((x) => x.blocking !== false)
+      .slice(0, 2)
+      .map((x) => x.title)
+      .join(" / ");
+    btn.title = topTitles
+      ? `活动监视器 · ${count} 个任务运行中：${topTitles} (${shortcutHint})`
+      : `活动监视器 · ${count} 个任务运行中 (${shortcutHint})`;
+  } else {
+    if (dot) {
+      dot.hidden = true;
+      dot.className = "menubar-activity-dot dot dot-muted";
+    }
+    if (label) {
+      label.hidden = true;
+      label.textContent = "";
+    }
+    btn.title = `活动监视器 · 空闲 (${shortcutHint})`;
+  }
 }
 
 /* =========================================================================
@@ -387,6 +495,7 @@ function syncMenubarIndicators() {
     const reloadBtn = document.getElementById("btn-menubar-reload");
     if (reloadBtn) reloadBtn.title = `当前版本 v${ver} · 点击一键无缓存重载最新界面`;
   }
+  syncActivityMenubarPill();
 }
 
 /* =========================================================================
@@ -538,6 +647,7 @@ function createWindowSession(appId, inst, isMax) {
     centerSlot,
     rightSlot,
     refreshHeader,
+    openedAt: Date.now(),
     mountedOnce: false,
     mountingPromise: null,
     scrollSnapshots: [],
@@ -868,6 +978,7 @@ function initLogsDialog() {
   const dialog = document.getElementById("logs-modal");
   const listEl = document.getElementById("drawer-log-list");
   const filterSelect = document.getElementById("log-level-filter");
+  const activityBtn = document.getElementById("btn-open-activity-monitor");
   const diagBtn = document.getElementById("btn-open-diagnostics");
   const exportDiagBtn = document.getElementById("btn-export-diagnostics");
   const refreshBtn = document.getElementById("btn-refresh-logs");
@@ -877,6 +988,12 @@ function initLogsDialog() {
 
   bindDialogLightDismissFallback(dialog);
   closeBtn?.addEventListener("click", () => dialog.close("cancel"));
+  activityBtn?.addEventListener("click", () => {
+    if (dialog.open) dialog.close("activity");
+    if (isAuthorized) {
+      activityMonitor.open("tasks");
+    }
+  });
   diagBtn?.addEventListener("click", () => {
     if (dialog.open) dialog.close("diagnostics");
     if (isAuthorized) {
@@ -1067,6 +1184,8 @@ export async function bootstrapWorkbench() {
   if (searchIconSlot) clearEl(searchIconSlot, svgIcon("search", 13));
   const shortcutsIconSlot = document.getElementById("menubar-icon-shortcuts");
   if (shortcutsIconSlot) clearEl(shortcutsIconSlot, svgIcon("keyboard", 13));
+  const activityIconSlot = document.getElementById("menubar-icon-activity");
+  if (activityIconSlot) clearEl(activityIconSlot, svgIcon("activity", 13));
   const logsIconSlot = document.getElementById("menubar-icon-logs");
   if (logsIconSlot) clearEl(logsIconSlot, svgIcon("logs", 13));
   const reloadIconSlot = document.getElementById("menubar-icon-reload");
@@ -1087,6 +1206,12 @@ export async function bootstrapWorkbench() {
       shortcutHud.toggle();
     });
   }
+
+  const activityBtn = document.getElementById("btn-menubar-activity");
+  activityBtn?.addEventListener("click", () => {
+    if (!isAuthorized) return;
+    activityMonitor.toggle();
+  });
 
   const reloadBtn = document.getElementById("btn-menubar-reload");
   reloadBtn?.addEventListener("click", () => {
@@ -1128,6 +1253,61 @@ export async function bootstrapWorkbench() {
     vcsWatchTimer?.unref?.();
   };
 
+  let deferredReloadInFlight = false;
+  const applyDeferredWorkspaceReload = async (pending = null) => {
+    const info = pending || activityHub.getPendingWorkspaceReload();
+    if (!info || !isAuthorized || deferredReloadInFlight) return false;
+    deferredReloadInFlight = true;
+    try {
+      const freshBoot = await platformApi.bootstrap();
+      activityHub.clearPendingWorkspaceReload();
+      vcsBootstrapRetryCount = 0;
+      vcsCatchupRemaining = 0;
+      vcsDeferredToastRev = "";
+      if (info.nextPull) vcsLastKnownPullAt = String(info.nextPull);
+      if (info.nextRev) vcsLastKnownRev = String(info.nextRev);
+      if (info.activeMatchesBound === false) {
+        store.applyBootstrap(freshBoot);
+      } else {
+        store.updateWorkspaces(
+          freshBoot.active_workspace,
+          freshBoot.workspaces,
+          freshBoot
+        );
+      }
+      const shortTag = info.shortRev || (info.nextRev ? String(info.nextRev).slice(0, 7) : "");
+      Toast.info(
+        shortTag
+          ? `已自动同步团队最新工作区 (${shortTag})`
+          : "已自动同步团队最新工作区"
+      );
+      return true;
+    } catch (_err) {
+      return false;
+    } finally {
+      deferredReloadInFlight = false;
+    }
+  };
+
+  activityHub.attach({
+    getActiveApp: () => store.state.activeApp || activeWindowAppId || "",
+    getAppTitle: (appId) => getAppTitle(appId),
+    applyPendingWorkspaceReload: (pending) => applyDeferredWorkspaceReload(pending),
+  });
+  activityHub.onChange(() => {
+    syncActivityMenubarPill();
+  });
+  activityHub.onIdle(() => {
+    if (!isAuthorized) return;
+    const pending = activityHub.getPendingWorkspaceReload();
+    if (pending) {
+      applyDeferredWorkspaceReload(pending);
+    }
+    if (store.state.vcsSync?.enabled) {
+      maybeAutoPromptVcsDistribution(store.state.vcsSync);
+    }
+  });
+
   const runVcsWatchPoll = async () => {
     vcsWatchTimer = null;
     vcsWatchMode = "";
@@ -1144,7 +1324,8 @@ export async function bootstrapWorkbench() {
     let nextMode = "normal";
     let needsBootstrapRetry = false;
     try {
-      const res = await vcsApi.status(true);
+      const includeDirtyCheck = !activityHub.hasBlockingActivity();
+      const res = await vcsApi.status(includeDirtyCheck);
       const st = res?.state;
       const cfg = res?.config;
       if (st && cfg) {
@@ -1176,31 +1357,53 @@ export async function bootstrapWorkbench() {
           last_pull_at: nextPull,
           next_auto_sync_at: st.next_auto_sync_at || "",
           next_auto_sync_in_sec: st.next_auto_sync_in_sec ?? null,
+          deferred_due_to_activity: Boolean(st.deferred_due_to_activity),
+          deferred_since: st.deferred_since || "",
+          deferred_trigger: st.deferred_trigger || "",
+          deferred_reason: st.deferred_reason || "",
+          deferred_blocking_count: Number(st.deferred_blocking_count || 0),
+          deferred_tasks: Array.isArray(st.deferred_tasks) ? st.deferred_tasks : [],
           last_error: st.last_error || "",
           distribution: st.distribution || null,
         });
+        syncActivityMenubarPill();
         const pullTimestampAdvanced = Boolean(nextPull && nextPull !== prevPull);
         const pulledNewRev =
           Boolean(nextPull && nextRev && (nextRev !== prevRev || pullTimestampAdvanced)) &&
           (st.last_action === "pulled" || st.last_action === "merged_and_committed" || pullTimestampAdvanced);
         if (pulledNewRev) {
-          needsBootstrapRetry = true;
-          const freshBoot = await platformApi.bootstrap();
-          needsBootstrapRetry = false;
-          vcsBootstrapRetryCount = 0;
-          vcsCatchupRemaining = 0;
-          vcsLastKnownPullAt = nextPull;
-          vcsLastKnownRev = nextRev;
-          if (st.active_matches_bound === false) {
-            store.applyBootstrap(freshBoot);
+          if (activityHub.hasBlockingActivity()) {
+            const shortRev = st.current_short_revision || nextRev.slice(0, 7);
+            activityHub.setPendingWorkspaceReload({
+              nextPull,
+              nextRev,
+              shortRev,
+              activeMatchesBound: st.active_matches_bound,
+            });
+            if (vcsDeferredToastRev !== `${nextRev}@${nextPull}`) {
+              vcsDeferredToastRev = `${nextRev}@${nextPull}`;
+              Toast.info(`团队工作区已更新 (${shortRev})，将在当前任务完成后自动刷新`);
+            }
           } else {
-            store.updateWorkspaces(
-              freshBoot.active_workspace,
-              freshBoot.workspaces,
-              freshBoot
-            );
+            needsBootstrapRetry = true;
+            const freshBoot = await platformApi.bootstrap();
+            needsBootstrapRetry = false;
+            vcsBootstrapRetryCount = 0;
+            vcsCatchupRemaining = 0;
+            vcsLastKnownPullAt = nextPull;
+            vcsLastKnownRev = nextRev;
+            activityHub.clearPendingWorkspaceReload();
+            if (st.active_matches_bound === false) {
+              store.applyBootstrap(freshBoot);
+            } else {
+              store.updateWorkspaces(
+                freshBoot.active_workspace,
+                freshBoot.workspaces,
+                freshBoot
+              );
+            }
+            Toast.info(`已自动同步团队最新工作区 (${st.current_short_revision || nextRev.slice(0, 7)})`);
           }
-          Toast.info(`已自动同步团队最新工作区 (${st.current_short_revision || nextRev.slice(0, 7)})`);
         } else {
           vcsBootstrapRetryCount = 0;
           vcsLastKnownPullAt = nextPull;
@@ -1272,6 +1475,8 @@ export async function bootstrapWorkbench() {
   const enterLoginGate = async (statusPayload = null) => {
     isAuthorized = false;
     stopVcsWatcher();
+    activityMonitor.close();
+    activityHub.setAuthorized(false);
     systemMenuController?.close();
     shortcutHud.close();
     windowMountSeq += 1;
@@ -1314,6 +1519,8 @@ export async function bootstrapWorkbench() {
       Toast.warn(`部分外置插件前端加载失败 (${plugRes.failed.map((f) => f.plugin_id).join(", ")})`);
     }
     syncMenubarIndicators();
+    activityHub.setAuthorized(true);
+    syncOpenAppsToActivityHub();
     syncVcsWatcher({ startup: true });
     maybeAutoPromptVcsDistribution(store.state.vcsSync);
     if (!window.__dataogBrowserNoticeShown) {
@@ -1351,6 +1558,57 @@ export async function bootstrapWorkbench() {
     buttonEl: document.getElementById("btn-menubar-home"),
     menuEl: document.getElementById("menubar-apple-menu"),
     isAuthorizedFn: () => isAuthorized,
+    onOpenActivityMonitor: () => activityMonitor.open("tasks"),
+  });
+
+  window.addEventListener("dataog:open-activity-monitor", () => {
+    if (isAuthorized) {
+      activityMonitor.open("tasks");
+    }
+  });
+
+  window.addEventListener("dataog:switch-workspace", async (ev) => {
+    const targetWsId = String(ev?.detail?.workspaceId || "").trim();
+    if (!isAuthorized || !targetWsId) return;
+    const trySwitch = async (force = false) => {
+      try {
+        const res = await workspaceApi.switchTo(targetWsId, force);
+        store.updateWorkspaces(res.active_workspace, res.workspaces, res.bootstrap);
+        Toast.success(res.message || "已切换工作区");
+      } catch (err) {
+        if (!force && (err?.status === 409 || err?.code === "ACTIVE_TASKS_RUNNING")) {
+          const confirmed = await confirmProceedWithActiveTasks(err, {
+            title: "切换团队共享工作区",
+            actionLabel: "仍要切换",
+            consequence: "切换工作区将重置已打开的应用窗口并可能中断运行中的任务。",
+          });
+          if (confirmed) {
+            await trySwitch(true);
+          }
+          return;
+        }
+        Toast.error(err?.message || "切换工作区失败");
+      }
+    };
+    await trySwitch(false);
+  });
+
+  shortcutHub.register({
+    id: "builtin.activity_monitor",
+    combo: "Alt+Shift+A",
+    label: "打开 / 关闭活动监视器",
+    category: "窗口与导航",
+    allowInInput: true,
+    allowInOverlay: true,
+    preventDefault: true,
+    stopPropagation: true,
+    priority: 72,
+    builtIn: true,
+    handler: () => {
+      if (!isAuthorized) return false;
+      activityMonitor.toggle();
+      return true;
+    },
   });
 
   shortcutHub.attach({
@@ -1417,6 +1675,7 @@ export async function bootstrapWorkbench() {
     if (defSummary) {
       store.state.appSummaries[appId] = defSummary;
     }
+    syncOpenAppsToActivityHub();
   });
 
   store.subscribe((_state, reason) => {
@@ -1427,8 +1686,10 @@ export async function bootstrapWorkbench() {
       syncWindowHost();
       renderMacDock();
       syncMenubarIndicators();
+      syncOpenAppsToActivityHub();
     } else if (reason === "summary" || reason === "dock") {
       renderMacDock();
+      syncOpenAppsToActivityHub();
     } else if (reason === "workspace_switched") {
       // 切换或合并工作区后，销毁所有声明为工作区态的已缓存模块实例，并清空撤销栈与作用域快捷键
       shortcutHud.close();
@@ -1461,6 +1722,7 @@ export async function bootstrapWorkbench() {
       }
       renderMacDock();
       syncMenubarIndicators();
+      syncOpenAppsToActivityHub();
     } else if (reason === "vcs_sync_ack") {
       const vcs = store.state.vcsSync;
       if (vcs) {
