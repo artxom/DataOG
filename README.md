@@ -1,4 +1,4 @@
-# Data.O.G v5.5.1 — macOS 桌面级多功能数据工程与治理一体化系统
+# Data.O.G v5.6.0 — macOS 桌面级多功能数据工程与治理一体化系统
 
 **Data.O.G** 是一款基于 Python Web（`FastAPI` + `Pydantic` + 零构建原生 ES Modules 模块化前端）打造的 **macOS 桌面级数据工程与数据治理“瑞士军刀”系统**。
 
@@ -21,7 +21,7 @@
 
 ### 1. 离线登录授权、桌面 Dock 与窗口控制语义（红黄绿三键）
 - **离线非对称激活码登录门禁（默认开启）**：未激活、到期、跨机拷贝或手动锁定时全屏毛玻璃门禁拦截，默认选中「激活码模式」（「账号密码登录」在离线试用期标注暂未开放），自动采集展示本机 IP 与机器码并支持一键复制设备申请码 (`REQ1-...`)；激活时弹出 `<dialog>` 提示 **`当前激活码可用日期至 YYYY-MM-DD`**，有效期内再次打开直接进入工作台，支持顶部菜单栏查看授权、在线续期或一键锁定退回登录页。
-- **顶部 28px 毛玻璃全局菜单栏**：提供 `Data.O.G` 系统下拉菜单、当前活动应用指示、当前团队工作区快速入口胶囊、`授权至 YYYY-MM-DD` 授权胶囊、AI 模型状态胶囊、`⌘K` Spotlight 秒级库表字段检索、`F1` 半透明毛玻璃快捷键浮动速查面板、SQL 执行审计日志弹窗、一键无缓存「重载」、自动/浅色/深色外观切换与实时时钟。
+- **顶部 28px 毛玻璃全局菜单栏**：提供 `Data.O.G` 系统下拉菜单（含「活动监视器」）、当前活动应用指示、当前团队工作区快速入口胶囊、`授权至 YYYY-MM-DD` 授权胶囊、AI 模型状态胶囊、`⌘K` Spotlight 秒级库表字段检索、`F1` 半透明毛玻璃快捷键浮动速查面板、实时活动胶囊（`Alt+Shift+A` 一键呼出 Apple HIG「活动监视器」查看 6 层运行任务、系统 CPU/内存趋势与版本同步守护状态）、SQL 执行审计日志弹窗、一键无缓存「重载」、自动/浅色/深色外观切换与实时时钟。
 - **全局快捷键、确认式撤销与目录树提效**：支持 `F1`/`Mod+/`/`?` 随时悬浮查阅当前页与全局快捷键，`Mod+S` 保存进度，`Mod+Z`/`Mod+Shift+Z` 弹出 Apple HIG 变更明细确认窗撤销/重做高价值操作（严守输入框原生文本撤销不劫持），macOS 逐层 `Esc` 返回/退出全屏/缩略至 Dock，`Mod+B` 折叠左侧栏，`Alt+1..9` 切换 Dock 应用；左侧数据库目录树与比对/智能助手表选单内置毛玻璃右键上下文菜单及 Excel 多行表名粘贴批量勾选。
 - **底部居中悬浮毛玻璃 macOS Dock 栏**：纯净桌面壁纸留白，底部居中 Dock 承载六大核心应用图标（悬停放大上浮、名称气泡与运行圆点），常规窗口态常驻底部，全屏最大化时自动下沉隐藏、鼠标贴底即可唤出。
 - 🔴 **关闭 (`✕`)**：关闭当前窗口返回桌面，并**彻底销毁重置当前工具的运行时界面状态**（已落盘的 SQLite 配置与数据标准不受影响）。
@@ -70,14 +70,16 @@
 ```text
 DataOG/
 ├── update_bootstrap.py           # 纯标准库增量更新引导器（DGP2 解密认证、Ed25519 双域验签、SHA-256 核验、sys.meta_path zipimport 挂载与崩溃自动回退）
-├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.5.1，无控制台安全流与 Win32 异常兜底，引导增量加载）
+├── app.py                        # 冻结态极薄启动壳（BASE_APP_VERSION = 5.6.0，无控制台安全流与 Win32 异常兜底，引导增量加载）
 ├── core/
-│   ├── app_kernel.py             # FastAPI 5.5.1 可热更新微内核（安全/防缓存头、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
+│   ├── app_kernel.py             # FastAPI 5.6.0 可热更新微内核（安全/防缓存头、L2 HTTP/SSE 活动追踪、动态 `/wiki` 零重启融合路由、单实例复用、--smoke-test-out 与 --dev-plugin）
 │   ├── platform/                 # 全局共享底座（挂载于 /api/platform）
 │   │   ├── module_registry.py    # 后端插件声明式清单 (ModuleSpec) 与自动发现挂载中心（零改 app.py 接入 3.0/4.0 模块）
 │   │   ├── plugin_package.py     # 4.0 外置插件 DGAP 加密混淆封装、Ed25519 双重验签与契约强校验核心
 │   │   ├── plugin_hub.py         # Layer 2 外置插件仓、双渠道吸纳、故障隔离自愈与全生命周期管理中枢
 │   │   ├── http_utils.py         # 平台与插件共享 HTTP / 文件下载 / task_progress & import_progress 任务追踪 SDK
+│   │   ├── activity_hub.py       # 全局 6 层插件无关运行态活动守护中枢（任务/租约/HTTP·SSE/I·O/子进程/脱管线程/前端心跳与静默冷却唤醒）
+│   │   ├── resource_sampler.py   # 零第三方依赖跨平台原生 ctypes 资源采样器（macOS libSystem / Windows WinDLL / Linux /proc，60 点趋势历史）
 │   │   ├── diagnostics_hub.py    # 全内存零写盘链路追踪、全栈环境 Benchmark、自动瓶颈研判与严格脱敏诊断日志导出中枢
 │   │   ├── update_hub.py         # Layer 2 增量补丁版本管理、兼容检查、双渠道安装与回退中枢（零物理路径泄露）
 │   │   ├── routes/               # 平台领域子路由包（含 vcs_sync / plugins / updates / auth_and_system / data_sources / appearance_and_llm / knowledge / standards / workspaces / diagnostics）
@@ -220,7 +222,8 @@ DataOG/
 | **`v5.4.0`** | `feat/partition-inspector` → `main` | **「数据探查」全新 Apple HIG 全库图形化「分区透视」工作台**：新增 `partition_dialects.py`、`partition_metrics.py`、`partition_service.py` 与 `/partitions/{inspect,profile-column,scan-schema}` 只读接口，覆盖 DWS（含 DN `table_distribution`/`xc_node_id` 节点倾斜）、PostgreSQL/openGauss/Kingbase（含递归多级分区与 `tableoid` 精确统计）、Inceptor/Hive（单值/多级/RANGE/LIST）、MySQL 家族子引擎自动识别（MySQL/MariaDB/OceanBase/TiDB TiKV/Doris & StarRocks BE Tablet 倾斜）、Oracle/DM8（规避 `LONG` 陷阱与复合子分区）、Db2（含 DPF 分布键）、GBase 8a·8s、ClickHouse、SQL Server 与 SQLite 优雅降级；前端内置零 XSS 纯 SVG 分区分布柱状图（含均值/中位双参考线、毛玻璃悬浮提示与点击裁剪预览）、倾斜健康弧形仪表盘、MPP 节点倾斜图、字段值倾斜试算、分区明细搜索筛选、Inset Grouped 分区定义及完整「SQL 存证」弹窗，浅深双色浏览器实测全通过（231 项测试全绿） |
 | **`v5.4.1`** | `feat/inceptor-hyper-engine-and-acid-fix` → `main` | **星环 Inceptor 超向量大包并发引擎、自适应大内存+硬盘中转与 `Error 10221` ACID 自愈**：同步发布 `data_migrator v1.5.0`（Rust Sidecar `v1.5.0` + Python 双引擎升级 `30,000 行 / 8 MB` 单字符零正则分隔 + 按列稀疏投影 `LATERAL VIEW explode`、12 路相位错峰温连接池 + 同分区互斥锁、极速模式按宿主机 45% 物理内存自适应配额最高 `32 GB` + 本机硬盘中转抗反压、强类型 `INT`/`DATE` 分区裁剪与零扫表 `RANGE`/`LIST` DDL 分片）、`toolkit v1.2.5`（识别 `CREATE TRANSACTIONAL TABLE` 与 `AcidOutputFormat`，`ORC_ACID` 默认走 `DELETE + INSERT` 并支持 `20014 -> 10221 -> 20132` 四轮链式自愈与跨日记忆）及底座 `InceptorThriftClient` `TColumn.nulls`/`TBinaryColumn`/`recv_into`/`execute_statement` 升级（232 项主仓单测 + 39 项迁移单测 + 27 项 Rust 单测 + 72 项工具箱单测全绿） |
 | **`v5.5.0`** | `feat/shortcuts-undo-tree-ux` → `main` | **平台级全局快捷键中枢、确认式撤销栈 (`Mod+Z`)、半透明毛玻璃 `F1` 速查面板、目录树右键菜单与 Excel 多行表名粘贴批量勾选**：新增 `ShortcutHub`、`ShortcutHUD`（`F1`/`Mod+/`/`?` 与菜单栏触发，浅深双色半透明毛玻璃、上下文高亮与实时过滤）、`UndoManager`（Apple HIG 差异确认弹窗、`mergeKey` 合并、不劫持输入框原生文本撤销）、10 层 macOS 逐层 `Esc` 返回/退出全屏/缩略至 Dock、`ContextMenu`（目录树 5 类节点 + 比对侧栏）与 `table_paste_parser.js`（Excel 单/双/三列、引号/方括号、中英文分隔符、表头跳过与忽略 Schema 感知），赋能 `DatabaseTree`（`multi` 模式绕过 300 表渲染上限批量勾选、`single` 模式 OR 筛选与 `.tree-paste-bar`）、数据探查/数据标准/多邻国/数据比对/智能助手/系统配置六大应用统一快捷键、`Mod+B` 侧栏折叠与全量 4.0 SDK DTS 自动派生（239 项主仓单测全绿 + 浅深双色真机 Chromium E2E 验收通过） |
-| **`v5.5.1`**（当前正式版） | `fix/platform-api-ignored-schemas-v5.5.1` → `main` | **热修复忽略 Schema 报错 `platformApi.updateIgnoredSchemas is not a function` 与分区透视进度轮询缺陷**：在平台底座 `platformApi` 补充向后兼容 `updateIgnoredSchemas` 别名（支持解构调用，零重装修复所有已安装旧版 `toolkit` 外置插件），同步修正 `plugins/toolkit/frontend/view.js` 改用规范接口 `updateConnectionIgnoredSchemas` 并同步 `store.updateConnections`，将 `partition_inspector_pane.js` 进度轮询修正为 `tasksApi.get(taskId)`，并新增全仓前端与官方插件底座 API 静态存在性审计及 `DatabaseTree` 忽略+撤销回归守卫（241 项主仓单测全绿） |
+| **`v5.5.1`** | `fix/platform-api-ignored-schemas-v5.5.1` → `main` | **热修复忽略 Schema 报错 `platformApi.updateIgnoredSchemas is not a function` 与分区透视进度轮询缺陷**：在平台底座 `platformApi` 补充向后兼容 `updateIgnoredSchemas` 别名（支持解构调用，零重装修复所有已安装旧版 `toolkit` 外置插件），同步修正 `plugins/toolkit/frontend/view.js` 改用规范接口 `updateConnectionIgnoredSchemas` 并同步 `store.updateConnections`，将 `partition_inspector_pane.js` 进度轮询修正为 `tasksApi.get(taskId)`，并新增全仓前端与官方插件底座 API 静态存在性审计及 `DatabaseTree` 忽略+撤销回归守卫（241 项主仓单测全绿） |
+| **`v5.6.0`**（当前正式版） | `feat/activity-monitor-vcs-guard` → `main` | **全局 6 层插件无关运行态活动守护、零依赖原生系统资源采样、版本自动同步两阶段硬守护与 Apple HIG macOS「活动监视器」**：新增 `ActivityHub`（L1 任务/租约/Provider、L2 ASGI 在途 HTTP/SSE、L3 DB/LLM/元数据 `io_scope`、L4 原生子进程树、L5 脱管插件线程、L6 前端心跳租约与静默冷却窗）与纯 `ctypes` 跨平台 `SystemResourceSampler`；`VcsSyncHub` 升级两阶段硬守护（任务运行与冷却期安全延后自动同步零报错、跳过全库哈希锁风暴、空闲自动补拉、`git`/`svn` 子进程 PID 对称注册防自我死锁），手动 VCS/工作区破坏性操作遇活跃任务返回 HTTP 409 (`ACTIVE_TASKS_RUNNING`) 并由 Apple HIG 弹窗二次确认放行；前端新增顶部实时活动胶囊、`Alt+Shift+A` 毛玻璃「活动监视器」（`运行任务`/`系统资源`/`已打开应用` 三页签 + SVG 趋势图 + 同步守卫条）与忙碌期延后工作区重载守卫，全量派生 `activity_hub.pyi` 与 `frontend_api.d.ts` 至 4.0 插件 SDK（268 项主仓单测全绿 + 浅深双色无头 Edge 浏览器视觉验收通过） |
 
 ---
 
@@ -231,7 +234,7 @@ DataOG/
 # 安装依赖
 python3 -m pip install -r requirements.txt
 
-# 运行全量自动化单元测试（241 项，发布前本地执行）
+# 运行全量自动化单元测试（268 项，发布前本地执行）
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
 # 运行 2 秒极速启动冒烟自检（验证依赖、原生护盾、静态资源、插件挂载与 ASGI 路由）
