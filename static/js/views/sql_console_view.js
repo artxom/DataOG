@@ -82,7 +82,6 @@ export class SqlConsoleView {
         const tableName = typeof arg1 === "object" && arg1 ? arg1.tableName : arg3;
         if (!connectionId || !tableName) return;
         try {
-          await platformApi.getTableDetail(connectionId, schemaName, tableName, true);
           if (
             connectionId === this.connectionId &&
             String(schemaName || "").toLowerCase() === String(this.schemaName || "").toLowerCase() &&
@@ -91,7 +90,7 @@ export class SqlConsoleView {
             await this.previewSelectedTable({ resetFilter: false, skipGuard: false });
           }
         } catch (err) {
-          Toast.error(err?.message || "刷新表结构失败");
+          Toast.error(err?.message || "刷新表预览失败");
         }
       },
       onPreviewTable: ({ connectionId, schemaName, tableName }) => {
@@ -125,6 +124,8 @@ export class SqlConsoleView {
       onManageIgnoredSchemas: ({ connectionId }) => {
         openIgnoredSchemasModal({
           connectionId: connectionId || this.connectionId,
+          scopeAppId: "explorer",
+          scopeLabel: "数据探查",
           onChanged: () => this.picker.renderOptions(),
         });
       },
@@ -468,23 +469,31 @@ export class SqlConsoleView {
     return false;
   }
 
-  async onShortcutRun(e) {
+  onShortcutRun(e) {
     if (this.mode === "sql") {
+      if (
+        this.editorGrid?.hasActiveInlineEditor?.() ||
+        e?.target?.dataset?.inlineEditor === "1" ||
+        e?.target?.getAttribute?.("data-inline-editor") === "1" ||
+        e?.target?.closest?.("[data-inline-editor]")
+      ) {
+        return false;
+      }
       if (e?.defaultPrevented) return true;
       if (this._lastBoxRunTs && Date.now() - this._lastBoxRunTs < 120) return true;
       this._lastShortcutRunTs = Date.now();
-      await this.runSql(this.sqlBox.getValue());
+      void this.runSql(this.sqlBox.getValue());
       return true;
     }
     if (this.mode === "partition" && this.connectionId) {
       if (this.tableName) {
-        await this._openTablePartitionView({
+        void this._openTablePartitionView({
           connectionId: this.connectionId,
           schemaName: this.schemaName,
           tableName: this.tableName,
         });
       } else {
-        await this.partitionPane?.scanSchema?.({
+        void this.partitionPane?.scanSchema?.({
           connectionId: this.connectionId,
           schemaName: this.schemaName,
         });

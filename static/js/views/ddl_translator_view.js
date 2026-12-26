@@ -241,13 +241,13 @@ export class PolyglotView {
     return false;
   }
 
-  async onShortcutRun() {
+  onShortcutRun() {
     if (this.busy) return true;
     if (this.mode === "naming") {
-      await this.runSmartNaming();
+      void this.runSmartNaming();
       return true;
     }
-    await this.runDialectTranslate();
+    void this.runDialectTranslate();
     return true;
   }
 

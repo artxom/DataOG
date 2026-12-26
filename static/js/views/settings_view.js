@@ -399,7 +399,7 @@ export class SettingsView {
 
       Toast.success("已保存");
       this.render();
-      return { saved: true, message: "AI 模型配置已保存" };
+      return { saved: true, message: "AI 模型配置已保存", toastShown: true };
     } catch (err) {
       Toast.error(err.message);
       return { saved: false };

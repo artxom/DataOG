@@ -70,7 +70,7 @@ export class KnowledgeSettingsView {
       this.embeddingConfig = { ...res.embedding_config, api_key: "", clear_api_key: false };
       Toast.success(res.message || "已保存");
       await this.refreshFromServer();
-      return { saved: true, message: res.message || "Embedding 配置已保存" };
+      return { saved: true, message: res.message || "Embedding 配置已保存", toastShown: true };
     } catch (err) {
       Toast.error(err.message);
       return { saved: false };

@@ -246,14 +246,14 @@ export class ComparatorView {
     return false;
   }
 
-  async onShortcutRun() {
+  onShortcutRun() {
     if (this.mode === "reconcile" && this.reconcilePane.stage === "cfg") {
-      await this.reconcilePane.startReconcile();
+      void this.reconcilePane.startReconcile();
       return true;
     }
     if (this.mode === "mapping") {
       if (this.dirty) {
-        await this.mappingPane.savePairings();
+        void this.mappingPane.savePairings();
         return true;
       }
       if (this.mappingPane.unmatchedSrc.length > 0 && this.mappingPane.unmatchedTgt.length > 0) {

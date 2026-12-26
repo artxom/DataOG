@@ -346,7 +346,7 @@ export class ConnectionsView {
         this.render();
       }
       this.onChange?.();
-      return { saved: true, message: "连接已保存" };
+      return { saved: true, message: "连接已保存", toastShown: true };
     } catch (err) {
       Toast.error(err.message);
       return { saved: false };

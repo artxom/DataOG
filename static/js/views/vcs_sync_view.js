@@ -1434,7 +1434,7 @@ export class VcsSyncView {
       const okMsg = res.message || (syncImmediately ? "版本同步已启用" : "版本同步配置已保存");
       Toast.success(okMsg);
       this.onChange?.();
-      return { saved: true, message: okMsg };
+      return { saved: true, message: okMsg, toastShown: true };
     } catch (err) {
       this.lastTestResult = null;
       Toast.error(err.message || "保存配置失败");

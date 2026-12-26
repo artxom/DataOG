@@ -545,6 +545,7 @@ export class StandardDictView {
     const saveBtn = el("button", {
       type: "button",
       className: "mac-btn mac-btn-primary",
+      dataset: { shortcutModalSave: "1" },
       text: isEdit ? "保存修改" : "新增标准",
       onClick: async () => {
         try {

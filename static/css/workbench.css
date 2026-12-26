@@ -12103,12 +12103,15 @@ dialog::backdrop {
   color: var(--os-text);
 }
 
-.tree-node-row.is-context-target {
+.tree-node-row.is-context-target,
+.cmp-pair-item.is-context-target {
   background: var(--os-select);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--os-accent) 65%, transparent);
 }
 
-.tree-node-row.is-paste-hit {
+.tree-node-row.is-paste-hit,
+.cmp-pair-item.is-paste-hit,
+.ai-asst-drawer-item.is-paste-hit {
   background: color-mix(in srgb, var(--os-accent) 10%, transparent);
   box-shadow: inset 2px 0 0 var(--os-accent);
 }

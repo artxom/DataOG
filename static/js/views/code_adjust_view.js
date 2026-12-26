@@ -298,10 +298,10 @@ export class CodeAdjustView {
     return { saved: true, message: "代码改写工作台状态已就绪" };
   }
 
-  async onShortcutRun() {
+  onShortcutRun() {
     const panel = this.getActivePanel();
     if (panel && !panel.analyzing && typeof panel.runAnalyze === "function") {
-      await panel.runAnalyze();
+      void panel.runAnalyze();
       return true;
     }
     return false;

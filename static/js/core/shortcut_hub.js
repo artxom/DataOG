@@ -449,6 +449,17 @@ export class ShortcutHub {
     const toggleHud = () => {
       if (!this._isAuthorized()) return false;
       if (this._hasOpenNativeDialog()) return false;
+      const opening = !this._hostHooks.isShortcutHudOpen?.();
+      if (opening) {
+        for (const ov of this._overlays.values()) {
+          if (ov.id === "shortcut-hud") continue;
+          try {
+            if (ov.isOpen()) ov.close();
+          } catch (_e) {
+            // ignore
+          }
+        }
+      }
       this._hostHooks.toggleShortcutHud?.();
       return true;
     };
@@ -826,17 +837,30 @@ export class ShortcutHub {
   async _handleSave(e) {
     // 即使未登录或正打开弹窗/浮层，capture 阶段也已阻断浏览器 Save HTML
     if (!this._isAuthorized()) return false;
-    if (this._hasOpenNativeDialog() || this._getTopOpenOverlay()) return false;
+    if (this._getTopOpenOverlay()) return false;
+    if (this._hasOpenNativeDialog()) {
+      const modalSaveBtn =
+        typeof document !== "undefined"
+          ? document.querySelector?.('dialog[open] [data-shortcut-modal-save="1"]')
+          : null;
+      if (modalSaveBtn && !modalSaveBtn.disabled) {
+        modalSaveBtn.click?.();
+        return true;
+      }
+      return false;
+    }
 
     const inst = this._getActiveInstance();
     if (typeof inst?.onShortcutSave === "function") {
       try {
         const res = await inst.onShortcutSave(e);
         if (res && typeof res === "object") {
-          if (res.message) {
-            Toast.success(String(res.message), 2200);
-          } else if (res.saved) {
-            Toast.success("当前进度已保存", 2000);
+          if (!res.toastShown) {
+            if (res.message) {
+              Toast.success(String(res.message), 2200);
+            } else if (res.saved) {
+              Toast.success("当前进度已保存", 2000);
+            }
           }
           return true;
         }

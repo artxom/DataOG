@@ -340,9 +340,9 @@ export class AiAssistantView {
     return false;
   }
 
-  async onShortcutRun() {
+  onShortcutRun() {
     if (!this.loading && !this.uploadingAttachment && (this.draftPrompt.trim() || this.pendingAttachments.length)) {
-      await this.sendUserMessage();
+      void this.sendUserMessage();
       return true;
     }
     return false;

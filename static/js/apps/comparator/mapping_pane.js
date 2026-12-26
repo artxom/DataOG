@@ -414,7 +414,7 @@ export class MappingStructurePane {
         Toast.success("映射关系已保存");
       }
       this.onSaved?.(res);
-      return { saved: true, message: "映射关系已保存" };
+      return { saved: true, message: "映射关系已保存", toastShown: !silent };
     } catch (err) {
       Toast.error(err.message);
       return { saved: false };

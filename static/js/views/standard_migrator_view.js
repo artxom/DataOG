@@ -607,13 +607,13 @@ export class StandardMigratorView {
     return false;
   }
 
-  async onShortcutRun() {
+  onShortcutRun() {
     if (this.subMode === "bindings" && this.activeConnId) {
-      await this.runCheckCompliance();
+      void this.runCheckCompliance();
       return true;
     }
     if (this.subMode === "queue" && this.selectedIds.size > 0) {
-      await this.executeSelectedBatch();
+      void this.executeSelectedBatch();
       return true;
     }
     return false;
