@@ -68,7 +68,13 @@ export class SqlConsoleView {
       defaultWidth: 248,
       minWidth: 180,
       maxWidth: 560,
+      onCollapseChange: (collapsed) => {
+        this.sidebarVisible = !collapsed;
+        this.render();
+        this.refreshHeader?.();
+      },
     });
+    this.sidebarVisible = !this._sidebarResizerCtrl.isCollapsed();
     this.sidebarResizer = this._sidebarResizerCtrl.el;
 
     this.dbTree = new DatabaseTree(this.treeHost, {
@@ -286,9 +292,16 @@ export class SqlConsoleView {
 
     this._rowsTabBtn = null;
     this.rightPane = el("div", { className: "mac-pane", style: { overflow: "hidden" } });
+    this._unsubStore = store.subscribe((_state, reason) => {
+      if (["bootstrap", "connections", "catalog"].includes(reason)) {
+        this.picker?.renderOptions?.();
+      }
+    });
   }
 
   destroy() {
+    this._unsubStore?.();
+    this._unsubStore = null;
     this._sidebarResizerCtrl?.destroy();
     this.activityBar?.destroy();
     this.editorGrid?.destroy();
@@ -503,12 +516,29 @@ export class SqlConsoleView {
     return false;
   }
 
-  onShortcutFocusSearch() {
-    if (!this.sidebarVisible) {
-      this.sidebarVisible = true;
+  _setSidebarVisible(visible) {
+    const nextVisible = Boolean(visible);
+    this.sidebarVisible = nextVisible;
+    if (this._sidebarResizerCtrl) {
+      this._sidebarResizerCtrl.setCollapsed(!nextVisible, { persist: true });
+    } else {
       this.render();
+      this.refreshHeader?.();
     }
-    this._sidebarResizerCtrl?.setCollapsed?.(false);
+  }
+
+  onShortcutToggleSidebar() {
+    const currentlyVisible = Boolean(
+      this.sidebarVisible && !this._sidebarResizerCtrl?.isCollapsed?.()
+    );
+    this._setSidebarVisible(!currentlyVisible);
+    return true;
+  }
+
+  onShortcutFocusSearch() {
+    if (!this.sidebarVisible || this._sidebarResizerCtrl?.isCollapsed?.()) {
+      this._setSidebarVisible(true);
+    }
     this.dbTree?.focusSearch?.();
     return true;
   }
@@ -834,11 +864,11 @@ export class SqlConsoleView {
         "button",
         {
           type: "button",
-          className: "mac-btn mac-btn-sm mac-btn-ghost",
+          className: `mac-btn mac-btn-sm mac-btn-ghost ${this.sidebarVisible ? "is-active" : ""}`.trim(),
+          "aria-pressed": String(Boolean(this.sidebarVisible)),
           title: "显示/隐藏数据库清单",
           onClick: () => {
-            this.sidebarVisible = !this.sidebarVisible;
-            this.render();
+            this.onShortcutToggleSidebar();
           },
         },
         svgIcon("sidebar", 14)

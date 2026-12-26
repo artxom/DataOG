@@ -12023,6 +12023,11 @@ dialog::backdrop {
   font-size: 11px;
 }
 
+.mac-sidebar > .tree-paste-bar {
+  margin: 6px 8px 0;
+  flex-shrink: 0;
+}
+
 .tree-paste-summary {
   display: flex;
   align-items: center;

@@ -1113,6 +1113,8 @@ const highlightGroup = hud._bodyEl.querySelector(".shortcut-hud-group.is-highlig
 assert(highlightGroup, "HUD renders highlight context group");
 assert(highlightGroup.textContent.includes("执行本页核心操作"), "HUD includes view hints");
 assert(highlightGroup.textContent.includes("导出当前结果集"), "HUD includes scoped binding");
+assert(hud._footerEl.textContent.includes("F1 · ⌘ / · Esc 关闭"), "HUD footer avoids awkward double slash");
+assert(!hud._footerEl.textContent.includes("/ /"), "HUD footer has no double slash");
 
 // 实时过滤
 hud._searchInput.value = "导出当前结果";
@@ -1549,6 +1551,27 @@ platformApi.getTableDetail = async () => {
 };
 await expView.dbTree._refreshTableStructure("c1", "dwd", "t_ord");
 assertEq(detailFetchCount, 1, "refreshTableStructure calls getTableDetail exactly once (no duplicate call)");
+
+// Explorer 顶栏折叠按钮与 Mod+B (onShortcutToggleSidebar) 双向单源同步
+const expHeaderBtn = expView.getHeaderParts().center.querySelector('button[title="显示/隐藏数据库清单"]');
+assert(expHeaderBtn, "Explorer header sidebar toggle button exists");
+expHeaderBtn.click();
+assertEq(expView.sidebarVisible, false, "header click hides Explorer sidebar");
+assertEq(expView._sidebarResizerCtrl.isCollapsed(), true, "resizer synced collapsed=true");
+assertEq(expView.onShortcutToggleSidebar(), true, "Mod+B onShortcutToggleSidebar handled");
+assertEq(expView.sidebarVisible, true, "Mod+B reopened Explorer sidebar after header hide");
+assertEq(expView._sidebarResizerCtrl.isCollapsed(), false, "resizer synced collapsed=false");
+
+// Explorer Mod+Z 撤销忽略 Schema 后，ObjectPicker datalist 立即同步恢复
+platformApi.updateConnectionIgnoredSchemas = async (cid, nextList) => {
+  conn.ignored_schemas = [...nextList];
+  store.state.catalogTrees[cid].ignored_schemas = [...nextList];
+  return { connections: [conn], catalog_tree: store.state.catalogTrees[cid], message: "ok" };
+};
+await expView.dbTree._invokeIgnoreSchema(conn, "dwd");
+assert(!expView.picker.schemaDatalist.children.map((o) => o.value).includes("dwd"), "picker excludes dwd after ignore");
+assertEq(await undoHub.requestUndo("explorer", { skipConfirm: true }), true, "undo ignore dwd");
+assert(expView.picker.schemaDatalist.children.map((o) => o.value).includes("dwd"), "picker datalist immediately synced dwd after Mod+Z undo");
 expView.destroy();
 
 // 2. StandardView（含 dict / migrator / codeAdjust 委派）与 PolyglotView
@@ -1622,6 +1645,16 @@ assertEq(aiView.onShortcutRun(), false, "AiAssistantView.onShortcutRun returns f
 aiView.drawerOpen = true;
 assertEq(aiView.onShortcutEscape(), true, "AiAssistantView Esc closes drawer");
 assertEq(aiView.drawerOpen, false, "drawer closed");
+
+// AI Assistant 顶栏折叠按钮与 Mod+B (onShortcutToggleSidebar) 双向单源同步
+const aiHeaderBtn = aiView.getHeaderParts().right.querySelector('button[title="展开/折叠会话列表"]');
+assert(aiHeaderBtn, "AI Assistant header sidebar toggle button exists");
+aiHeaderBtn.click();
+assertEq(aiView.sidebarOpen, false, "header click collapses AI sidebar");
+assertEq(aiView._sidebarResizerCtrl.isCollapsed(), true, "AI resizer synced collapsed=true");
+assertEq(aiView.onShortcutToggleSidebar(), true, "Mod+B onShortcutToggleSidebar handled on AI Assistant");
+assertEq(aiView.sidebarOpen, true, "Mod+B reopened AI sidebar after header collapse");
+assertEq(aiView._sidebarResizerCtrl.isCollapsed(), false, "AI resizer synced collapsed=false");
 assert(aiView.getShortcutHints().length >= 5, "AiAssistantView hints");
 aiView.destroy();
 
@@ -1707,6 +1740,7 @@ console.log("CROSS_APP_INTEGRATION_OK");
             ".undo-confirm-before",
             ".undo-confirm-after",
             ".tree-paste-bar",
+            ".mac-sidebar > .tree-paste-bar",
             ".tree-paste-chip",
             ".tree-node-row.is-context-target",
             ".cmp-pair-item.is-context-target",

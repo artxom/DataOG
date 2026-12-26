@@ -217,7 +217,7 @@ export class ShortcutHUD {
     clearEl(
       this._footerEl,
       el("span", { text: `${platformTag} · 共 ${totalShown} 项 · 点击高亮条目可直接触发` }),
-      el("span", { text: `F1 / ${toggleKeys} / Esc 关闭` })
+      el("span", { text: `F1 · ${toggleKeys} · Esc 关闭` })
     );
   }
 

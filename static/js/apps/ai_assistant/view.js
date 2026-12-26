@@ -207,7 +207,13 @@ export class AiAssistantView {
       defaultWidth: 242,
       minWidth: 190,
       maxWidth: 520,
+      onCollapseChange: (collapsed) => {
+        this.sidebarOpen = !collapsed;
+        this.render();
+        this.refreshHeader?.();
+      },
     });
+    this.sidebarOpen = !this._sidebarResizerCtrl.isCollapsed();
     this.sidebarResizer = this._sidebarResizerCtrl.el;
     this._unsub = store.subscribe((_st, reason) => {
       if (["llm", "connections", "catalog", "bootstrap"].includes(reason)) {
@@ -346,6 +352,25 @@ export class AiAssistantView {
       return true;
     }
     return false;
+  }
+
+  _setSidebarOpen(open) {
+    const nextOpen = Boolean(open);
+    this.sidebarOpen = nextOpen;
+    if (this._sidebarResizerCtrl) {
+      this._sidebarResizerCtrl.setCollapsed(!nextOpen, { persist: true });
+    } else {
+      this.render();
+      this.refreshHeader?.();
+    }
+  }
+
+  onShortcutToggleSidebar() {
+    const currentlyOpen = Boolean(
+      this.sidebarOpen && !this._sidebarResizerCtrl?.isCollapsed?.()
+    );
+    this._setSidebarOpen(!currentlyOpen);
+    return true;
   }
 
   onShortcutFocusSearch() {
@@ -656,10 +681,10 @@ export class AiAssistantView {
           {
             type: "button",
             className: `mac-btn mac-btn-sm ${this.sidebarOpen ? "is-active" : ""}`,
+            "aria-pressed": String(Boolean(this.sidebarOpen)),
             title: "展开/折叠会话列表",
             onClick: () => {
-              this.sidebarOpen = !this.sidebarOpen;
-              this.render();
+              this.onShortcutToggleSidebar();
             },
           },
           svgIcon("sidebar", 13)
