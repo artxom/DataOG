@@ -272,6 +272,125 @@ class TestPluginStandalone(unittest.TestCase):
         self.assertIn("fromSidebarBrowse", view_src)
         self.assertIn('this.activeTab !== "ddl_extract_restore"', view_src)
 
+    def test_frontend_inceptor_hardening_and_async_polling_guards(self) -> None:
+        with open(os.path.join(_ROOT, "frontend/api.js"), "r", encoding="utf-8") as f:
+            api_src = f.read()
+        with open(os.path.join(_ROOT, "frontend/views/copy_date_panel.js"), "r", encoding="utf-8") as f:
+            copy_src = f.read()
+        with open(os.path.join(_ROOT, "frontend/views/ddl_sync_panel.js"), "r", encoding="utf-8") as f:
+            ddl_src = f.read()
+        with open(os.path.join(_ROOT, "frontend/views/kill_lock_panel.js"), "r", encoding="utf-8") as f:
+            kill_src = f.read()
+
+        # 1. All progress polling endpoints in api.js must pass trackInRing: false
+        def _extract_api_member(name: str) -> str:
+            m_mem = re.search(rf"^  {re.escape(name)}\s*:\s*([\s\S]*?)(?=^  [a-zA-Z0-9_]+\s*:|^\}};)", api_src, re.M)
+            self.assertIsNotNone(m_mem, msg=f"Missing {name} in frontend/api.js")
+            return m_mem.group(1)
+
+        for fn_name in ("getCopyDateProgress", "getKillLockProgress", "getDdlSyncProgress"):
+            body = _extract_api_member(fn_name)
+            self.assertIn(
+                "trackInRing: false",
+                body,
+                msg=f"{fn_name} in frontend/api.js must pass trackInRing: false to avoid pulsing ActivityHub",
+            )
+
+        # 2. Async 202 execute & run_id polling support in api.js
+        for fn_name in ("executeCopyDate", "executeDdlSync"):
+            body = _extract_api_member(fn_name)
+            self.assertIn("async_mode=true", body, msg=f"{fn_name} must support async_mode=true")
+        for fn_name in ("getCopyDateProgress", "getDdlSyncProgress"):
+            body = _extract_api_member(fn_name)
+            self.assertIn("run_id=", body, msg=f"{fn_name} must forward optional run_id query param")
+
+        # 3. copy_date_panel.js: dialect-smart defaults, Inceptor-honest copy, DWS preservation, async + backoff polling
+        for token in (
+            "_isInceptorConn",
+            "_userTouchedOptions",
+            "retry_transient",
+            "verify_rowcount",
+            "中止当前任务",
+            "执行失败",
+            "停止并回滚当前表",
+            "已回滚",
+            "asyncMode: true",
+            "_handleExecutionSettled",
+            "POLL_BACKOFF_DELAYS_MS",
+            "连接波动，重连探询中…",
+        ):
+            self.assertIn(token, copy_src, msg=f"copy_date_panel.js missing expected token: {token}")
+
+        # 4. ddl_sync_panel.js: dialect-smart defaults, timeout_sec, Inceptor contextual modal, DWS preservation, async + backoff polling
+        for token in (
+            "_isInceptorConn",
+            "_userTouchedOptions",
+            "timeout_sec",
+            "执行超时 (秒)",
+            "延迟外键",
+            "asyncMode: true",
+            "_handleExecutionSettled",
+            "POLL_BACKOFF_DELAYS_MS",
+            "连接波动，重连探询中…",
+        ):
+            self.assertIn(token, ddl_src, msg=f"ddl_sync_panel.js missing expected token: {token}")
+
+        # 5. kill_lock_panel.js, receipt_card.js & audit_panel.js: Inceptor lock/txn diagnostics + DWS target_kind="backend" non-regression
+        with open(os.path.join(_ROOT, "frontend/views/receipt_card.js"), "r", encoding="utf-8") as f:
+            receipt_src = f.read()
+        with open(os.path.join(_ROOT, "frontend/views/audit_panel.js"), "r", encoding="utf-8") as f:
+            audit_src = f.read()
+
+        for token in (
+            "_isInceptorConn",
+            "inceptor_lock_txn",
+            "INCEPTOR_TARGET_KINDS",
+            "isInceptorTargetKind",
+            "锁与事务诊断",
+            "终止事务 / 查询",
+            "仅诊断",
+            "target_id",
+            "target_kind",
+            "can_terminate",
+            "跨 CN 强杀会话",
+            "pg_terminate_backend",
+        ):
+            self.assertIn(token, kill_src, msg=f"kill_lock_panel.js missing expected token: {token}")
+
+        # target_kind="backend" emitted on DWS/PG sessions must NEVER trigger Inceptor rendering
+        self.assertNotIn(
+            "Boolean(sess.target_kind)",
+            kill_src,
+            msg='kill_lock_panel.js must gate on isInceptorTargetKind, never truthiness of target_kind ("backend" is DWS)',
+        )
+        self.assertNotIn(
+            'ev.target_id ? "Inceptor-HS2"',
+            kill_src,
+            msg="kill_lock_panel.js Step 3 event fallback node must not treat DWS target_id as Inceptor-HS2",
+        )
+        self.assertNotIn(
+            "tId && tKind",
+            receipt_src,
+            msg='receipt_card.js must gate sqlTargetFq on kindLabel (txn/query/lock), never raw tKind ("backend" is DWS)',
+        )
+        self.assertIn("const isInceptorTarget = Boolean(kindLabel);", receipt_src)
+        self.assertIn("^(TXN|QUERY|LOCK):(.+)$", audit_src)
+        self.assertIn("replace(/^PID:/i", audit_src)
+        self.assertIn("target_kind: targetKind", audit_src)
+        self.assertIn("target_id: targetId", audit_src)
+
+        # 6. Anti-flicker guard explicitly verified on both copy_date_panel.js & ddl_sync_panel.js _startProgressPolling
+        for rel_name, src in (
+            ("copy_date_panel.js", copy_src),
+            ("ddl_sync_panel.js", ddl_src),
+        ):
+            m_poll = re.search(r"_startProgressPolling\(taskId\)\s*\{", src)
+            self.assertIsNotNone(m_poll, msg=f"{rel_name} missing _startProgressPolling")
+            poll_body = self._extract_balanced_braces(src, m_poll.end() - 1)
+            self.assertNotIn("this.render()", poll_body)
+            self.assertIn("this._patchStep3Progress()", poll_body)
+            self.assertIn("this._handleExecutionSettled(", poll_body)
+
 
 if __name__ == "__main__":
     unittest.main()

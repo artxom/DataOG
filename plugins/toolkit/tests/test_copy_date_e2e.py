@@ -1132,6 +1132,751 @@ class TestCopyDateEndToEnd(unittest.TestCase):
         self.assertIn("ADD_PARTITION", day2_acts)
         self.assertIn("INSERT", day2_acts)
 
+    def test_inceptor_resilience_isolation_retry_fallback_guard_verify_graceful_and_heartbeat(self) -> None:
+        """端到端覆盖星环 Inceptor 核心韧性改造全链路：
+        1) plan() 源日计数超时绝不误判为 SKIP(0行)，且自动换连接继续巡检后续表；
+        2) execute() 单表 inspect_table / count_rows_for_date 失败在单表 try 内隔离，不中止同批次健康表；
+        3) 瞬态 LockException 退避重试 + 断连 TimeoutError 触发 DAY_RETRY（先重跑 DELETE 再 INSERT，绝不盲目重复 INSERT INTO）；
+        4) fallback_sql 在 TimeoutError / LockException 时绝不误触发；
+        5) 跨引擎表（ORC_ACID -> HIVE_NON_ACID）切换自动重建干净会话，不泄漏 transaction.type；
+        6) VERIFY_COUNT 在 auto 模式下超时记录 WARNING 并估算行数，off 模式跳过，always 模式严格失败；
+        7) progress_cb 持续刷新 LIVE_PROGRESS_STORE 实时 HS2 状态，readonly timeout 移除 60s 硬顶。
+        """
+        import contextlib
+        from unittest import mock
+
+        from backend.audit import AuditService
+        from backend.service import ToolkitService
+        import backend.tools.copy_date as copy_date_mod
+
+        state: Dict[str, Any] = {
+            "ro_timeouts": [],
+            "rw_timeouts": [],
+            "rw_opened": 0,
+            "t_acid_del_attempts": 0,
+            "t_acid_ins_attempts": 0,
+            "t_acid_verify_attempts": 0,
+            "t_acid_rows": {"20260301": 5, "20260302": 0},
+            "t_non_acid_rows": {"20260301": 4, "20260302": 0},
+            "t_non_acid_saw_txn_type": False,
+            "t_range_trunc_attempts": 0,
+            "t_range_del_called": 0,
+            "t_range_rows": {"20260301": 3, "20260302": 0},
+            "plan_count_fail_once": True,
+            "hb_seen_stage": "",
+        }
+
+        class _ResilientInceptorConn:
+            def __init__(self, cid: int) -> None:
+                self.cid = cid
+                self.is_broken = False
+                self.txn_type_set = False
+
+            def execute_statement(self, sql: str, *, timeout_sec=None, cancel_event=None, progress_cb=None) -> None:
+                _ = (timeout_sec, cancel_event)
+                if callable(progress_cb):
+                    progress_cb({"state": "RUNNING", "elapsed_sec": 42})
+                self.execute_query(sql, max_rows=1)
+
+            def execute_query(self, sql: str, max_rows: int = 500, *, timeout_sec=None, cancel_event=None, progress_cb=None):
+                _ = (max_rows, timeout_sec, cancel_event)
+                if callable(progress_cb):
+                    progress_cb({"state": "RUNNING", "elapsed_sec": 42})
+                s = sql.strip()
+                up = s.upper()
+                if up == "SELECT CURRENT_DATABASE()":
+                    return [("dw",)]
+                if up.startswith("SELECT VERSION()"):
+                    return [("Inceptor 9.3.1",)]
+                if up.startswith("SHOW TABLES IN "):
+                    return [("t_bad_inspect",), ("t_acid",), ("t_non_acid",), ("t_range_fb",)]
+                if up.startswith("DESCRIBE FORMATTED "):
+                    if "T_BAD_INSPECT" in up:
+                        self.is_broken = True
+                        raise TimeoutError("DESCRIBE timed out on t_bad_inspect")
+                    if "T_ACID" in up:
+                        return [
+                            ("# col_name", "data_type", "comment"),
+                            ("id", "bigint", ""),
+                            ("biz_dt", "varchar(8)", ""),
+                            ("# Detailed Table Information", "", ""),
+                            ("Table Type:", "MANAGED_TABLE", ""),
+                            ("Table Parameters:", "", ""),
+                            ("", "transactional", "true"),
+                        ]
+                    if "T_NON_ACID" in up:
+                        return [
+                            ("# col_name", "data_type", "comment"),
+                            ("id", "bigint", ""),
+                            ("# Partition Information", "", ""),
+                            ("# col_name", "data_type", "comment"),
+                            ("biz_dt", "varchar(8)", ""),
+                            ("# Detailed Table Information", "", ""),
+                            ("Table Type:", "MANAGED_TABLE", ""),
+                        ]
+                    if "T_RANGE_FB" in up:
+                        return [
+                            ("# col_name", "data_type", "comment"),
+                            ("id", "bigint", ""),
+                            ("biz_dt", "varchar(8)", ""),
+                            ("# Detailed Table Information", "", ""),
+                            ("Table Type:", "MANAGED_TABLE", ""),
+                            ("Table Parameters:", "", ""),
+                            ("", "shiva.table.name", "dw.t_range_fb"),
+                        ]
+                if up.startswith("SHOW CREATE TABLE "):
+                    if "T_RANGE_FB" in up:
+                        return [
+                            (
+                                "CREATE TABLE `dw`.`t_range_fb` (`id` bigint, `biz_dt` varchar(8)) "
+                                "PARTITIONED BY RANGE (`biz_dt`) ("
+                                "PARTITION `p_20260301` VALUES LESS THAN ('20260302'),"
+                                "PARTITION `p_20260302` VALUES LESS THAN ('20260303')"
+                                ") STORED AS HOLODESK",
+                            )
+                        ]
+                    return []
+                if up.startswith("SHOW PARTITIONS ") and "T_NON_ACID" in up:
+                    return [("biz_dt=20260301",)]
+                if up.startswith("SET TRANSACTION.TYPE="):
+                    self.txn_type_set = True
+                    return []
+                if up.startswith("SET "):
+                    return []
+                if up.startswith("SELECT COUNT(1) FROM "):
+                    if "T_ACID" in up and "'20260301'" in s:
+                        if state["plan_count_fail_once"]:
+                            state["plan_count_fail_once"] = False
+                            self.is_broken = True
+                            raise TimeoutError("plan count timed out")
+                        return [(state["t_acid_rows"]["20260301"],)]
+                    if "T_ACID" in up and "'20260302'" in s:
+                        state["t_acid_verify_attempts"] += 1
+                        self.is_broken = True
+                        raise TimeoutError("verify count timed out after insert")
+                    if "T_NON_ACID" in up:
+                        if "'20260301'" in s:
+                            return [(state["t_non_acid_rows"]["20260301"],)]
+                        return [(state["t_non_acid_rows"].get("20260302", 0),)]
+                    if "T_RANGE_FB" in up:
+                        if "'20260301'" in s:
+                            return [(state["t_range_rows"]["20260301"],)]
+                        return [(state["t_range_rows"].get("20260302", 0),)]
+                    return [(0,)]
+                if up.startswith("DELETE FROM ") and "T_ACID" in up:
+                    state["t_acid_del_attempts"] += 1
+                    if state["t_acid_del_attempts"] == 1:
+                        raise RuntimeError("LockException: could not acquire lock on dw.t_acid")
+                    state["t_acid_rows"]["20260302"] = 0
+                    return []
+                if up.startswith("INSERT INTO ") and "T_ACID" in up:
+                    state["t_acid_ins_attempts"] += 1
+                    if state["t_acid_ins_attempts"] == 1:
+                        # 模拟首轮 INSERT 断连超时 -> 必须重连并走 DAY_RETRY（先重跑 DELETE 再 INSERT）
+                        self.is_broken = True
+                        raise TimeoutError("HS2 insert timed out")
+                    # 校验 LIVE_PROGRESS_STORE 已被 HS2 progress_cb 刷新
+                    prog_now = copy_date_mod.LIVE_PROGRESS_STORE.get("tsk_inc_resilience")
+                    if prog_now and not state["hb_seen_stage"] and "HS2" in str(prog_now.get("active_stage") or ""):
+                        state["hb_seen_stage"] = str(prog_now.get("active_stage") or "")
+                    state["t_acid_rows"]["20260302"] += state["t_acid_rows"]["20260301"]
+                    return []
+                if up.startswith("INSERT OVERWRITE TABLE ") and "T_NON_ACID" in up:
+                    if self.txn_type_set:
+                        state["t_non_acid_saw_txn_type"] = True
+                    state["t_non_acid_rows"]["20260302"] = state["t_non_acid_rows"]["20260301"]
+                    return []
+                if up.startswith("TRUNCATE TABLE ") and "T_RANGE_FB" in up:
+                    state["t_range_trunc_attempts"] += 1
+                    if state["t_range_trunc_attempts"] == 1:
+                        # 瞬态锁争用绝不可误触发 fallback_sql DELETE，应直接重试 TRUNCATE 成功
+                        raise RuntimeError("LockException: table currently locked")
+                    state["t_range_rows"]["20260302"] = 0
+                    return []
+                if up.startswith("DELETE FROM ") and "T_RANGE_FB" in up:
+                    state["t_range_del_called"] += 1
+                    return []
+                if up.startswith("INSERT INTO ") and "T_RANGE_FB" in up:
+                    state["t_range_rows"]["20260302"] = state["t_range_rows"]["20260301"]
+                    return []
+                return []
+
+            def close(self) -> None:
+                pass
+
+        fake_prof = type(
+            "FakeResProf",
+            (),
+            {
+                "id": "conn_inc_res",
+                "name": "星环韧性测试库",
+                "db_type": "INCEPTOR",
+                "host": "10.0.0.77",
+                "port": 10000,
+                "dbname": "dw",
+                "username": "etl",
+                "default_schema": "dw",
+            },
+        )()
+
+        orig_require = self.ctx.connection_hub.require_profile
+        orig_ro = self.ctx.connection_hub.readonly_session
+        orig_rw = getattr(self.ctx.connection_hub, "session", None)
+
+        @contextlib.contextmanager
+        def patched_ro(cid: str, timeout_sec: int = 30):
+            if cid == "conn_inc_res":
+                state["ro_timeouts"].append(timeout_sec)
+                yield _ResilientInceptorConn(900)
+                return
+            with orig_ro(cid, timeout_sec=timeout_sec) as raw:
+                yield raw
+
+        @contextlib.contextmanager
+        def patched_rw(cid: str, timeout_sec: int = 120):
+            if cid == "conn_inc_res":
+                state["rw_timeouts"].append(timeout_sec)
+                state["rw_opened"] += 1
+                yield _ResilientInceptorConn(state["rw_opened"])
+                return
+            if orig_rw is not None:
+                with orig_rw(cid, timeout_sec=timeout_sec) as raw:
+                    yield raw
+                return
+            raise RuntimeError("No writable session")
+
+        self.ctx.connection_hub.require_profile = lambda cid: fake_prof if cid == "conn_inc_res" else orig_require(cid)
+        self.ctx.connection_hub.readonly_session = patched_ro
+        self.ctx.connection_hub.session = patched_rw
+        try:
+            svc = ToolkitService(self.ctx)
+            with mock.patch.object(copy_date_mod, "_RETRY_BASE_DELAYS", (0.001, 0.001)), mock.patch.object(
+                copy_date_mod, "_RETRY_JITTER_MAX", 0.0
+            ):
+                # 1) plan(): t_acid 计数超时 -> WARNING（绝不误判为 SKIP），且 ro_timeout=240（不截断在 60s）
+                plan = svc.plan_copy_date(
+                    {
+                        "connection_id": "conn_inc_res",
+                        "selected_tables": ["dw.t_acid", "dw.t_non_acid"],
+                        "date_column": "biz_dt",
+                        "source_date": "2026-03-01",
+                        "target_date": "2026-03-02",
+                        "options": {"timeout_sec": 240, "concurrency": 1},
+                    }
+                )
+                self.assertTrue(all(t == 240 for t in state["ro_timeouts"]), msg=f"RO timeout capped: {state['ro_timeouts']}")
+                by_fq_p = {t["fq_name"]: t for t in plan["tables"]}
+                self.assertEqual(by_fq_p["dw.t_acid"]["status"], "WARNING")
+                self.assertEqual(by_fq_p["dw.t_acid"]["source_row_count"], -1)
+                self.assertTrue(any("源日行数探测超时或断连" in w for w in by_fq_p["dw.t_acid"]["warnings"]))
+                self.assertEqual(by_fq_p["dw.t_non_acid"]["status"], "READY")
+
+                # 2) execute(): t_bad_inspect 失败隔离 + t_acid(锁重试+DAY_RETRY+auto复核超时WARNING) + t_non_acid(跨引擎换会话) + t_range_fb(fallback守卫)
+                ex = svc.execute_copy_date(
+                    {
+                        "connection_id": "conn_inc_res",
+                        "selected_tables": ["dw.t_bad_inspect", "dw.t_acid", "dw.t_non_acid", "dw.t_range_fb"],
+                        "date_column": "biz_dt",
+                        "source_date": "2026-03-01",
+                        "target_date": "2026-03-02",
+                        "options": {
+                            "timeout_sec": 600,
+                            "concurrency": 1,
+                            "continue_on_error": True,
+                            "verify_rowcount": "auto",
+                            "retry_transient": True,
+                            "max_retries": 2,
+                        },
+                    },
+                    task_id="tsk_inc_resilience",
+                )
+
+                # 3) verify_rowcount="off" 跳过 VERIFY_COUNT；verify_rowcount="always" 复核超时严格失败
+                state["t_acid_verify_attempts"] = 0
+                state["t_acid_del_attempts"] = 10
+                state["t_acid_ins_attempts"] = 10
+                ex_off = svc.execute_copy_date(
+                    {
+                        "connection_id": "conn_inc_res",
+                        "selected_tables": ["dw.t_acid"],
+                        "date_column": "biz_dt",
+                        "source_date": "2026-03-01",
+                        "target_date": "2026-03-02",
+                        "options": {"verify_rowcount": "off", "concurrency": 1},
+                    }
+                )
+                ex_always = svc.execute_copy_date(
+                    {
+                        "connection_id": "conn_inc_res",
+                        "selected_tables": ["dw.t_acid"],
+                        "date_column": "biz_dt",
+                        "source_date": "2026-03-01",
+                        "target_date": "2026-03-02",
+                        "options": {"verify_rowcount": "always", "concurrency": 1},
+                    }
+                )
+        finally:
+            self.ctx.connection_hub.require_profile = orig_require
+            self.ctx.connection_hub.readonly_session = orig_ro
+            if orig_rw is None:
+                delattr(self.ctx.connection_hub, "session")
+            else:
+                self.ctx.connection_hub.session = orig_rw
+
+        # 校验 RO 上限 300s 与 RW 完整 600s
+        self.assertIn(300, state["ro_timeouts"])
+        self.assertIn(600, state["rw_timeouts"])
+
+        # 校验结果：t_bad_inspect 失败但不影响后 3 张表全部成功
+        self.assertEqual(ex["status"], "PARTIAL", msg=ex)
+        by_fq = {t["fq_name"]: t for t in ex["tables"]}
+        self.assertEqual(by_fq["dw.t_bad_inspect"]["status"], "FAILED")
+        self.assertEqual(by_fq["dw.t_acid"]["status"], "SUCCESS")
+        self.assertEqual(by_fq["dw.t_acid"]["inserted_rows"], 5)  # auto 复核超时按源日估算且不重复写入
+        self.assertEqual(state["t_acid_rows"]["20260302"], 5)
+        self.assertGreaterEqual(state["t_acid_del_attempts"], 3)  # 第1次锁失败 + 第2次成功 + DAY_RETRY 重跑 DELETE
+        self.assertEqual(by_fq["dw.t_non_acid"]["status"], "SUCCESS")
+        self.assertFalse(state["t_non_acid_saw_txn_type"], msg="切换 ORC_ACID -> HIVE_NON_ACID 必须重连，绝不泄漏 transaction.type")
+        self.assertEqual(by_fq["dw.t_range_fb"]["status"], "SUCCESS")
+        self.assertEqual(state["t_range_trunc_attempts"], 2)
+        self.assertEqual(state["t_range_del_called"], 0, msg="LockException 绝不可误触发 TRUNCATE 的 fallback_sql DELETE")
+        self.assertIn("HS2 RUNNING (42s)", state["hb_seen_stage"])
+
+        # 校验审计明细包含重试与 VERIFY_COUNT WARNING
+        audit = AuditService(self.ctx.store)
+        det = audit.get_run_detail(ex["run_id"])
+        self.assertTrue(det["digest_valid"])
+        acts = [(it["action_type"], it["status"]) for it in det["items"]]
+        self.assertIn(("DELETE_RETRY", "SKIPPED"), acts)
+        self.assertIn(("DAY_RETRY", "SKIPPED"), acts)
+        self.assertIn(("TRUNCATE_PARTITION_RETRY", "SKIPPED"), acts)
+        self.assertIn(("VERIFY_COUNT", "WARNING"), acts)
+
+        # verify_rowcount="off" 成功且不执行 VERIFY_COUNT；"always" 严格失败
+        self.assertEqual(ex_off["status"], "SUCCESS")
+        self.assertEqual(state["t_acid_verify_attempts"], 1)  # 仅 ex_always 执行了 1 次
+        self.assertEqual(ex_always["status"], "FAILED")
+
+    def test_inceptor_never_blindly_retries_non_idempotent_insert_without_cleanup(self) -> None:
+        """当当日计划仅有 ADD_PARTITION + INSERT（无 DELETE/TRUNCATE 清理步骤）时，INSERT 失败绝不可盲目重试造成重复写入."""
+        import contextlib
+        from unittest import mock
+
+        from backend.service import ToolkitService
+        import backend.tools.copy_date as copy_date_mod
+
+        ins_calls = {"n": 0}
+
+        class _AddOnlyRangeConn:
+            def execute_query(self, sql: str, max_rows: int = 500):
+                _ = max_rows
+                up = sql.strip().upper()
+                if up == "SELECT CURRENT_DATABASE()":
+                    return [("dw",)]
+                if up.startswith("SELECT VERSION()"):
+                    return [("Inceptor 9.3.1",)]
+                if up.startswith("SHOW TABLES IN "):
+                    return [("t_add_only",)]
+                if up.startswith("DESCRIBE FORMATTED "):
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "bigint", ""),
+                        ("biz_dt", "varchar(8)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("Table Parameters:", "", ""),
+                        ("", "shiva.table.name", "dw.t_add_only"),
+                    ]
+                if up.startswith("SHOW CREATE TABLE "):
+                    return [
+                        (
+                            "CREATE TABLE `dw`.`t_add_only` (`id` bigint, `biz_dt` varchar(8)) "
+                            "PARTITIONED BY RANGE (`biz_dt`) ("
+                            "PARTITION `p_20260301` VALUES LESS THAN ('20260302')"
+                            ") STORED AS HOLODESK",
+                        )
+                    ]
+                if up.startswith("SELECT COUNT(1)"):
+                    return [(3,)]
+                if up.startswith("ALTER TABLE ") and "ADD PARTITION" in up:
+                    return []
+                if up.startswith("INSERT INTO "):
+                    ins_calls["n"] += 1
+                    raise TimeoutError("insert timed out after partial write")
+                return []
+
+            def close(self) -> None:
+                pass
+
+        fake_prof = type(
+            "FakeAddProf",
+            (),
+            {
+                "id": "conn_inc_add",
+                "name": "星环防重测试库",
+                "db_type": "INCEPTOR",
+                "host": "10.0.0.78",
+                "port": 10000,
+                "dbname": "dw",
+                "username": "etl",
+                "default_schema": "dw",
+            },
+        )()
+
+        orig_require = self.ctx.connection_hub.require_profile
+        orig_ro = self.ctx.connection_hub.readonly_session
+        orig_rw = getattr(self.ctx.connection_hub, "session", None)
+
+        @contextlib.contextmanager
+        def patched_ro(cid: str, timeout_sec: int = 30):
+            if cid == "conn_inc_add":
+                yield _AddOnlyRangeConn()
+                return
+            with orig_ro(cid, timeout_sec=timeout_sec) as raw:
+                yield raw
+
+        @contextlib.contextmanager
+        def patched_rw(cid: str, timeout_sec: int = 120):
+            if cid == "conn_inc_add":
+                yield _AddOnlyRangeConn()
+                return
+            if orig_rw is not None:
+                with orig_rw(cid, timeout_sec=timeout_sec) as raw:
+                    yield raw
+                return
+            raise RuntimeError("No writable session")
+
+        self.ctx.connection_hub.require_profile = lambda cid: fake_prof if cid == "conn_inc_add" else orig_require(cid)
+        self.ctx.connection_hub.readonly_session = patched_ro
+        self.ctx.connection_hub.session = patched_rw
+        try:
+            svc = ToolkitService(self.ctx)
+            with mock.patch.object(copy_date_mod, "_RETRY_BASE_DELAYS", (0.001, 0.001)), mock.patch.object(
+                copy_date_mod, "_RETRY_JITTER_MAX", 0.0
+            ):
+                ex = svc.execute_copy_date(
+                    {
+                        "connection_id": "conn_inc_add",
+                        "selected_tables": ["dw.t_add_only"],
+                        "date_column": "biz_dt",
+                        "source_date": "2026-03-01",
+                        "target_date": "2026-03-05",
+                        "options": {"retry_transient": True, "max_retries": 2, "concurrency": 1},
+                    }
+                )
+        finally:
+            self.ctx.connection_hub.require_profile = orig_require
+            self.ctx.connection_hub.readonly_session = orig_ro
+            if orig_rw is None:
+                delattr(self.ctx.connection_hub, "session")
+            else:
+                self.ctx.connection_hub.session = orig_rw
+
+        self.assertEqual(ex["status"], "FAILED")
+        self.assertEqual(ins_calls["n"], 1, msg="无清理步骤的裸 INSERT INTO 绝不可盲目重试！")
+
+    def test_inceptor_cross_table_storage_engine_switch_reconnects_clean_session(self) -> None:
+        """同一工作线程顺序执行 ORC_ACID（健康结束且设置了 SET transaction.type=inceptor）-> HIVE_NON_ACID 时，
+        必须自动重连新会话，确保 transaction.type 绝不泄漏至非 ACID 表！"""
+        import contextlib
+
+        from backend.service import ToolkitService
+
+        state: Dict[str, Any] = {
+            "rw_opened": 0,
+            "acid_cid": 0,
+            "non_acid_cid": 0,
+            "non_acid_saw_txn_type": False,
+        }
+
+        class _IsolationConn:
+            def __init__(self, cid: int) -> None:
+                self.cid = cid
+                self.txn_type_set = False
+
+            def execute_query(self, sql: str, max_rows: int = 500):
+                _ = max_rows
+                up = sql.strip().upper()
+                if up == "SELECT CURRENT_DATABASE()":
+                    return [("dw",)]
+                if up.startswith("SELECT VERSION()"):
+                    return [("Inceptor 9.3.1",)]
+                if up.startswith("SHOW TABLES IN "):
+                    return [("t1_acid",), ("t2_non_acid",)]
+                if up.startswith("DESCRIBE FORMATTED "):
+                    if "T1_ACID" in up:
+                        return [
+                            ("# col_name", "data_type", "comment"),
+                            ("id", "bigint", ""),
+                            ("biz_dt", "varchar(8)", ""),
+                            ("# Detailed Table Information", "", ""),
+                            ("Table Type:", "MANAGED_TABLE", ""),
+                            ("Table Parameters:", "", ""),
+                            ("", "transactional", "true"),
+                        ]
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "bigint", ""),
+                        ("# Partition Information", "", ""),
+                        ("# col_name", "data_type", "comment"),
+                        ("biz_dt", "varchar(8)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                    ]
+                if up.startswith("SHOW CREATE TABLE "):
+                    return []
+                if up.startswith("SHOW PARTITIONS "):
+                    return [("biz_dt=20260301",)]
+                if up.startswith("SELECT COUNT(1)"):
+                    return [(2,)]
+                if up == "SET TRANSACTION.TYPE=INCEPTOR":
+                    self.txn_type_set = True
+                    return []
+                if up.startswith("DELETE FROM ") and "T1_ACID" in up:
+                    if not self.txn_type_set:
+                        raise RuntimeError("Code=20132: Please SET transaction.type=inceptor")
+                    return []
+                if up.startswith("INSERT INTO ") and "T1_ACID" in up:
+                    state["acid_cid"] = self.cid
+                    return []
+                if up.startswith("INSERT OVERWRITE TABLE ") and "T2_NON_ACID" in up:
+                    state["non_acid_cid"] = self.cid
+                    state["non_acid_saw_txn_type"] = self.txn_type_set
+                    return []
+                return []
+
+            def close(self) -> None:
+                pass
+
+        fake_prof = type(
+            "FakeIsoProf",
+            (),
+            {
+                "id": "conn_inc_iso",
+                "name": "星环跨引擎隔离测试",
+                "db_type": "INCEPTOR",
+                "host": "10.0.0.79",
+                "port": 10000,
+                "dbname": "dw",
+                "username": "etl",
+                "default_schema": "dw",
+            },
+        )()
+
+        orig_require = self.ctx.connection_hub.require_profile
+        orig_ro = self.ctx.connection_hub.readonly_session
+        orig_rw = getattr(self.ctx.connection_hub, "session", None)
+
+        @contextlib.contextmanager
+        def patched_ro(cid: str, timeout_sec: int = 30):
+            if cid == "conn_inc_iso":
+                yield _IsolationConn(0)
+                return
+            with orig_ro(cid, timeout_sec=timeout_sec) as raw:
+                yield raw
+
+        @contextlib.contextmanager
+        def patched_rw(cid: str, timeout_sec: int = 120):
+            if cid == "conn_inc_iso":
+                state["rw_opened"] += 1
+                yield _IsolationConn(state["rw_opened"])
+                return
+            if orig_rw is not None:
+                with orig_rw(cid, timeout_sec=timeout_sec) as raw:
+                    yield raw
+                return
+            raise RuntimeError("No writable session")
+
+        self.ctx.connection_hub.require_profile = lambda cid: fake_prof if cid == "conn_inc_iso" else orig_require(cid)
+        self.ctx.connection_hub.readonly_session = patched_ro
+        self.ctx.connection_hub.session = patched_rw
+        try:
+            svc = ToolkitService(self.ctx)
+            ex = svc.execute_copy_date(
+                {
+                    "connection_id": "conn_inc_iso",
+                    "selected_tables": ["dw.t1_acid", "dw.t2_non_acid"],
+                    "date_column": "biz_dt",
+                    "source_date": "2026-03-01",
+                    "target_date": "2026-03-02",
+                    "options": {"concurrency": 1},
+                }
+            )
+        finally:
+            self.ctx.connection_hub.require_profile = orig_require
+            self.ctx.connection_hub.readonly_session = orig_ro
+            if orig_rw is None:
+                delattr(self.ctx.connection_hub, "session")
+            else:
+                self.ctx.connection_hub.session = orig_rw
+
+        self.assertEqual(ex["status"], "SUCCESS", ex)
+        self.assertEqual(state["acid_cid"], 1)
+        self.assertEqual(state["non_acid_cid"], 2, msg="ORC_ACID -> HIVE_NON_ACID 必须打开新会话")
+        self.assertFalse(state["non_acid_saw_txn_type"], msg="新会话绝不可携带上一表的 transaction.type=inceptor")
+
+    def test_inceptor_retry_runs_backoff_before_reconnect_across_all_retry_paths(self) -> None:
+        """验证 4 条重连重试路径（INSPECT_RETRY / COUNT_RETRY / DELETE_RETRY / DAY_RETRY）均严格先退避等待，再重连会话与重放 SET."""
+        import contextlib
+        from unittest import mock
+
+        from backend.service import ToolkitService
+        import backend.tools.copy_date as copy_date_mod
+
+        timeline: List[str] = []
+        counts = {"desc": 0, "src_cnt": 0, "del": 0, "ins": 0, "rw_open": 0}
+
+        class _OrderCheckConn:
+            def __init__(self, cid: int) -> None:
+                self.cid = cid
+                self.is_broken = False
+
+            def execute_query(self, sql: str, max_rows: int = 500):
+                _ = max_rows
+                s = sql.strip()
+                up = s.upper()
+                if up == "SELECT CURRENT_DATABASE()":
+                    return [("dw",)]
+                if up.startswith("SELECT VERSION()"):
+                    return [("Inceptor 9.3.1",)]
+                if up.startswith("SHOW TABLES IN "):
+                    return [("t_order",)]
+                if up.startswith("DESCRIBE FORMATTED "):
+                    counts["desc"] += 1
+                    if counts["desc"] == 1:
+                        self.is_broken = True
+                        timeline.append("fail:inspect")
+                        raise TimeoutError("inspect timeout")
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "bigint", ""),
+                        ("biz_dt", "varchar(8)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                        ("Table Parameters:", "", ""),
+                        ("", "transactional", "true"),
+                    ]
+                if up.startswith("SHOW CREATE TABLE "):
+                    return []
+                if up.startswith("SET "):
+                    timeline.append(f"set:{self.cid}")
+                    return []
+                if up.startswith("SELECT COUNT(1)"):
+                    if "'20260301'" in s:
+                        counts["src_cnt"] += 1
+                        if counts["src_cnt"] == 1:
+                            self.is_broken = True
+                            timeline.append("fail:count")
+                            raise TimeoutError("count timeout")
+                        return [(3,)]
+                    return [(3,)]
+                if up.startswith("DELETE FROM "):
+                    counts["del"] += 1
+                    if counts["del"] == 1:
+                        self.is_broken = True
+                        timeline.append("fail:delete")
+                        raise TimeoutError("delete timeout")
+                    return []
+                if up.startswith("INSERT INTO "):
+                    counts["ins"] += 1
+                    if counts["ins"] == 1:
+                        self.is_broken = True
+                        timeline.append("fail:insert")
+                        raise TimeoutError("insert timeout")
+                    return []
+                return []
+
+            def close(self) -> None:
+                pass
+
+        fake_prof = type(
+            "FakeOrdProf",
+            (),
+            {
+                "id": "conn_inc_ord",
+                "name": "星环退避时序测试",
+                "db_type": "INCEPTOR",
+                "host": "10.0.0.80",
+                "port": 10000,
+                "dbname": "dw",
+                "username": "etl",
+                "default_schema": "dw",
+            },
+        )()
+
+        orig_require = self.ctx.connection_hub.require_profile
+        orig_ro = self.ctx.connection_hub.readonly_session
+        orig_rw = getattr(self.ctx.connection_hub, "session", None)
+
+        @contextlib.contextmanager
+        def patched_ro(cid: str, timeout_sec: int = 30):
+            if cid == "conn_inc_ord":
+                yield _OrderCheckConn(0)
+                return
+            with orig_ro(cid, timeout_sec=timeout_sec) as raw:
+                yield raw
+
+        @contextlib.contextmanager
+        def patched_rw(cid: str, timeout_sec: int = 120):
+            if cid == "conn_inc_ord":
+                counts["rw_open"] += 1
+                timeline.append(f"open:{counts['rw_open']}")
+                yield _OrderCheckConn(counts["rw_open"])
+                return
+            if orig_rw is not None:
+                with orig_rw(cid, timeout_sec=timeout_sec) as raw:
+                    yield raw
+                return
+            raise RuntimeError("No writable session")
+
+        def _fake_sleep(attempt_idx: int, **_kw) -> bool:
+            timeline.append(f"backoff:{attempt_idx}")
+            return False
+
+        self.ctx.connection_hub.require_profile = lambda cid: fake_prof if cid == "conn_inc_ord" else orig_require(cid)
+        self.ctx.connection_hub.readonly_session = patched_ro
+        self.ctx.connection_hub.session = patched_rw
+        try:
+            svc = ToolkitService(self.ctx)
+            with mock.patch.object(copy_date_mod, "_sleep_retry_backoff", side_effect=_fake_sleep):
+                ex = svc.execute_copy_date(
+                    {
+                        "connection_id": "conn_inc_ord",
+                        "selected_tables": ["dw.t_order"],
+                        "date_column": "biz_dt",
+                        "source_date": "2026-03-01",
+                        "target_date": "2026-03-02",
+                        "options": {
+                            "concurrency": 1,
+                            "inceptor_txn_type": "inceptor",
+                            "retry_transient": True,
+                            "max_retries": 2,
+                        },
+                    }
+                )
+        finally:
+            self.ctx.connection_hub.require_profile = orig_require
+            self.ctx.connection_hub.readonly_session = orig_ro
+            if orig_rw is None:
+                delattr(self.ctx.connection_hub, "session")
+            else:
+                self.ctx.connection_hub.session = orig_rw
+
+        self.assertEqual(ex["status"], "SUCCESS", ex)
+        # 严格校验每次断连失败后的时序均为: fail:* -> backoff:0 -> open:<next>（且 DELETE 重连后才重放 SET）
+        expected_pairs = [
+            ("fail:inspect", "backoff:0", "open:2"),
+            ("fail:count", "backoff:0", "open:3"),
+            ("fail:delete", "backoff:0", "open:4"),
+            ("fail:insert", "backoff:0", "open:5"),
+        ]
+        for fail_ev, bo_ev, open_ev in expected_pairs:
+            idx_fail = timeline.index(fail_ev)
+            self.assertEqual(timeline[idx_fail + 1], bo_ev, msg=f"backoff must precede reconnect after {fail_ev}: {timeline}")
+            self.assertEqual(timeline[idx_fail + 2], open_ev, msg=f"reconnect must follow backoff after {fail_ev}: {timeline}")
+        # DELETE 重连到 open:4 后才重放 set:4
+        self.assertLess(timeline.index("open:4"), timeline.index("set:4"), msg=f"SET replay must follow reconnect: {timeline}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -166,15 +166,25 @@ export class AuditPanel {
 
     if (toolId === "dws_session_guard") {
       const sessions = items.map((it) => {
-        const pidStr = String(it.table_name || "").replace(/^PID:/i, "");
+        const rawTbl = String(it.table_name || "").trim();
+        const incMatch = rawTbl.match(/^(TXN|QUERY|LOCK):(.+)$/i);
+        const targetKind = incMatch ? incMatch[1].toLowerCase() : "";
+        const targetId = incMatch ? String(incMatch[2] || "").trim() : "";
+        const pidVal = incMatch
+          ? /^\d+$/.test(targetId)
+            ? Number(targetId)
+            : 0
+          : rawTbl.replace(/^PID:/i, "") || it.seq;
         const userIp = String(it.target_date || "-@local");
         const [usename, clientIp] = userIp.includes("@") ? userIp.split("@", 2) : [userIp, "local"];
         const sqlLines = String(it.executed_sql || "").split("\n");
         const metaLine = sqlLines.find((l) => l.startsWith("-- ")) || "";
         const sqlPreviewMatch = metaLine.match(/sql=(.*)$/);
         return {
-          coorname: it.schema_name || "local",
-          pid: pidStr || it.seq,
+          coorname: it.schema_name || (incMatch ? "Inceptor-HS2" : "local"),
+          pid: pidVal,
+          target_kind: targetKind,
+          target_id: targetId,
           usename: usename || "-",
           client_ip: clientIp || "local",
           status: it.status || "SUCCESS",

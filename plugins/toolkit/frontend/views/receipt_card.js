@@ -808,7 +808,17 @@ export function buildReceiptCard({
     ledgerRows = sessions.length
       ? sessions.map((s) => {
           const sv = statusVisualMeta(s.status, toolId);
-          const nodePid = `${s.coorname || "local"} · PID ${s.pid}`;
+          const tKind = String(s.target_kind || "").trim().toLowerCase();
+          const kindLabel =
+            tKind === "txn" ? "事务" : tKind === "query" ? "查询" : tKind === "lock" ? "表锁" : "";
+          const isInceptorTarget = Boolean(kindLabel);
+          const tId = String(s.target_id || "").trim() || "-";
+          const nodePid = isInceptorTarget
+            ? `${s.coorname || "Inceptor-HS2"} · ${kindLabel} ${tId}`
+            : `${s.coorname || "local"} · PID ${s.pid}`;
+          const sqlTargetFq = isInceptorTarget
+            ? `${s.coorname || "Inceptor-HS2"}.${tKind.toUpperCase()}:${tId}`
+            : `${s.coorname || "local"}.PID:${s.pid}`;
           const subTxt = s.error
             ? s.error
             : `${s.usename || "-"}@${s.client_ip || "local"}${s.short_query ? ` · ${s.short_query}` : ""}`;
@@ -834,7 +844,7 @@ export function buildReceiptCard({
                 type: "button",
                 className: "mac-btn btn-xs",
                 text: "SQL 存证",
-                onClick: () => openStepSqlModal({ runId, tableFq: `${s.coorname || "local"}.PID:${s.pid}`, preloadedItems }),
+                onClick: () => openStepSqlModal({ runId, tableFq: sqlTargetFq, preloadedItems }),
               })
             )
           );

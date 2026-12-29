@@ -489,5 +489,373 @@ class TestKillLockAsgiEndToEnd(unittest.TestCase):
             self.assertEqual(len(r_plist.json()["items"]), 1)
 
 
+class TestKillLockInceptorHardening(unittest.TestCase):
+    """星环 Inceptor/ArgoDB 表锁诊断与事务/查询清场单测 + DWS 非回归检查."""
+
+    def _make_inceptor_app(self, data_dir: str) -> Any:
+        app = dev_host.create_dev_app(_ROOT, data_dir=data_dir)
+        ctx = app.state.platform_ctx
+        fake_prof = type(
+            "FakeInceptorProfile",
+            (),
+            {
+                "connection_id": "conn_mock_inceptor",
+                "name": "Mock Inceptor 生产集群",
+                "db_type": "INCEPTOR",
+                "host": "10.0.8.10",
+                "port": 10000,
+                "dbname": "brsk",
+                "default_schema": "brsk",
+                "sqlite_path": "",
+            },
+        )()
+        orig_require = ctx.connection_hub.require_profile
+
+        def _patched_require(cid: str) -> Any:
+            if cid == "conn_mock_inceptor":
+                return fake_prof
+            return orig_require(cid)
+
+        ctx.connection_hub.require_profile = _patched_require
+        return app, ctx
+
+    def test_inceptor_scan_single_and_guard_lifecycle(self) -> None:
+        from backend.dialects.inceptor import InceptorDialectAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app, ctx = self._make_inceptor_app(tmp)
+            client = dev_host.DevTestClient(app)
+
+            blockers_state = {
+                "items": [
+                    {
+                        "pid": 0,
+                        "target_id": "10086",
+                        "target_kind": "txn",
+                        "can_terminate": True,
+                        "node_name": "Inceptor-HS2",
+                        "lock_mode": "SHARED_WRITE",
+                        "state": "OPEN",
+                        "username": "etl_user",
+                        "client_addr": "10.0.8.21",
+                        "query_text": "INSERT INTO brsk.fact_tx SELECT ...",
+                        "duration_sec": 45,
+                        "wait_status": "ACQUIRED",
+                        "schema_name": "brsk",
+                        "table_name": "fact_tx",
+                    },
+                    {
+                        "pid": 0,
+                        "target_id": "q_20261229_abc123",
+                        "target_kind": "query",
+                        "can_terminate": True,
+                        "node_name": "Inceptor-HS2",
+                        "lock_mode": "",
+                        "state": "RUNNING",
+                        "username": "bi_user",
+                        "client_addr": "10.0.8.22",
+                        "query_text": "SELECT COUNT(1) FROM brsk.fact_tx",
+                        "duration_sec": 20,
+                        "wait_status": "",
+                        "schema_name": "brsk",
+                        "table_name": "fact_tx",
+                    },
+                    {
+                        "pid": 0,
+                        "target_id": "",
+                        "target_kind": "lock",
+                        "can_terminate": False,
+                        "node_name": "ZooKeeper",
+                        "lock_mode": "EXCLUSIVE",
+                        "state": "ACQUIRED",
+                        "username": "unknown",
+                        "client_addr": "-",
+                        "query_text": "",
+                        "duration_sec": 120,
+                        "wait_status": "ACQUIRED",
+                        "schema_name": "brsk",
+                        "table_name": "fact_tx",
+                    },
+                ]
+            }
+            term_calls: List[Dict[str, Any]] = []
+
+            def _fake_list_blockers(
+                _self: Any, _sess: Any, schema_name: str = "", table_name: str = "", options: Any = None
+            ) -> List[Dict[str, Any]]:
+                _ = (schema_name, table_name, options)
+                return [dict(x) for x in blockers_state["items"]]
+
+            def _fake_terminate(
+                _self: Any,
+                _sess: Any,
+                pid: Any,
+                *,
+                node_name: str = "",
+                cancel_only: bool = False,
+                target_id: str = "",
+                target_kind: str = "",
+            ) -> Dict[str, Any]:
+                term_calls.append(
+                    {
+                        "pid": pid,
+                        "node_name": node_name,
+                        "cancel_only": cancel_only,
+                        "target_id": target_id,
+                        "target_kind": target_kind,
+                    }
+                )
+                if target_kind == "txn":
+                    sql = f"ABORT TRANSACTIONS {target_id}"
+                else:
+                    sql = f"KILL QUERY '{target_id}'"
+                blockers_state["items"] = [
+                    x for x in blockers_state["items"] if str(x.get("target_id") or "") != str(target_id)
+                ]
+                return {
+                    "ok": True,
+                    "status": "KILLED",
+                    "signaled": True,
+                    "executed_sql": sql,
+                    "error": "",
+                    "error_kind": "",
+                    "elapsed_ms": 15,
+                }
+
+            @contextlib.contextmanager
+            def _fake_sess(*_args: Any, **_kwargs: Any) -> Any:
+                yield _FakeManagedSession()
+
+            # dev_host 可能以 dataog_plugins.toolkit.* 加载模块，同时对两套命名空间打桩确保 ASGI 命中
+            kl_modules = [
+                m
+                for k, m in list(sys.modules.items())
+                if k == "backend.tools.kill_lock" or k.endswith(".tools.kill_lock")
+            ]
+            inc_classes = []
+            for k, m in list(sys.modules.items()):
+                if k == "backend.dialects.inceptor" or k.endswith(".dialects.inceptor"):
+                    cls = getattr(m, "InceptorDialectAdapter", None)
+                    if cls is not None and cls not in inc_classes:
+                        inc_classes.append(cls)
+            if InceptorDialectAdapter not in inc_classes:
+                inc_classes.append(InceptorDialectAdapter)
+
+            with contextlib.ExitStack() as stack:
+                for kl_m in kl_modules:
+                    stack.enter_context(mock.patch.object(kl_m, "open_readonly_session", _fake_sess))
+                    stack.enter_context(mock.patch.object(kl_m, "open_writable_session", _fake_sess))
+                for inc_cls in inc_classes:
+                    stack.enter_context(
+                        mock.patch.object(inc_cls, "list_blocking_sessions", _fake_list_blockers, create=True)
+                    )
+                    stack.enter_context(
+                        mock.patch.object(inc_cls, "terminate_session", _fake_terminate, create=True)
+                    )
+                # 1. Scan returns session_kill_mode="inceptor_lock_txn" with txn/query/lock normalized
+                r_scan = client.post(
+                    "/api/modules/toolkit/tools/kill-lock/scan",
+                    json={
+                        "connection_id": "conn_mock_inceptor",
+                        "selected_tables": ["brsk.fact_tx"],
+                        "options": {"mode": "single"},
+                    },
+                )
+                self.assertEqual(r_scan.status_code, 200)
+                sd = r_scan.json()
+                self.assertTrue(sd["ok"])
+                self.assertEqual(sd["session_kill_mode"], "inceptor_lock_txn")
+                self.assertEqual(sd["summary"]["matched"], 3)
+                self.assertEqual(sd["summary"]["terminable"], 2)
+                self.assertEqual(sd["summary"]["diagnostic_only"], 1)
+                self.assertTrue(any("UNLOCK TABLE" in w for w in sd["warnings"]))
+
+                # 2. Single execute with pid=0 + target_id/target_kind; diagnostic lock skipped cleanly (no UNLOCK TABLE)
+                r_single = client.post(
+                    "/api/modules/toolkit/tools/kill-lock/execute",
+                    json={
+                        "connection_id": "conn_mock_inceptor",
+                        "selected_tables": ["brsk.fact_tx"],
+                        "selected_sessions": [
+                            {
+                                "pid": 0,
+                                "target_id": "10086",
+                                "target_kind": "txn",
+                                "coorname": "Inceptor-HS2",
+                                "usename": "etl_user",
+                            },
+                            {
+                                "pid": 0,
+                                "target_id": "q_20261229_abc123",
+                                "target_kind": "query",
+                                "coorname": "Inceptor-HS2",
+                                "usename": "bi_user",
+                            },
+                            {
+                                "pid": 0,
+                                "target_id": "",
+                                "target_kind": "lock",
+                                "coorname": "ZooKeeper",
+                                "usename": "unknown",
+                            },
+                        ],
+                        "options": {"mode": "single"},
+                    },
+                )
+                self.assertEqual(r_single.status_code, 200)
+                se = r_single.json()
+                self.assertEqual(se["session_kill_mode"], "inceptor_lock_txn")
+                self.assertEqual(se["status"], "SUCCESS")
+                self.assertEqual(se["summary"]["total_killed"], 2)
+                self.assertEqual(se["summary"]["total_failed"], 0)
+                self.assertEqual(se["summary"]["total_diagnostic"], 1)
+                self.assertEqual(len(term_calls), 2)
+                self.assertEqual({c["target_kind"] for c in term_calls}, {"txn", "query"})
+                self.assertNotIn("pg_terminate_backend", se["report_text"])
+
+                # 3. Guard mode when ONLY diagnostic-only lock remains -> exits gracefully with released=False
+                r_guard_diag = client.post(
+                    "/api/modules/toolkit/tools/kill-lock/execute",
+                    json={
+                        "connection_id": "conn_mock_inceptor",
+                        "selected_tables": ["brsk.fact_tx"],
+                        "options": {
+                            "mode": "guard",
+                            "quiet_seconds": 3,
+                            "max_timeout_sec": 20,
+                            "poll_interval_sec": 0.05,
+                        },
+                    },
+                )
+                self.assertEqual(r_guard_diag.status_code, 200)
+                gd = r_guard_diag.json()
+                self.assertFalse(gd["released"])
+                self.assertEqual(gd["status"], "SKIPPED")
+                self.assertEqual(len(gd["unkillable_sessions"]), 1)
+
+                # 4. Guard mode with terminable txn that clears -> reaches quiet countdown -> released=True
+                blockers_state["items"] = [
+                    {
+                        "pid": 0,
+                        "target_id": "20001",
+                        "target_kind": "txn",
+                        "can_terminate": True,
+                        "node_name": "Inceptor-HS2",
+                        "lock_mode": "EXCLUSIVE",
+                        "state": "OPEN",
+                        "username": "etl_user",
+                        "client_addr": "10.0.8.21",
+                        "query_text": "DELETE FROM brsk.fact_tx",
+                        "duration_sec": 12,
+                        "wait_status": "ACQUIRED",
+                        "schema_name": "brsk",
+                        "table_name": "fact_tx",
+                    }
+                ]
+                r_guard_ok = client.post(
+                    "/api/modules/toolkit/tools/kill-lock/execute",
+                    json={
+                        "connection_id": "conn_mock_inceptor",
+                        "selected_tables": ["brsk.fact_tx"],
+                        "options": {
+                            "mode": "guard",
+                            "quiet_seconds": 3,
+                            "max_timeout_sec": 20,
+                            "poll_interval_sec": 0.05,
+                        },
+                    },
+                )
+                self.assertEqual(r_guard_ok.status_code, 200)
+                go = r_guard_ok.json()
+                self.assertEqual(go["status"], "SUCCESS")
+                self.assertTrue(go["released"])
+                self.assertEqual(go["summary"]["total_killed"], 1)
+
+    def test_inceptor_real_dialect_show_locks_txns_and_abort_e2e(self) -> None:
+        """端到端直连真实 InceptorDialectAdapter.list_blocking_sessions & terminate_session（仅模拟 Thrift 客户端）."""
+
+        class _FakeInceptorLockThrift:
+            def __init__(self) -> None:
+                self.aborted: List[str] = []
+                self.executed: List[str] = []
+
+            def execute_query(self, sql: str, max_rows: int = 0) -> List[List[Any]]:
+                _ = max_rows
+                s = sql.strip().rstrip(";").strip()
+                self.executed.append(s)
+                up = s.upper()
+                if up == "SELECT VERSION()":
+                    return [["Transwarp Inceptor 9.3.2"]]
+                if up.startswith("SHOW LOCKS"):
+                    if "77889" in self.aborted:
+                        return []
+                    return [
+                        ["lockid", "database", "table", "partition", "state", "type", "transaction_id", "last_heartbeat", "acquired_at", "user", "hostname", "agent_info"],
+                        ["101.1", "brsk", "fact_tx", "", "ACQUIRED", "SHARED_WRITE", "77889", "0", "0", "etl_batch", "10.0.8.50", "INSERT INTO brsk.fact_tx"],
+                    ]
+                if up.startswith("SHOW TRANSACTIONS"):
+                    if "77889" in self.aborted:
+                        return []
+                    return [
+                        ["txnid", "state", "started_time", "last_heartbeat", "user", "hostname"],
+                        ["77889", "OPEN", "0", "0", "etl_batch", "10.0.8.50"],
+                    ]
+                if up.startswith("ABORT TRANSACTIONS"):
+                    txid = s.split()[-1]
+                    self.aborted.append(txid)
+                    return []
+                return []
+
+            def close(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app, ctx = self._make_inceptor_app(tmp)
+            client = dev_host.DevTestClient(app)
+            fake_cli = _FakeInceptorLockThrift()
+
+            @contextlib.contextmanager
+            def _open_inc(cid: str, timeout_sec: int = 60, **_kw: Any):
+                _ = (cid, timeout_sec)
+                yield fake_cli
+
+            ctx.connection_hub.readonly_session = _open_inc
+            ctx.connection_hub.session = _open_inc
+
+            r_scan = client.post(
+                "/api/modules/toolkit/tools/kill-lock/scan",
+                json={
+                    "connection_id": "conn_mock_inceptor",
+                    "selected_tables": ["brsk.fact_tx"],
+                    "options": {"mode": "guard"},
+                },
+            )
+            self.assertEqual(r_scan.status_code, 200)
+            sd = r_scan.json()
+            self.assertEqual(sd["session_kill_mode"], "inceptor_lock_txn")
+            self.assertGreaterEqual(sd["summary"]["terminable"], 1)
+            self.assertTrue(any(s["target_id"] == "77889" and s["target_kind"] == "txn" for s in sd["sessions"]))
+
+            r_exec = client.post(
+                "/api/modules/toolkit/tools/kill-lock/execute",
+                json={
+                    "connection_id": "conn_mock_inceptor",
+                    "selected_tables": ["brsk.fact_tx"],
+                    "options": {
+                        "mode": "guard",
+                        "quiet_seconds": 3,
+                        "max_timeout_sec": 15,
+                        "poll_interval_sec": 0.05,
+                    },
+                },
+            )
+            self.assertEqual(r_exec.status_code, 200)
+            ed = r_exec.json()
+            self.assertEqual(ed["status"], "SUCCESS")
+            self.assertTrue(ed["released"])
+            self.assertIn("77889", fake_cli.aborted)
+            self.assertTrue(any("ABORT TRANSACTIONS 77889" in q for q in fake_cli.executed))
+
+
 if __name__ == "__main__":
     unittest.main()

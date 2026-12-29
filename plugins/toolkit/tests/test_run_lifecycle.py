@@ -986,6 +986,115 @@ class TestRunLifecycleAndSelfHealing(unittest.TestCase):
         self.assertTrue(found_terminate, msg="Missing POST /audit/runs/{run_id}/terminate")
         self.assertTrue(found_abort, msg="Missing POST /tasks/{task_id}/abort")
 
+    def test_managed_session_thrift_async_kwargs_jdbc_timeout_and_statement_timeout_detection(self) -> None:
+        pkg = self._pkg()
+        ManagedDbSession = pkg.db_session.ManagedDbSession
+
+        # 1) 升级态 InceptorThriftClient: fetch="none" 走 execute_statement 并透传 timeout_sec / cancel_event / progress_cb；interrupt() 优先走 thread-safe cancel()
+        calls: List[Any] = []
+
+        class _UpgradedThrift:
+            def __init__(self) -> None:
+                self.is_broken = False
+                self.cancelled = False
+
+            def execute_statement(self, sql: str, *, timeout_sec=None, cancel_event=None, progress_cb=None) -> None:
+                calls.append(("stmt", sql, timeout_sec, cancel_event is not None, callable(progress_cb)))
+                if callable(progress_cb):
+                    progress_cb({"state": "RUNNING", "elapsed_sec": 3})
+
+            def execute_query(self, sql: str, max_rows: int = 500, *, timeout_sec=None, cancel_event=None, progress_cb=None):
+                calls.append(("query", sql, max_rows, timeout_sec, cancel_event is not None, callable(progress_cb)))
+                return [(42,)]
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        hb_seen: List[Dict[str, Any]] = []
+        ev = threading.Event()
+        raw_up = _UpgradedThrift()
+        sess_up = ManagedDbSession(
+            raw_up,
+            db_type="INCEPTOR",
+            writable=True,
+            timeout_sec=300,
+            cancel_event=ev,
+            progress_cb=lambda info: hb_seen.append(info),
+        )
+        sess_up.execute("INSERT INTO dw.t1 VALUES (1)")
+        self.assertEqual(calls[0], ("stmt", "INSERT INTO dw.t1 VALUES (1)", 300, True, True))
+        self.assertEqual(hb_seen, [{"state": "RUNNING", "elapsed_sec": 3}])
+        val = sess_up.query_scalar("SELECT COUNT(1) FROM dw.t1")
+        self.assertEqual(val, 42)
+        self.assertEqual(calls[1], ("query", "SELECT COUNT(1) FROM dw.t1", 1, 300, True, True))
+        self.assertTrue(sess_up.interrupt())
+        self.assertTrue(raw_up.cancelled)
+
+        # 2) 旧版 Thrift Mock（无 execute_statement 与额外 kwargs）平滑回退
+        legacy_sqls: List[str] = []
+
+        class _LegacyThrift:
+            def execute_query(self, sql: str, max_rows: int = 500):
+                _ = max_rows
+                legacy_sqls.append(sql)
+                return []
+
+        sess_leg = ManagedDbSession(_LegacyThrift(), db_type="INCEPTOR", writable=True, timeout_sec=180)
+        sess_leg.execute("DELETE FROM dw.t1 WHERE dt='20260302'")
+        self.assertEqual(legacy_sqls, ["DELETE FROM dw.t1 WHERE dt='20260302'"])
+
+        # 3) JDBC JdbcCursorAdapter 透传 timeout_sec
+        jdbc_seen: List[Any] = []
+
+        class _JdbcCur:
+            description = None
+            rowcount = 1
+
+            def execute(self, sql: str, params=None, *, timeout_sec=None) -> None:
+                jdbc_seen.append((sql, params, timeout_sec))
+
+            def close(self) -> None:
+                pass
+
+        class _JdbcRaw:
+            jconn = object()
+
+            def cursor(self):
+                return _JdbcCur()
+
+        sess_j = ManagedDbSession(_JdbcRaw(), db_type="ORACLE", writable=True, timeout_sec=240)
+        sess_j.execute("DELETE FROM t WHERE id = %s", (7,))
+        self.assertEqual(jdbc_seen, [("DELETE FROM t WHERE id = ?", (7,), 240)])
+
+        # 4) open_readonly_session / open_writable_session 特性探测 statement_timeout_sec
+        seen_hub_kw: List[Dict[str, Any]] = []
+
+        @contextlib.contextmanager
+        def _upgraded_hub_session(cid: str, timeout_sec: int = 12, *, statement_timeout_sec=None):
+            _ = cid
+            seen_hub_kw.append({"timeout_sec": timeout_sec, "statement_timeout_sec": statement_timeout_sec})
+            yield _UpgradedThrift()
+
+        fake_ctx = types.SimpleNamespace(
+            connection_hub=types.SimpleNamespace(
+                require_profile=lambda cid: types.SimpleNamespace(db_type="INCEPTOR", name="inc", default_schema="dw"),
+                session=_upgraded_hub_session,
+                readonly_session=_upgraded_hub_session,
+            )
+        )
+        with pkg.db_session.open_writable_session(fake_ctx, "c_inc", timeout_sec=600, cancel_event=ev) as ws:
+            self.assertEqual(ws._timeout_sec, 600)
+            self.assertIs(ws._cancel_event, ev)
+        with pkg.db_session.open_readonly_session(fake_ctx, "c_inc", timeout_sec=180) as rs:
+            self.assertEqual(rs._timeout_sec, 180)
+        self.assertEqual(
+            seen_hub_kw,
+            [
+                {"timeout_sec": 600, "statement_timeout_sec": 600},
+                {"timeout_sec": 180, "statement_timeout_sec": 180},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

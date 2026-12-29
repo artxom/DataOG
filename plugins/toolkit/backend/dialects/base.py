@@ -468,6 +468,7 @@ class DialectCapabilities:
     rowcount_reliable: bool = True
     default_commit_mode: str = "per_table"  # "per_table" | "per_day"
     supports_session_kill: bool = False
+    session_kill_mode: str = "pg_backend"  # "pg_backend" | "inceptor_lock_txn"
     supports_ddl_extract: bool = False
     supports_physical_tuning: bool = False
     notes: str = ""
@@ -1004,17 +1005,41 @@ class DialectAdapter(abc.ABC):
     def list_active_sessions(self, session: ManagedDbSession, *, filters: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现集群活跃会话监控")
 
-    def build_terminate_sql(self, pid: int, *, mode: str = "terminate", coorname: str = "") -> str:
+    def list_blocking_sessions(
+        self,
+        session: ManagedDbSession,
+        schema_name: str = "",
+        table_name: str = "",
+        options: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        _ = (session, schema_name, table_name, options)
+        raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现阻塞锁与会话诊断")
+
+    def build_terminate_sql(
+        self,
+        pid: Any,
+        *,
+        mode: str = "terminate",
+        coorname: str = "",
+        target_id: str = "",
+        target_kind: str = "",
+    ) -> str:
+        _ = (pid, mode, coorname, target_id, target_kind)
         raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现会话查杀 SQL 构造")
 
     def terminate_session(
         self,
         session: ManagedDbSession,
-        session_id: str,
+        session_id: Any = 0,
         *,
         mode: str = "terminate",
         coorname: str = "",
+        node_name: str = "",
+        cancel_only: bool = False,
+        target_id: str = "",
+        target_kind: str = "",
     ) -> Dict[str, Any]:
+        _ = (session, session_id, mode, coorname, node_name, cancel_only, target_id, target_kind)
         raise NotImplementedError(f"{self.capabilities.display_name} 尚未实现集群会话查杀")
 
     def inspect_physical_design(self, session: ManagedDbSession, schema_name: str, table_name: str) -> Dict[str, Any]:

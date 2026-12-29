@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from core.platform.context import PlatformContext, get_platform_context
 from core.platform.http_utils import extract_task_id, file_download_response, json_error, run_tracked_task
@@ -121,11 +122,24 @@ async def api_copy_date_execute(
     request: Request,
     payload: CopyDateRequestPayload,
     task_id: str = Query(default=""),
+    async_mode: bool = Query(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> Any:
     svc = ToolkitService(ctx)
     params = payload.model_dump()
     eff_tid = extract_task_id(request, task_id)
+
+    if async_mode:
+        try:
+            accepted = await run_in_threadpool(svc.submit_copy_date_async, params, eff_tid)
+            return JSONResponse(status_code=202, content=accepted)
+        except TableLockConflictError as exc:
+            conflict_payload = {
+                k: v for k, v in _build_lock_conflict_sentinel(exc).items() if k != _LOCK_CONFLICT_SENTINEL
+            }
+            return JSONResponse(conflict_payload, status_code=409)
+        except Exception as exc:
+            return json_error(str(exc), 400)
 
     def _run_exec(
         p: Dict[str, Any],
@@ -166,9 +180,10 @@ async def api_copy_date_execute(
 @router.get("/tools/copy-date/progress/{task_id}")
 def api_copy_date_progress(
     task_id: str,
+    run_id: str = Query(default=""),
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> Dict[str, Any]:
-    return ToolkitService(ctx).get_copy_date_progress(task_id)
+    return ToolkitService(ctx).get_copy_date_progress(task_id, run_id=run_id)
 
 
 @router.post("/tools/kill-lock/scan")
@@ -291,11 +306,24 @@ async def api_ddl_sync_execute(
     request: Request,
     payload: DdlSyncRequestPayload,
     task_id: str = Query(default=""),
+    async_mode: bool = Query(default=False),
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> Any:
     svc = ToolkitService(ctx)
     params = payload.model_dump()
     eff_tid = extract_task_id(request, task_id)
+
+    if async_mode:
+        try:
+            accepted = await run_in_threadpool(svc.submit_ddl_sync_async, params, eff_tid)
+            return JSONResponse(status_code=202, content=accepted)
+        except TableLockConflictError as exc:
+            conflict_payload = {
+                k: v for k, v in _build_lock_conflict_sentinel(exc).items() if k != _LOCK_CONFLICT_SENTINEL
+            }
+            return JSONResponse(conflict_payload, status_code=409)
+        except Exception as exc:
+            return json_error(str(exc), 400)
 
     def _run_ddl(
         p: Dict[str, Any],
@@ -336,9 +364,10 @@ async def api_ddl_sync_execute(
 @router.get("/tools/ddl-sync/progress/{task_id}")
 def api_ddl_sync_progress(
     task_id: str,
+    run_id: str = Query(default=""),
     ctx: PlatformContext = Depends(get_platform_context),
 ) -> Dict[str, Any]:
-    return ToolkitService(ctx).get_ddl_sync_progress(task_id)
+    return ToolkitService(ctx).get_ddl_sync_progress(task_id, run_id=run_id)
 
 
 @router.post("/tools/ddl-sync/backups/list")

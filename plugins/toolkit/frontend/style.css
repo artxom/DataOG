@@ -831,7 +831,10 @@
 .tk-progress-meta {
   min-height: 18px;
   line-height: 18px;
-  white-space: nowrap;
+  max-width: 100%;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .tk-progress-queue {

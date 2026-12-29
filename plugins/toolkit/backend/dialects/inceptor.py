@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import datetime
 import re
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import unquote as _url_unquote
 
-from ..db_session import ManagedDbSession
+from ..db_session import ManagedDbSession, is_transport_broken_error
 from ..ddl_sanitizer import (
     build_restore_column_select_expr,
     is_ddl_sync_backup_table,
@@ -37,11 +38,15 @@ from .base import (
     compile_table_rule,
     extract_string_type_length,
     is_string_column_type,
+    make_short_query,
+    match_query_against_tables,
     pattern_matches,
     try_parse_boundary_date,
+    validate_pid,
 )
 
 _HIVE_DEFAULT_PARTITION = "__HIVE_DEFAULT_PARTITION__"
+_SAFE_QUERY_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _COL_IDENT_RE = re.compile(r"^[A-Za-z_\u4e00-\u9fff][A-Za-z0-9_$\u4e00-\u9fff]*$")
 _DDL_CONSTRAINT_HEADS = frozenset(
     {
@@ -598,6 +603,32 @@ def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, 
     if raw_nb and re.match(r"^\d+$", raw_nb):
         num_buckets = int(raw_nb)
 
+    sort_cols: List[Tuple[str, str]] = []
+    raw_scols = str(storage_info.get("sort columns") or "").strip()
+    if raw_scols and raw_scols not in ("[]", "()"):
+        order_matches = re.findall(
+            r"Order\s*\(\s*col\s*:\s*([^,\s)]+)\s*,\s*order\s*:\s*(\d+)\s*\)",
+            raw_scols,
+            re.IGNORECASE,
+        )
+        if order_matches:
+            for col_raw, ord_raw in order_matches:
+                sc_name = clean_column_name_input(col_raw)
+                if sc_name:
+                    sort_cols.append((sc_name, "ASC" if str(ord_raw) == "1" else "DESC"))
+        else:
+            inner_sc = raw_scols.strip("[]() ")
+            for tok in inner_sc.split(","):
+                seg = tok.strip()
+                if not seg:
+                    continue
+                m_sd = re.match(r"^(`[^`]+`|\"[^\"]+\"|[A-Za-z0-9_$\u4e00-\u9fff]+)(?:\s+(ASC|DESC))?$", seg, re.IGNORECASE)
+                if m_sd:
+                    sc_name = clean_column_name_input(m_sd.group(1))
+                    sc_dir = (m_sd.group(2) or "").upper()
+                    if sc_name:
+                        sort_cols.append((sc_name, sc_dir))
+
     return {
         "regular_cols": regular_cols,
         "hive_part_cols": hive_part_cols,
@@ -612,6 +643,7 @@ def parse_describe_formatted_rows(rows: Sequence[Tuple[Any, ...]]) -> Dict[str, 
         "col_comments": col_comments,
         "bucket_cols": bucket_cols,
         "num_buckets": num_buckets,
+        "sort_cols": sort_cols,
     }
 
 
@@ -852,7 +884,8 @@ class InceptorDialectAdapter(DialectAdapter):
             supports_acid_delete=True,
             rowcount_reliable=False,
             default_commit_mode="per_day",
-            supports_session_kill=False,
+            supports_session_kill=True,
+            session_kill_mode="inceptor_lock_txn",
             supports_ddl_extract=True,
             supports_physical_tuning=True,
             notes="全面支持 ORC ACID 事务表、ArgoDB Holodesk CRUD 表与单/多键 Hive 及 Range 分区，自动按天落账并核验写入行数",
@@ -959,9 +992,11 @@ class InceptorDialectAdapter(DialectAdapter):
             try:
                 trows = session.query_all(f"SHOW TABLES IN {expr}")
                 break
-            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+            except (AttributeError, InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                 raise
             except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 last_exc = exc
         if trows is None:
             if last_exc is not None:
@@ -1009,9 +1044,11 @@ class InceptorDialectAdapter(DialectAdapter):
                 rows = session.query_all(f"DESCRIBE FORMATTED {fq}")
                 if rows:
                     return rows
-            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+            except (AttributeError, InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                 raise
-            except Exception:
+            except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 continue
         return None
 
@@ -1035,9 +1072,11 @@ class InceptorDialectAdapter(DialectAdapter):
                 rows = session.query_all(f"DESCRIBE FORMATTED {fq}")
                 if rows:
                     return (rows, False, "")
-            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+            except (AttributeError, InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                 raise
             except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 last_err = str(exc)
                 continue
 
@@ -1046,9 +1085,11 @@ class InceptorDialectAdapter(DialectAdapter):
                 rows = session.query_all(f"DESCRIBE {fq}")
                 if rows:
                     return (rows, True, "")
-            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+            except (AttributeError, InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                 raise
             except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 if not last_err:
                     last_err = str(exc)
                 continue
@@ -1073,18 +1114,21 @@ class InceptorDialectAdapter(DialectAdapter):
                     text = "\n".join(str(r[0]) for r in (rows or ()) if r and r[0] is not None).strip()
                     if text:
                         return text
-                except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+                except (AttributeError, InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                     raise
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                        raise
             try:
                 rows = session.query_all(sql)
                 text = "\n".join(str(r[0]) for r in (rows or ()) if r and r[0] is not None).strip()
                 if text:
                     return text
-            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+            except (AttributeError, InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                 raise
-            except Exception:
+            except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 continue
         return ""
 
@@ -1172,9 +1216,11 @@ class InceptorDialectAdapter(DialectAdapter):
         if need_all_dbs:
             try:
                 all_dbs = self._query_show_databases(session)
-            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+            except (AttributeError, InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                 raise
-            except Exception:
+            except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 all_dbs = [cur_db]
             target_dbs = [
                 db
@@ -1199,9 +1245,11 @@ class InceptorDialectAdapter(DialectAdapter):
         for db in target_dbs:
             try:
                 table_names = self._query_show_tables(session, db)
-            except (AttributeError, TimeoutError, ConnectionError, OSError, EOFError):
+            except (AttributeError, InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                 raise
-            except Exception:
+            except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 continue
             for tname in table_names:
                 for sp, tp, is_wild in rules:
@@ -1269,10 +1317,12 @@ class InceptorDialectAdapter(DialectAdapter):
         target_col_clean = clean_column_name_input(date_column)
         target_col_low = target_col_clean.lower()
 
-        # Layer 1：DESCRIBE FORMATTED（自然标识符优先 -> 反引号），受限时自动降级 DESCRIBE
+        # Layer 1：DESCRIBE FORMATTED（自然标识符优先 -> 反引号），受限时自动降级 DESCRIBE；连接断开/超时绝不吞掉
         try:
             desc_rows, used_plain_desc, desc_err = self._describe_table_rows(session, schema_name, table_name)
         except Exception as exc:
+            if isinstance(exc, InterruptedError) or is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
             meta.blockers.append(f"无法探测表结构 (DESCRIBE FORMATTED 失败): {exc}")
             return meta
 
@@ -1293,6 +1343,7 @@ class InceptorDialectAdapter(DialectAdapter):
                 "col_comments": {},
                 "bucket_cols": [],
                 "num_buckets": 0,
+                "sort_cols": [],
             }
         )
 
@@ -1300,7 +1351,9 @@ class InceptorDialectAdapter(DialectAdapter):
         ddl_text = ""
         try:
             ddl_text = self._show_create_table_text(session, schema_name, table_name, prefer_probe=True)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, InterruptedError) or is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
             ddl_text = ""
         ddl_parsed = parse_inceptor_create_table_ddl(ddl_text)
 
@@ -1674,7 +1727,7 @@ class InceptorDialectAdapter(DialectAdapter):
         pinfo = meta.partition_info
         col_low = col.name.lower()
 
-        # 1) Hive 单键/多键分区键：优先读取 SHOW PARTITIONS（零全表扫描，且规避 hive.mapred.mode=strict 报错）
+        # 1) 零成本优先：Hive 单键/多键分区键通过 SHOW PARTITIONS（纯 MetaStore 零扫描，规避 strict 模式）
         if pinfo.is_partitioned and pinfo.strategy in ("hive_single", "hive_multi") and pinfo.date_col_is_partition_key:
             sp_parsed = meta.extra.get("_show_partitions_parsed")
             if not isinstance(sp_parsed, dict):
@@ -1702,26 +1755,7 @@ class InceptorDialectAdapter(DialectAdapter):
                     if hit_cls is not None:
                         return (hit_cls[0], "show_partitions_probe", hit_cls[1])
 
-        # 2) 按源日做精确分区裁剪探针（先试源日等值与字符串时间戳区间）
-        fq = self.format_fq_table(meta.schema_name, meta.table_name)
-        qcol = self.quote_ident(col.name)
-        for cand in (DateFormatKind.YYYYMMDD, DateFormatKind.YYYY_MM_DD, DateFormatKind.YYYY_SLASH_MM_DD):
-            lit = self.format_date_literal(source_date, cand, col.raw_type)
-            hit = session.probe_one(self.format_limit_one_query(f"SELECT 1 FROM {fq} WHERE {qcol} = {lit}"))
-            if hit:
-                return (cand, "source_date_probe", False)
-
-        if is_string_column_type(col.raw_type) or not str(col.raw_type or "").strip():
-            nxt = source_date + datetime.timedelta(days=1)
-            lo_s = f"'{source_date.strftime('%Y-%m-%d')} 00:00:00'"
-            hi_s = f"'{nxt.strftime('%Y-%m-%d')} 00:00:00'"
-            hit_ts = session.probe_one(
-                self.format_limit_one_query(f"SELECT 1 FROM {fq} WHERE {qcol} >= {lo_s} AND {qcol} < {hi_s}")
-            )
-            if hit_ts:
-                return (DateFormatKind.TIMESTAMP_RANGE, "source_date_ts_probe", True)
-
-        # 3) 若为 Range / List 分区键且源日无命中，从 DDL 分区边界或枚举值推断格式（零扫描）
+        # 2) 零成本优先：Range / List 分区键直接从已解析 DDL 分区边界或枚举值推断格式（零 SQL 扫描！）
         if pinfo.is_partitioned and pinfo.date_col_is_partition_key and pinfo.partitions:
             raw_tokens: List[str] = []
             if pinfo.strategy == "range":
@@ -1740,6 +1774,25 @@ class InceptorDialectAdapter(DialectAdapter):
                 hit_cls = classify_date_string_sample(tok)
                 if hit_cls is not None:
                     return (hit_cls[0], "partition_bound_probe", hit_cls[1])
+
+        # 3) 按源日做精确分区裁剪探针（仅当零成本元数据未确定格式时执行）
+        fq = self.format_fq_table(meta.schema_name, meta.table_name)
+        qcol = self.quote_ident(col.name)
+        for cand in (DateFormatKind.YYYYMMDD, DateFormatKind.YYYY_MM_DD, DateFormatKind.YYYY_SLASH_MM_DD):
+            lit = self.format_date_literal(source_date, cand, col.raw_type)
+            hit = session.probe_one(self.format_limit_one_query(f"SELECT 1 FROM {fq} WHERE {qcol} = {lit}"))
+            if hit:
+                return (cand, "source_date_probe", False)
+
+        if is_string_column_type(col.raw_type) or not str(col.raw_type or "").strip():
+            nxt = source_date + datetime.timedelta(days=1)
+            lo_s = f"'{source_date.strftime('%Y-%m-%d')} 00:00:00'"
+            hi_s = f"'{nxt.strftime('%Y-%m-%d')} 00:00:00'"
+            hit_ts = session.probe_one(
+                self.format_limit_one_query(f"SELECT 1 FROM {fq} WHERE {qcol} >= {lo_s} AND {qcol} < {hi_s}")
+            )
+            if hit_ts:
+                return (DateFormatKind.TIMESTAMP_RANGE, "source_date_ts_probe", True)
 
         # 4) 跳过空串抽样非空样本行推断格式
         sample_rows: Optional[List[Tuple[Any, ...]]] = None
@@ -1808,6 +1861,7 @@ class InceptorDialectAdapter(DialectAdapter):
             not allow_part
             or live_part.has_subpartitions
             or not live_part.date_col_is_partition_key
+            or not live_part.partitions
             or any((not p.is_maxvalue and p.upper_bound_date is None) for p in live_part.partitions)
         ):
             if meta.is_transactional:
@@ -1904,7 +1958,12 @@ class InceptorDialectAdapter(DialectAdapter):
         del_sql = f"DELETE FROM {fq} WHERE {pred}"
 
         allow_part = bool(options.get("allow_partition_ops", True))
-        if not allow_part or live_part.has_subpartitions or not live_part.date_col_is_partition_key:
+        if (
+            not allow_part
+            or live_part.has_subpartitions
+            or not live_part.date_col_is_partition_key
+            or not live_part.partitions
+        ):
             if meta.is_transactional:
                 return (
                     "DELETE",
@@ -2339,6 +2398,8 @@ class InceptorDialectAdapter(DialectAdapter):
         4. Holodesk / ACID 单键分区拒绝 INSERT OVERWRITE -> 自动降级为 ACID DELETE + 预建分区 + INSERT INTO。
         """
         _ = (session, options)
+        if isinstance(exc, InterruptedError) or is_transport_broken_error(exc):
+            return None
         low = str(exc or "").lower()
         if not low or meta.date_column is None:
             return None
@@ -2347,8 +2408,13 @@ class InceptorDialectAdapter(DialectAdapter):
         dcol = meta.date_column
         fmt = meta.detected_date_format
 
-        # 0) 会话需显式开启星环事务模式 (Code=20132 / transaction.type)
-        if ("20132" in low or "transaction.type" in low) and step.action_type in (
+        # 0) 会话需显式开启星环事务模式 (Code=20132 / 10294 / 10297 / transaction.type)
+        if (
+            "20132" in low
+            or "10294" in low
+            or "10297" in low
+            or "transaction.type" in low
+        ) and step.action_type in (
             "DELETE",
             "INSERT",
             "INSERT_OVERWRITE",
@@ -2361,6 +2427,29 @@ class InceptorDialectAdapter(DialectAdapter):
                         action_type="SET_SESSION",
                         sql="SET transaction.type=inceptor",
                         description="自动启用星环 Inceptor 事务会话模式",
+                    )
+                ],
+                step.sql,
+            )
+
+        # 0b) hive.mapred.mode=strict 严格模式拦截 -> 自动切换非严格模式重试
+        if (
+            "hive.mapred.mode" in low
+            or (
+                "strict" in low
+                and any(
+                    tok in low
+                    for tok in ("mapred", "nonstrict", "without a predicate", "partition column", "order by")
+                )
+            )
+        ) and step.action_type in ("DELETE", "INSERT", "INSERT_OVERWRITE", "UPDATE"):
+            return (
+                [
+                    DayStepAction(
+                        phase="PREPARE",
+                        action_type="SET_SESSION",
+                        sql="SET hive.mapred.mode=nonstrict",
+                        description="自动切换 hive.mapred.mode=nonstrict 规避严格模式拦截",
                     )
                 ],
                 step.sql,
@@ -2531,11 +2620,14 @@ class InceptorDialectAdapter(DialectAdapter):
         """当 SHOW CREATE TABLE 不可用时，基于 DESCRIBE FORMATTED 合成标准便携 Inceptor 建表 DDL."""
         reg_cols: List[ColumnMeta] = list(parsed.get("regular_cols") or [])
         part_cols: List[ColumnMeta] = list(parsed.get("hive_part_cols") or [])
+        range_part_cols: List[str] = list(parsed.get("range_part_cols") or [])
+        list_part_cols: List[str] = list(parsed.get("list_part_cols") or [])
         params: Dict[str, str] = dict(parsed.get("table_params") or {})
         sinfo: Dict[str, str] = dict(parsed.get("storage_info") or {})
         col_comments: Dict[str, str] = dict(parsed.get("col_comments") or {})
         bucket_cols: List[str] = list(parsed.get("bucket_cols") or [])
         num_buckets = int(parsed.get("num_buckets") or 0)
+        sort_cols: List[Tuple[str, str]] = list(parsed.get("sort_cols") or [])
         fq = self.format_fq_table(schema_name, table_name)
 
         def _fmt_col(c: ColumnMeta) -> str:
@@ -2551,9 +2643,29 @@ class InceptorDialectAdapter(DialectAdapter):
         if part_cols:
             p_lines = [_fmt_col(c) for c in part_cols]
             parts.append("PARTITIONED BY (\n" + ",\n".join(p_lines) + "\n)")
+        elif range_part_cols:
+            q_rcols = ", ".join(self.quote_ident(c) for c in range_part_cols)
+            parts.append(f"PARTITIONED BY RANGE ({q_rcols})")
+        elif list_part_cols:
+            q_lcols = ", ".join(self.quote_ident(c) for c in list_part_cols)
+            parts.append(f"PARTITIONED BY LIST ({q_lcols})")
+
+        sort_exprs: List[str] = []
+        for item in sort_cols:
+            if isinstance(item, (tuple, list)) and len(item) >= 1:
+                sc_n = str(item[0]).strip()
+                sc_d = str(item[1]).strip().upper() if len(item) > 1 else ""
+                if sc_n:
+                    sort_exprs.append(f"{self.quote_ident(sc_n)} {sc_d}".strip())
+            elif isinstance(item, str) and item.strip():
+                sort_exprs.append(self.quote_ident(item.strip()))
+
         if bucket_cols and num_buckets > 0:
             q_bcols = ", ".join(self.quote_ident(b) for b in bucket_cols)
-            parts.append(f"CLUSTERED BY ({q_bcols}) INTO {num_buckets} BUCKETS")
+            sort_clause = f" SORTED BY ({', '.join(sort_exprs)})" if sort_exprs else ""
+            parts.append(f"CLUSTERED BY ({q_bcols}){sort_clause} INTO {num_buckets} BUCKETS")
+        elif sort_exprs:
+            parts.append(f"SORTED BY ({', '.join(sort_exprs)})")
 
         joined = " ".join(
             [
@@ -2581,6 +2693,90 @@ class InceptorDialectAdapter(DialectAdapter):
             parts.append("STORED AS TEXTFILE")
         return "\n".join(parts)
 
+    def _describe_table_with_fallback(
+        self,
+        session: ManagedDbSession,
+        schema_name: str,
+        table_name: str,
+    ) -> Tuple[Dict[str, Any], str, bool]:
+        """多层容错元数据探查：DESCRIBE FORMATTED -> DESCRIBE + SHOW CREATE TABLE 联合补全（绝不吞掉断连异常）."""
+        desc_rows, _, _ = self._describe_table_rows(session, schema_name, table_name)
+        parsed = (
+            parse_describe_formatted_rows(desc_rows)
+            if desc_rows
+            else {
+                "regular_cols": [],
+                "hive_part_cols": [],
+                "range_part_cols": [],
+                "range_part_col_metas": [],
+                "list_part_cols": [],
+                "list_part_col_metas": [],
+                "has_subpartitions": False,
+                "table_type": "MANAGED_TABLE",
+                "table_params": {},
+                "storage_info": {},
+                "col_comments": {},
+                "bucket_cols": [],
+                "num_buckets": 0,
+                "sort_cols": [],
+            }
+        )
+        ddl_text = self._show_create_table_text(session, schema_name, table_name, prefer_probe=True)
+        ddl_parsed = parse_inceptor_create_table_ddl(ddl_text) if ddl_text else None
+        found = bool(desc_rows or ddl_text)
+
+        if ddl_parsed:
+            if ddl_parsed.get("is_view") and "VIEW" not in str(parsed.get("table_type") or "").upper():
+                parsed["table_type"] = "VIRTUAL_VIEW"
+            # 若 DESCRIBE 受限或未返回分区/列，使用 SHOW CREATE TABLE 解析结果补全
+            if not parsed["regular_cols"] and ddl_parsed.get("regular_cols"):
+                parsed["regular_cols"] = list(ddl_parsed["regular_cols"])
+            pkind = str(ddl_parsed.get("partition_kind") or "none")
+            pcols: List[ColumnMeta] = list(ddl_parsed.get("partition_cols") or [])
+            if pkind == "hive" and not parsed["hive_part_cols"] and pcols:
+                parsed["hive_part_cols"] = pcols
+                hive_low = {c.name.lower() for c in pcols}
+                parsed["regular_cols"] = [c for c in parsed["regular_cols"] if c.name.lower() not in hive_low]
+            elif pkind == "range" and pcols:
+                if not parsed["range_part_cols"]:
+                    parsed["range_part_cols"] = [c.name for c in pcols]
+                if not parsed["range_part_col_metas"]:
+                    # 从 DESCRIBE 的普通列与分区列字典中补齐 SHOW CREATE TABLE 省略的 Range 分区列类型
+                    desc_types = {
+                        c.name.lower(): c.raw_type
+                        for c in (list(parsed["regular_cols"]) + list(parsed["hive_part_cols"]))
+                        if c.name and c.raw_type
+                    }
+                    parsed["range_part_col_metas"] = [
+                        ColumnMeta(
+                            name=c.name,
+                            raw_type=self._pick_better_type(c.raw_type, desc_types.get(c.name.lower(), "")),
+                            ordinal=c.ordinal,
+                            is_partition_key=True,
+                        )
+                        for c in pcols
+                    ]
+            elif pkind == "list" and pcols:
+                if not parsed["list_part_cols"]:
+                    parsed["list_part_cols"] = [c.name for c in pcols]
+                if not parsed["list_part_col_metas"]:
+                    desc_types = {
+                        c.name.lower(): c.raw_type
+                        for c in (list(parsed["regular_cols"]) + list(parsed["hive_part_cols"]))
+                        if c.name and c.raw_type
+                    }
+                    parsed["list_part_col_metas"] = [
+                        ColumnMeta(
+                            name=c.name,
+                            raw_type=self._pick_better_type(c.raw_type, desc_types.get(c.name.lower(), "")),
+                            ordinal=c.ordinal,
+                            is_partition_key=True,
+                        )
+                        for c in pcols
+                    ]
+
+        return parsed, ddl_text, found
+
     def extract_table_ddl(
         self,
         session: ManagedDbSession,
@@ -2593,28 +2789,15 @@ class InceptorDialectAdapter(DialectAdapter):
         act_schema = str(schema_name or self.default_schema or "default").strip()
         act_table = str(table_name or "").strip()
 
-        desc_rows = self._describe_formatted_rows(session, act_schema, act_table)
-        parsed = parse_describe_formatted_rows(desc_rows) if desc_rows else {
-            "regular_cols": [],
-            "hive_part_cols": [],
-            "range_part_cols": [],
-            "range_part_col_metas": [],
-            "list_part_cols": [],
-            "list_part_col_metas": [],
-            "table_type": "MANAGED_TABLE",
-            "table_params": {},
-            "storage_info": {},
-        }
+        parsed, ddl_text, found = self._describe_table_with_fallback(session, act_schema, act_table)
         table_type = str(parsed.get("table_type") or "MANAGED_TABLE").upper()
         if "VIEW" in table_type:
             raise ValueError(f"对象 [{act_schema}.{act_table}] 为视图而非物理表，无法提取建表 DDL")
-
-        ddl_text = self._show_create_table_text(session, act_schema, act_table)
         if ddl_text and re.match(r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?VIEW\b", ddl_text, re.IGNORECASE):
             raise ValueError(f"对象 [{act_schema}.{act_table}] 为视图而非物理表，无法提取建表 DDL")
 
         if not ddl_text:
-            if not desc_rows:
+            if not found:
                 raise ValueError(f"物理表 [{act_schema}.{act_table}] 不存在或无访问权限")
             ddl_text = self._synthesize_create_table_ddl(act_schema, act_table, parsed)
 
@@ -2726,16 +2909,20 @@ class InceptorDialectAdapter(DialectAdapter):
             try:
                 for db in self._query_show_databases(session):
                     known_dbs[db.lower()] = db
-            except Exception:
+            except (InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
+            except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 known_dbs = {}
 
         matched_db = known_dbs.get(req_sch.lower())
         schema_exists = matched_db is not None
         act_schema = matched_db or req_sch
 
-        # 若目标库不存在（或已知库列表不含该库且 DESCRIBE 亦未命中），直接判定目标表不存在，走 CREATE_NEW 全新创建
-        desc_rows = self._describe_formatted_rows(session, act_schema, req_tbl)
-        if not desc_rows:
+        # 多层容错探测（DESCRIBE FORMATTED -> DESCRIBE + SHOW CREATE TABLE）
+        parsed, _, found = self._describe_table_with_fallback(session, act_schema, req_tbl)
+        if not found:
             return {
                 "exists": False,
                 "schema_exists": schema_exists,
@@ -2747,7 +2934,6 @@ class InceptorDialectAdapter(DialectAdapter):
                 "columns": [],
             }
 
-        parsed = parse_describe_formatted_rows(desc_rows)
         all_cols: List[ColumnMeta] = []
         seen_c: set[str] = set()
         for c in (
@@ -2784,14 +2970,19 @@ class InceptorDialectAdapter(DialectAdapter):
             for db in self._query_show_databases(session):
                 if db.lower() == clean.lower():
                     return (db, None)
-        except Exception:
-            pass
+        except (InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
+            raise
+        except Exception as exc:
+            if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
         sql_quoted = f"CREATE DATABASE IF NOT EXISTS {self.quote_ident(clean)}"
         sql_plain = f"CREATE DATABASE IF NOT EXISTS {self._safe_plain_or_quoted(clean)}"
         try:
             session.execute(sql_quoted)
             return (clean, sql_quoted)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, InterruptedError) or is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
             if sql_plain != sql_quoted:
                 session.execute(sql_plain)
                 return (clean, sql_plain)
@@ -2811,7 +3002,11 @@ class InceptorDialectAdapter(DialectAdapter):
         existing_low: set[str] = set()
         try:
             existing_low = {t.lower() for t in self._query_show_tables(session, act_schema)}
-        except Exception:
+        except (InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
+            raise
+        except Exception as exc:
+            if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
             existing_low = {act_table.lower()}
 
         bak_table = make_safe_backup_name(act_table, bak_suffix, existing_low, max_bytes=128)
@@ -2824,7 +3019,9 @@ class InceptorDialectAdapter(DialectAdapter):
         try:
             session.execute(sql_quoted)
             used_sql = sql_quoted
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, InterruptedError) or is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
             if sql_plain != sql_quoted:
                 session.execute(sql_plain)
                 used_sql = sql_plain
@@ -2839,6 +3036,55 @@ class InceptorDialectAdapter(DialectAdapter):
             "renamed_partitions": [],
         }
 
+    @staticmethod
+    def _detect_restore_session_fix(exc: Exception) -> Optional[str]:
+        """识别 Inceptor 数据回插时的会话参数缺省错误并返回对应 SET 自愈语句."""
+        if isinstance(exc, InterruptedError) or is_transport_broken_error(exc):
+            return None
+        low = str(exc or "").lower()
+        if not low:
+            return None
+        if "20132" in low or "10294" in low or "10297" in low or "transaction.type" in low:
+            return "SET transaction.type=inceptor"
+        if (
+            "hive.crud.dynamic.partition" in low
+            or "crud.dynamic.partition" in low
+            or "crud dynamic partition" in low
+            or (_CRUD_DYN_CODE_RE.search(low) and ("partition" in low or "crud" in low))
+        ):
+            return "SET hive.crud.dynamic.partition=true"
+        if "20015" in low or "stargate.dynamic.partition" in low:
+            return "SET stargate.dynamic.partition.enabled=true"
+        if "hive.mapred.mode" in low or (
+            "strict" in low and any(tok in low for tok in ("mapred", "nonstrict", "without a predicate", "partition column"))
+        ):
+            return "SET hive.mapred.mode=nonstrict"
+        return None
+
+    def _execute_restore_insert_with_recovery(
+        self,
+        session: ManagedDbSession,
+        sql: str,
+        executed_sqls: List[str],
+        applied_sets: set[str],
+    ) -> None:
+        """执行数据回插 INSERT，支持星环 20132 / 11335..11397 / 20015 / hive.mapred.mode=strict 自动会话自愈."""
+        for _ in range(5):
+            try:
+                session.execute(sql)
+                executed_sqls.append(sql)
+                return
+            except Exception as exc:
+                if isinstance(exc, InterruptedError) or is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
+                fix_sql = self._detect_restore_session_fix(exc)
+                if fix_sql and fix_sql.lower() not in applied_sets:
+                    session.execute(fix_sql)
+                    applied_sets.add(fix_sql.lower())
+                    executed_sqls.append(fix_sql)
+                    continue
+                raise
+
     def restore_data_from_backup(
         self,
         session: ManagedDbSession,
@@ -2850,13 +3096,10 @@ class InceptorDialectAdapter(DialectAdapter):
         env: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         _ = env
-        new_desc = self._describe_formatted_rows(session, new_schema, new_table)
-        bak_desc = self._describe_formatted_rows(session, bak_schema, bak_table)
-        if not new_desc or not bak_desc:
+        new_parsed, new_ddl, new_found = self._describe_table_with_fallback(session, new_schema, new_table)
+        bak_parsed, _, bak_found = self._describe_table_with_fallback(session, bak_schema, bak_table)
+        if not new_found or not bak_found:
             raise RuntimeError(f"无法定位新建表 [{new_schema}.{new_table}] 或备份表 [{bak_schema}.{bak_table}]")
-
-        new_parsed = parse_describe_formatted_rows(new_desc)
-        bak_parsed = parse_describe_formatted_rows(bak_desc)
 
         bak_map: Dict[str, Tuple[str, str]] = {}
         for c in (
@@ -2876,7 +3119,6 @@ class InceptorDialectAdapter(DialectAdapter):
 
         # 关键防坑：部分 TDH 版本会将 Range / List 分区键放在 `# Partition Information` 下，
         # 通过 SHOW CREATE TABLE 核实后，若是 RANGE/LIST 分区则绝不可误拼 Hive 动态 PARTITION(...) 语法
-        new_ddl = self._show_create_table_text(session, new_schema, new_table)
         is_range_or_list = bool(
             new_range_part
             or (new_ddl and re.search(r"\bPARTITIONED\s+BY\s+(?:RANGE|LIST)\b", new_ddl, re.IGNORECASE))
@@ -2886,6 +3128,7 @@ class InceptorDialectAdapter(DialectAdapter):
             new_hive_part = []
 
         executed_sqls: List[str] = []
+        applied_sets: set[str] = set()
         new_fq = self.format_fq_table(new_schema, new_table)
         bak_fq = self.format_fq_table(bak_schema, bak_table)
 
@@ -2917,7 +3160,7 @@ class InceptorDialectAdapter(DialectAdapter):
                 matched_cnt += 1
 
             if matched_cnt == 0:
-                return {"restored_rows": 0, "common_col_count": 0, "executed_sqls": [], "resynced_sequences": []}
+                return {"restored_rows": 0, "common_col_count": 0, "executed_sqls": [], "resynced_sequences": [], "warnings": []}
 
             for prep_sql in (
                 "SET hive.exec.dynamic.partition = true",
@@ -2925,20 +3168,31 @@ class InceptorDialectAdapter(DialectAdapter):
             ):
                 session.probe_one(prep_sql)
                 executed_sqls.append(prep_sql)
+                applied_sets.add(prep_sql.lower())
 
             ins_sql = (
                 f"INSERT INTO TABLE {new_fq} PARTITION ({', '.join(part_names)}) "
                 f"SELECT {', '.join(reg_sel + part_sel)} FROM {bak_fq}"
             )
-            session.execute(ins_sql)
-            executed_sqls.append(ins_sql)
+            self._execute_restore_insert_with_recovery(session, ins_sql, executed_sqls, applied_sets)
         else:
             all_new: List[ColumnMeta] = []
-            seen_n: set[str] = set()
+            seen_n: Dict[str, ColumnMeta] = {}
             for c in new_reg + new_range_part:
-                if c.name and c.name.lower() not in seen_n:
-                    seen_n.add(c.name.lower())
-                    all_new.append(c)
+                if not c.name:
+                    continue
+                kl = c.name.lower()
+                if kl not in seen_n:
+                    copied = ColumnMeta(
+                        name=c.name,
+                        raw_type=c.raw_type,
+                        ordinal=c.ordinal,
+                        is_partition_key=c.is_partition_key,
+                    )
+                    seen_n[kl] = copied
+                    all_new.append(copied)
+                else:
+                    seen_n[kl].raw_type = self._pick_better_type(seen_n[kl].raw_type, c.raw_type)
 
             ins_cols: List[str] = []
             sel_exprs: List[str] = []
@@ -2957,36 +3211,42 @@ class InceptorDialectAdapter(DialectAdapter):
 
             matched_cnt = len(ins_cols)
             if matched_cnt == 0:
-                return {"restored_rows": 0, "common_col_count": 0, "executed_sqls": [], "resynced_sequences": []}
+                return {"restored_rows": 0, "common_col_count": 0, "executed_sqls": [], "resynced_sequences": [], "warnings": []}
 
             pos_sql = f"INSERT INTO TABLE {new_fq} SELECT {', '.join(pos_exprs)} FROM {bak_fq}"
             if matched_cnt == len(all_new):
                 # 全列位置对齐回插：兼容所有 Inceptor/Hive 版本（包括禁止显式列清单的非 ACID 表、ORC ACID 与 Holodesk）
-                session.execute(pos_sql)
-                executed_sqls.append(pos_sql)
+                self._execute_restore_insert_with_recovery(session, pos_sql, executed_sqls, applied_sets)
             else:
                 # 存在新增列时优先尝试显式列清单（保留 ArgoDB/Holodesk 新增列 DEFAULT），若低版本非 ACID 表不支持则自动降级位置回插
                 col_list_sql = f"INSERT INTO TABLE {new_fq} ({', '.join(ins_cols)}) SELECT {', '.join(sel_exprs)} FROM {bak_fq}"
                 try:
-                    session.execute(col_list_sql)
-                    executed_sqls.append(col_list_sql)
-                except (TimeoutError, ConnectionError, OSError, EOFError):
+                    self._execute_restore_insert_with_recovery(session, col_list_sql, executed_sqls, applied_sets)
+                except (InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
                     raise
-                except Exception:
-                    session.execute(pos_sql)
-                    executed_sqls.append(pos_sql)
+                except Exception as exc:
+                    if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                        raise
+                    self._execute_restore_insert_with_recovery(session, pos_sql, executed_sqls, applied_sets)
 
-        cnt_val = session.probe_scalar(f"SELECT COUNT(1) FROM {new_fq}", default=0)
+        warnings_out: List[str] = []
+        restored_rows = 0
         try:
+            cnt_val = session.query_scalar(f"SELECT COUNT(1) FROM {new_fq}", default=0)
             restored_rows = int(cnt_val or 0)
-        except Exception:
-            restored_rows = 0
+        except BaseException as cnt_exc:
+            if isinstance(cnt_exc, (KeyboardInterrupt, SystemExit, InterruptedError)):
+                raise
+            # INSERT 已成功提交；行数复核超时或异常不应推翻已落库的数据回插，降级记录告警并返回 -1
+            restored_rows = -1
+            warnings_out.append(f"数据已回插完成，但回插后行数复核超时或受限（{cnt_exc}）")
 
         return {
             "restored_rows": restored_rows,
             "common_col_count": matched_cnt,
             "executed_sqls": executed_sqls,
             "resynced_sequences": [],
+            "warnings": warnings_out,
         }
 
     def list_backup_tables(
@@ -3005,7 +3265,11 @@ class InceptorDialectAdapter(DialectAdapter):
                 continue
             try:
                 tlist = self._query_show_tables(session, db)
-            except Exception:
+            except (InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
+                raise
+            except Exception as exc:
+                if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                    raise
                 continue
             for tbl in tlist:
                 parsed = parse_ddl_sync_backup_table(tbl)
@@ -3016,10 +3280,13 @@ class InceptorDialectAdapter(DialectAdapter):
                         "schema_name": db,
                         "table_name": tbl,
                         "fq_name": f"{db}.{tbl}",
+                        "exists": True,
+                        "base_hint": parsed["base_hint"],
                         "origin_table_hint": parsed["base_hint"],
                         "backup_time": parsed["backup_time"],
                         "size_bytes": 0,
                         "size_pretty": "-",
+                        "row_count_est": -1,
                         "row_estimate": -1,
                         "is_partitioned": False,
                     }
@@ -3043,20 +3310,834 @@ class InceptorDialectAdapter(DialectAdapter):
             raise ValueError(f"安全护栏拦截：[{tbl_in}] 不是结构同步生成的 *_bak_YYYYMMDD_HHMMSS 备份表，禁止清理")
         if is_system_schema(sch_in):
             raise ValueError(f"安全护栏拦截：禁止清理系统库 [{sch_in}] 下的对象")
-        fq = self.format_fq_table(sch_in, tbl_in)
+
+        # 优先核验目标备份表是否真实存在，确保 already_gone 语义与 PG/DWS 一致
+        act_tbl = tbl_in
+        checked_absent = False
+        try:
+            live_tables = self._query_show_tables(session, sch_in)
+            matched_tbl = next((t for t in live_tables if t.lower() == tbl_in.lower()), None)
+            if matched_tbl is None:
+                checked_absent = True
+            else:
+                act_tbl = matched_tbl
+        except (InterruptedError, TimeoutError, ConnectionError, OSError, EOFError):
+            raise
+        except Exception as exc:
+            if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
+            low_e = str(exc or "").lower()
+            if any(tok in low_e for tok in ("database does not exist", "no such database", "not found")):
+                checked_absent = True
+
+        if checked_absent:
+            return {
+                "exists": False,
+                "dropped": False,
+                "already_gone": True,
+                "schema_name": sch_in,
+                "table_name": tbl_in,
+                "actual_schema": sch_in,
+                "actual_table": tbl_in,
+                "fq_name": f"{sch_in}.{tbl_in}",
+                "size_bytes": 0,
+                "executed_sql": "",
+                "executed_sqls": [],
+                "message": "备份表已不存在（跳过）",
+            }
+
+        fq = self.format_fq_table(sch_in, act_tbl)
         drop_sql = f"DROP TABLE IF EXISTS {fq}"
-        session.execute(drop_sql)
+        try:
+            session.execute(drop_sql)
+        except Exception as exc:
+            if isinstance(exc, InterruptedError) or is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
+            low_e = str(exc or "").lower()
+            if any(tok in low_e for tok in ("table not found", "does not exist", "no such table")):
+                return {
+                    "exists": False,
+                    "dropped": False,
+                    "already_gone": True,
+                    "schema_name": sch_in,
+                    "table_name": act_tbl,
+                    "actual_schema": sch_in,
+                    "actual_table": act_tbl,
+                    "fq_name": f"{sch_in}.{act_tbl}",
+                    "size_bytes": 0,
+                    "executed_sql": "",
+                    "executed_sqls": [],
+                    "message": "备份表已不存在（跳过）",
+                }
+            raise
+
         return {
             "exists": True,
             "dropped": True,
             "already_gone": False,
             "schema_name": sch_in,
-            "table_name": tbl_in,
+            "table_name": act_tbl,
             "actual_schema": sch_in,
-            "actual_table": tbl_in,
-            "fq_name": f"{sch_in}.{tbl_in}",
+            "actual_table": act_tbl,
+            "fq_name": f"{sch_in}.{act_tbl}",
             "size_bytes": 0,
             "executed_sql": drop_sql,
             "executed_sqls": [drop_sql],
             "message": "已安全清理",
         }
+
+    # ------------------------------------------------------------------
+    # 星环 Inceptor / ArgoDB 表锁与事务/查询诊断与精准终止 (kill_lock)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_inceptor_duration_sec(raw_ts: Any) -> int:
+        if raw_ts is None:
+            return 0
+        s = str(raw_ts).strip()
+        if not s or s.lower() in ("null", "none", "n/a", "-", "0"):
+            return 0
+        # 直接秒数/毫秒时间戳
+        if re.match(r"^\d+(?:\.\d+)?$", s):
+            val = float(s)
+            if val > 1e11:  # epoch ms
+                return max(0, int(time.time() - val / 1000.0))
+            if val > 1e9:  # epoch sec
+                return max(0, int(time.time() - val))
+            return max(0, int(val))
+        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                dt = datetime.datetime.strptime(s[:26], fmt)
+                return max(0, int((datetime.datetime.now() - dt).total_seconds()))
+            except ValueError:
+                continue
+        return 0
+
+    @staticmethod
+    def _clean_diag_cell(val: Any) -> str:
+        if val is None:
+            return ""
+        s = str(val).strip()
+        return "" if s.lower() in ("null", "none", "n/a") else s
+
+    @staticmethod
+    def _is_inceptor_meta_sql(sql_text: str) -> bool:
+        low = str(sql_text or "").strip().lower()
+        if not low:
+            return False
+        return any(
+            low.startswith(p) or p in low
+            for p in ("show locks", "show transactions", "show queries", "show sessions", "abort transactions", "kill query")
+        )
+
+    def _safe_diag_query(
+        self,
+        session: ManagedDbSession,
+        sql: str,
+    ) -> Optional[Tuple[List[str], List[Tuple[Any, ...]]]]:
+        """执行诊断只读查询：仅忽略不支持的 SQL 语法异常，绝不吞掉网络断连/超时/中断异常."""
+        try:
+            res = session.execute(sql, fetch="all")
+            return (list(res.columns or []), list(res.rows or []))
+        except (KeyboardInterrupt, SystemExit, InterruptedError):
+            raise
+        except Exception as exc:
+            if is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                raise
+            return None
+
+    def _parse_show_locks_result(
+        self,
+        columns: Sequence[str],
+        rows: Sequence[Tuple[Any, ...]],
+    ) -> List[Dict[str, Any]]:
+        """同时解析 DbLockManager 表格型 SHOW LOCKS 与老版 ZooKeeper `db@table\tMODE` 输出."""
+        if not rows:
+            return []
+
+        col_map: Dict[str, int] = {}
+        data_rows: List[Tuple[Any, ...]] = list(rows)
+
+        def _build_col_map(hdrs: Sequence[Any]) -> Dict[str, int]:
+            m: Dict[str, int] = {}
+            for i, h in enumerate(hdrs):
+                k = re.sub(r"[^a-z0-9]+", "_", str(h or "").strip().lower()).strip("_")
+                if k:
+                    m[k] = i
+            return m
+
+        if columns:
+            cm = _build_col_map(columns)
+            if any(k in cm for k in ("lockid", "lock_id", "database", "db", "table", "tabname", "state", "lock_state")):
+                col_map = cm
+
+        # 若首行本身是表头行（如 Thrift 客户端未暴露 columns）
+        if data_rows:
+            first_cells = [str(x or "").strip().lower() for x in data_rows[0]]
+            if any(h in first_cells for h in ("lockid", "lock id", "transaction id", "txnid", "lock_state", "tabname")):
+                col_map = _build_col_map(data_rows[0])
+                data_rows = data_rows[1:]
+
+        out: List[Dict[str, Any]] = []
+        for idx_r, row in enumerate(data_rows):
+            if not row:
+                continue
+            cells = [self._clean_diag_cell(v) for v in row]
+            if not any(cells):
+                continue
+
+            # 情况 1：老版 ZooKeeper `db@table[@part]\tEXCLUSIVE` 或 2 列 `(db@table, EXCLUSIVE)`
+            if not col_map and (len(cells) <= 2):
+                left = cells[0]
+                right = cells[1] if len(cells) > 1 else ""
+                if "\t" in left and not right:
+                    seg_l, seg_r = left.split("\t", 1)
+                    left, right = seg_l.strip(), seg_r.strip()
+                if "@" in left:
+                    parts = [p.strip() for p in left.split("@") if p.strip()]
+                    db_n = parts[0] if len(parts) >= 1 else ""
+                    tbl_n = parts[1] if len(parts) >= 2 else ""
+                    part_n = "/".join(parts[2:]) if len(parts) >= 3 else ""
+                    lock_mode = right or "EXCLUSIVE"
+                    fq_t = f"{db_n}.{tbl_n}" if db_n and tbl_n else (tbl_n or db_n)
+                    tid = f"{fq_t}/{part_n}" if part_n else (fq_t or f"lock_{idx_r + 1}")
+                    out.append(
+                        {
+                            "lock_id": tid,
+                            "db": db_n,
+                            "table": tbl_n,
+                            "partition": part_n,
+                            "state": "ACQUIRED",
+                            "lock_mode": lock_mode,
+                            "txnid": 0,
+                            "user": "",
+                            "host": "",
+                            "query": "",
+                            "duration_sec": 0,
+                            "lock_source": "show_locks_zk",
+                        }
+                    )
+                    continue
+
+            # 情况 2：DbLockManager 表格输出（表头映射优先，回退标准 12 列位置）
+            def _pick(keys: Tuple[str, ...], pos: int) -> str:
+                for k in keys:
+                    if k in col_map and col_map[k] < len(cells):
+                        return cells[col_map[k]]
+                return cells[pos] if (not col_map and pos < len(cells)) else ""
+
+            lock_id = _pick(("lockid", "lock_id", "id"), 0)
+            db_n = _pick(("database", "db", "dbname", "schema"), 1)
+            tbl_n = _pick(("table", "tabname", "table_name"), 2)
+            part_n = _pick(("partition", "partname", "partition_name"), 3)
+            state_v = _pick(("state", "lock_state"), 4) or "ACQUIRED"
+            type_v = _pick(("type", "lock_type", "mode", "lock_mode"), 5) or "EXCLUSIVE"
+            txn_raw = _pick(("transaction_id", "txnid", "txn_id", "transaction"), 6)
+            acq_raw = _pick(("acquired_at", "lock_time", "last_heartbeat", "started_at", "started_time"), 8)
+            if not acq_raw:
+                acq_raw = _pick(("last_heartbeat", "heartbeat"), 7)
+            user_v = _pick(("user", "username", "usename"), 9)
+            host_v = _pick(("hostname", "host", "client_addr", "client_ip"), 10)
+            query_v = _pick(("agent_info", "query", "query_id", "sql"), 11)
+
+            txnid_int = 0
+            if txn_raw and txn_raw.isdigit():
+                val_i = int(txn_raw)
+                if val_i > 0:
+                    txnid_int = val_i
+
+            if not (db_n or tbl_n or lock_id or txnid_int):
+                continue
+
+            out.append(
+                {
+                    "lock_id": lock_id or f"lock_{idx_r + 1}",
+                    "db": db_n,
+                    "table": tbl_n,
+                    "partition": part_n,
+                    "state": state_v,
+                    "lock_mode": type_v,
+                    "txnid": txnid_int,
+                    "user": user_v,
+                    "host": host_v,
+                    "query": query_v,
+                    "duration_sec": self._parse_inceptor_duration_sec(acq_raw),
+                    "lock_source": "show_locks",
+                }
+            )
+        return out
+
+    def _parse_show_transactions_result(
+        self,
+        columns: Sequence[str],
+        rows: Sequence[Tuple[Any, ...]],
+    ) -> List[Dict[str, Any]]:
+        if not rows:
+            return []
+        col_map: Dict[str, int] = {}
+        data_rows: List[Tuple[Any, ...]] = list(rows)
+
+        def _build_col_map(hdrs: Sequence[Any]) -> Dict[str, int]:
+            m: Dict[str, int] = {}
+            for i, h in enumerate(hdrs):
+                k = re.sub(r"[^a-z0-9]+", "_", str(h or "").strip().lower()).strip("_")
+                if k:
+                    m[k] = i
+            return m
+
+        if columns:
+            cm = _build_col_map(columns)
+            if any(k in cm for k in ("txnid", "transaction_id", "txn_id", "state")):
+                col_map = cm
+
+        if data_rows:
+            first_cells = [str(x or "").strip().lower() for x in data_rows[0]]
+            if any(h in first_cells for h in ("txnid", "transaction id", "txn_id", "started time", "last heartbeat time")):
+                col_map = _build_col_map(data_rows[0])
+                data_rows = data_rows[1:]
+
+        out: List[Dict[str, Any]] = []
+        for row in data_rows:
+            if not row:
+                continue
+            cells = [self._clean_diag_cell(v) for v in row]
+            if not any(cells):
+                continue
+
+            def _pick(keys: Tuple[str, ...], pos: int) -> str:
+                for k in keys:
+                    if k in col_map and col_map[k] < len(cells):
+                        return cells[col_map[k]]
+                return cells[pos] if (not col_map and pos < len(cells)) else ""
+
+            txn_raw = _pick(("txnid", "transaction_id", "txn_id", "id"), 0)
+            if not txn_raw or not txn_raw.isdigit() or int(txn_raw) <= 0:
+                continue
+            txnid = int(txn_raw)
+            state_v = _pick(("state", "txn_state", "status"), 1) or "OPEN"
+            started_raw = _pick(("started_time", "started", "start_time"), 2)
+            hb_raw = _pick(("last_heartbeat_time", "last_heartbeat", "heartbeat"), 3)
+            user_v = _pick(("user", "username", "usename"), 4)
+            host_v = _pick(("hostname", "host", "client_addr", "client_ip"), 5)
+            db_v = _pick(("database", "db", "dbname"), 6) if ("database" in col_map or "db" in col_map or len(cells) > 6) else ""
+            tbl_v = _pick(("table", "tabname", "table_name"), 7) if ("table" in col_map or "tabname" in col_map or len(cells) > 7) else ""
+            query_v = _pick(("query", "sql", "agent_info"), 8) if ("query" in col_map or "sql" in col_map or len(cells) > 8) else ""
+
+            out.append(
+                {
+                    "txnid": txnid,
+                    "state": state_v,
+                    "started": started_raw,
+                    "last_heartbeat": hb_raw,
+                    "user": user_v,
+                    "host": host_v,
+                    "db": db_v,
+                    "table": tbl_v,
+                    "query": query_v,
+                    "duration_sec": self._parse_inceptor_duration_sec(started_raw or hb_raw),
+                }
+            )
+        return out
+
+    def _parse_show_queries_or_sessions(
+        self,
+        columns: Sequence[str],
+        rows: Sequence[Tuple[Any, ...]],
+        *,
+        is_queries: bool,
+    ) -> List[Dict[str, Any]]:
+        if not rows:
+            return []
+        col_map: Dict[str, int] = {}
+        data_rows: List[Tuple[Any, ...]] = list(rows)
+
+        def _build_col_map(hdrs: Sequence[Any]) -> Dict[str, int]:
+            m: Dict[str, int] = {}
+            for i, h in enumerate(hdrs):
+                k = re.sub(r"[^a-z0-9]+", "_", str(h or "").strip().lower()).strip("_")
+                if k:
+                    m[k] = i
+            return m
+
+        if columns:
+            cm = _build_col_map(columns)
+            if any(k in cm for k in ("query_id", "queryid", "session_id", "sessionid", "query", "sql", "user", "username")):
+                col_map = cm
+
+        if data_rows:
+            first_cells = [str(x or "").strip().lower() for x in data_rows[0]]
+            if any(h in first_cells for h in ("query_id", "query id", "queryid", "session_id", "session id", "sessionid", "username")):
+                col_map = _build_col_map(data_rows[0])
+                data_rows = data_rows[1:]
+
+        out: List[Dict[str, Any]] = []
+        for idx_r, row in enumerate(data_rows):
+            if not row:
+                continue
+            cells = [self._clean_diag_cell(v) for v in row]
+            if not any(cells):
+                continue
+
+            def _pick(keys: Tuple[str, ...], pos: int) -> str:
+                for k in keys:
+                    if k in col_map and col_map[k] < len(cells):
+                        return cells[col_map[k]]
+                return cells[pos] if (not col_map and pos < len(cells)) else ""
+
+            qid = _pick(("query_id", "queryid", "id"), 0) if is_queries else _pick(("query_id", "queryid"), -1)
+            sid = _pick(("session_id", "sessionid", "id"), 0) if not is_queries else ""
+            user_v = _pick(("user", "username", "usename"), 1)
+            host_v = _pick(("hostname", "host", "client_ip", "client_addr", "ip"), 2)
+            state_v = _pick(("state", "status"), 3) or "RUNNING"
+            dur_raw = _pick(("duration", "elapsed_sec", "elapsed", "start_time", "started_at"), 4)
+            query_v = _pick(("query", "sql", "statement", "command", "current_query"), 5 if len(cells) > 5 else 4)
+            if self._is_inceptor_meta_sql(query_v):
+                continue
+
+            if is_queries and qid:
+                out.append(
+                    {
+                        "target_id": qid,
+                        "target_kind": "query",
+                        "can_terminate": bool(_SAFE_QUERY_ID_RE.match(qid)),
+                        "user": user_v,
+                        "host": host_v,
+                        "state": state_v,
+                        "query": query_v,
+                        "duration_sec": self._parse_inceptor_duration_sec(dur_raw),
+                        "lock_source": "show_queries",
+                    }
+                )
+            elif (not is_queries) and (qid or sid):
+                eff_id = qid or sid
+                eff_kind = "query" if (qid and _SAFE_QUERY_ID_RE.match(qid)) else "lock"
+                out.append(
+                    {
+                        "target_id": eff_id,
+                        "target_kind": eff_kind,
+                        "can_terminate": eff_kind == "query",
+                        "user": user_v,
+                        "host": host_v,
+                        "state": state_v,
+                        "query": query_v,
+                        "duration_sec": self._parse_inceptor_duration_sec(dur_raw),
+                        "lock_source": "show_sessions",
+                    }
+                )
+        return out
+
+    def list_blocking_sessions(
+        self,
+        session: ManagedDbSession,
+        schema_name: str = "",
+        table_name: str = "",
+        options: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """探测星环 Inceptor / ArgoDB 表锁、事务与活跃查询，返回标准化阻塞诊断清单."""
+        _ = options
+        sch = str(schema_name or "").strip().strip("`").strip('"')
+        tbl = str(table_name or "").strip().strip("`").strip('"')
+
+        # 1. 探测 SHOW LOCKS（优先表级 EXTENDED -> 表级 -> 库级 -> 全局）
+        lock_sqls: List[str] = []
+        if tbl:
+            fq_plain = (
+                f"{self._safe_plain_or_quoted(sch)}.{self._safe_plain_or_quoted(tbl)}"
+                if sch
+                else self._safe_plain_or_quoted(tbl)
+            )
+            lock_sqls.extend([f"SHOW LOCKS {fq_plain} EXTENDED", f"SHOW LOCKS {fq_plain}"])
+            if sch:
+                lock_sqls.append(f"SHOW LOCKS DATABASE {self._safe_plain_or_quoted(sch)}")
+            lock_sqls.append("SHOW LOCKS")
+        elif sch:
+            lock_sqls.extend(
+                [
+                    f"SHOW LOCKS DATABASE {self._safe_plain_or_quoted(sch)} EXTENDED",
+                    f"SHOW LOCKS DATABASE {self._safe_plain_or_quoted(sch)}",
+                    "SHOW LOCKS",
+                ]
+            )
+        else:
+            lock_sqls.extend(["SHOW LOCKS EXTENDED", "SHOW LOCKS"])
+
+        lock_entries: List[Dict[str, Any]] = []
+        for lsql in lock_sqls:
+            res_pair = self._safe_diag_query(session, lsql)
+            if res_pair is not None:
+                lock_entries = self._parse_show_locks_result(res_pair[0], res_pair[1])
+                break
+
+        # 2. 探测 SHOW TRANSACTIONS
+        txn_entries: List[Dict[str, Any]] = []
+        txn_pair = self._safe_diag_query(session, "SHOW TRANSACTIONS")
+        if txn_pair is not None:
+            txn_entries = self._parse_show_transactions_result(txn_pair[0], txn_pair[1])
+        txn_by_id: Dict[int, Dict[str, Any]] = {int(t["txnid"]): t for t in txn_entries}
+
+        # 3. 优雅探测 SHOW QUERIES / SHOW SESSIONS（部分 TDH 版本不支持时静默跳过）
+        query_entries: List[Dict[str, Any]] = []
+        q_pair = self._safe_diag_query(session, "SHOW QUERIES")
+        if q_pair is not None:
+            query_entries.extend(self._parse_show_queries_or_sessions(q_pair[0], q_pair[1], is_queries=True))
+        s_pair = self._safe_diag_query(session, "SHOW SESSIONS")
+        if s_pair is not None:
+            query_entries.extend(self._parse_show_queries_or_sessions(s_pair[0], s_pair[1], is_queries=False))
+
+        targets_for_match: List[Tuple[str, str, str]] = []
+        if tbl:
+            disp = f"{sch}.{tbl}" if sch else tbl
+            targets_for_match.append((sch, tbl, disp))
+
+        def _matches_target(db_v: str, tbl_v: str, query_v: str) -> bool:
+            if not tbl and not sch:
+                return True
+            if tbl:
+                if tbl_v and tbl_v.lower() == tbl.lower():
+                    if not sch or not db_v or db_v.lower() == sch.lower():
+                        return True
+                if query_v and match_query_against_tables(query_v, targets_for_match):
+                    return True
+                return False
+            # 仅按库名过滤
+            if db_v and db_v.lower() == sch.lower():
+                return True
+            return False
+
+        blockers: List[Dict[str, Any]] = []
+        seen_keys: set[Tuple[str, str]] = set()
+        used_txn_ids: set[int] = set()
+
+        def _make_record(
+            *,
+            pid: int,
+            target_id: str,
+            target_kind: str,
+            can_terminate: bool,
+            db_v: str,
+            tbl_v: str,
+            part_v: str,
+            lock_mode: str,
+            state: str,
+            wait_status: str,
+            username: str,
+            client_addr: str,
+            query_text: str,
+            duration_sec: int,
+            lock_source: str,
+        ) -> Dict[str, Any]:
+            fq_t = f"{db_v}.{tbl_v}" if db_v and tbl_v else (tbl_v or db_v)
+            locks_list: List[Dict[str, Any]] = []
+            if tbl_v:
+                locks_list.append(
+                    {
+                        "schema_name": db_v,
+                        "table_name": tbl_v,
+                        "fq_name": fq_t,
+                        "partition": part_v,
+                        "mode": lock_mode or "EXCLUSIVE",
+                        "granted": str(wait_status or "").upper() != "WAITING",
+                    }
+                )
+            eff_query = query_text or (f"[{lock_mode or 'LOCK'}] {fq_t}" + (f" ({part_v})" if part_v else "") if fq_t else "")
+            return {
+                "session_key": f"Inceptor-HS2:{target_kind}:{target_id}",
+                "coorname": "Inceptor-HS2",
+                "node_name": "Inceptor-HS2",
+                "pid": int(pid),
+                "target_id": str(target_id),
+                "target_kind": str(target_kind),
+                "can_terminate": bool(can_terminate),
+                "datname": db_v,
+                "usename": username or "-",
+                "username": username or "-",
+                "application_name": "Inceptor-HS2",
+                "client_ip": client_addr or "cluster",
+                "client_addr": client_addr or "cluster",
+                "state": state or "ACTIVE",
+                "lock_mode": lock_mode or "",
+                "wait_status": wait_status or state or "",
+                "waiting": str(wait_status or "").upper() == "WAITING",
+                "query_sec": int(duration_sec),
+                "xact_sec": int(duration_sec),
+                "duration_sec": int(duration_sec),
+                "query": eff_query,
+                "query_text": eff_query,
+                "short_query": make_short_query(eff_query or f"{target_kind}:{target_id}", 80),
+                "locks": locks_list,
+                "blocking_pids": [],
+                "is_self": False,
+                "is_same_db": True,
+                "is_meta_query": False,
+                "lock_source": lock_source,
+            }
+
+        # 聚合 SHOW LOCKS 记录（关联 SHOW TRANSACTIONS 补全事务人/主机/耗时）
+        for lk in lock_entries:
+            txnid = int(lk.get("txnid") or 0)
+            tinfo = txn_by_id.get(txnid) if txnid > 0 else None
+            db_v = lk.get("db") or (tinfo.get("db") if tinfo else "") or ""
+            tbl_v = lk.get("table") or (tinfo.get("table") if tinfo else "") or ""
+            query_v = lk.get("query") or (tinfo.get("query") if tinfo else "") or ""
+            if not _matches_target(db_v, tbl_v, query_v):
+                continue
+
+            if txnid > 0:
+                target_kind = "txn"
+                target_id = str(txnid)
+                pid_val = txnid
+                can_term = True
+                used_txn_ids.add(txnid)
+            else:
+                target_kind = "lock"
+                fq_l = f"{db_v}.{tbl_v}" if db_v and tbl_v else (tbl_v or db_v)
+                target_id = str(lk.get("lock_id") or fq_l or "lock")
+                pid_val = 0
+                can_term = False
+
+            dedup_key = (target_kind, target_id)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            user_v = lk.get("user") or (tinfo.get("user") if tinfo else "") or ""
+            host_v = lk.get("host") or (tinfo.get("host") if tinfo else "") or ""
+            dur_v = max(int(lk.get("duration_sec") or 0), int(tinfo.get("duration_sec") or 0) if tinfo else 0)
+            wait_st = str(lk.get("state") or "ACQUIRED")
+            st_val = str((tinfo.get("state") if tinfo else "") or wait_st)
+
+            blockers.append(
+                _make_record(
+                    pid=pid_val,
+                    target_id=target_id,
+                    target_kind=target_kind,
+                    can_terminate=can_term,
+                    db_v=db_v,
+                    tbl_v=tbl_v,
+                    part_v=str(lk.get("partition") or ""),
+                    lock_mode=str(lk.get("lock_mode") or ""),
+                    state=st_val,
+                    wait_status=wait_st,
+                    username=user_v,
+                    client_addr=host_v,
+                    query_text=query_v,
+                    duration_sec=dur_v,
+                    lock_source=str(lk.get("lock_source") or "show_locks"),
+                )
+            )
+
+        # 补充未在 SHOW LOCKS 中出现但命中筛选条件的事务
+        for tx in txn_entries:
+            txnid = int(tx["txnid"])
+            if txnid in used_txn_ids:
+                continue
+            db_v = str(tx.get("db") or "")
+            tbl_v = str(tx.get("table") or "")
+            query_v = str(tx.get("query") or "")
+            if not _matches_target(db_v, tbl_v, query_v):
+                continue
+            dedup_key = ("txn", str(txnid))
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            blockers.append(
+                _make_record(
+                    pid=txnid,
+                    target_id=str(txnid),
+                    target_kind="txn",
+                    can_terminate=True,
+                    db_v=db_v,
+                    tbl_v=tbl_v,
+                    part_v="",
+                    lock_mode="TXN",
+                    state=str(tx.get("state") or "OPEN"),
+                    wait_status=str(tx.get("state") or "OPEN"),
+                    username=str(tx.get("user") or ""),
+                    client_addr=str(tx.get("host") or ""),
+                    query_text=query_v or f"TRANSACTION {txnid} ({tx.get('state') or 'OPEN'})",
+                    duration_sec=int(tx.get("duration_sec") or 0),
+                    lock_source="show_transactions",
+                )
+            )
+
+        # 补充 SHOW QUERIES / SHOW SESSIONS 中命中的活跃查询
+        for qe in query_entries:
+            q_txt = str(qe.get("query") or "")
+            if not _matches_target("", "", q_txt):
+                continue
+            tk = str(qe.get("target_kind") or "query")
+            tid = str(qe.get("target_id") or "")
+            if not tid:
+                continue
+            dedup_key = (tk, tid)
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            blockers.append(
+                _make_record(
+                    pid=0,
+                    target_id=tid,
+                    target_kind=tk,
+                    can_terminate=bool(qe.get("can_terminate", False)),
+                    db_v=sch,
+                    tbl_v=tbl if (tbl and match_query_against_tables(q_txt, targets_for_match)) else "",
+                    part_v="",
+                    lock_mode="",
+                    state=str(qe.get("state") or "RUNNING"),
+                    wait_status=str(qe.get("state") or "RUNNING"),
+                    username=str(qe.get("user") or ""),
+                    client_addr=str(qe.get("host") or ""),
+                    query_text=q_txt,
+                    duration_sec=int(qe.get("duration_sec") or 0),
+                    lock_source=str(qe.get("lock_source") or "show_queries"),
+                )
+            )
+
+        return blockers
+
+    def list_active_sessions(
+        self,
+        session: ManagedDbSession,
+        *,
+        filters: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        flt = filters if isinstance(filters, dict) else {}
+        return self.list_blocking_sessions(
+            session,
+            schema_name=str(flt.get("schema_name") or ""),
+            table_name=str(flt.get("table_name") or ""),
+            options=flt,
+        )
+
+    def build_terminate_sql(
+        self,
+        pid: Any = 0,
+        *,
+        mode: str = "terminate",
+        coorname: str = "",
+        target_id: str = "",
+        target_kind: str = "",
+    ) -> str:
+        """构造星环 Inceptor 事务/查询终止 SQL（严防 SQL 注入，绝不构造 UNLOCK TABLE）."""
+        _ = (mode, coorname)
+        kind = str(target_kind or "").strip().lower()
+        clean_tid = str(target_id or "").strip()
+
+        if not kind:
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                kind = "txn"
+            elif isinstance(pid, str) and pid.strip().isdigit() and int(pid.strip()) > 0:
+                kind = "txn"
+            elif clean_tid and clean_tid.isdigit() and int(clean_tid) > 0:
+                kind = "txn"
+            elif clean_tid:
+                kind = "lock"
+            else:
+                # 兼容显式传入非法 pid（如 SQL 注入串），由 validate_pid 严格拦截
+                if pid not in (0, "0", "", None):
+                    validate_pid(pid)
+                kind = "lock"
+
+        if kind == "lock":
+            return ""
+        if kind == "txn":
+            raw_txn = clean_tid if clean_tid else pid
+            safe_txn = validate_pid(raw_txn)
+            return f"ABORT TRANSACTIONS {safe_txn}"
+        if kind == "query":
+            if not clean_tid or not _SAFE_QUERY_ID_RE.match(clean_tid):
+                raise ValueError(f"非法 Inceptor 查询 ID（仅允许字母/数字/_/.: -）: {target_id!r}")
+            return f"KILL QUERY '{clean_tid}'"
+        raise ValueError(f"不支持的 Inceptor 终止目标类型: {target_kind!r}")
+
+    def terminate_session(
+        self,
+        session: ManagedDbSession,
+        pid: Any = 0,
+        *,
+        mode: str = "terminate",
+        coorname: str = "",
+        node_name: str = "",
+        cancel_only: bool = False,
+        target_id: str = "",
+        target_kind: str = "",
+        session_id: Any = None,
+    ) -> Dict[str, Any]:
+        """终止星环 Inceptor 事务 (ABORT TRANSACTIONS) 或查询 (KILL QUERY)；纯表锁仅作诊断不执行 UNLOCK TABLE."""
+        _ = (mode, coorname, node_name, cancel_only)
+        eff_pid = session_id if (session_id is not None and pid in (0, "", None)) else pid
+        kind = str(target_kind or "").strip().lower()
+        clean_tid = str(target_id or "").strip()
+
+        if kind == "lock" or (
+            not kind
+            and eff_pid in (0, "0", "", None)
+            and (not clean_tid or not clean_tid.isdigit())
+        ):
+            return {
+                "ok": False,
+                "status": "SKIPPED",
+                "diagnostic_only": True,
+                "signaled": False,
+                "executed_sql": "",
+                "error": "",
+                "error_kind": "diagnostic_only",
+                "elapsed_ms": 0,
+                "message": "仅检测到表级锁记录（无关联事务号/查询 ID），请核对关联事务后执行 ABORT TRANSACTIONS 或在 TDH Manager 处理",
+            }
+
+        exec_sql = self.build_terminate_sql(
+            eff_pid,
+            mode=mode,
+            coorname=coorname,
+            target_id=clean_tid,
+            target_kind=kind,
+        )
+        t0 = time.perf_counter()
+        try:
+            session.execute(exec_sql)
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+            return {
+                "ok": True,
+                "status": "KILLED",
+                "diagnostic_only": False,
+                "signaled": True,
+                "executed_sql": exec_sql,
+                "error": "",
+                "error_kind": "",
+                "elapsed_ms": elapsed_ms,
+                "message": f"已执行 {exec_sql}",
+            }
+        except Exception as exc:
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000.0))
+            err_str = str(exc)
+            low = err_str.lower()
+            if any(tok in low for tok in ("no such transaction", "already aborted", "already committed", "not found", "does not exist")):
+                return {
+                    "ok": True,
+                    "status": "GONE",
+                    "diagnostic_only": False,
+                    "signaled": False,
+                    "executed_sql": exec_sql,
+                    "error": "",
+                    "error_kind": "",
+                    "elapsed_ms": elapsed_ms,
+                    "message": "目标事务或查询已自行结束",
+                }
+            if any(tok in low for tok in ("permission", "privilege", "access denied", "not authorized", "not allowed", "权限")):
+                err_kind = "permission_denied"
+            elif is_transport_broken_error(exc) or getattr(session, "is_broken", False):
+                err_kind = "transport_broken"
+            else:
+                err_kind = "error"
+            return {
+                "ok": False,
+                "status": "FAILED",
+                "diagnostic_only": False,
+                "signaled": False,
+                "executed_sql": exec_sql,
+                "error": err_str,
+                "error_kind": err_kind,
+                "elapsed_ms": elapsed_ms,
+                "message": err_str,
+            }

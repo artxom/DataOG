@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import inspect
 import re
 import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .. import concurrency as _concurrency_mod
+from .. import db_session as _db_session_mod
 from ..audit import AuditService
 from ..concurrency import (
     DEFAULT_CONCURRENCY,
@@ -55,7 +58,359 @@ from .base import BaseTool, ToolCategory, ToolDescriptor
 _VALID_MODES = frozenset({"direct_sync", "extract_only", "restore_snapshot"})
 _VALID_EXISTING_POLICIES = frozenset({"backup_rebuild", "skip_existing", "rebuild_no_data"})
 _VALID_RESTORE_ERROR_POLICIES = frozenset({"rollback", "keep_backup"})
+_INCEPTOR_DB_TYPES = frozenset({"INCEPTOR", "ARGODB"})
 _BACKUP_NAME_IN_MSG_RE = re.compile(r"备份为\s*\[([^\]]+)\]")
+_TRANSPORT_ERR_FALLBACK_RE = re.compile(
+    r"(?:timed\s*out|timeout|broken\s*pipe|connection\s*reset|eof\b|unexpected\s*eof|"
+    r"socket\s*(?:closed|error|timeout)|thrift|transport|seq_?id|invalid\s*session|"
+    r"session\s*(?:closed|expired|invalid)|connection\s*(?:closed|lost|aborted|refused))",
+    re.IGNORECASE,
+)
+
+
+def _is_transport_broken_exc(exc: Optional[BaseException]) -> bool:
+    """判断异常（含 __cause__/__context__ 链）是否表明底层数据库连接/Thrift 通道已断开或失步."""
+    cur: Optional[BaseException] = exc
+    seen: set[int] = set()
+    fn = getattr(_db_session_mod, "is_transport_broken_error", None)
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if callable(fn):
+            try:
+                if bool(fn(cur)):
+                    return True
+            except Exception:
+                pass
+        if isinstance(cur, (TimeoutError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, EOFError, OSError)):
+            return True
+        if _TRANSPORT_ERR_FALLBACK_RE.search(str(cur) or ""):
+            return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
+def _resolve_ddl_timeout_sec(db_type: str, options: Optional[Dict[str, Any]], *, writable: bool) -> int:
+    """按方言与显式选项解析 DDL 同步语句超时（秒）：
+    - options.timeout_sec > 0：直接采用用户显式值（10..3600s）；
+    - options.timeout_sec == 0（方言自动）：
+      * Inceptor / ArgoDB：可写 600s / 只读 180s（严禁再被 lock_timeout*6 夹死在 60s）；
+      * DWS / PostgreSQL / SQLite：严格保持原行为（可写 max(60, lock_timeout_sec*6) / 只读 60s）。
+    """
+    opts = options or {}
+    req = int(opts.get("timeout_sec") or 0)
+    if req > 0:
+        return max(10, min(3600, req))
+    norm_db = str(db_type or "").strip().upper()
+    if norm_db in _INCEPTOR_DB_TYPES:
+        return 600 if writable else 180
+    if writable:
+        lock_to = max(1, int(opts.get("lock_timeout_sec") or 5))
+        return max(60, lock_to * 6)
+    return 60
+
+
+def _open_ddl_session(
+    ctx: Any,
+    connection_id: str,
+    *,
+    writable: bool,
+    timeout_sec: int,
+    supports_savepoint: bool = True,
+    run_handle: Any = None,
+    cancel_event: Any = None,
+    progress_cb: Optional[Callable[..., None]] = None,
+) -> Any:
+    """安全调用 open_readonly_session / open_writable_session，向后兼容不同参数签名与单测桩."""
+    fn = open_writable_session if writable else open_readonly_session
+    kwargs: Dict[str, Any] = {"timeout_sec": int(timeout_sec)}
+    if writable:
+        kwargs["supports_savepoint"] = bool(supports_savepoint)
+    try:
+        sig_params = inspect.signature(fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+    except Exception:
+        sig_params = {}
+        has_var_kw = True
+
+    if run_handle is not None and (has_var_kw or "run_handle" in sig_params):
+        kwargs["run_handle"] = run_handle
+    if cancel_event is not None and (has_var_kw or "cancel_event" in sig_params):
+        kwargs["cancel_event"] = cancel_event
+    if progress_cb is not None and (has_var_kw or "progress_cb" in sig_params):
+        kwargs["progress_cb"] = progress_cb
+    return fn(ctx, connection_id, **kwargs)
+
+
+def _normalize_col_type_for_diff(raw_type: str) -> str:
+    """将数据库列类型归一化为可比较基元，避免同义词（如 int4 vs integer / varchar vs character varying）误报."""
+    t = re.sub(r"\s+", " ", str(raw_type or "").strip().lower())
+    if not t:
+        return ""
+    t = re.sub(r"\bcharacter\s+varying\b", "varchar", t)
+    t = re.sub(r"\bvarchar2\b", "varchar", t)
+    t = re.sub(r"\bnvarchar2?\b", "varchar", t)
+    t = re.sub(r"\bcharacter\b", "char", t)
+    t = re.sub(r"\bdouble\s+precision\b", "double", t)
+    t = re.sub(r"\bfloat8\b", "double", t)
+    t = re.sub(r"\bfloat4\b", "real", t)
+    t = re.sub(r"\bint8\b", "bigint", t)
+    t = re.sub(r"\bint4\b", "int", t)
+    t = re.sub(r"\binteger\b", "int", t)
+    t = re.sub(r"\bint2\b", "smallint", t)
+    t = re.sub(r"\bboolean\b", "bool", t)
+    t = re.sub(r"\bnumeric\b", "decimal", t)
+    t = re.sub(r"\btimestamp\s+without\s+time\s+zone\b", "timestamp", t)
+    t = re.sub(r"\s*\(\s*", "(", t)
+    t = re.sub(r"\s*,\s*", ",", t)
+    t = re.sub(r"\s*\)", ")", t)
+    return t
+
+
+def _split_top_level_ddl_items(body: str) -> List[str]:
+    """按顶层逗号拆分 CREATE TABLE 列定义体（跳过引号与嵌套圆括号/尖括号）."""
+    parts: List[str] = []
+    buf: List[str] = []
+    p_depth = 0
+    a_depth = 0
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_sq:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(body[i + 1])
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and body[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            buf.append(ch)
+            if ch == '"':
+                if i + 1 < n and body[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if in_bt:
+            buf.append(ch)
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch == "`":
+            in_bt = True
+        elif ch == "(":
+            p_depth += 1
+        elif ch == ")" and p_depth > 0:
+            p_depth -= 1
+        elif ch == "<":
+            a_depth += 1
+        elif ch == ">" and a_depth > 0:
+            a_depth -= 1
+        elif ch == "," and p_depth == 0 and a_depth == 0:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_paren_block(text: str, open_pos: int) -> Tuple[str, int]:
+    """提取从 open_pos ('(') 到匹配 ')' 之间的内容，返回 (inner, close_pos)."""
+    if open_pos < 0 or open_pos >= len(text) or text[open_pos] != "(":
+        return ("", -1)
+    depth = 0
+    in_sq = False
+    in_dq = False
+    in_bt = False
+    i = open_pos
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if in_bt:
+            if ch == "`":
+                in_bt = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        elif ch == "`":
+            in_bt = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return (text[open_pos + 1 : i], i)
+        i += 1
+    return ("", -1)
+
+
+_DDL_COL_STOP_RE = re.compile(
+    r"\b(?:NOT\s+NULL|NULL|DEFAULT|COMMENT|PRIMARY\s+KEY|UNIQUE|CHECK|REFERENCES|"
+    r"GENERATED|COLLATE|CONSTRAINT|AUTO_INCREMENT|NOT\s+ENFORCED)\b",
+    re.IGNORECASE,
+)
+_DDL_CONSTRAINT_START_RE = re.compile(
+    r"^(?:PRIMARY|UNIQUE|CHECK|FOREIGN|CONSTRAINT|PARTIAL|LIKE|EXCLUDE|INDEX|KEY|SHARD)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_ddl_column_types(ddl_sql: str) -> Dict[str, str]:
+    """从 CREATE TABLE DDL（含 Hive PARTITIONED BY）提取 {col_name_lower: raw_type}."""
+    s = str(ddl_sql or "")
+    m = re.search(
+        r"CREATE\s+(?:(?:UNLOGGED|TEMP|TEMPORARY|EXTERNAL|TRANSACTIONAL|HOLODESK)\s+)*TABLE\s+"
+        r"(?:IF\s+NOT\s+EXISTS\s+)?(?:[^\s(]+)\s*\(",
+        s,
+        re.IGNORECASE,
+    )
+    if not m:
+        return {}
+    body, close_idx = _extract_paren_block(s, m.end() - 1)
+    if close_idx < 0:
+        return {}
+
+    col_types: Dict[str, str] = {}
+
+    def _parse_block(block: str) -> None:
+        for seg in _split_top_level_ddl_items(block):
+            item = re.sub(r"^\s*--[^\n]*\n?", "", seg).strip()
+            if not item or _DDL_CONSTRAINT_START_RE.match(item):
+                continue
+            m_col = re.match(r'^(?:"([^"]+)"|`([^`]+)`|([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_$\u4e00-\u9fff]*))\s+(.+)$', item, re.DOTALL)
+            if not m_col:
+                continue
+            cname = (m_col.group(1) or m_col.group(2) or m_col.group(3) or "").strip()
+            rest = m_col.group(4).strip()
+            m_stop = _DDL_COL_STOP_RE.search(rest)
+            raw_t = rest[: m_stop.start()].strip() if m_stop else rest.strip()
+            raw_t = re.sub(r"\s+", " ", raw_t).rstrip(",")
+            if cname and raw_t:
+                col_types[cname.lower()] = raw_t
+
+    _parse_block(body)
+    tail = s[close_idx + 1 :]
+    m_pb = re.search(
+        r"\bPARTITIONED\s+BY\s+(?:(?:SINGLE\s+VALUE|VALUE|RANGE|LIST)\s*)?\(",
+        tail,
+        re.IGNORECASE,
+    )
+    if m_pb:
+        p_body, _ = _extract_paren_block(tail, m_pb.end() - 1)
+        if p_body:
+            _parse_block(p_body)
+    return col_types
+
+
+def _detect_ddl_storage_engine_hint(ddl_sql: str, explicit_storage: str = "") -> str:
+    """提取用于 Step 2 差异比对的归一化存储引擎标签（空串表示未知）."""
+    raw_exp = str(explicit_storage or "").strip().upper()
+    if raw_exp:
+        if "HOLODESK" in raw_exp or "ARGODB" in raw_exp:
+            return "HOLODESK"
+        if "HYPERDRIVE" in raw_exp:
+            return "HYPERDRIVE"
+        if "HYPERBASE" in raw_exp:
+            return "HYPERBASE"
+        if "ORC" in raw_exp and "ACID" in raw_exp:
+            return "ORC_ACID"
+        if "ORC" in raw_exp:
+            return "ORC"
+        if "PARQUET" in raw_exp:
+            return "PARQUET"
+        if "列存" in raw_exp or "COLUMN" in raw_exp:
+            return "COLUMN"
+        if "行存" in raw_exp or "ROW" in raw_exp:
+            return "ROW"
+    low = str(ddl_sql or "").lower()
+    if not low.strip():
+        return ""
+    if "stored as holodesk" in low or "holodeskstoragehandler" in low or "create holodesk table" in low:
+        return "HOLODESK"
+    if "stored as hyperdrive" in low or "hyperdrivestoragehandler" in low:
+        return "HYPERDRIVE"
+    if "stored as hyperbase" in low or "hyperbasestoragehandler" in low:
+        return "HYPERBASE"
+    is_txn = bool(re.search(r"['\"]transactional['\"]\s*=\s*['\"]true['\"]", low)) or "create transactional table" in low
+    if "stored as orc" in low or "orcinputformat" in low or "acidoutputformat" in low or is_txn:
+        return "ORC_ACID" if is_txn else "ORC"
+    if "stored as parquet" in low or "parquetinputformat" in low:
+        return "PARQUET"
+    if re.search(r"\borientation\s*=\s*column\b", low):
+        return "COLUMN"
+    if re.search(r"\borientation\s*=\s*row\b", low):
+        return "ROW"
+    return ""
+
+
+def _extract_ddl_partition_keys_hint(ddl_sql: str) -> List[str]:
+    """从 CREATE TABLE DDL 中提取归一化分区键名列表（未分区返回空列表）."""
+    s = str(ddl_sql or "")
+    m = re.search(
+        r"\bPARTITION(?:ED)?\s+BY\s+(?:(?:SINGLE\s+VALUE|VALUE|RANGE|LIST|HASH)\s*)?\(",
+        s,
+        re.IGNORECASE,
+    )
+    if not m:
+        return []
+    inner, _ = _extract_paren_block(s, m.end() - 1)
+    if not inner:
+        return []
+    keys: List[str] = []
+    for seg in _split_top_level_ddl_items(inner):
+        tok = seg.strip()
+        if not tok:
+            continue
+        first = tok.split()[0].strip('"`').strip()
+        if first and first.lower() not in [k.lower() for k in keys]:
+            keys.append(first)
+    return keys
 
 
 def _extract_backup_tables_from_audit_detail(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -70,8 +425,8 @@ def _extract_backup_tables_from_audit_detail(detail: Dict[str, Any]) -> List[Dic
     for raw in snap.get("backup_tables") or []:
         if not isinstance(raw, dict):
             continue
-        sch = str(raw.get("schema_name") or "").strip().strip('"')
-        tbl = str(raw.get("table_name") or "").strip().strip('"')
+        sch = str(raw.get("schema_name") or "").strip().strip('"').strip("`")
+        tbl = str(raw.get("table_name") or "").strip().strip('"').strip("`")
         if not tbl or not is_ddl_sync_backup_table(tbl) or is_system_schema(sch):
             continue
         key = (sch.lower(), tbl.lower())
@@ -99,9 +454,9 @@ def _extract_backup_tables_from_audit_detail(detail: Dict[str, Any]) -> List[Dic
         m = _BACKUP_NAME_IN_MSG_RE.search(msg)
         if not m:
             continue
-        bak_tbl = str(m.group(1) or "").strip().strip('"')
-        sch = str(it.get("schema_name") or "").strip().strip('"')
-        orig_tbl = str(it.get("table_name") or "").strip().strip('"')
+        bak_tbl = str(m.group(1) or "").strip().strip('"').strip("`")
+        sch = str(it.get("schema_name") or "").strip().strip('"').strip("`")
+        orig_tbl = str(it.get("table_name") or "").strip().strip('"').strip("`")
         if not bak_tbl or not is_ddl_sync_backup_table(bak_tbl) or is_system_schema(sch):
             continue
         key = (sch.lower(), bak_tbl.lower())
@@ -123,6 +478,7 @@ DEFAULT_DDL_SYNC_OPTIONS: Dict[str, Any] = {
     "existing_table_policy": "backup_rebuild",  # backup_rebuild | skip_existing | rebuild_no_data
     "on_restore_error": "rollback",  # rollback | keep_backup
     "lock_timeout_sec": 5,
+    "timeout_sec": 0,  # 0 = 方言自动（DWS/PG 沿用 max(60, lock_timeout*6)，Inceptor 默认 600s）
     "target_schema_override": "",
     "include_indexes": True,
     "include_comments": True,
@@ -197,7 +553,8 @@ def _merge_options(raw_opts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     merged["on_restore_error"] = re_pol
 
     merged["lock_timeout_sec"] = max(1, min(300, int(merged.get("lock_timeout_sec") or 5)))
-    merged["target_schema_override"] = str(merged.get("target_schema_override") or "").strip().strip('"')
+    merged["timeout_sec"] = max(0, min(3600, int(merged.get("timeout_sec") or 0)))
+    merged["target_schema_override"] = str(merged.get("target_schema_override") or "").strip().strip('"').strip("`")
     merged["include_indexes"] = bool(merged.get("include_indexes", True))
     merged["include_comments"] = bool(merged.get("include_comments", True))
     merged["include_foreign_keys"] = bool(merged.get("include_foreign_keys", True))
@@ -629,7 +986,7 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.3.1",
+            version="1.4.0",
             summary=(
                 "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS / 星环 Inceptor / ArgoDB 跨库直连同步与离线快照搬迁、"
                 "目标缺表自动新建、63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"
@@ -702,7 +1059,25 @@ class DdlSyncTool(BaseTool):
                 return True
             return bool(cancel_check and cancel_check())
 
-        with open_readonly_session(ctx, source_connection_id, timeout_sec=60, run_handle=run_handle) as sess:
+        src_ro_timeout = _resolve_ddl_timeout_sec(src_snap["db_type"], options, writable=False)
+        ext_cancel_ev = getattr(run_handle, "cancel_event", None) if run_handle is not None else None
+
+        def _ext_session_hb(*_args: Any, **_kwargs: Any) -> None:
+            if run_handle is not None:
+                try:
+                    run_handle.touch()
+                except Exception:
+                    pass
+
+        with _open_ddl_session(
+            ctx,
+            source_connection_id,
+            writable=False,
+            timeout_sec=src_ro_timeout,
+            run_handle=run_handle,
+            cancel_event=ext_cancel_ev,
+            progress_cb=_ext_session_hb if run_handle is not None else None,
+        ) as sess:
             src_dialect.probe_runtime_mode(sess)
             src_env = src_dialect.probe_ddl_env(sess)
             cur_schema = src_dialect.get_current_schema(sess)
@@ -789,7 +1164,15 @@ class DdlSyncTool(BaseTool):
 
         @contextlib.contextmanager
         def _extract_session_factory():
-            with open_readonly_session(ctx, source_connection_id, timeout_sec=60, run_handle=run_handle) as w_sess:
+            with _open_ddl_session(
+                ctx,
+                source_connection_id,
+                writable=False,
+                timeout_sec=src_ro_timeout,
+                run_handle=run_handle,
+                cancel_event=ext_cancel_ev,
+                progress_cb=_ext_session_hb if run_handle is not None else None,
+            ) as w_sess:
                 w_dialect = create_dialect_adapter(
                     src_snap["db_type"],
                     default_schema=src_snap["default_schema"],
@@ -1094,7 +1477,9 @@ class DdlSyncTool(BaseTool):
                     f"来源与目标均为「{src_snap.get('connection_name') or src_conn_id}」，且未在该库找到匹配物理表（请确认是否需将来源数据源切回原库）：{', '.join(unmatched_rules[:8])}"
                 )
 
-        with open_readonly_session(ctx, tgt_conn_id, timeout_sec=60) as tgt_sess:
+        tgt_ro_timeout = _resolve_ddl_timeout_sec(tgt_snap["db_type"], options, writable=False)
+
+        with _open_ddl_session(ctx, tgt_conn_id, writable=False, timeout_sec=tgt_ro_timeout) as tgt_sess:
             tgt_dialect.probe_runtime_mode(tgt_sess)
             tgt_env = tgt_dialect.probe_ddl_env(tgt_sess)
             tgt_default_schema = tgt_dialect.get_current_schema(tgt_sess) or tgt_snap["default_schema"] or "public"
@@ -1145,7 +1530,7 @@ class DdlSyncTool(BaseTool):
         if source_items:
             @contextlib.contextmanager
             def _plan_tgt_session_factory():
-                with open_readonly_session(ctx, tgt_conn_id, timeout_sec=60) as w_sess:
+                with _open_ddl_session(ctx, tgt_conn_id, writable=False, timeout_sec=tgt_ro_timeout) as w_sess:
                     w_dialect = create_dialect_adapter(
                         tgt_snap["db_type"],
                         default_schema=tgt_snap["default_schema"],
@@ -1239,14 +1624,82 @@ class DdlSyncTool(BaseTool):
                         action = "BACKUP_REBUILD"
                         status = "READY"
                         bucket = "rebuild"
-                        # 列差异对比：检测原表列在新 DDL 中是否消失
+                        # 列差异对比：检测原表列在新 DDL 中是否消失及数据类型变更
                         incoming_cols = {c.lower() for c in (it.get("columns") or extract_ddl_column_names(san.preview_sql))}
-                        old_cols = [str(c["name"]) for c in (tgt_info.get("columns") or [])]
+                        old_col_objs = list(tgt_info.get("columns") or [])
+                        old_cols = [str(c["name"]) for c in old_col_objs if isinstance(c, dict) and c.get("name")]
                         if incoming_cols and old_cols:
                             dropped = [c for c in old_cols if c.lower() not in incoming_cols]
                             if dropped:
                                 sample_drop = ", ".join(dropped[:4]) + ("…" if len(dropped) > 4 else "")
                                 t_warnings.append(f"原表 {len(dropped)} 列不在新结构中（{sample_drop}），数据仅保留于备份表")
+
+                        new_col_types = _extract_ddl_column_types(san.preview_sql)
+                        if new_col_types and old_col_objs:
+                            changed_types: List[str] = []
+                            for c_obj in old_col_objs:
+                                if not isinstance(c_obj, dict):
+                                    continue
+                                cname = str(c_obj.get("name") or "").strip()
+                                old_t = str(
+                                    c_obj.get("data_type") or c_obj.get("type") or c_obj.get("raw_type") or ""
+                                ).strip()
+                                new_t = new_col_types.get(cname.lower(), "")
+                                if not cname or not old_t or not new_t:
+                                    continue
+                                if _normalize_col_type_for_diff(old_t) != _normalize_col_type_for_diff(new_t):
+                                    changed_types.append(f"{cname}: {old_t}→{new_t}")
+                            if changed_types:
+                                sample_chg = ", ".join(changed_types[:3]) + ("…" if len(changed_types) > 3 else "")
+                                if tgt_dialect_id in _INCEPTOR_DB_TYPES:
+                                    t_warnings.append(
+                                        f"检测到 {len(changed_types)} 列类型变更（{sample_chg}）："
+                                        f"Inceptor/ArgoDB 回插 CAST 无法转换的值将静默置为 NULL，请核对精度"
+                                    )
+                                else:
+                                    t_warnings.append(
+                                        f"检测到 {len(changed_types)} 列类型变更（{sample_chg}）："
+                                        f"回插将尝试类型转换，不兼容数据可能触发回插异常"
+                                    )
+
+                    if action in ("BACKUP_REBUILD", "BACKUP_REBUILD_NO_DATA"):
+                        tgt_raw_ddl = str(tgt_info.get("raw_ddl") or tgt_info.get("ddl_content") or "")
+                        tgt_storage_hint = str(tgt_info.get("storage_type") or tgt_info.get("storage_engine") or "")
+                        tgt_part_meta_raw = tgt_info.get("partition_keys") or tgt_info.get("part_keys")
+                        if not tgt_raw_ddl and not tgt_storage_hint and w_dialect.capabilities.supports_ddl_extract:
+                            try:
+                                tgt_ext = w_dialect.extract_table_ddl(w_sess, eff_tgt_sch, tbl, env=tgt_env)
+                                if isinstance(tgt_ext, dict):
+                                    tgt_raw_ddl = str(tgt_ext.get("ddl_content") or "")
+                                    tgt_storage_hint = str(tgt_ext.get("storage_type") or "")
+                            except Exception:
+                                pass
+
+                        # 存储引擎变更预警
+                        old_eng = _detect_ddl_storage_engine_hint(tgt_raw_ddl, tgt_storage_hint)
+                        new_eng = _detect_ddl_storage_engine_hint(
+                            san.preview_sql,
+                            str(it.get("storage_type") or ""),
+                        )
+                        if old_eng and new_eng and old_eng != new_eng:
+                            t_warnings.append(f"目标表存储引擎将由 [{old_eng}] 变更为 [{new_eng}]")
+
+                        # 分区键变更预警
+                        old_has_part_meta = bool(tgt_raw_ddl) or any(
+                            k in tgt_info for k in ("partition_keys", "part_keys", "is_partitioned")
+                        )
+                        if old_has_part_meta:
+                            if isinstance(tgt_part_meta_raw, (list, tuple)):
+                                old_pkeys = [str(k).strip('"`') for k in tgt_part_meta_raw if str(k).strip()]
+                            else:
+                                old_pkeys = _extract_ddl_partition_keys_hint(tgt_raw_ddl)
+                            new_pkeys = _extract_ddl_partition_keys_hint(san.preview_sql)
+                            if [k.lower() for k in old_pkeys] != [k.lower() for k in new_pkeys]:
+                                old_p_desc = ", ".join(old_pkeys) if old_pkeys else "非分区"
+                                new_p_desc = ", ".join(new_pkeys) if new_pkeys else "非分区"
+                                t_warnings.append(
+                                    f"分区键发生变更（原: {old_p_desc} → 新: {new_p_desc}），重建回插时请确认分区覆盖与动态分区配置"
+                                )
                 else:
                     action = "CREATE_NEW"
                     status = "READY"
@@ -1955,12 +2408,44 @@ class DdlSyncTool(BaseTool):
             tgt_sql_compat = ""
             tgt_server_ver = ""
 
-            with open_writable_session(
+            tgt_rw_timeout = _resolve_ddl_timeout_sec(tgt_snap["db_type"], options, writable=True)
+
+            def _make_session_progress_cb(stage_hint: str = "") -> Callable[..., None]:
+                def _on_sess_progress(*args: Any, **kwargs: Any) -> None:
+                    guard.touch()
+                    payload = args[0] if (args and isinstance(args[0], dict)) else None
+                    if payload is not None:
+                        state_txt = str(payload.get("state") or payload.get("stage") or payload.get("detail") or "").strip()
+                        elapsed_s = payload.get("elapsed_sec")
+                    else:
+                        state_txt = str(kwargs.get("state") or (args[0] if args else "") or "").strip()
+                        elapsed_s = kwargs.get("elapsed_sec")
+                        if elapsed_s is None and len(args) >= 2:
+                            elapsed_s = args[1]
+                    if state_txt or elapsed_s is not None:
+                        parts = [stage_hint] if stage_hint else []
+                        if state_txt:
+                            parts.append(state_txt)
+                        if elapsed_s is not None:
+                            try:
+                                parts.append(f"{int(float(elapsed_s))}s")
+                            except Exception:
+                                pass
+                        DDL_SYNC_PROGRESS_STORE.update(
+                            prog_key,
+                            active_stage=" · ".join(parts) if parts else None,
+                        )
+                return _on_sess_progress
+
+            with _open_ddl_session(
                 ctx,
                 tgt_conn_id,
-                timeout_sec=max(60, options["lock_timeout_sec"] * 6),
+                writable=True,
+                timeout_sec=tgt_rw_timeout,
                 supports_savepoint=tgt_dialect.capabilities.supports_savepoint,
                 run_handle=guard.handle,
+                cancel_event=guard.handle.cancel_event,
+                progress_cb=_make_session_progress_cb("预探查"),
             ) as pre_sess:
                 tgt_dialect.probe_runtime_mode(pre_sess)
                 tgt_env = tgt_dialect.probe_ddl_env(pre_sess)
@@ -2052,12 +2537,15 @@ class DdlSyncTool(BaseTool):
 
             @contextlib.contextmanager
             def _writable_worker_session_factory():
-                with open_writable_session(
+                with _open_ddl_session(
                     ctx,
                     tgt_conn_id,
-                    timeout_sec=max(60, options["lock_timeout_sec"] * 6),
+                    writable=True,
+                    timeout_sec=tgt_rw_timeout,
                     supports_savepoint=tgt_dialect.capabilities.supports_savepoint,
                     run_handle=guard.handle,
+                    cancel_event=guard.handle.cancel_event,
+                    progress_cb=_make_session_progress_cb("执行中"),
                 ) as w_sess:
                     w_dialect = create_dialect_adapter(
                         tgt_snap["db_type"],
@@ -2399,8 +2887,12 @@ class DdlSyncTool(BaseTool):
                                         backup_name,
                                         env=tgt_env,
                                     )
-                                restored_rows = int(rest.get("restored_rows") or 0)
+                                raw_restored = int(
+                                    rest.get("restored_rows") if rest.get("restored_rows") is not None else 0
+                                )
+                                restored_rows = max(0, raw_restored)
                                 executed_sqls.extend(rest.get("executed_sqls") or [])
+                                rest_warns = [str(w).strip() for w in (rest.get("warnings") or []) if str(w).strip()]
                                 if int(rest.get("common_col_count") or 0) > 0:
                                     restored_tbl_flag = 1
                                     seq_note = (
@@ -2408,12 +2900,18 @@ class DdlSyncTool(BaseTool):
                                         if rest.get("resynced_sequences")
                                         else ""
                                     )
-                                    restore_note = f"，已回插 {restored_rows} 行（匹配 {rest['common_col_count']} 列{seq_note}）"
+                                    if raw_restored < 0:
+                                        warn_tail = f"（{rest_warns[0]}）" if rest_warns else "（行数复核超时/受限）"
+                                        restore_note = f"，已完成回插{warn_tail}（匹配 {rest['common_col_count']} 列{seq_note}）"
+                                    else:
+                                        restore_note = f"，已回插 {restored_rows} 行（匹配 {rest['common_col_count']} 列{seq_note}）"
                                 else:
                                     restore_note = "，新旧表无同名字段，未回插数据"
                             except Exception as rest_exc:
                                 if options["on_restore_error"] == "rollback":
-                                    raise RuntimeError(f"数据回插失败并已整表原子回滚: {rest_exc}") from rest_exc
+                                    if w_use_tx:
+                                        raise RuntimeError(f"数据回插失败并已整表原子回滚: {rest_exc}") from rest_exc
+                                    raise RuntimeError(f"数据回插失败: {rest_exc}") from rest_exc
                                 table_status = "PARTIAL"
                                 restore_note = f"，但数据回插失败({rest_exc})，原数据安全保留在备份表 [{backup_name}]"
 
@@ -2500,18 +2998,130 @@ class DdlSyncTool(BaseTool):
                             pass
                     elif bak_info is not None and options["on_restore_error"] == "rollback" and backup_name:
                         # 非事务 DDL 方言（如 Inceptor/ArgoDB）补偿回滚：清理半成品新表并将备份表还原回原名
-                        try:
-                            b_sch = str(bak_info.get("backup_schema") or act_sch or eff_sch)
-                            new_fq_rb = w_dialect.format_fq_table(act_sch or eff_sch, tbl)
-                            bak_fq_rb = w_dialect.format_fq_table(b_sch, backup_name)
-                            drop_rb = f"DROP TABLE IF EXISTS {new_fq_rb}"
-                            ren_rb = f"ALTER TABLE {bak_fq_rb} RENAME TO {new_fq_rb}"
-                            w_sess.execute(drop_rb)
-                            w_sess.execute(ren_rb)
-                            executed_sqls.extend([drop_rb, ren_rb])
+                        # 若底层 Thrift/JDBC 通道已因超时或断连损坏，自动重连干净会话执行补偿并写入明确审计记录
+                        rb_t0 = time.perf_counter()
+                        b_sch = str(bak_info.get("backup_schema") or act_sch or eff_sch)
+                        new_fq_rb = w_dialect.format_fq_table(act_sch or eff_sch, tbl)
+                        bak_fq_rb = w_dialect.format_fq_table(b_sch, backup_name)
+                        drop_rb = f"DROP TABLE IF EXISTS {new_fq_rb}"
+                        ren_rb = f"ALTER TABLE {bak_fq_rb} RENAME TO {new_fq_rb}"
+                        rb_sqls: List[str] = []
+                        rb_ok = False
+                        rb_err = ""
+                        rb_reconnected = False
+
+                        exc_broken = _is_transport_broken_exc(exc)
+                        exc_cancelled = (
+                            bool(guard.handle.cancel_event.is_set())
+                            or bool(guard.handle.reclaimed)
+                            or bool(getattr(w_sess, "interrupted", False))
+                            or isinstance(exc, InterruptedError)
+                            or isinstance(getattr(exc, "__cause__", None), InterruptedError)
+                            or isinstance(getattr(exc, "__context__", None), InterruptedError)
+                        )
+                        if (exc_broken or exc_cancelled) and callable(getattr(w_sess, "mark_broken", None)):
+                            try:
+                                w_sess.mark_broken(exc)
+                            except Exception:
+                                pass
+
+                        def _run_rb_on(target_sess: Any) -> None:
+                            target_sess.execute(drop_rb)
+                            rb_sqls.append(drop_rb)
+                            target_sess.execute(ren_rb)
+                            rb_sqls.append(ren_rb)
+
+                        sess_broken = bool(getattr(w_sess, "is_broken", False)) or exc_broken or exc_cancelled
+                        if not sess_broken:
+                            try:
+                                _run_rb_on(w_sess)
+                                rb_ok = True
+                            except Exception as rb_exc1:
+                                rb_err = str(rb_exc1)
+                                if (
+                                    _is_transport_broken_exc(rb_exc1)
+                                    or isinstance(rb_exc1, InterruptedError)
+                                    or bool(getattr(w_sess, "is_broken", False))
+                                    or bool(guard.handle.cancel_event.is_set())
+                                ):
+                                    sess_broken = True
+                                    if callable(getattr(w_sess, "mark_broken", None)):
+                                        try:
+                                            w_sess.mark_broken(rb_exc1)
+                                        except Exception:
+                                            pass
+
+                        if not rb_ok and sess_broken:
+                            rb_reconnected = True
+                            rb_sqls.clear()
+                            rb_timeout = min(120, int(tgt_rw_timeout or 120))
+                            # 若当前任务已处于取消态，严禁复用绑定了已置位 cancel_event 的 worker_local.reconnect_session()，
+                            # 必须打开独立非取消会话（未置位的 threading.Event）保证 DROP + RENAME 补偿原子完成，绝不遗留生产表为 _bak_
+                            reconnected_sess: Any = None
+                            if not exc_cancelled and not guard.handle.cancel_event.is_set():
+                                wl_obj = getattr(_concurrency_mod, "WORKER_LOCAL", None) or getattr(
+                                    _concurrency_mod, "worker_local", None
+                                )
+                                reconnect_fn = getattr(wl_obj, "reconnect_session", None) if wl_obj is not None else None
+                                if callable(reconnect_fn):
+                                    try:
+                                        fresh_pair = reconnect_fn()
+                                        if isinstance(fresh_pair, tuple) and fresh_pair:
+                                            reconnected_sess = fresh_pair[0]
+                                        elif fresh_pair is not None:
+                                            reconnected_sess = fresh_pair
+                                    except Exception as rec_exc:
+                                        rb_err = str(rec_exc)
+                            if reconnected_sess is not None:
+                                try:
+                                    _run_rb_on(reconnected_sess)
+                                    rb_ok = True
+                                    rb_err = ""
+                                except Exception as rb_exc2:
+                                    rb_err = str(rb_exc2)
+                            if not rb_ok:
+                                rb_sqls.clear()
+                                try:
+                                    with _open_ddl_session(
+                                        ctx,
+                                        tgt_conn_id,
+                                        writable=True,
+                                        timeout_sec=rb_timeout,
+                                        supports_savepoint=False,
+                                        run_handle=None,
+                                        cancel_event=threading.Event(),
+                                        progress_cb=_make_session_progress_cb("补偿回滚"),
+                                    ) as fresh_rb_sess:
+                                        _run_rb_on(fresh_rb_sess)
+                                    rb_ok = True
+                                    rb_err = ""
+                                except Exception as rb_exc3:
+                                    rb_err = str(rb_exc3)
+
+                        rb_dur_ms = int(round((time.perf_counter() - rb_t0) * 1000.0))
+                        executed_sqls.extend(rb_sqls)
+                        rb_audit_msg = (
+                            f"已通过{'重连新会话' if rb_reconnected else '当前会话'}清理半成品新表并将备份表 [{backup_name}] 还原为原表"
+                            if rb_ok
+                            else f"补偿回滚失败（{rb_err}），原表备份保留为 [{backup_name}]，请人工核查并执行 RENAME 恢复"
+                        )
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=act_sch or eff_sch,
+                            table_name=tbl,
+                            phase="COMPENSATION_ROLLBACK",
+                            action_type="ROLLBACK_RENAME_BACKUP",
+                            status="SUCCESS" if rb_ok else "FAILED",
+                            affected_rows=0,
+                            duration_ms=rb_dur_ms,
+                            executed_sql=";\n".join(rb_sqls) + (";" if rb_sqls else ""),
+                            error_message=rb_audit_msg,
+                        )
+                        if rb_ok:
                             err_str = f"{err_str}（已自动还原原表 {act_sch or eff_sch}.{tbl}）"
-                        except Exception:
-                            err_str = f"{err_str}（原表备份保留为 {backup_name}）"
+                        else:
+                            err_str = f"{err_str}（补偿回滚失败: {rb_err}；原表备份保留为 {backup_name}，请人工核查）"
                     if _check_cancelled():
                         dur_ms = int(round((time.perf_counter() - t_item_start) * 1000.0))
                         audit.append_item(
@@ -2846,7 +3456,8 @@ class DdlSyncTool(BaseTool):
         if not dialect.capabilities.supports_ddl_extract:
             raise ValueError(f"数据源方言 [{dialect.capabilities.display_name}] 暂不支持备份表扫描与清理")
 
-        with open_readonly_session(ctx, eff_conn_id, timeout_sec=60) as sess:
+        list_bak_timeout = _resolve_ddl_timeout_sec(conn_snap["db_type"], {"timeout_sec": 0}, writable=False)
+        with _open_ddl_session(ctx, eff_conn_id, writable=False, timeout_sec=list_bak_timeout) as sess:
             dialect.probe_runtime_mode(sess)
             env = dialect.probe_ddl_env(sess)
             live_items = dialect.list_backup_tables(sess, schema_filter=schema_filter, env=env)
@@ -2972,14 +3583,14 @@ class DdlSyncTool(BaseTool):
         seen: set[Tuple[str, str]] = set()
         for raw in raw_targets:
             if isinstance(raw, dict):
-                sch = str(raw.get("schema_name") or "").strip().strip('"')
-                tbl = str(raw.get("table_name") or "").strip().strip('"')
+                sch = str(raw.get("schema_name") or "").strip().strip('"').strip("`")
+                tbl = str(raw.get("table_name") or "").strip().strip('"').strip("`")
             else:
                 s_raw = str(raw or "").strip()
                 if "." in s_raw:
-                    sch, tbl = [p.strip().strip('"') for p in s_raw.split(".", 1)]
+                    sch, tbl = [p.strip().strip('"').strip("`") for p in s_raw.split(".", 1)]
                 else:
-                    sch, tbl = "", s_raw.strip('"')
+                    sch, tbl = "", s_raw.strip('"').strip("`")
             if not tbl:
                 continue
             if is_system_schema(sch):
@@ -3061,12 +3672,23 @@ class DdlSyncTool(BaseTool):
             detail_lines: List[str] = []
             seq = 0
 
-            with open_writable_session(
+            cleanup_timeout = _resolve_ddl_timeout_sec(
+                conn_snap["db_type"],
+                {
+                    "lock_timeout_sec": lock_timeout_sec,
+                    "timeout_sec": int(params.get("timeout_sec") or 0),
+                },
+                writable=True,
+            )
+            with _open_ddl_session(
                 ctx,
                 conn_id,
-                timeout_sec=max(60, lock_timeout_sec * 6),
+                writable=True,
+                timeout_sec=cleanup_timeout,
                 supports_savepoint=dialect.capabilities.supports_savepoint,
                 run_handle=guard.handle,
+                cancel_event=guard.handle.cancel_event,
+                progress_cb=lambda *_a, **_kw: guard.touch(),
             ) as sess:
                 dialect.probe_runtime_mode(sess)
                 env = dialect.probe_ddl_env(sess)

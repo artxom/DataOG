@@ -32,11 +32,13 @@ class CopyDateOptionsPayload(BaseModel):
     inceptor_write_mode: Literal["auto", "insert_overwrite", "acid_dml"] = Field(default="auto")
     inceptor_txn_type: str = Field(default="", max_length=48)
     commit_mode: Literal["auto", "per_table", "per_day"] = Field(default="auto")
-    verify_rowcount: Literal["auto", "always", "never"] = Field(default="auto")
+    verify_rowcount: Literal["auto", "always", "never", "off"] = Field(default="auto")
     escape_underscore_in_patterns: bool = Field(default=True)
     max_days: int = Field(default=90, ge=1, le=3660)
     timeout_sec: int = Field(default=120, ge=10, le=3600)
     continue_on_error: bool = Field(default=True)
+    retry_transient: bool = Field(default=True)
+    max_retries: int = Field(default=2, ge=0, le=5)
     concurrency: int = Field(default=DEFAULT_CONCURRENCY, ge=MIN_CONCURRENCY, le=MAX_CONCURRENCY)
 
 
@@ -97,7 +99,9 @@ class KillLockOptionsPayload(BaseModel):
 
 class KillLockSessionTargetPayload(BaseModel):
     coorname: str = Field(default="", max_length=64)
-    pid: int = Field(..., ge=1)
+    pid: int = Field(default=0, ge=0)
+    target_id: str = Field(default="", max_length=160)
+    target_kind: str = Field(default="", max_length=32)
     usename: str = Field(default="", max_length=128)
     client_ip: str = Field(default="local", max_length=128)
     state: str = Field(default="", max_length=64)
@@ -119,6 +123,7 @@ class DdlSyncOptionsPayload(BaseModel):
     )
     on_restore_error: Literal["rollback", "keep_backup"] = Field(default="rollback")
     lock_timeout_sec: int = Field(default=5, ge=1, le=300)
+    timeout_sec: int = Field(default=0, ge=0, le=3600)
     target_schema_override: str = Field(default="", max_length=128)
     include_indexes: bool = Field(default=True)
     include_comments: bool = Field(default=True)

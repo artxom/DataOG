@@ -29,6 +29,22 @@ const DEFAULT_CONCURRENCY = 4;
 const MIN_CONCURRENCY = 1;
 const MAX_CONCURRENCY = 16;
 const MAX_WORKER_CHIPS = 6;
+const INCEPTOR_DB_TYPES = new Set([
+  "INCEPTOR",
+  "ARGODB",
+  "TRANSWARP_INCEPTOR",
+  "TDH",
+  "HOLODESK",
+  "HIVE",
+]);
+const POLL_BACKOFF_DELAYS_MS = [400, 1000, 2000, 4000, 5000];
+
+function isInceptorConnection(conn) {
+  if (!conn) return false;
+  const db = String(conn.db_type || "").trim().toUpperCase().replace(/[-\s]+/g, "_");
+  const did = String(conn.dialect?.dialect_id || "").trim().toUpperCase();
+  return INCEPTOR_DB_TYPES.has(db) || INCEPTOR_DB_TYPES.has(did);
+}
 
 function normalizeConcurrency(raw, fallback = DEFAULT_CONCURRENCY) {
   const n = Number(raw);
@@ -95,6 +111,7 @@ function defaultDdlOptions() {
     existing_table_policy: "backup_rebuild", // backup_rebuild | skip_existing | rebuild_no_data
     on_restore_error: "rollback", // rollback | keep_backup
     lock_timeout_sec: 5,
+    timeout_sec: 0, // 0 = auto (DWS: max(60, lock_timeout_sec*6), Inceptor: 600)
     concurrency: DEFAULT_CONCURRENCY,
     target_schema_override: "",
     include_indexes: true,
@@ -175,6 +192,8 @@ export class DdlSyncPanel {
 
     this.liveProgress = null;
     this._activeTaskId = "";
+    this.activeRunId = "";
+    this._execContext = null;
     this._activeAbortCtrl = null;
     this._teardownAbortedTaskId = "";
     this._onPageHide = () => {
@@ -182,9 +201,12 @@ export class DdlSyncPanel {
     };
     this._pollTimer = null;
     this._pollInFlight = false;
+    this._pollFailCount = 0;
     this._elapsedTimer = null;
     this._aiDiagCache = new Map();
     this._aiPlanCache = new WeakMap();
+    this._userTouchedOptions = new Set();
+    this._lastDefaultedTargetKey = "";
   }
 
   _attachPageHideGuard() {
@@ -225,11 +247,32 @@ export class DdlSyncPanel {
   }
 
   _stopProgressPolling() {
-    clearInterval(this._pollTimer);
+    clearTimeout(this._pollTimer);
     clearInterval(this._elapsedTimer);
     this._pollTimer = null;
     this._elapsedTimer = null;
     this._pollInFlight = false;
+  }
+
+  _isInceptorConn(conn) {
+    return isInceptorConnection(conn);
+  }
+
+  _effectiveDialectConn() {
+    return this.form.mode === "extract_only" ? this._activeConnection() : this._targetConnection();
+  }
+
+  _applyDialectSmartDefaults() {
+    const effConn = this._effectiveDialectConn();
+    if (!effConn) return;
+    const isInc = this._isInceptorConn(effConn);
+    if (!this._userTouchedOptions.has("concurrency")) {
+      this.form.options.concurrency = isInc ? 2 : DEFAULT_CONCURRENCY;
+    }
+    if (!this._userTouchedOptions.has("timeout_sec")) {
+      this.form.options.timeout_sec = isInc ? 600 : 0;
+    }
+    this._lastDefaultedTargetKey = `${this.form.mode}:${effConn.connection_id}`;
   }
 
   _syncPlanBtnDom() {
@@ -301,6 +344,7 @@ export class DdlSyncPanel {
       : [];
     this.planResult = null;
     this.selectedPlanKeys.clear();
+    this._applyDialectSmartDefaults();
     if (this.step === 2) this._setStep(1);
     if (syncHost) {
       this.onSelectConnection(connId, { syncTablesFromTree: false, fromDdlPanel: true });
@@ -327,6 +371,7 @@ export class DdlSyncPanel {
     }
     this.planResult = null;
     this.selectedPlanKeys.clear();
+    this._applyDialectSmartDefaults();
     if (this.step === 2) this._setStep(1);
     this.render();
   }
@@ -343,6 +388,7 @@ export class DdlSyncPanel {
     }
     this.planResult = null;
     this.selectedPlanKeys.clear();
+    this._applyDialectSmartDefaults();
     this._setStep(1);
     this.onSelectConnection(tgtId, { syncTablesFromTree: false, fromDdlPanel: true });
     this.render();
@@ -367,19 +413,33 @@ export class DdlSyncPanel {
   }
 
   _hasCustomStrategy() {
-    const def = defaultDdlOptions();
+    const isInc = this._isInceptorConn(this._effectiveDialectConn());
+    const def = {
+      ...defaultDdlOptions(),
+      timeout_sec: isInc ? 600 : 0,
+    };
     const cur = this.form.options;
-    const keys = [
-      "on_restore_error",
-      "lock_timeout_sec",
-      "target_schema_override",
-      "include_indexes",
-      "include_comments",
-      "include_foreign_keys",
-      "include_partitions",
-      "exclude_backup_tables",
-      "continue_on_error",
-    ];
+    const keys = isInc
+      ? [
+          "on_restore_error",
+          "timeout_sec",
+          "target_schema_override",
+          "include_partitions",
+          "exclude_backup_tables",
+          "continue_on_error",
+        ]
+      : [
+          "on_restore_error",
+          "lock_timeout_sec",
+          "timeout_sec",
+          "target_schema_override",
+          "include_indexes",
+          "include_comments",
+          "include_foreign_keys",
+          "include_partitions",
+          "exclude_backup_tables",
+          "continue_on_error",
+        ];
     return keys.some((k) => cur[k] !== def[k]);
   }
 
@@ -389,6 +449,7 @@ export class DdlSyncPanel {
       if (connId) this.form.targetConnectionId = connId;
       this.planResult = null;
       this.selectedPlanKeys.clear();
+      this._applyDialectSmartDefaults();
       if (this.step === 2) this._setStep(1);
       this.render();
       return;
@@ -466,7 +527,10 @@ export class DdlSyncPanel {
       ...defaultDdlOptions(),
       ...opts,
       concurrency: normalizeConcurrency(opts.concurrency, DEFAULT_CONCURRENCY),
+      timeout_sec: Math.max(0, Math.min(3600, Math.round(Number(opts.timeout_sec || 0)))),
     };
+    if ("concurrency" in opts) this._userTouchedOptions.add("concurrency");
+    if ("timeout_sec" in opts) this._userTouchedOptions.add("timeout_sec");
     if (p.source_connection_id && mode !== "restore_snapshot") {
       this.onSyncTreeSelection(p.source_connection_id, this.form.selectedTables);
     }
@@ -523,6 +587,7 @@ export class DdlSyncPanel {
       options: {
         ...this.form.options,
         concurrency: normalizeConcurrency(this.form.options.concurrency),
+        timeout_sec: Math.max(0, Math.min(3600, Math.round(Number(this.form.options.timeout_sec || 0)))),
       },
     };
   }
@@ -616,6 +681,7 @@ export class DdlSyncPanel {
       return;
     }
 
+    const isInceptorTarget = !isExtract && this._isInceptorConn(this._targetConnection());
     if (!isExtract && !skipConfirm) {
       const rebuildCnt = pickedTables.filter((t) => t.target_exists).length;
       const createCnt = pickedTables.length - rebuildCnt;
@@ -624,7 +690,9 @@ export class DdlSyncPanel {
         this.form.options.existing_table_policy === "rebuild_no_data"
           ? "老表备份为 _bak_ 并仅重建空表"
           : this.form.options.on_restore_error === "rollback"
-          ? "老表备份为 _bak_ 并自动回插（异常整表回滚）"
+          ? isInceptorTarget
+            ? "老表备份为 _bak_ 并自动回插（异常自动还原原表）"
+            : "老表备份为 _bak_ 并自动回插（异常整表回滚）"
           : "老表备份为 _bak_ 并自动回插（异常保留备份表）";
 
       const confirmed = await Modal.confirm({
@@ -639,12 +707,21 @@ export class DdlSyncPanel {
 
     const taskId = createTaskId("ddl_exec");
     this._activeTaskId = taskId;
+    this.activeRunId = "";
     this._activeAbortCtrl = new AbortController();
     this._teardownAbortedTaskId = "";
+    this._execContext = {
+      taskId,
+      mode,
+      isExtract,
+      isInceptor: isInceptorTarget,
+    };
     this.busyExec = true;
     this._attachPageHideGuard();
 
     let lockConflictErr = null;
+    let asyncStarted = false;
+    let settledInHelper = false;
     try {
       const reqConc = normalizeConcurrency(this.form.options.concurrency);
       const planMatchesConc =
@@ -659,9 +736,14 @@ export class DdlSyncPanel {
       );
       const initConcNote = planMatchesConc ? String(this.planResult?.concurrency_note || "").trim() : "";
 
-      const phases = isExtract ? ["提取结构", "保存快照"] : ["备份原表", "重建结构", "回插数据", "延迟外键"];
+      const phases = isExtract
+        ? ["提取结构", "保存快照"]
+        : isInceptorTarget
+        ? ["备份原表", "重建结构", "回插数据"]
+        : ["备份原表", "重建结构", "回插数据", "延迟外键"];
       this.liveProgress = {
         task_id: taskId,
+        run_id: "",
         mode,
         status: "RUNNING",
         percent: 6,
@@ -692,33 +774,40 @@ export class DdlSyncPanel {
         started_at_ms: Date.now(),
         elapsed_ms: 0,
         cancelling: false,
+        is_inceptor: isInceptorTarget,
+        poll_net_status: "",
       };
 
       this._setStep(3);
       this.render();
-      this._startProgressPolling(taskId);
 
       const payload = this._buildPayload({ fromSelectedPlan: true, confirmRestore: !isExtract });
       const res = await toolkitApi.executeDdlSync(payload, {
         taskId,
         signal: this._activeAbortCtrl.signal,
+        asyncMode: true,
       });
-      this._stopProgressPolling();
-      this.execResult = { ...res, tool_id: TOOL_ID };
-      this._setStep(4);
-      this.onRunCompleted?.(this.execResult);
-      if (isExtract && res.snapshot_id) {
-        this.onSnapshotsChanged?.();
+
+      if (res && res.accepted) {
+        const effTaskId = String(res.task_id || taskId).trim() || taskId;
+        this._activeTaskId = effTaskId;
+        this.activeRunId = String(res.run_id || "").trim();
+        if (this.liveProgress) {
+          this.liveProgress.task_id = effTaskId;
+          this.liveProgress.run_id = this.activeRunId;
+        }
+        if (this._execContext) {
+          this._execContext.taskId = effTaskId;
+        }
+        asyncStarted = true;
+        this._startProgressPolling(effTaskId);
+        return;
       }
-      if (res.status === "SUCCESS") {
-        Toast.success(isExtract ? "表结构快照已提取" : "表结构同步已完成");
-      } else if (res.status === "PARTIAL") {
-        Toast.warn(res.warning || res.message || "部分完成，请查看回执");
-      } else if (res.status === "CANCELLED") {
-        Toast.info("同步已中止并生成审计回执");
-      } else {
-        Toast.error(res.error || res.message || "结构同步存在异常");
-      }
+
+      // 兼容旧版同步返回完整结果
+      settledInHelper = true;
+      await this._handleExecutionSettled(res, "", taskId);
+      return;
     } catch (err) {
       this._stopProgressPolling();
       if (isAbortError(err)) {
@@ -729,22 +818,25 @@ export class DdlSyncPanel {
         lockConflictErr = err;
         this._setStep(this.planResult ? 2 : 1);
       } else if (err?.data?.run_id) {
-        this.execResult = { ...err.data, tool_id: TOOL_ID };
-        this._setStep(4);
-        this.onRunCompleted?.(this.execResult);
-        Toast.error(err.message || "同步失败，已记录审计回执");
+        settledInHelper = true;
+        await this._handleExecutionSettled(err.data, err.message || "同步失败，已记录审计回执", taskId);
+        return;
       } else {
         Toast.error(err.message || "结构同步失败");
         this._setStep(this.planResult ? 2 : 1);
       }
     } finally {
-      this._stopProgressPolling();
-      this._detachPageHideGuard();
-      this.busyExec = false;
-      this._activeTaskId = "";
-      this._activeAbortCtrl = null;
-      this._teardownAbortedTaskId = "";
-      this.render();
+      if (!asyncStarted && !settledInHelper) {
+        this._stopProgressPolling();
+        this._detachPageHideGuard();
+        this.busyExec = false;
+        this._activeTaskId = "";
+        this.activeRunId = "";
+        this._activeAbortCtrl = null;
+        this._teardownAbortedTaskId = "";
+        this._execContext = null;
+        this.render();
+      }
     }
 
     if (lockConflictErr) {
@@ -755,13 +847,98 @@ export class DdlSyncPanel {
     }
   }
 
+  async _handleExecutionSettled(res, errMsg = "", taskId = "") {
+    if (taskId && this._activeTaskId && this._activeTaskId !== taskId) return;
+    this._stopProgressPolling();
+    this._detachPageHideGuard();
+    const execCtx = this._execContext || {};
+    const isExtract = Boolean(execCtx.isExtract ?? this.form.mode === "extract_only");
+    const fallbackRunId = String(res?.run_id || this.activeRunId || this.liveProgress?.run_id || "").trim();
+
+    this.busyExec = false;
+    this._activeTaskId = "";
+    this.activeRunId = "";
+    this._activeAbortCtrl = null;
+    this._teardownAbortedTaskId = "";
+    this._execContext = null;
+
+    let finalRes = res;
+    if (!finalRes && fallbackRunId) {
+      try {
+        const detail = await toolkitApi.getAuditRun(fallbackRunId);
+        if (detail?.run) {
+          const run = detail.run;
+          const snap = run.plan_snapshot || {};
+          finalRes = {
+            ok: run.status !== "FAILED",
+            tool_id: TOOL_ID,
+            mode: snap.mode || execCtx.mode || this.form.mode,
+            run_id: run.run_id,
+            status: run.status,
+            error: run.error_message || errMsg || "",
+            report_text: run.report_text || "",
+            audit_digest: run.audit_digest || "",
+            digest_valid: detail.digest_valid,
+            snapshot_id: snap.snapshot_id || "",
+            snapshot_name: snap.snapshot_name || "",
+            summary: {
+              matched_tables: Number(run.matched_tables || 0),
+              succeeded_tables: Number(run.succeeded_tables || 0),
+              failed_tables: Number(run.failed_tables || 0),
+              skipped_tables: Number(run.skipped_tables || 0),
+              created_count: Number(snap.created_count || 0),
+              rebuilt_count: Number(snap.rebuilt_count || 0),
+              total_inserted_rows: Number(run.total_inserted_rows || snap.restored_rows || 0),
+              duration_ms: Number(run.duration_ms || 0),
+            },
+            tables: [],
+          };
+        }
+      } catch (_auditErr) {
+        // ignore fallback lookup error
+      }
+    }
+
+    if (finalRes && (finalRes.run_id || finalRes.status || finalRes.summary)) {
+      this.execResult = { ...finalRes, tool_id: TOOL_ID };
+      this._setStep(4);
+      this.onRunCompleted?.(this.execResult);
+      if (isExtract && finalRes.snapshot_id) {
+        this.onSnapshotsChanged?.();
+      }
+      if (finalRes.status === "SUCCESS") {
+        Toast.success(isExtract ? "表结构快照已提取" : "表结构同步已完成");
+      } else if (finalRes.status === "PARTIAL") {
+        Toast.warn(finalRes.warning || finalRes.message || "部分完成，请查看回执");
+      } else if (finalRes.status === "CANCELLED") {
+        Toast.info("同步已中止并生成审计回执");
+      } else {
+        Toast.error(errMsg || finalRes.error || finalRes.message || "结构同步存在异常");
+      }
+    } else {
+      Toast.error(errMsg || "结构同步失败");
+      this._setStep(this.planResult ? 2 : 1);
+    }
+    this.render();
+  }
+
   _startProgressPolling(taskId) {
     this._stopProgressPolling();
+    this._pollFailCount = 0;
+
+    const scheduleNext = (delayMs) => {
+      if (!this.busyExec || this._activeTaskId !== taskId) return;
+      this._pollTimer = setTimeout(poll, delayMs);
+    };
+
     const poll = async () => {
       if (!this.busyExec || this._activeTaskId !== taskId || this._pollInFlight) return;
       this._pollInFlight = true;
+      let settled = false;
+      let nextDelay = POLL_BACKOFF_DELAYS_MS[0];
       try {
-        const res = await toolkitApi.getDdlSyncProgress(taskId);
+        const res = await toolkitApi.getDdlSyncProgress(taskId, this.activeRunId);
+        this._pollFailCount = 0;
         if (res?.found && res.progress && this.liveProgress && this._activeTaskId === taskId) {
           const prevPct = Number(this.liveProgress.percent || 0);
           const nextPctRaw = res.progress.percent;
@@ -772,23 +949,52 @@ export class DdlSyncPanel {
                 ? Math.max(prevPct, Number(nextPctRaw))
                 : Number(nextPctRaw)
               : prevPct;
+          if (res.progress.run_id && !this.activeRunId) {
+            this.activeRunId = String(res.progress.run_id);
+          }
+          const incomingPhases =
+            this.liveProgress.is_inceptor && Array.isArray(res.progress.phases)
+              ? res.progress.phases.filter((ph) => ph !== "延迟外键")
+              : res.progress.phases;
           this.liveProgress = {
             ...this.liveProgress,
             ...res.progress,
+            phases: incomingPhases || this.liveProgress.phases,
             percent: effPct,
             started_at_ms: this.liveProgress.started_at_ms,
             elapsed_ms: Math.max(0, Date.now() - this.liveProgress.started_at_ms),
             cancelling: this.liveProgress.cancelling,
+            is_inceptor: this.liveProgress.is_inceptor,
+            poll_net_status: "",
           };
           this._patchStep3Progress();
+        } else if (this.liveProgress && this.liveProgress.poll_net_status) {
+          this.liveProgress.poll_net_status = "";
+          this._patchStep3Progress();
+        }
+        if (res?.done && this._activeTaskId === taskId) {
+          settled = true;
+          this._handleExecutionSettled(res.result || null, res.error || "", taskId);
+          return;
         }
       } catch (_err) {
-        // 忽略瞬时轮询错误
+        this._pollFailCount += 1;
+        const idx = Math.min(this._pollFailCount, POLL_BACKOFF_DELAYS_MS.length - 1);
+        nextDelay = POLL_BACKOFF_DELAYS_MS[idx];
+        if (this.liveProgress && this._activeTaskId === taskId) {
+          this.liveProgress.poll_net_status = "连接波动，重连探询中…";
+          this.liveProgress.elapsed_ms = Math.max(0, Date.now() - this.liveProgress.started_at_ms);
+          this._patchStep3Progress();
+        }
       } finally {
         this._pollInFlight = false;
+        if (!settled) {
+          scheduleNext(nextDelay);
+        }
       }
     };
-    this._pollTimer = setInterval(poll, 360);
+
+    scheduleNext(360);
     this._elapsedTimer = setInterval(() => {
       if (this.step === 3 && this.liveProgress) {
         this.liveProgress.elapsed_ms = Math.max(0, Date.now() - this.liveProgress.started_at_ms);
@@ -807,12 +1013,14 @@ export class DdlSyncPanel {
       const remMs = ((elapsedSec * 1000) / done) * (total - done);
       etaTxt = ` · 预计剩余 ${formatDurationCompact(remMs)}`;
     }
-    return `已耗时 ${formatDurationCompact(elapsedSec * 1000)}${etaTxt}`;
+    const netTxt = p.poll_net_status ? ` · ${p.poll_net_status}` : "";
+    return `已耗时 ${formatDurationCompact(elapsedSec * 1000)}${etaTxt}${netTxt}`;
   }
 
   async _handleCancelExec() {
     if (!this.busyExec || !this._activeTaskId) return;
     const taskId = this._activeTaskId;
+    const isInc = Boolean(this.liveProgress?.is_inceptor);
     if (this.liveProgress) {
       this.liveProgress.cancelling = true;
       this._patchStep3Progress();
@@ -822,7 +1030,7 @@ export class DdlSyncPanel {
       toolkitApi.abortTask(taskId),
     ]);
     if (cancelRes.status === "fulfilled" || abortRes.status === "fulfilled") {
-      Toast.info("正在安全中止并回滚当前未提交表…");
+      Toast.info(isInc ? "正在安全中止当前同步任务…" : "正在安全中止并回滚当前未提交表…");
     } else {
       this._activeAbortCtrl?.abort();
     }
@@ -1042,6 +1250,7 @@ export class DdlSyncPanel {
 
   _openStrategyModal() {
     const opts = this.form.options;
+    const isInceptorTgt = this._isInceptorConn(this._effectiveDialectConn());
 
     const mkSelect = (label, ariaLabel, key, items) => {
       const sel = el(
@@ -1094,12 +1303,42 @@ export class DdlSyncPanel {
       },
     });
 
+    const timeoutInput = el("input", {
+      type: "number",
+      min: "0",
+      max: "3600",
+      className: "mac-input tk-sheet-num tabular-nums",
+      "aria-label": "执行超时 (秒)",
+      placeholder: isInceptorTgt ? "600" : "0 (自动)",
+      value: String(Math.max(0, Math.min(3600, Math.round(Number(opts.timeout_sec || 0))))),
+      onInput: (e) => {
+        const n = Number(e.target.value);
+        if (Number.isFinite(n) && n >= 0) {
+          opts.timeout_sec = Math.min(3600, Math.round(n));
+          this._userTouchedOptions.add("timeout_sec");
+        }
+      },
+      onBlur: (e) => {
+        const fallback = isInceptorTgt ? 600 : 0;
+        const raw = String(e.target.value ?? "").trim();
+        const clamped =
+          raw === ""
+            ? fallback
+            : Math.max(0, Math.min(3600, Math.round(Number(raw) || 0)));
+        opts.timeout_sec = clamped;
+        this._userTouchedOptions.add("timeout_sec");
+        e.target.value = String(clamped);
+        this.render();
+      },
+    });
+
     const syncConcurrencyInput = (raw, clampInput = false) => {
       const parsed = Number(String(raw ?? "").trim());
       if (!clampInput && (!String(raw ?? "").trim() || !Number.isFinite(parsed))) return;
       if (!clampInput && (parsed < MIN_CONCURRENCY || parsed > MAX_CONCURRENCY)) return;
-      const next = normalizeConcurrency(parsed, DEFAULT_CONCURRENCY);
+      const next = normalizeConcurrency(parsed, isInceptorTgt ? 2 : DEFAULT_CONCURRENCY);
       opts.concurrency = next;
+      this._userTouchedOptions.add("concurrency");
       if (clampInput) concurrencyInput.value = String(next);
       this.render();
     };
@@ -1135,22 +1374,39 @@ export class DdlSyncPanel {
         ["skip_existing", "目标已存在则跳过"],
         ["rebuild_no_data", "备份原表但仅建空结构"],
       ]),
-      mkSelect("回插异常处理", "数据回插失败处理策略", "on_restore_error", [
-        ["rollback", "整表原子回滚，原表零损（推荐）"],
-        ["keep_backup", "保留新建表与 _bak_ 备份表"],
-      ]),
+      mkSelect(
+        "回插异常处理",
+        "数据回插失败处理策略",
+        "on_restore_error",
+        isInceptorTgt
+          ? [
+              ["rollback", "失败自动重命名还原原表（推荐）"],
+              ["keep_backup", "保留新建表与 _bak_ 备份表"],
+            ]
+          : [
+              ["rollback", "整表原子回滚，原表零损（推荐）"],
+              ["keep_backup", "保留新建表与 _bak_ 备份表"],
+            ]
+      ),
       el(
         "div",
         { className: "tk-inset-row tk-sheet-row" },
         el("span", { className: "tk-sheet-row-label", text: "并发线程数" }),
         concurrencyInput
       ),
-      el(
-        "div",
-        { className: "tk-inset-row tk-sheet-row" },
-        el("span", { className: "tk-sheet-row-label", text: "锁等待超时 (秒)" }),
-        lockInput
-      ),
+      isInceptorTgt
+        ? el(
+            "div",
+            { className: "tk-inset-row tk-sheet-row" },
+            el("span", { className: "tk-sheet-row-label", text: "执行超时 (秒)" }),
+            timeoutInput
+          )
+        : el(
+            "div",
+            { className: "tk-inset-row tk-sheet-row" },
+            el("span", { className: "tk-sheet-row-label", text: "锁等待超时 (秒)" }),
+            lockInput
+          ),
       el(
         "div",
         { className: "tk-inset-row tk-sheet-row" },
@@ -1162,10 +1418,10 @@ export class DdlSyncPanel {
     const objGroup = el(
       "div",
       { className: "tk-inset-group" },
-      mkSwitch("同步二级索引", "include_indexes"),
-      mkSwitch("同步表与列注释", "include_comments"),
-      mkSwitch("Pass 2 延迟应用外键约束", "include_foreign_keys"),
-      mkSwitch("同步 PG 10+ 声明式子分区树", "include_partitions"),
+      !isInceptorTgt ? mkSwitch("同步二级索引", "include_indexes") : null,
+      !isInceptorTgt ? mkSwitch("同步表与列注释", "include_comments") : null,
+      !isInceptorTgt ? mkSwitch("Pass 2 延迟应用外键约束", "include_foreign_keys") : null,
+      mkSwitch(isInceptorTgt ? "保留分区定义" : "同步 PG 10+ 声明式子分区树", "include_partitions"),
       mkSwitch("通配扫描自动排除 *_bak_* / 临时表", "exclude_backup_tables"),
       mkSwitch("单表失败后继续同步其余表", "continue_on_error")
     );
@@ -1180,7 +1436,9 @@ export class DdlSyncPanel {
           className: "mac-btn",
           text: "恢复默认",
           onClick: () => {
+            this._userTouchedOptions.clear();
             this.form.options = defaultDdlOptions();
+            this._applyDialectSmartDefaults();
             Modal.close("reset");
             this.render();
             Toast.info("已恢复默认同步策略");
@@ -1237,7 +1495,10 @@ export class DdlSyncPanel {
                         ...defaultDdlOptions(),
                         ...cfg.options,
                         concurrency: normalizeConcurrency(cfg.options.concurrency, DEFAULT_CONCURRENCY),
+                        timeout_sec: Math.max(0, Math.min(3600, Math.round(Number(cfg.options.timeout_sec || 0)))),
                       };
+                      if ("concurrency" in cfg.options) this._userTouchedOptions.add("concurrency");
+                      if ("timeout_sec" in cfg.options) this._userTouchedOptions.add("timeout_sec");
                     }
                     if (this.form.sourceConnectionId && this.form.sourceConnectionId !== this.getActiveConnectionId()) {
                       this.onSelectConnection(this.form.sourceConnectionId, {
@@ -1539,6 +1800,7 @@ export class DdlSyncPanel {
               this.form.mode = val;
               this.planResult = null;
               this.selectedPlanKeys.clear();
+              this._applyDialectSmartDefaults();
               this.render();
             }
           },
@@ -1848,6 +2110,7 @@ export class DdlSyncPanel {
             title: n === 1 ? "单线程顺序执行" : `${n} 线程并行`,
             text: String(n),
             onClick: () => {
+              this._userTouchedOptions.add("concurrency");
               if (opts.concurrency !== n) {
                 opts.concurrency = n;
                 this.render();
@@ -2400,7 +2663,7 @@ export class DdlSyncPanel {
     const isMultiActive = !p.cancelling && !isPass2 && activeTables.length > 1;
 
     if (p.cancelling) {
-      const cancelMsg = "正在安全中止并回滚…";
+      const cancelMsg = p.is_inceptor ? "正在安全中止当前同步任务…" : "正在安全中止并回滚…";
       if (refs.nowTableEl.className !== "tk-progress-now-label") {
         refs.nowTableEl.className = "tk-progress-now-label";
       }
@@ -2661,6 +2924,14 @@ export class DdlSyncPanel {
   }
 
   render() {
+    if (!this.busyExec && this.step === 1) {
+      const effConn = this._effectiveDialectConn();
+      const targetKey = `${this.form.mode}:${effConn?.connection_id || ""}`;
+      if (effConn && targetKey !== this._lastDefaultedTargetKey) {
+        this._applyDialectSmartDefaults();
+      }
+    }
+
     const stepChanged = this._renderedStep !== this.step;
     if (this.step === 3 && !stepChanged && this._step3Refs?.section?.isConnected) {
       this._patchStep3Progress();

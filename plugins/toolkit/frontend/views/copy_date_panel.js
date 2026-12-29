@@ -24,6 +24,29 @@ import {
 const SVG_NS = "http://www.w3.org/2000/svg";
 const DEFAULT_CONCURRENCY = 4;
 const CONCURRENCY_PRESETS = [1, 2, 4, 8];
+const INCEPTOR_DB_TYPES = new Set([
+  "INCEPTOR",
+  "ARGODB",
+  "TRANSWARP_INCEPTOR",
+  "TDH",
+  "HOLODESK",
+  "HIVE",
+]);
+const POLL_BACKOFF_DELAYS_MS = [400, 1000, 2000, 4000, 5000];
+
+function isInceptorConnection(conn) {
+  if (!conn) return false;
+  const db = String(conn.db_type || "").trim().toUpperCase().replace(/[-\s]+/g, "_");
+  const did = String(conn.dialect?.dialect_id || "").trim().toUpperCase();
+  return INCEPTOR_DB_TYPES.has(db) || INCEPTOR_DB_TYPES.has(did);
+}
+
+function normalizeVerifyRowcount(raw) {
+  const val = String(raw || "auto").trim().toLowerCase();
+  if (val === "never" || val === "off") return "off";
+  if (val === "always") return "always";
+  return "auto";
+}
 
 function normalizeConcurrency(raw, fallback = DEFAULT_CONCURRENCY) {
   const n = Math.round(Number(raw));
@@ -157,6 +180,8 @@ function defaultOptions() {
     inceptor_txn_type: "",
     commit_mode: "auto",
     verify_rowcount: "auto",
+    retry_transient: true,
+    max_retries: 2,
     escape_underscore_in_patterns: true,
     max_days: 90,
     timeout_sec: 120,
@@ -216,6 +241,8 @@ export class CopyDatePanel {
 
     this.liveProgress = null;
     this._activeTaskId = "";
+    this.activeRunId = "";
+    this._execContext = null;
     this._activeAbortCtrl = null;
     this._teardownAbortedTaskId = "";
     this._onPageHide = () => {
@@ -223,10 +250,13 @@ export class CopyDatePanel {
     };
     this._pollTimer = null;
     this._pollInFlight = false;
+    this._pollFailCount = 0;
     this._elapsedTimer = null;
     this._suggestTimer = null;
     this._suggestHost = null;
     this._aiDiagCache = new Map();
+    this._userTouchedOptions = new Set();
+    this._lastDefaultedConnId = "";
   }
 
   _attachPageHideGuard() {
@@ -268,11 +298,31 @@ export class CopyDatePanel {
   }
 
   _stopProgressPolling() {
-    clearInterval(this._pollTimer);
+    clearTimeout(this._pollTimer);
     clearInterval(this._elapsedTimer);
     this._pollTimer = null;
     this._elapsedTimer = null;
     this._pollInFlight = false;
+  }
+
+  _activeConnection() {
+    const cid = this.getActiveConnectionId();
+    return (this.getConnections() || []).find((c) => c.connection_id === cid) || null;
+  }
+
+  _isInceptorConn(conn) {
+    return isInceptorConnection(conn);
+  }
+
+  _applyDialectSmartDefaults(conn) {
+    if (!conn) return;
+    const isInc = this._isInceptorConn(conn);
+    if (!this._userTouchedOptions.has("concurrency")) {
+      this.form.options.concurrency = isInc ? 2 : DEFAULT_CONCURRENCY;
+    }
+    if (!this._userTouchedOptions.has("timeout_sec")) {
+      this.form.options.timeout_sec = isInc ? 600 : 120;
+    }
   }
 
   _effectiveTargetDateExpr() {
@@ -311,17 +361,37 @@ export class CopyDatePanel {
   }
 
   _hasCustomStrategy() {
-    const def = defaultOptions();
+    const conn = this._activeConnection();
+    const isInc = this._isInceptorConn(conn);
+    const def = {
+      ...defaultOptions(),
+      timeout_sec: isInc ? 600 : 120,
+    };
     const cur = this.form.options;
-    return Object.keys(def).some((k) => k !== "concurrency" && cur[k] !== def[k]);
+    return Object.keys(def).some((k) => {
+      if (k === "concurrency") return false;
+      if (isInc && (k === "split_partition_mode" || k === "update_global_index" || k === "commit_mode")) {
+        return false;
+      }
+      if (!isInc && (k === "inceptor_write_mode" || k === "inceptor_txn_type")) {
+        return false;
+      }
+      return cur[k] !== def[k];
+    });
   }
 
-  handleConnectionChanged(_connId, treeTables = []) {
+  handleConnectionChanged(connId, treeTables = []) {
     if (this.busyExec) return;
     this.form.selectedTables = Array.isArray(treeTables) ? [...treeTables] : [];
     this.suggestedColumns = [];
     this.planResult = null;
     this.excludedInPlan.clear();
+    const conn =
+      (this.getConnections() || []).find((c) => c.connection_id === (connId || this.getActiveConnectionId())) || null;
+    if (conn) {
+      this._lastDefaultedConnId = conn.connection_id;
+      this._applyDialectSmartDefaults(conn);
+    }
     if (this.step === 2) this._setStep(1);
     this.render();
     this._scheduleSuggestColumns();
@@ -364,6 +434,13 @@ export class CopyDatePanel {
     if (run.options && typeof run.options === "object") {
       this.form.options = { ...defaultOptions(), ...run.options };
       this.form.options.concurrency = normalizeConcurrency(this.form.options.concurrency, DEFAULT_CONCURRENCY);
+      this.form.options.verify_rowcount = normalizeVerifyRowcount(this.form.options.verify_rowcount);
+      for (const k of ["concurrency", "timeout_sec", "verify_rowcount", "retry_transient"]) {
+        if (k in run.options) this._userTouchedOptions.add(k);
+      }
+    }
+    if (connId) {
+      this._lastDefaultedConnId = connId;
     }
     this.planResult = null;
     this.excludedInPlan.clear();
@@ -470,6 +547,9 @@ export class CopyDatePanel {
       options: {
         ...this.form.options,
         concurrency: normalizeConcurrency(this.form.options.concurrency, DEFAULT_CONCURRENCY),
+        verify_rowcount: normalizeVerifyRowcount(this.form.options.verify_rowcount),
+        retry_transient: Boolean(this.form.options.retry_transient ?? true),
+        max_retries: Math.max(0, Math.min(5, Math.round(Number(this.form.options.max_retries ?? 2) || 0))),
       },
     };
   }
@@ -582,18 +662,35 @@ export class CopyDatePanel {
     }
 
     const taskId = createTaskId("copy_exec");
+    const isInceptor = this._isInceptorConn(conn);
+    const supportsDmlRollback =
+      !isInceptor && conn?.dialect?.capabilities?.supports_dml_rollback !== false;
     this._activeTaskId = taskId;
+    this.activeRunId = "";
     this._activeAbortCtrl = new AbortController();
     this._teardownAbortedTaskId = "";
+    this._execContext = {
+      taskId,
+      connName: conn?.name || connId,
+      tgtExpr,
+      daysCount: sum.days,
+      isInceptor,
+      supportsDmlRollback,
+      overrideTables,
+      parentRunId,
+    };
     this.busyExec = true;
     this._attachPageHideGuard();
 
     let lockConflictErr = null;
+    let asyncStarted = false;
+    let settledInHelper = false;
     try {
       const fqNames = selectedPlanRows.map((r) => r.fq_name);
       const initialActiveCount = Math.max(1, Math.min(initConc, fqNames.length));
       this.liveProgress = {
         task_id: taskId,
+        run_id: "",
         connection_name: conn?.name || connId,
         status: "RUNNING",
         percent: 6,
@@ -613,6 +710,9 @@ export class CopyDatePanel {
         started_at_ms: Date.now(),
         elapsed_ms: 0,
         cancelling: false,
+        is_inceptor: isInceptor,
+        supports_dml_rollback: supportsDmlRollback,
+        poll_net_status: "",
         tables: fqNames.map((fq, idx) => ({
           fq_name: fq,
           status: idx < initialActiveCount ? "RUNNING" : "PENDING",
@@ -627,26 +727,34 @@ export class CopyDatePanel {
 
       this._setStep(3);
       this.render();
-      this._startProgressPolling(taskId);
 
       const payload = this._buildPayload({ overrideTables, parentRunId });
       const res = await toolkitApi.executeCopyDate(payload, {
         taskId,
         signal: this._activeAbortCtrl.signal,
+        asyncMode: true,
       });
-      this._stopProgressPolling();
-      this.execResult = this._enrichExecResult(res, conn?.name || connId, tgtExpr, sum.days);
-      this._setStep(4);
-      this.onRunCompleted?.(this.execResult);
-      if (res.status === "SUCCESS") {
-        Toast.success("批量日期复制已完成");
-      } else if (res.status === "PARTIAL") {
-        Toast.warn(res.warning || "部分表执行失败，可一键重试");
-      } else if (res.status === "CANCELLED") {
-        Toast.info("任务已中止");
-      } else {
-        Toast.error(res.error || res.message || "执行失败");
+
+      if (res && res.accepted) {
+        const effTaskId = String(res.task_id || taskId).trim() || taskId;
+        this._activeTaskId = effTaskId;
+        this.activeRunId = String(res.run_id || "").trim();
+        if (this.liveProgress) {
+          this.liveProgress.task_id = effTaskId;
+          this.liveProgress.run_id = this.activeRunId;
+        }
+        if (this._execContext) {
+          this._execContext.taskId = effTaskId;
+        }
+        asyncStarted = true;
+        this._startProgressPolling(effTaskId);
+        return;
       }
+
+      // 兼容旧版同步返回完整结果
+      settledInHelper = true;
+      await this._handleExecutionSettled(res, "", taskId);
+      return;
     } catch (err) {
       this._stopProgressPolling();
       if (isAbortError(err)) {
@@ -657,22 +765,25 @@ export class CopyDatePanel {
         lockConflictErr = err;
         this._setStep(this.planResult ? 2 : 1);
       } else if (err?.data?.run_id) {
-        this.execResult = this._enrichExecResult(err.data, conn?.name || connId, tgtExpr, sum.days);
-        this._setStep(4);
-        this.onRunCompleted?.(this.execResult);
-        Toast.error(err.message || "执行失败，已记录审计回执");
+        settledInHelper = true;
+        await this._handleExecutionSettled(err.data, err.message || "执行失败，已记录审计回执", taskId);
+        return;
       } else {
         Toast.error(err.message || "执行失败");
         this._setStep(this.planResult ? 2 : 1);
       }
     } finally {
-      this._stopProgressPolling();
-      this._detachPageHideGuard();
-      this.busyExec = false;
-      this._activeTaskId = "";
-      this._activeAbortCtrl = null;
-      this._teardownAbortedTaskId = "";
-      this.render();
+      if (!asyncStarted && !settledInHelper) {
+        this._stopProgressPolling();
+        this._detachPageHideGuard();
+        this.busyExec = false;
+        this._activeTaskId = "";
+        this.activeRunId = "";
+        this._activeAbortCtrl = null;
+        this._teardownAbortedTaskId = "";
+        this._execContext = null;
+        this.render();
+      }
     }
 
     if (lockConflictErr) {
@@ -681,6 +792,78 @@ export class CopyDatePanel {
         return this.handleExecute({ overrideTables, parentRunId, skipConfirm: true });
       }
     }
+  }
+
+  async _handleExecutionSettled(res, errMsg = "", taskId = "") {
+    if (taskId && this._activeTaskId && this._activeTaskId !== taskId) return;
+    this._stopProgressPolling();
+    this._detachPageHideGuard();
+    const execCtx = this._execContext || {};
+    const fallbackRunId = String(res?.run_id || this.activeRunId || this.liveProgress?.run_id || "").trim();
+
+    this.busyExec = false;
+    this._activeTaskId = "";
+    this.activeRunId = "";
+    this._activeAbortCtrl = null;
+    this._teardownAbortedTaskId = "";
+    this._execContext = null;
+
+    const connName = execCtx.connName || this.liveProgress?.connection_name || this.getActiveConnectionId();
+    const tgtExpr = execCtx.tgtExpr || this._effectiveTargetDateExpr();
+    const daysCount = Number(execCtx.daysCount || (this.liveProgress?.days || []).length || 0);
+
+    let finalRes = res;
+    if (!finalRes && fallbackRunId) {
+      try {
+        const detail = await toolkitApi.getAuditRun(fallbackRunId);
+        if (detail?.run) {
+          const run = detail.run;
+          finalRes = {
+            ok: run.status !== "FAILED",
+            run_id: run.run_id,
+            status: run.status,
+            error: run.error_message || errMsg || "",
+            report_text: run.report_text || "",
+            audit_digest: run.audit_digest || "",
+            digest_valid: detail.digest_valid,
+            summary: {
+              matched_tables: Number(run.matched_tables || 0),
+              succeeded_tables: Number(run.succeeded_tables || 0),
+              failed_tables: Number(run.failed_tables || 0),
+              skipped_tables: Number(run.skipped_tables || 0),
+              total_deleted_rows: Number(run.total_deleted_rows || 0),
+              total_inserted_rows: Number(run.total_inserted_rows || 0),
+              total_truncated_partitions: Number(run.total_truncated_partitions || 0),
+              total_added_partitions: Number(run.total_added_partitions || 0),
+              total_split_partitions: Number(run.total_split_partitions || 0),
+              duration_ms: Number(run.duration_ms || 0),
+            },
+            tables: [],
+          };
+        }
+      } catch (_auditErr) {
+        // ignore fallback lookup error
+      }
+    }
+
+    if (finalRes && (finalRes.run_id || finalRes.status || finalRes.summary)) {
+      this.execResult = this._enrichExecResult(finalRes, connName, tgtExpr, daysCount);
+      this._setStep(4);
+      this.onRunCompleted?.(this.execResult);
+      if (finalRes.status === "SUCCESS") {
+        Toast.success("批量日期复制已完成");
+      } else if (finalRes.status === "PARTIAL") {
+        Toast.warn(finalRes.warning || "部分表执行失败，可一键重试");
+      } else if (finalRes.status === "CANCELLED") {
+        Toast.info("任务已中止");
+      } else {
+        Toast.error(errMsg || finalRes.error || finalRes.message || "执行失败");
+      }
+    } else {
+      Toast.error(errMsg || "执行失败");
+      this._setStep(this.planResult ? 2 : 1);
+    }
+    this.render();
   }
 
   _enrichExecResult(res, connName, tgtExpr, daysCount) {
@@ -696,11 +879,21 @@ export class CopyDatePanel {
 
   _startProgressPolling(taskId) {
     this._stopProgressPolling();
+    this._pollFailCount = 0;
+
+    const scheduleNext = (delayMs) => {
+      if (!this.busyExec || this._activeTaskId !== taskId) return;
+      this._pollTimer = setTimeout(poll, delayMs);
+    };
+
     const poll = async () => {
       if (!this.busyExec || this._activeTaskId !== taskId || this._pollInFlight) return;
       this._pollInFlight = true;
+      let settled = false;
+      let nextDelay = POLL_BACKOFF_DELAYS_MS[0];
       try {
-        const res = await toolkitApi.getCopyDateProgress(taskId);
+        const res = await toolkitApi.getCopyDateProgress(taskId, this.activeRunId);
+        this._pollFailCount = 0;
         if (res?.found && res.progress && this.liveProgress && this._activeTaskId === taskId) {
           const prevPct = Number(this.liveProgress.percent || 0);
           const nextPctRaw = res.progress.percent;
@@ -719,6 +912,9 @@ export class CopyDatePanel {
                 ? Math.max(prevDone, Number(nextDoneRaw))
                 : Number(nextDoneRaw)
               : prevDone;
+          if (res.progress.run_id && !this.activeRunId) {
+            this.activeRunId = String(res.progress.run_id);
+          }
           this.liveProgress = {
             ...this.liveProgress,
             ...res.progress,
@@ -727,16 +923,38 @@ export class CopyDatePanel {
             started_at_ms: this.liveProgress.started_at_ms,
             elapsed_ms: Math.max(0, Date.now() - this.liveProgress.started_at_ms),
             cancelling: this.liveProgress.cancelling,
+            is_inceptor: this.liveProgress.is_inceptor,
+            supports_dml_rollback: this.liveProgress.supports_dml_rollback,
+            poll_net_status: "",
           };
           this._patchStep3Progress();
+        } else if (this.liveProgress && this.liveProgress.poll_net_status) {
+          this.liveProgress.poll_net_status = "";
+          this._patchStep3Progress();
+        }
+        if (res?.done && this._activeTaskId === taskId) {
+          settled = true;
+          this._handleExecutionSettled(res.result || null, res.error || "", taskId);
+          return;
         }
       } catch (_err) {
-        // 轮询瞬时异常静默跳过
+        this._pollFailCount += 1;
+        const idx = Math.min(this._pollFailCount, POLL_BACKOFF_DELAYS_MS.length - 1);
+        nextDelay = POLL_BACKOFF_DELAYS_MS[idx];
+        if (this.liveProgress && this._activeTaskId === taskId) {
+          this.liveProgress.poll_net_status = "连接波动，重连探询中…";
+          this.liveProgress.elapsed_ms = Math.max(0, Date.now() - this.liveProgress.started_at_ms);
+          this._patchStep3Progress();
+        }
       } finally {
         this._pollInFlight = false;
+        if (!settled) {
+          scheduleNext(nextDelay);
+        }
       }
     };
-    this._pollTimer = setInterval(poll, 360);
+
+    scheduleNext(360);
     this._elapsedTimer = setInterval(() => {
       if (this.step === 3 && this.liveProgress) {
         this.liveProgress.elapsed_ms = Math.max(0, Date.now() - this.liveProgress.started_at_ms);
@@ -770,13 +988,22 @@ export class CopyDatePanel {
         ? ` · 预计剩余 ~${Math.max(1, Math.round((elapsedSec / pct) * (100 - pct)))}s`
         : "";
     const activeTables = this._resolveActiveTables(p);
+    const stageRaw = String(p.active_stage || "").trim();
+    const showStage =
+      stageRaw &&
+      stageRaw !== "按日复制" &&
+      stageRaw !== "准备写入会话" &&
+      stageRaw !== "初始化";
+    const stageStr = showStage ? `${stageRaw} · ` : "";
     const dayStr = activeTables.length <= 1 && p.active_day ? `当前日期 ${p.active_day} · ` : "";
-    return `${dayStr}已耗时 ${elapsedSec.toFixed(1)}s${etaStr}`;
+    const netStr = p.poll_net_status ? ` · ${p.poll_net_status}` : "";
+    return `${stageStr}${dayStr}已耗时 ${elapsedSec.toFixed(1)}s${etaStr}${netStr}`;
   }
 
   async _handleCancelExecution() {
     if (!this.busyExec || !this._activeTaskId) return;
     const taskId = this._activeTaskId;
+    const isInc = Boolean(this.liveProgress?.is_inceptor);
     if (this.liveProgress) {
       this.liveProgress.cancelling = true;
       this._patchStep3Progress();
@@ -786,7 +1013,7 @@ export class CopyDatePanel {
       toolkitApi.abortTask(taskId),
     ]);
     if (cancelRes.status === "fulfilled" || abortRes.status === "fulfilled") {
-      Toast.info("正在安全中止并回滚当前表…");
+      Toast.info(isInc ? "正在安全中止当前任务…" : "正在安全中止并回滚当前表…");
     } else {
       this._activeAbortCtrl?.abort();
     }
@@ -946,8 +1173,17 @@ export class CopyDatePanel {
                           this.form.options.concurrency,
                           DEFAULT_CONCURRENCY
                         );
+                        this.form.options.verify_rowcount = normalizeVerifyRowcount(
+                          this.form.options.verify_rowcount
+                        );
+                        for (const k of ["concurrency", "timeout_sec", "verify_rowcount", "retry_transient"]) {
+                          if (k in cfg.options) this._userTouchedOptions.add(k);
+                        }
                       }
-                      if (p.connection_id) this.onSyncTreeSelection(p.connection_id, this.form.selectedTables);
+                      if (p.connection_id) {
+                        this._lastDefaultedConnId = p.connection_id;
+                        this.onSyncTreeSelection(p.connection_id, this.form.selectedTables);
+                      }
                       Modal.close("apply");
                       this.render();
                       Toast.success(`已应用模板「${p.name}」`);
@@ -990,10 +1226,13 @@ export class CopyDatePanel {
 
   _openStrategyModal() {
     const opts = this.form.options;
-    const conn = (this.getConnections() || []).find((c) => c.connection_id === this.getActiveConnectionId());
+    opts.verify_rowcount = normalizeVerifyRowcount(opts.verify_rowcount);
+    const conn = this._activeConnection();
     const dialect = conn?.dialect || {};
+    const isInceptor = this._isInceptorConn(conn);
+    const defaultTimeoutSec = isInceptor ? 600 : 120;
 
-    const mkSwitch = (label, key) =>
+    const mkSwitch = (label, key, trackTouched = false) =>
       el(
         "label",
         { className: "tk-inset-row tk-sheet-row", style: { cursor: "pointer" } },
@@ -1003,12 +1242,13 @@ export class CopyDatePanel {
           checked: Boolean(opts[key]),
           onChange: (e) => {
             opts[key] = Boolean(e.target.checked);
+            if (trackTouched) this._userTouchedOptions.add(key);
             this.render();
           },
         })
       );
 
-    const mkSelect = (label, ariaLabel, key, choices) => {
+    const mkSelect = (label, ariaLabel, key, choices, trackTouched = false) => {
       const sel = el(
         "select",
         {
@@ -1017,6 +1257,7 @@ export class CopyDatePanel {
           onChange: (e) => {
             syncSelectTitle(e.target);
             opts[key] = e.target.value;
+            if (trackTouched) this._userTouchedOptions.add(key);
             this.render();
           },
         },
@@ -1038,16 +1279,18 @@ export class CopyDatePanel {
       step: "1",
       className: "mac-input tk-sheet-num tabular-nums",
       "aria-label": "并发线程数",
-      value: String(normalizeConcurrency(opts.concurrency, DEFAULT_CONCURRENCY)),
+      value: String(normalizeConcurrency(opts.concurrency, isInceptor ? 2 : DEFAULT_CONCURRENCY)),
       onInput: (e) => {
         const n = Number(e.target.value);
         if (Number.isFinite(n) && n >= 1) {
           opts.concurrency = Math.max(1, Math.min(16, Math.round(n)));
+          this._userTouchedOptions.add("concurrency");
         }
       },
       onBlur: (e) => {
-        const clamped = normalizeConcurrency(e.target.value, DEFAULT_CONCURRENCY);
+        const clamped = normalizeConcurrency(e.target.value, isInceptor ? 2 : DEFAULT_CONCURRENCY);
         opts.concurrency = clamped;
+        this._userTouchedOptions.add("concurrency");
         e.target.value = String(clamped);
         this.render();
       },
@@ -1079,12 +1322,17 @@ export class CopyDatePanel {
       value: String(opts.timeout_sec),
       onInput: (e) => {
         const n = Number(e.target.value);
-        if (Number.isFinite(n) && n >= 10) opts.timeout_sec = Math.min(3600, Math.round(n));
+        if (Number.isFinite(n) && n >= 10) {
+          opts.timeout_sec = Math.min(3600, Math.round(n));
+          this._userTouchedOptions.add("timeout_sec");
+        }
       },
       onBlur: (e) => {
-        const clamped = Math.max(10, Math.min(3600, Math.round(Number(e.target.value) || 120)));
+        const clamped = Math.max(10, Math.min(3600, Math.round(Number(e.target.value) || defaultTimeoutSec)));
         opts.timeout_sec = clamped;
+        this._userTouchedOptions.add("timeout_sec");
         e.target.value = String(clamped);
+        this.render();
       },
     });
 
@@ -1103,9 +1351,10 @@ export class CopyDatePanel {
       mkSwitch("目标含来源日自动跳过", "skip_source_date"),
       mkSwitch("源日为空表自动跳过", "skip_empty_source"),
       mkSwitch("允许日分区截断 / 新建", "allow_partition_ops"),
-      mkSwitch("DWS 自动更新全局索引 (GPI)", "update_global_index"),
+      !isInceptor ? mkSwitch("DWS 自动更新全局索引 (GPI)", "update_global_index") : null,
+      mkSwitch("瞬态异常重试", "retry_transient", true),
       mkSwitch("通配规则转义下划线 _", "escape_underscore_in_patterns"),
-      mkSwitch("单表失败回滚后继续其余表", "continue_on_error")
+      mkSwitch(isInceptor ? "单表失败后继续其余表" : "单表失败回滚后继续其余表", "continue_on_error")
     );
 
     const dialectRules = el(
@@ -1120,33 +1369,47 @@ export class CopyDatePanel {
         ["DATE", "DATE 类型"],
         ["TIMESTAMP_RANGE", "TIMESTAMP / ORA DATE"],
       ]),
-      mkSelect("DWS SPLIT 分区", "华为 DWS SPLIT 分区策略", "split_partition_mode", [
-        ["auto_maxvalue_and_gap", "自动 (MAXVALUE / 空洞)"],
-        ["maxvalue_only", "仅拆分 MAXVALUE"],
-        ["always_split", "强拆所有包含分区"],
-        ["disabled", "禁用 (降级 DELETE)"],
-      ]),
-      mkSelect("星环 Inceptor 模式", "星环 Inceptor 写入模式", "inceptor_write_mode", [
-        ["auto", "自动适配"],
-        ["insert_overwrite", "优先 OVERWRITE"],
-        ["acid_dml", "强制 ACID DML"],
-      ]),
-      el(
-        "div",
-        { className: "tk-inset-row tk-sheet-row" },
-        el("span", { className: "tk-sheet-row-label", text: "Inceptor transaction.type" }),
-        inceptorTxnInput
+      !isInceptor
+        ? mkSelect("DWS SPLIT 分区", "华为 DWS SPLIT 分区策略", "split_partition_mode", [
+            ["auto_maxvalue_and_gap", "自动 (MAXVALUE / 空洞)"],
+            ["maxvalue_only", "仅拆分 MAXVALUE"],
+            ["always_split", "强拆所有包含分区"],
+            ["disabled", "禁用 (降级 DELETE)"],
+          ])
+        : null,
+      isInceptor
+        ? mkSelect("星环 Inceptor 模式", "星环 Inceptor 写入模式", "inceptor_write_mode", [
+            ["auto", "自动适配"],
+            ["insert_overwrite", "优先 OVERWRITE"],
+            ["acid_dml", "强制 ACID DML"],
+          ])
+        : null,
+      isInceptor
+        ? el(
+            "div",
+            { className: "tk-inset-row tk-sheet-row" },
+            el("span", { className: "tk-sheet-row-label", text: "Inceptor transaction.type" }),
+            inceptorTxnInput
+          )
+        : null,
+      !isInceptor
+        ? mkSelect("事务提交粒度", "事务提交粒度", "commit_mode", [
+            ["auto", "按方言自动"],
+            ["per_table", "单表原子回滚"],
+            ["per_day", "按天提交"],
+          ])
+        : null,
+      mkSelect(
+        "写入后行数校验",
+        "写入后行数校验策略",
+        "verify_rowcount",
+        [
+          ["auto", "自动"],
+          ["always", "强制 COUNT 核验"],
+          ["off", "关闭 COUNT 核验"],
+        ],
+        true
       ),
-      mkSelect("事务提交粒度", "事务提交粒度", "commit_mode", [
-        ["auto", "按方言自动"],
-        ["per_table", "单表原子回滚"],
-        ["per_day", "按天提交"],
-      ]),
-      mkSelect("写入行数核验", "写入行数核验策略", "verify_rowcount", [
-        ["auto", "自动"],
-        ["always", "始终 COUNT 核验"],
-        ["never", "不额外 COUNT"],
-      ]),
       el(
         "div",
         { className: "tk-inset-row tk-sheet-row" },
@@ -1185,7 +1448,9 @@ export class CopyDatePanel {
           className: "mac-btn",
           text: "恢复默认",
           onClick: () => {
+            this._userTouchedOptions.clear();
             this.form.options = defaultOptions();
+            this._applyDialectSmartDefaults(conn);
             Modal.close("reset");
             this.render();
             Toast.info("已恢复默认策略");
@@ -1408,6 +1673,7 @@ export class CopyDatePanel {
           text: String(n),
           onClick: () => {
             this.form.options.concurrency = n;
+            this._userTouchedOptions.add("concurrency");
             this.render();
           },
         })
@@ -1425,13 +1691,12 @@ export class CopyDatePanel {
     );
 
     const customDot = this._hasCustomStrategy() ? el("span", { className: "tk-accent-dot" }) : null;
+    const defaultCommitMode = dialect.capabilities?.default_commit_mode || dialect.default_commit_mode;
+    const isPerDayCommit =
+      this._isInceptorConn(conn) ||
+      (this.form.options.commit_mode === "auto" ? defaultCommitMode : this.form.options.commit_mode) === "per_day";
     const dialectFoot = conn
-      ? `${dialect.display_name || conn.db_type} · ${
-          (this.form.options.commit_mode === "auto" ? dialect.default_commit_mode : this.form.options.commit_mode) ===
-          "per_day"
-            ? "按天提交"
-            : "单表原子回滚"
-        }`
+      ? `${dialect.display_name || conn.db_type} · ${isPerDayCommit ? "按天提交" : "单表原子回滚"}`
       : "请先在右上角选择数据源";
 
     return el(
@@ -1859,7 +2124,10 @@ export class CopyDatePanel {
     if (st === "SUCCESS") {
       rightTxt = `+${formatCompactCount(t.inserted_rows || 0)} 行`;
     } else if (st === "FAILED") {
-      rightTxt = "已回滚";
+      rightTxt =
+        this.liveProgress?.is_inceptor || this.liveProgress?.supports_dml_rollback === false
+          ? "执行失败"
+          : "已回滚";
     } else if (st === "SKIPPED") {
       rightTxt = "已跳过";
     } else if (st === "CANCELLED") {
@@ -1939,8 +2207,11 @@ export class CopyDatePanel {
       tables[0] ||
       { fq_name: singleFq || "-", days_done: 0 };
 
+    const isInceptor = Boolean(p.is_inceptor);
     const nowTxt = p.cancelling
-      ? "正在安全中止并回滚…"
+      ? isInceptor
+        ? "正在安全中止当前任务…"
+        : "正在安全中止并回滚…"
       : isMultiActive
       ? `并行处理 ${activeTables.length} 张表`
       : `正在处理 ${singleFq || activeTbl.fq_name || p.connection_name}`;
@@ -2103,7 +2374,13 @@ export class CopyDatePanel {
     }
 
     refs.cancelBtn.disabled = Boolean(p.cancelling);
-    const cancelTxt = p.cancelling ? "正在中止…" : effConc > 1 ? "停止并回滚" : "停止并回滚当前表";
+    const cancelTxt = p.cancelling
+      ? "正在中止…"
+      : isInceptor
+      ? "中止当前任务"
+      : effConc > 1
+      ? "停止并回滚"
+      : "停止并回滚当前表";
     if (refs.cancelBtn.textContent !== cancelTxt) refs.cancelBtn.textContent = cancelTxt;
   }
 
@@ -2145,7 +2422,7 @@ export class CopyDatePanel {
     const cancelBtn = el("button", {
       type: "button",
       className: "mac-btn",
-      text: "停止并回滚当前表",
+      text: this.liveProgress?.is_inceptor ? "中止当前任务" : "停止并回滚当前表",
       onClick: () => this._handleCancelExecution(),
     });
 
@@ -2224,6 +2501,14 @@ export class CopyDatePanel {
   }
 
   render() {
+    if (!this.busyExec && this.step === 1) {
+      const conn = this._activeConnection();
+      if (conn && conn.connection_id !== this._lastDefaultedConnId) {
+        this._lastDefaultedConnId = conn.connection_id;
+        this._applyDialectSmartDefaults(conn);
+      }
+    }
+
     const stepChanged = this._renderedStep !== this.step;
     if (this.step === 3 && !stepChanged && this._step3Refs?.section?.isConnected) {
       this._patchStep3Progress();

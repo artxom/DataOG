@@ -23,6 +23,36 @@ import {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const TOOL_ID = "dws_session_guard";
+const INCEPTOR_DB_TYPES = new Set([
+  "INCEPTOR",
+  "ARGODB",
+  "TRANSWARP_INCEPTOR",
+  "TDH",
+  "HOLODESK",
+  "HIVE",
+]);
+
+function isInceptorConnection(conn) {
+  if (!conn) return false;
+  const db = String(conn.db_type || "").trim().toUpperCase().replace(/[-\s]+/g, "_");
+  const did = String(conn.dialect?.dialect_id || "").trim().toUpperCase();
+  const mode = String(conn.dialect?.capabilities?.session_kill_mode || "").trim().toLowerCase();
+  return INCEPTOR_DB_TYPES.has(db) || INCEPTOR_DB_TYPES.has(did) || mode === "inceptor_lock_txn";
+}
+
+const INCEPTOR_TARGET_KINDS = new Set(["txn", "query", "lock"]);
+
+function isInceptorTargetKind(kind) {
+  return INCEPTOR_TARGET_KINDS.has(String(kind || "").trim().toLowerCase());
+}
+
+function inceptorKindMeta(kind, isWaitingOrHolding = false) {
+  const k = String(kind || "").trim().toLowerCase();
+  if (k === "txn") return { label: "事务", tone: "warning" };
+  if (k === "query") return { label: "查询", tone: "primary" };
+  if (k === "lock") return { label: "表锁", tone: isWaitingOrHolding ? "error" : "neutral" };
+  return null;
+}
 
 function svgEl(tag, attrs = {}, ...children) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -176,6 +206,7 @@ export class KillLockPanel {
   _syncScanBtnsDom() {
     const conn = this._activeConnection();
     const isSqlite = this._isSqliteConn(conn);
+    const isInceptor = this._isInceptorConn(conn);
     const isGuard = this.form.options.mode === "guard";
     const hasTables = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
     const canScan =
@@ -186,7 +217,11 @@ export class KillLockPanel {
     const scanBtn = this.root.querySelector("#tkKillScanBtn");
     if (scanBtn) {
       scanBtn.disabled = !canScan;
-      scanBtn.textContent = this.busyScan ? "扫描中…" : "扫描持锁会话 →";
+      scanBtn.textContent = this.busyScan
+        ? "扫描中…"
+        : isInceptor
+        ? "扫描锁与事务 →"
+        : "扫描持锁会话 →";
     }
     const rescanBtn = this.root.querySelector("#tkKillRescanBtn");
     if (rescanBtn) {
@@ -202,6 +237,17 @@ export class KillLockPanel {
 
   _isSqliteConn(conn) {
     return String(conn?.db_type || conn?.dialect?.dialect_id || "").toUpperCase() === "SQLITE";
+  }
+
+  _isInceptorConn(conn) {
+    return isInceptorConnection(conn);
+  }
+
+  _isInceptorMode(res = null) {
+    const r = res || this.scanResult;
+    if (r?.session_kill_mode === "inceptor_lock_txn") return true;
+    if (r?.dialect?.session_kill_mode === "inceptor_lock_txn") return true;
+    return this._isInceptorConn(this._activeConnection());
   }
 
   _hasCustomStrategy() {
@@ -282,15 +328,17 @@ export class KillLockPanel {
     };
     if (includeSelectedSessions && this.scanResult?.sessions) {
       payload.selected_sessions = this.scanResult.sessions
-        .filter((s) => this.selectedSessionKeys.has(s.session_key))
+        .filter((s) => this.selectedSessionKeys.has(s.session_key) && s.can_terminate !== false)
         .map((s) => ({
-          coorname: String(s.coorname || ""),
-          pid: Number(s.pid),
-          usename: String(s.usename || ""),
-          client_ip: String(s.client_ip || "local"),
+          coorname: String(s.coorname || s.node_name || ""),
+          pid: Math.max(0, Math.round(Number(s.pid || 0))),
+          target_id: String(s.target_id || ""),
+          target_kind: String(s.target_kind || ""),
+          usename: String(s.usename || s.username || ""),
+          client_ip: String(s.client_ip || s.client_addr || "local"),
           state: String(s.state || ""),
           short_query: String(s.short_query || ""),
-          query: String(s.query || ""),
+          query: String(s.query || s.query_text || ""),
         }));
     }
     return payload;
@@ -328,11 +376,22 @@ export class KillLockPanel {
         return;
       }
       this.scanResult = res;
-      this.selectedSessionKeys = new Set((res.sessions || []).map((s) => s.session_key));
+      this.selectedSessionKeys = new Set(
+        (res.sessions || []).filter((s) => s.can_terminate !== false).map((s) => s.session_key)
+      );
       updatedScan = true;
       this._setStep(2);
       const cnt = Number(res.summary?.matched || 0);
-      Toast.success(cnt > 0 ? `扫描完成，命中 ${cnt} 个会话` : "扫描完成，当前无阻塞会话");
+      const isInc = this._isInceptorMode(res);
+      Toast.success(
+        isInc
+          ? cnt > 0
+            ? `扫描完成，命中 ${cnt} 条锁与事务`
+            : "扫描完成，当前无阻塞锁与事务"
+          : cnt > 0
+          ? `扫描完成，命中 ${cnt} 个会话`
+          : "扫描完成，当前无阻塞会话"
+      );
     } catch (err) {
       if (!isAbortError(err)) {
         Toast.error(err.message || "扫描持锁会话失败");
@@ -357,18 +416,23 @@ export class KillLockPanel {
     }
     const mode = this.form.options.mode;
     const isSingle = mode === "single";
+    const isInceptor = this._isInceptorMode();
     const selectedCnt = this.selectedSessionKeys.size;
     if (isSingle && selectedCnt === 0) {
-      Toast.warn("请至少勾选一个待终结会话");
+      Toast.warn(isInceptor ? "请至少勾选一条可终止的事务或查询" : "请至少勾选一个待终结会话");
       return;
     }
 
-    const actionWord = this.form.options.action_mode === "cancel" ? "取消查询" : "强杀会话";
+    const actionWord = isInceptor
+      ? "终止事务 / 查询"
+      : this.form.options.action_mode === "cancel"
+      ? "取消查询"
+      : "强杀会话";
     const targets = this.scanResult?.target_tables || [];
-    const targetDesc = targets.length ? targets.join("、") : "已选会话";
+    const targetDesc = targets.length ? targets.join("、") : isInceptor ? "已选事务 / 查询" : "已选会话";
     if (!skipConfirm) {
       const confirmMsg = isSingle
-        ? `将在「${conn?.name || connId}」对 ${selectedCnt} 个已选会话执行${actionWord}，全程写入不可变审计账本。`
+        ? `将在「${conn?.name || connId}」对 ${selectedCnt} 个已选${isInceptor ? "目标" : "会话"}执行${actionWord}，全程写入不可变审计账本。`
         : `将在「${conn?.name || connId}」对 ${targetDesc} 启动持续守护清场（${actionWord} · 静默 ${this.form.options.quiet_seconds}s 释放 · 超时 ${this.form.options.max_timeout_sec}s），全程写入不可变审计账本。`;
 
       const confirmed = await Modal.confirm({
@@ -556,51 +620,72 @@ export class KillLockPanel {
   // ==================== 按需 Apple Sheet 弹窗 ====================
 
   _openSessionDetailModal(sess) {
+    const isIncKind = isInceptorTargetKind(sess.target_kind);
+    const isInc = this._isInceptorMode() || isIncKind;
+    const nodeName = sess.coorname || sess.node_name || (isInc ? "Inceptor-HS2" : "local");
+    const targetId = isInc ? String(sess.target_id || sess.pid || "-") : String(sess.pid ?? "-");
+    const kindInfo = isIncKind ? inceptorKindMeta(sess.target_kind) : null;
+    const uname = sess.usename || sess.username || "-";
+    const cip = sess.client_ip || sess.client_addr || "local";
+    const lockModes = sess.lock_modes?.length ? sess.lock_modes : sess.lock_mode ? [sess.lock_mode] : [];
+    const rawQuery = sess.query || sess.query_text || "";
+    const canTerm = sess.can_terminate !== false;
+
     const sqlText = [
-      `-- 目标节点: ${sess.coorname || "local"} | PID: ${sess.pid} | 用户: ${sess.usename || "-"} | IP: ${sess.client_ip || "local"}`,
+      isInc
+        ? `-- 节点: ${nodeName} | 类型: ${kindInfo?.label || "-"} | 标识: ${targetId} | 用户: ${uname} | 客户端: ${cip}`
+        : `-- 目标节点: ${nodeName} | PID: ${sess.pid} | 用户: ${uname} | IP: ${cip}`,
       `-- 状态: ${sess.state || "-"} | 耗时: ${sess.duration_sec || 0}s | 匹配方式: ${sess.match_source || "-"}`,
-      sess.lock_modes?.length ? `-- 持有/等待锁: ${sess.lock_modes.join(", ")}` : null,
+      lockModes.length ? `-- 持有/等待锁: ${lockModes.join(", ")}` : null,
+      !canTerm ? "-- 权限/类型说明: 仅诊断记录（无关联可终止事务号或查询 ID，不执行 UNLOCK TABLE）" : null,
       "",
-      "-- [待下发查杀 SQL]",
-      sess.preview_sql || "-- (无)",
+      isInc ? "-- [待下发终止 SQL]" : "-- [待下发查杀 SQL]",
+      sess.preview_sql || (canTerm ? "-- (无)" : "-- (仅诊断，无自动终止语句)"),
       "",
       "-- [原会话查询 SQL]",
-      sess.query || "-- (空)",
+      rawQuery || "-- (空)",
     ]
       .filter((x) => x !== null)
       .join("\n");
 
     const box = new SqlCodeBox({
-      title: `${sess.coorname || "local"} · PID ${sess.pid}`,
-      filename: `session_${sess.pid}.sql`,
+      title: isInc ? `${nodeName} · ${kindInfo?.label || "目标"} ${targetId}` : `${nodeName} · PID ${sess.pid}`,
+      filename: isInc ? `inceptor_${targetId}.sql` : `session_${sess.pid}.sql`,
       downloadLabel: ".sql",
       readOnly: true,
-      placeholder: "会话锁详情与待下发查杀 SQL（只读）",
+      placeholder: "会话锁详情与待下发终止 SQL（只读）",
       minHeight: "230px",
       value: sqlText,
     });
 
-    Modal.open({
-      title: `会话详情 · PID ${sess.pid}`,
-      width: "min(640px, 94vw)",
-      body: el("div", { className: "tk-sheet-stack" }, box.root),
-      footer: [
+    const footerBtns = [];
+    if (sess.preview_sql) {
+      footerBtns.push(
         el("button", {
           type: "button",
           className: "mac-btn",
-          text: "复制查杀 SQL",
+          text: isInc ? "复制终止 SQL" : "复制查杀 SQL",
           onClick: async () => {
             await copyText(sess.preview_sql || "");
-            Toast.success("已复制查杀 SQL");
+            Toast.success(isInc ? "已复制终止 SQL" : "已复制查杀 SQL");
           },
-        }),
-        el("button", {
-          type: "button",
-          className: "mac-btn mac-btn-primary",
-          text: "关闭",
-          onClick: () => Modal.close("close"),
-        }),
-      ],
+        })
+      );
+    }
+    footerBtns.push(
+      el("button", {
+        type: "button",
+        className: "mac-btn mac-btn-primary",
+        text: "关闭",
+        onClick: () => Modal.close("close"),
+      })
+    );
+
+    Modal.open({
+      title: isInc ? `诊断详情 · ${kindInfo?.label || "目标"} ${targetId}` : `会话详情 · PID ${sess.pid}`,
+      width: "min(640px, 94vw)",
+      body: el("div", { className: "tk-sheet-stack" }, box.root),
+      footer: footerBtns,
     });
   }
 
@@ -724,6 +809,7 @@ export class KillLockPanel {
 
   _openStrategyModal() {
     const opts = this.form.options;
+    const isInceptor = this._isInceptorConn(this._activeConnection());
 
     const mkSelect = (label, ariaLabel, key, choices) => {
       const sel = el(
@@ -795,16 +881,18 @@ export class KillLockPanel {
     const coreGroup = el(
       "div",
       { className: "tk-inset-group" },
-      mkSelect("查杀动作", "会话查杀动作类型", "action_mode", [
-        ["terminate", "强杀会话 (pg_terminate_backend)"],
-        ["cancel", "温和取消查询 (pg_cancel_backend)"],
-      ]),
+      !isInceptor
+        ? mkSelect("查杀动作", "会话查杀动作类型", "action_mode", [
+            ["terminate", "强杀会话 (pg_terminate_backend)"],
+            ["cancel", "温和取消查询 (pg_cancel_backend)"],
+          ])
+        : null,
       mkSelect("SQL 匹配精度", "SQL 表名匹配精度", "match_mode", [
         ["word_boundary", "精准词边界匹配（推荐）"],
         ["fuzzy_ilike", "兼容原版模糊包含 (ILIKE)"],
       ]),
-      mkSwitch("仅限当前数据库 (current_database)", "same_database_only"),
-      mkSwitch("包含无锁空闲连接 (state = idle)", "include_idle"),
+      !isInceptor ? mkSwitch("仅限当前数据库 (current_database)", "same_database_only") : null,
+      !isInceptor ? mkSwitch("包含无锁空闲连接 (state = idle)", "include_idle") : null,
       el(
         "div",
         { className: "tk-inset-row tk-sheet-row" },
@@ -816,8 +904,8 @@ export class KillLockPanel {
     const whitelistGroup = el(
       "div",
       { className: "tk-inset-group" },
-      mkCsvRow("保护用户白名单", "exclude_users", "如 rdsadmin, monitor"),
-      mkCsvRow("保护应用名白名单", "exclude_apps", "如 Data.O.G, pg_dump"),
+      mkCsvRow("保护用户白名单", "exclude_users", isInceptor ? "如 hive, admin" : "如 rdsadmin, monitor"),
+      !isInceptor ? mkCsvRow("保护应用名白名单", "exclude_apps", "如 Data.O.G, pg_dump") : null,
       mkCsvRow("保护客户端 IP", "exclude_ips", "如 10.20.0.1")
     );
 
@@ -889,6 +977,7 @@ export class KillLockPanel {
   _renderStep1(animate = false) {
     const conn = this._activeConnection();
     const isSqlite = this._isSqliteConn(conn);
+    const isInceptor = this._isInceptorConn(conn);
     const opts = this.form.options;
     const isGuard = opts.mode === "guard";
     const hasTables = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
@@ -900,7 +989,11 @@ export class KillLockPanel {
       placeholder: isGuard
         ? this.form.selectedTables.length
           ? "继续追加表名…"
+          : isInceptor
+          ? "在左侧勾选，或输入表名（如 dw.fact_sales）"
           : "在左侧勾选，或输入表名（如 rdam.fact_sales）"
+        : isInceptor
+        ? "可选输入表名，留空扫描全库锁与事务…"
         : "可选输入表名，留空扫描全库阻塞会话…",
       value: this.form.tablePatterns,
       onInput: (e) => {
@@ -969,6 +1062,8 @@ export class KillLockPanel {
       ? opts.simulate_demo
         ? "DWS 双 CN 仿真演练 · 不会影响真实库"
         : "SQLite 无集群会话 · 可开启上方仿真演练"
+      : isInceptor
+      ? `${conn.dialect?.display_name || conn.db_type} · 锁与事务诊断 · 终止事务 / 查询`
       : `${conn.dialect?.display_name || conn.db_type} · ${actionFoot}`;
 
     return el(
@@ -977,7 +1072,7 @@ export class KillLockPanel {
       el(
         "div",
         { className: "tk-card-header" },
-        el("h2", { className: "tk-stage-title", text: "表锁清场" }),
+        el("h2", { className: "tk-stage-title", text: isInceptor ? "锁与事务诊断" : "表锁清场" }),
         el(
           "div",
           { className: "tk-row" },
@@ -1050,12 +1145,24 @@ export class KillLockPanel {
         el(
           "div",
           { className: "tk-inset-row" },
-          el("div", { className: "tk-field-label", text: "清场方式", style: { marginBottom: "8px" } }),
+          el("div", { className: "tk-field-label", text: isInceptor ? "处置方式" : "清场方式", style: { marginBottom: "8px" } }),
           el(
             "div",
             { className: "tk-mode-grid" },
-            mkModeCard("guard", "◉", "持续守护清场", `循环查杀 · 静默 ${opts.quiet_seconds}s 释放`),
-            mkModeCard("single", "⚡", "单次精准查杀", "勾选指定会话 · 立即终结")
+            mkModeCard(
+              "guard",
+              "◉",
+              "持续守护清场",
+              isInceptor
+                ? `循环清理事务与查询 · 静默 ${opts.quiet_seconds}s 释放`
+                : `循环查杀 · 静默 ${opts.quiet_seconds}s 释放`
+            ),
+            mkModeCard(
+              "single",
+              "⚡",
+              isInceptor ? "单次诊断与终止" : "单次精准查杀",
+              isInceptor ? "查看锁记录 · 终止事务 / 查询" : "勾选指定会话 · 立即终结"
+            )
           )
         ),
 
@@ -1113,7 +1220,7 @@ export class KillLockPanel {
           type: "button",
           className: "mac-btn mac-btn-primary tk-cta-primary",
           disabled: !canScan,
-          text: this.busyScan ? "扫描中…" : "扫描持锁会话 →",
+          text: this.busyScan ? "扫描中…" : isInceptor ? "扫描锁与事务 →" : "扫描持锁会话 →",
           onClick: () => this.handleScan(),
         })
       )
@@ -1131,7 +1238,10 @@ export class KillLockPanel {
     const sessions = sr.sessions || [];
     const sum = sr.summary || {};
     const isGuard = this.form.options.mode === "guard";
-    const selectedCnt = this.selectedSessionKeys.size;
+    const isInceptor = this._isInceptorMode(sr);
+    const selectedCnt = sessions.filter(
+      (s) => s.can_terminate !== false && this.selectedSessionKeys.has(s.session_key)
+    ).length;
     const nodesCnt = (sum.nodes || []).length;
 
     const filterNoteParts = [];
@@ -1141,22 +1251,46 @@ export class KillLockPanel {
 
     const rows = sessions.length
       ? sessions.map((s) => {
-          const checked = this.selectedSessionKeys.has(s.session_key);
+          const canTerminate = s.can_terminate !== false;
+          const checked = canTerminate && this.selectedSessionKeys.has(s.session_key);
           const isLock = Boolean(s.is_holding_lock);
           const isIdleTx = String(s.state || "").toLowerCase().includes("in transaction");
-          const dotTone = isLock ? "error" : isIdleTx ? "warning" : "primary";
-          const badgeText = isLock
-            ? (s.lock_modes?.[0] || "真实持锁").replace(/Lock$/, "")
+          const targetKind = String(s.target_kind || "").trim().toLowerCase();
+          const isIncKind = isInceptorTargetKind(targetKind);
+          const targetId = String(s.target_id || "").trim();
+          const kindMeta = isIncKind ? inceptorKindMeta(targetKind, isLock || Boolean(s.is_waiting_lock)) : null;
+
+          const dotTone =
+            isInceptor && kindMeta ? kindMeta.tone : isLock ? "error" : isIdleTx ? "warning" : "primary";
+          const lockModeTxt = (s.lock_modes?.[0] || s.lock_mode || "真实持锁").replace(/Lock$/, "");
+          const badgeText = isInceptor
+            ? kindMeta
+              ? kindMeta.label
+              : lockModeTxt
+            : isLock
+            ? lockModeTxt
             : isIdleTx
             ? "事务未提交"
             : s.match_source === "SQL"
             ? "SQL 命中"
             : "活跃查询";
-          const badgeTone = isLock ? "error" : isIdleTx ? "warning" : "primary";
+          const badgeTone = isInceptor
+            ? kindMeta?.tone || (isLock ? "error" : "primary")
+            : isLock
+            ? "error"
+            : isIdleTx
+            ? "warning"
+            : "primary";
+
+          const nodeLabel = s.coorname || s.node_name || (isInceptor ? "Inceptor-HS2" : "local");
+          const idDisplay = isInceptor && targetId ? targetId : String(s.pid ?? "-");
+          const uname = s.usename || s.username || "-";
+          const cip = s.client_ip || s.client_addr || "local";
+          const queryPreview = s.short_query || s.query_text || s.query || "(无查询文本)";
 
           return el(
             "div",
-            { className: "tk-inset-row tk-check-row" },
+            { className: `tk-inset-row tk-check-row ${!canTerminate ? "is-blocked" : ""}`.trim() },
             el(
               "div",
               { className: "tk-check-left" },
@@ -1164,8 +1298,10 @@ export class KillLockPanel {
                 ? el("input", {
                     type: "checkbox",
                     checked,
-                    "aria-label": `选择 ${s.coorname || "local"} PID ${s.pid}`,
+                    disabled: !canTerminate,
+                    "aria-label": `选择 ${nodeLabel} ${idDisplay}`,
                     onChange: (e) => {
+                      if (!canTerminate) return;
                       if (e.target.checked) this.selectedSessionKeys.add(s.session_key);
                       else this.selectedSessionKeys.delete(s.session_key);
                       this.render();
@@ -1180,17 +1316,17 @@ export class KillLockPanel {
                   { className: "tk-check-title-line" },
                   el("span", {
                     className: "tk-check-name mono",
-                    text: `${s.coorname || "local"} · ${s.pid}`,
+                    text: `${nodeLabel} · ${idDisplay}`,
                   }),
                   el("span", {
                     className: "tk-muted-tag",
-                    text: `${s.usename || "-"} @ ${s.client_ip || "local"}${s.duration_sec ? ` · ${s.duration_sec}s` : ""}`,
+                    text: `${uname} @ ${cip}${s.duration_sec ? ` · ${s.duration_sec}s` : ""}`,
                   })
                 ),
                 el("div", {
                   className: "tk-check-sub mono tk-session-sql",
-                  title: s.query || "",
-                  text: s.short_query || "(无查询文本)",
+                  title: s.query || s.query_text || "",
+                  text: queryPreview,
                 })
               )
             ),
@@ -1198,6 +1334,7 @@ export class KillLockPanel {
               "div",
               { className: "tk-check-right" },
               el("span", { className: `tk-pill is-${badgeTone}`, text: badgeText }),
+              !canTerminate ? el("span", { className: "tk-pill is-neutral", text: "仅诊断" }) : null,
               el("button", {
                 type: "button",
                 className: "mac-btn btn-xs",
@@ -1214,7 +1351,9 @@ export class KillLockPanel {
             el("span", {
               className: "tk-muted-line",
               text: isGuard
-                ? `当前无阻塞进程，启动后将连续静默守护 ${this.form.options.quiet_seconds} 秒确认无新进程闯入。`
+                ? `当前无阻塞${isInceptor ? "锁与事务" : "进程"}，启动后将连续静默守护 ${this.form.options.quiet_seconds} 秒确认无新阻塞。`
+                : isInceptor
+                ? "当前未检测到阻塞锁、事务或活跃查询。"
                 : "当前未检测到阻塞或活跃目标会话。",
             })
           ),
@@ -1222,6 +1361,8 @@ export class KillLockPanel {
 
     const primaryText = isGuard
       ? `启动守护清场 (${this.form.options.quiet_seconds}s) →`
+      : isInceptor
+      ? `终止已选 (${selectedCnt}) →`
       : `终结已选 (${selectedCnt}) →`;
 
     return el(
@@ -1242,7 +1383,7 @@ export class KillLockPanel {
               this.render();
             },
           }),
-          el("h2", { className: "tk-stage-title", text: "核对持锁会话" })
+          el("h2", { className: "tk-stage-title", text: isInceptor ? "核对锁与事务" : "核对持锁会话" })
         ),
         el(
           "div",
@@ -1266,14 +1407,19 @@ export class KillLockPanel {
         el(
           "div",
           { className: "tk-kpi-tile is-left" },
-          el("div", { className: "tk-kpi-label", text: "命中进程" }),
-          el("div", { className: "tk-kpi-val tabular-nums", text: `${sessions.length} 个` })
+          el("div", { className: "tk-kpi-label", text: isInceptor ? "命中记录" : "命中进程" }),
+          el("div", { className: "tk-kpi-val tabular-nums", text: `${sessions.length} ${isInceptor ? "条" : "个"}` })
         ),
         el(
           "div",
           { className: "tk-kpi-tile is-left" },
-          el("div", { className: "tk-kpi-label", text: "真实持锁" }),
-          el("div", { className: "tk-kpi-val tabular-nums", text: `${sum.holding_lock || 0} 个` })
+          el("div", { className: "tk-kpi-label", text: isInceptor ? "可终止目标" : "真实持锁" }),
+          el("div", {
+            className: "tk-kpi-val tabular-nums",
+            text: isInceptor
+              ? `${sessions.filter((s) => s.can_terminate !== false).length} 个`
+              : `${sum.holding_lock || 0} 个`,
+          })
         ),
         el(
           "div",
@@ -1296,7 +1442,9 @@ export class KillLockPanel {
         { className: "tk-card-footer" },
         el("span", {
           className: "tk-muted-line",
-          text: `${this.form.options.action_mode === "cancel" ? "pg_cancel_backend" : "pg_terminate_backend"} · 不可变 SHA-256 存证`,
+          text: isInceptor
+            ? "ABORT TRANSACTIONS / KILL QUERY · 不可变 SHA-256 存证"
+            : `${this.form.options.action_mode === "cancel" ? "pg_cancel_backend" : "pg_terminate_backend"} · 不可变 SHA-256 存证`,
         }),
         el("button", {
           id: "tkKillExecuteBtn",
@@ -1390,9 +1538,16 @@ export class KillLockPanel {
     if (refs.kpiMatchedEl.textContent !== k2) refs.kpiMatchedEl.textContent = k2;
     if (refs.kpiSkippedEl.textContent !== k3) refs.kpiSkippedEl.textContent = k3;
 
+    const isIncMode = this._isInceptorMode();
     const events = (p.events || []).slice(0, 12);
     refs.eventListEl.hidden = events.length === 0;
-    const evSig = events.map((ev) => `${ev.time || ""}|${ev.coorname || ""}|${ev.pid || ""}|${ev.status || ""}`).join("\n");
+    const evSig = events
+      .map((ev) => {
+        const evInc = isIncMode || isInceptorTargetKind(ev.target_kind);
+        const keyId = evInc && ev.target_id ? ev.target_id : ev.pid ?? "";
+        return `${ev.time || ""}|${ev.coorname || ""}|${keyId}|${ev.status || ""}`;
+      })
+      .join("\n");
     if (refs.eventSig !== evSig) {
       const prevScroll = refs.eventListEl.scrollTop;
       refs.eventSig = evSig;
@@ -1400,6 +1555,9 @@ export class KillLockPanel {
         const tone = ev.status === "SUCCESS" ? "success" : ev.status === "SKIPPED" ? "warning" : "error";
         const sym = ev.status === "SUCCESS" ? "✓" : ev.status === "SKIPPED" ? "↷" : "!";
         const label = ev.status === "SUCCESS" ? "已终结" : ev.status === "SKIPPED" ? "已退出" : "异常";
+        const evInc = isIncMode || isInceptorTargetKind(ev.target_kind);
+        const evId = evInc && ev.target_id ? String(ev.target_id) : String(ev.pid ?? "");
+        const evNode = ev.coorname || (evInc ? "Inceptor-HS2" : "local");
         return el(
           "div",
           { className: "tk-inset-row tk-queue-row" },
@@ -1408,7 +1566,7 @@ export class KillLockPanel {
             { className: "tk-queue-row-main" },
             el("span", { className: `tk-queue-icon is-${tone}`, text: sym }),
             el("span", { className: "tk-muted-tag mono", text: ev.time || "" }),
-            el("span", { className: "mono tk-queue-row-name", text: `${ev.coorname || "local"} · ${ev.pid}` }),
+            el("span", { className: "mono tk-queue-row-name", text: `${evNode} · ${evId}` }),
             el("span", { className: "tk-muted-line tk-queue-row-name", text: `${ev.usename || "-"}@${ev.client_ip || "local"}` })
           ),
           el("span", { className: `tk-pill is-${tone}`, text: label })

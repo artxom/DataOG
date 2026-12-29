@@ -1246,5 +1246,478 @@ class TestInceptorDatePartitionAndVarcharHardening(unittest.TestCase):
         self.assertTrue(s_na[1].sql.startswith("INSERT INTO TABLE `dw`.`fact_na_range` SELECT "))
 
 
+class TestInceptorHardeningAndDwsNonRegression(unittest.TestCase):
+    """覆盖异常分类、零扫描探针顺序、空分区降级、DDL 同步自愈、锁/事务诊断终止与华为 DWS 零回归."""
+
+    def test_error_classification_helpers(self) -> None:
+        import errno
+        from backend.db_session import (
+            ERROR_CANCELLED,
+            ERROR_FATAL,
+            ERROR_SQL_COMPAT,
+            ERROR_TRANSIENT_CLUSTER,
+            ERROR_TRANSPORT_BROKEN,
+            classify_db_error,
+            is_transient_cluster_error,
+            is_transport_broken_error,
+        )
+
+        # 1) TRANSPORT_BROKEN
+        for exc in (
+            TimeoutError("read timed out"),
+            BrokenPipeError("broken pipe"),
+            ConnectionResetError("connection reset by peer"),
+            EOFError("unexpected EOF"),
+            OSError(errno.EPIPE, "Broken pipe"),
+            RuntimeError("星环 Inceptor HiveServer2 连接已断开"),
+            RuntimeError("Thrift 帧序失步 desync"),
+        ):
+            self.assertTrue(is_transport_broken_error(exc), msg=f"Should be transport broken: {exc!r}")
+            self.assertEqual(classify_db_error(exc, "INCEPTOR"), ERROR_TRANSPORT_BROKEN)
+        # PG/DWS statement timeout 不应误判为 CANCELLED
+        self.assertNotEqual(
+            classify_db_error(RuntimeError("canceling statement due to statement timeout"), "DWS"),
+            ERROR_CANCELLED,
+        )
+
+        # 2) TRANSIENT_CLUSTER
+        for exc in (
+            RuntimeError("LockException: could not acquire lock on dw.fact_sales"),
+            RuntimeError("TransactionAbortedException: txn 42 aborted"),
+            RuntimeError("Table dw.fact_sales is currently locked by another transaction"),
+            RuntimeError("ZooKeeper lock wait timeout"),
+            RuntimeError("Shiva leader busy, please retry"),
+            RuntimeError("Holodesk lock conflict on tablet"),
+            RuntimeError("MetaStore temporarily unavailable"),
+            RuntimeError("ExecutorLostFailure: Executor 2 exited"),
+            RuntimeError("Spark Task failed at stage 3"),
+            RuntimeError("ServiceUnavailable: HS2 overloaded"),
+            RuntimeError("TTransportException: server busy"),
+        ):
+            self.assertTrue(is_transient_cluster_error(exc, "INCEPTOR"), msg=f"Should be transient: {exc!r}")
+            self.assertEqual(classify_db_error(exc, "INCEPTOR"), ERROR_TRANSIENT_CLUSTER)
+
+        # 3) 语法/语义/特性不兼容错误绝不可误判为 TRANSIENT_CLUSTER
+        for exc in (
+            RuntimeError("ParseException: syntax error near SELECT"),
+            RuntimeError("SemanticException: Invalid column reference"),
+            RuntimeError("Execution Error: invalid holodesk TBLPROPERTIES in CREATE TABLE"),
+            RuntimeError("INSERT OVERWRITE is not supported on Holodesk transactional table"),
+            RuntimeError("Code=20014 STARGATE_NONEXIST_STATIC_PARTITION: non-existence partiton"),
+        ):
+            self.assertFalse(is_transient_cluster_error(exc, "INCEPTOR"), msg=f"Must NOT be transient: {exc!r}")
+
+        # 4) SQL_COMPAT / CANCELLED / FATAL
+        self.assertEqual(classify_db_error(RuntimeError("Code=10294 transaction.type"), "INCEPTOR"), ERROR_SQL_COMPAT)
+        self.assertEqual(classify_db_error(RuntimeError("Code=10297 transaction.type"), "INCEPTOR"), ERROR_SQL_COMPAT)
+        self.assertEqual(classify_db_error(RuntimeError("hive.mapred.mode=strict"), "INCEPTOR"), ERROR_SQL_COMPAT)
+        self.assertEqual(classify_db_error(InterruptedError("cancelled"), "INCEPTOR"), ERROR_CANCELLED)
+        self.assertEqual(classify_db_error(RuntimeError("ParseException: syntax error"), "INCEPTOR"), ERROR_FATAL)
+
+    def test_probe_date_format_checks_zero_cost_range_list_before_table_scan_and_propagates_transport(self) -> None:
+        adapter = InceptorDialectAdapter(db_type="INCEPTOR", default_schema="dw")
+        select_calls: list[str] = []
+
+        class ZeroScanSession:
+            def query_all(self, sql: str, params=None):
+                _ = params
+                if sql.startswith("DESCRIBE FORMATTED"):
+                    return [
+                        ("# col_name", "data_type", "comment"),
+                        ("id", "int", ""),
+                        ("biz_dt", "varchar(10)", ""),
+                        ("# Detailed Table Information", "", ""),
+                        ("Table Type:", "MANAGED_TABLE", ""),
+                    ]
+                return []
+
+            def probe_all(self, sql: str, params=None):
+                _ = params
+                if sql.startswith("SHOW CREATE TABLE"):
+                    return [
+                        (
+                            "CREATE TABLE dw.t_range (id int, biz_dt varchar(10)) "
+                            "PARTITIONED BY RANGE (biz_dt) ("
+                            "PARTITION p_20260301 VALUES LESS THAN ('2026-03-02')"
+                            ") STORED AS HOLODESK",
+                        )
+                    ]
+                select_calls.append(sql)
+                return []
+
+            def probe_one(self, sql: str, params=None):
+                _ = params
+                select_calls.append(sql)
+                return None
+
+            def probe_scalar(self, sql: str, params=None, default=None):
+                _ = (sql, params)
+                return default
+
+        meta = adapter.inspect_table(ZeroScanSession(), "dw", "t_range", "biz_dt", datetime.date(2026, 3, 1), {})  # type: ignore[arg-type]
+        self.assertEqual(meta.detected_date_format, DateFormatKind.YYYY_MM_DD)
+        self.assertEqual(meta.format_detection_source, "partition_bound_probe")
+        self.assertEqual(select_calls, [], msg="Range DDL 边界已识别格式时绝不应执行任何 SELECT 1 表扫描")
+
+        # 传输超时绝不可被 inspect_table 吞成 blocker
+        class BrokenSession:
+            is_broken = False
+
+            def query_all(self, sql: str, params=None):
+                _ = (sql, params)
+                raise TimeoutError("DESCRIBE timed out")
+
+        with self.assertRaises(TimeoutError):
+            adapter.inspect_table(BrokenSession(), "dw", "t_range", "biz_dt", datetime.date(2026, 3, 1), {})  # type: ignore[arg-type]
+
+    def test_empty_range_and_list_partitions_degrade_to_delete_and_broadened_recovery(self) -> None:
+        adapter = InceptorDialectAdapter(db_type="INCEPTOR", default_schema="dw")
+        dcol = ColumnMeta(name="biz_dt", raw_type="varchar(8)", ordinal=2, is_partition_key=True)
+        cols = [ColumnMeta(name="id", raw_type="int", ordinal=1), dcol]
+
+        # 空 Range 分区列表 -> 降级 DELETE，绝不盲目 ADD PARTITION
+        p_empty_r = PartitionInfo(
+            is_partitioned=True,
+            strategy="range",
+            partition_keys=["biz_dt"],
+            date_col_is_partition_key=True,
+            partitions=[],
+        )
+        meta_r = TableInspectMeta(
+            schema_name="dw",
+            table_name="t_empty_r",
+            storage_engine="HOLODESK",
+            is_transactional=True,
+            columns=cols,
+            date_column=dcol,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=p_empty_r,
+        )
+        steps_r = adapter.build_day_steps(meta_r, p_empty_r.clone(), datetime.date(2026, 3, 1), datetime.date(2026, 3, 2), {})
+        self.assertEqual(steps_r[0].action_type, "DELETE")
+        self.assertNotIn("ADD PARTITION", steps_r[0].sql.upper())
+
+        # 空 List 分区列表 -> 降级 DELETE，绝不盲目 ADD PARTITION
+        p_empty_l = PartitionInfo(
+            is_partitioned=True,
+            strategy="list",
+            partition_keys=["biz_dt"],
+            date_col_is_partition_key=True,
+            partitions=[],
+        )
+        meta_l = TableInspectMeta(
+            schema_name="dw",
+            table_name="t_empty_l",
+            storage_engine="HOLODESK",
+            is_transactional=True,
+            columns=cols,
+            date_column=dcol,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=p_empty_l,
+        )
+        steps_l = adapter.build_day_steps(meta_l, p_empty_l.clone(), datetime.date(2026, 3, 1), datetime.date(2026, 3, 2), {})
+        self.assertEqual(steps_l[0].action_type, "DELETE")
+        self.assertNotIn("ADD PARTITION", steps_l[0].sql.upper())
+
+        # try_recover_step_error: 10294 / 10297 / hive.mapred.mode=strict & 拒绝断连/取消恢复
+        step_ins = steps_r[1]
+        for code_err in ("Code=10294 transaction required", "Code=10297 txn manager"):
+            rec = adapter.try_recover_step_error(
+                None, meta_r, step_ins, datetime.date(2026, 3, 1), datetime.date(2026, 3, 2), RuntimeError(code_err), {}  # type: ignore[arg-type]
+            )
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec[0][0].sql, "SET transaction.type=inceptor")
+
+        rec_strict = adapter.try_recover_step_error(
+            None,  # type: ignore[arg-type]
+            meta_r,
+            step_ins,
+            datetime.date(2026, 3, 1),
+            datetime.date(2026, 3, 2),
+            RuntimeError("hive.mapred.mode=strict: queries without partition predicate not allowed"),
+            {},
+        )
+        self.assertIsNotNone(rec_strict)
+        assert rec_strict is not None
+        self.assertEqual(rec_strict[0][0].sql, "SET hive.mapred.mode=nonstrict")
+
+        self.assertIsNone(
+            adapter.try_recover_step_error(
+                None, meta_r, step_ins, datetime.date(2026, 3, 1), datetime.date(2026, 3, 2), TimeoutError("timed out"), {}  # type: ignore[arg-type]
+            )
+        )
+
+    def test_inceptor_ddl_sync_hardening_backup_synthesis_and_restore_recovery(self) -> None:
+        adapter = InceptorDialectAdapter(db_type="INCEPTOR", default_schema="dw")
+
+        # 1) _synthesize_create_table_ddl 保留 Range/List 分区与 SORTED BY
+        desc_range_sort = [
+            ("# col_name", "data_type", "comment"),
+            ("id", "bigint", ""),
+            ("biz_dt", "varchar(8)", ""),
+            ("# Range Partition Information", "", ""),
+            ("biz_dt", "varchar(8)", ""),
+            ("# Detailed Table Information", "", ""),
+            ("Table Type:", "MANAGED_TABLE", ""),
+            ("Table Parameters:", "transactional", "true"),
+            ("# Storage Information", "", ""),
+            ("InputFormat:", "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat", ""),
+            ("Bucket Columns:", "[id]", ""),
+            ("Num Buckets:", "4", ""),
+            ("Sort Columns:", "[Order(col:id, order:1), Order(col:biz_dt, order:0)]", ""),
+        ]
+        syn_r = adapter._synthesize_create_table_ddl("dw", "t_rs", parse_describe_formatted_rows(desc_range_sort))
+        self.assertIn("PARTITIONED BY RANGE (`biz_dt`)", syn_r)
+        self.assertIn("CLUSTERED BY (`id`) SORTED BY (`id` ASC, `biz_dt` DESC) INTO 4 BUCKETS", syn_r)
+
+        desc_list = [
+            ("# col_name", "data_type", "comment"),
+            ("id", "int", ""),
+            ("reg", "string", ""),
+            ("# List Partition Information", "", ""),
+            ("reg", "string", ""),
+            ("# Storage Information", "", ""),
+            ("Storage Handler:", "io.transwarp.inceptor.storagehandler.HolodeskStorageHandler", ""),
+        ]
+        syn_l = adapter._synthesize_create_table_ddl("dw", "t_ls", parse_describe_formatted_rows(desc_list))
+        self.assertIn("PARTITIONED BY LIST (`reg`)", syn_l)
+
+        # 2) list_backup_tables 返回规范键 + drop_backup_table 准确返回 already_gone + restore 自愈 & COUNT 超时容错
+        class _InceptorDdlClient:
+            def __init__(self) -> None:
+                self.tables = ["fact_a", "fact_a_bak_20260301_120000"]
+                self.txn_on = False
+                self.crud_on = False
+                self.executed: list[str] = []
+
+            def execute_query(self, sql: str, max_rows: int = 0):
+                _ = max_rows
+                s = sql.strip()
+                up = s.upper()
+                self.executed.append(s)
+                if up == "SHOW DATABASES":
+                    return [("dw",)]
+                if up.startswith("SHOW TABLES IN "):
+                    return [(t,) for t in self.tables]
+                if up.startswith("DESCRIBE FORMATTED"):
+                    raise RuntimeError("No privilege for DESCRIBE FORMATTED")
+                if up.startswith("DESCRIBE "):
+                    if "T_RESTORE" in up:
+                        return [("id", "bigint", ""), ("biz_dt", "string", "")]
+                    if "FACT_A" in up:
+                        return [("id", "bigint", ""), ("amt", "decimal(18,2)", "")]
+                    return []
+                if up.startswith("SHOW CREATE TABLE"):
+                    if "T_RESTORE" in up:
+                        return [
+                            (
+                                "CREATE TABLE `dw`.`t_restore` (`id` bigint, `biz_dt` string) "
+                                "PARTITIONED BY RANGE (`biz_dt`) (PARTITION p_max VALUES LESS THAN (MAXVALUE)) STORED AS HOLODESK",
+                            )
+                        ]
+                    if "FACT_A" in up:
+                        return [("CREATE TABLE `dw`.`fact_a` (`id` bigint, `amt` decimal(18,2)) STORED AS HOLODESK",)]
+                    return []
+                if up.startswith("SET TRANSACTION.TYPE=INCEPTOR"):
+                    self.txn_on = True
+                    return []
+                if up.startswith("SET HIVE.CRUD.DYNAMIC.PARTITION=TRUE"):
+                    self.crud_on = True
+                    return []
+                if up.startswith("INSERT INTO TABLE "):
+                    if not self.txn_on:
+                        raise RuntimeError("Code=20132 transaction.type must be inceptor")
+                    if not self.crud_on:
+                        raise RuntimeError("Code=11340 hive.crud.dynamic.partition must be true")
+                    return []
+                if up.startswith("SELECT COUNT(1)"):
+                    raise TimeoutError("count query timed out after insert")
+                if up.startswith("DROP TABLE IF EXISTS"):
+                    self.tables = [t for t in self.tables if t != "fact_a_bak_20260301_120000"]
+                    return []
+                return []
+
+        cli = _InceptorDdlClient()
+        sess = ManagedDbSession(cli, db_type="INCEPTOR", writable=True)
+
+        # list_backup_tables 规范键校验
+        baks = adapter.list_backup_tables(sess, schema_filter="dw")
+        self.assertEqual(len(baks), 1)
+        self.assertTrue(baks[0]["exists"])
+        self.assertEqual(baks[0]["base_hint"], "fact_a")
+        self.assertEqual(baks[0]["origin_table_hint"], "fact_a")
+        self.assertEqual(baks[0]["row_count_est"], -1)
+        self.assertEqual(baks[0]["row_estimate"], -1)
+
+        # drop_backup_table 存在 -> dropped=True；再次清理 -> already_gone=True
+        d1 = adapter.drop_backup_table(sess, "dw", "fact_a_bak_20260301_120000")
+        self.assertTrue(d1["dropped"])
+        self.assertFalse(d1["already_gone"])
+        d2 = adapter.drop_backup_table(sess, "dw", "fact_a_bak_20260301_120000")
+        self.assertFalse(d2["dropped"])
+        self.assertTrue(d2["already_gone"])
+
+        # extract_table_ddl & inspect_target_table_for_sync 在 DESCRIBE FORMATTED 受限时降级成功
+        ext = adapter.extract_table_ddl(sess, "dw", "fact_a")
+        self.assertEqual(ext["col_count"], 2)
+        insp = adapter.inspect_target_table_for_sync(sess, "dw", "fact_a")
+        self.assertTrue(insp["exists"])
+        self.assertEqual(len(insp["columns"]), 2)
+
+        # restore_data_from_backup: 20132 + 11340 自愈成功，且后置 COUNT(1) 超时不推翻已提交的回插（返回 -1 + 告警）
+        rest = adapter.restore_data_from_backup(sess, "dw", "t_restore", "dw", "t_restore_bak")
+        self.assertEqual(rest["restored_rows"], -1)
+        self.assertTrue(any("行数复核超时" in w for w in rest["warnings"]))
+        self.assertIn("SET transaction.type=inceptor", rest["executed_sqls"])
+        self.assertIn("SET hive.crud.dynamic.partition=true", rest["executed_sqls"])
+
+    def test_inceptor_kill_lock_list_blocking_sessions_terminate_and_injection_guards(self) -> None:
+        adapter = InceptorDialectAdapter(db_type="INCEPTOR", default_schema="dw")
+        self.assertTrue(adapter.capabilities.supports_session_kill)
+        self.assertEqual(adapter.capabilities.session_kill_mode, "inceptor_lock_txn")
+        # 华为 DWS 零回归
+        dws = DwsDialectAdapter(db_type="DWS", default_schema="rdam")
+        self.assertTrue(dws.capabilities.supports_session_kill)
+        self.assertEqual(dws.capabilities.session_kill_mode, "pg_backend")
+        self.assertEqual(dws.capabilities.default_commit_mode, "per_table")
+        self.assertTrue(dws.capabilities.supports_savepoint)
+        self.assertTrue(dws.capabilities.rowcount_reliable)
+
+        class _InceptorLockClient:
+            def __init__(self, zk_mode: bool = False) -> None:
+                self.zk_mode = zk_mode
+                self.executed: list[str] = []
+
+            def execute_statement(self, sql: str) -> None:
+                self.executed.append(sql)
+
+            def execute_query(self, sql: str, max_rows: int = 0):
+                _ = max_rows
+                self.executed.append(sql)
+                up = sql.strip().upper()
+                if up.startswith("SHOW LOCKS"):
+                    if self.zk_mode:
+                        return [("dw@fact_sales\tEXCLUSIVE",), ("dw@other_tbl\tSHARED",)]
+                    return [
+                        ("Lock ID", "Database", "Table", "Partition", "State", "Type", "Transaction ID", "Last Heartbeat", "Acquired At", "User", "Hostname", "Agent Info"),
+                        ("101.1", "dw", "fact_sales", "biz_dt=20260301", "ACQUIRED", "EXCLUSIVE", "8801", "1710000000000", "1710000000000", "etl_u", "10.0.0.5", "INSERT INTO dw.fact_sales"),
+                        ("102.1", "dw", "fact_sales", "NULL", "WAITING", "SHARED_READ", "NULL", "NULL", "NULL", "bi_u", "10.0.0.9", ""),
+                        ("103.1", "dw", "other_tbl", "NULL", "ACQUIRED", "EXCLUSIVE", "8899", "NULL", "NULL", "other_u", "10.0.0.8", ""),
+                    ]
+                if up == "SHOW TRANSACTIONS":
+                    return [
+                        ("Txnid", "State", "Started Time", "Last Heartbeat Time", "User", "Hostname"),
+                        ("8801", "OPEN", "1710000000000", "1710000005000", "etl_u", "10.0.0.5"),
+                    ]
+                if up == "SHOW QUERIES":
+                    return [
+                        ("Query ID", "User", "Host", "State", "Duration", "Query"),
+                        ("q_2026_001", "bi_u", "10.0.0.9", "RUNNING", "35", "SELECT COUNT(*) FROM dw.fact_sales"),
+                        ("q_meta_self", "ops", "127.0.0.1", "RUNNING", "1", "SHOW QUERIES"),
+                    ]
+                if up == "SHOW SESSIONS":
+                    raise RuntimeError("ParseException: SHOW SESSIONS not supported in this TDH version")
+                return []
+
+        # DbLockManager + SHOW TRANSACTIONS + SHOW QUERIES（且优雅忽略不支持的 SHOW SESSIONS）
+        cli = _InceptorLockClient(zk_mode=False)
+        sess = ManagedDbSession(cli, db_type="INCEPTOR", writable=True)
+        blockers = adapter.list_blocking_sessions(sess, schema_name="dw", table_name="fact_sales")
+        by_kind_id = {(b["target_kind"], b["target_id"]): b for b in blockers}
+        self.assertIn(("txn", "8801"), by_kind_id)
+        self.assertEqual(by_kind_id[("txn", "8801")]["pid"], 8801)
+        self.assertTrue(by_kind_id[("txn", "8801")]["can_terminate"])
+        self.assertEqual(by_kind_id[("txn", "8801")]["node_name"], "Inceptor-HS2")
+        self.assertIn(("lock", "102.1"), by_kind_id)
+        self.assertFalse(by_kind_id[("lock", "102.1")]["can_terminate"])
+        self.assertIn(("query", "q_2026_001"), by_kind_id)
+        self.assertTrue(by_kind_id[("query", "q_2026_001")]["can_terminate"])
+        self.assertNotIn(("txn", "8899"), by_kind_id)  # 非目标表已过滤
+
+        # ZooKeeper 旧版输出解析（同时兼容合并 SHOW QUERIES）
+        zk_sess = ManagedDbSession(_InceptorLockClient(zk_mode=True), db_type="INCEPTOR", writable=False)
+        zk_blockers = adapter.list_blocking_sessions(zk_sess, schema_name="dw", table_name="fact_sales")
+        zk_locks = [b for b in zk_blockers if b["target_kind"] == "lock"]
+        self.assertEqual(len(zk_locks), 1)
+        self.assertFalse(zk_locks[0]["can_terminate"])
+        self.assertEqual(zk_locks[0]["lock_mode"], "EXCLUSIVE")
+
+        # terminate_session: txn / query / lock(仅诊断，绝不执行 UNLOCK TABLE) + 注入防护
+        r_txn = adapter.terminate_session(sess, 8801, target_id="8801", target_kind="txn")
+        self.assertTrue(r_txn["ok"])
+        self.assertEqual(r_txn["executed_sql"], "ABORT TRANSACTIONS 8801")
+
+        r_q = adapter.terminate_session(sess, 0, target_id="q_2026_001", target_kind="query")
+        self.assertTrue(r_q["ok"])
+        self.assertEqual(r_q["executed_sql"], "KILL QUERY 'q_2026_001'")
+
+        r_lk = adapter.terminate_session(sess, 0, target_id="102.1", target_kind="lock")
+        self.assertFalse(r_lk["ok"])
+        self.assertTrue(r_lk["diagnostic_only"])
+        self.assertFalse(any("UNLOCK" in s.upper() for s in cli.executed))
+
+        with self.assertRaises(ValueError):
+            adapter.terminate_session(sess, 0, target_id="1; DROP TABLE dw.x", target_kind="txn")
+        with self.assertRaises(ValueError):
+            adapter.terminate_session(sess, 0, target_id="q1'; DROP TABLE dw.x; --", target_kind="query")
+
+    def test_managed_session_run_probe_preserves_dws_savepoint_and_reraises_transport_broken(self) -> None:
+        # DWS 事务内 SQL 报错仍由 SAVEPOINT 安全吸收；但 TimeoutError / InterruptedError 绝不吞掉并标记 is_broken
+        events: list[str] = []
+
+        class _FakeDwsCursor:
+            description = None
+            rowcount = 0
+
+            def execute(self, sql: str, params=None) -> None:
+                _ = params
+                events.append(sql)
+                if "BAD_SQL" in sql:
+                    raise RuntimeError("column does not exist")
+                if "SLOW_TIMEOUT" in sql:
+                    raise TimeoutError("socket timed out")
+                if "USER_CANCEL" in sql:
+                    raise InterruptedError("cancelled")
+
+            def fetchone(self):
+                return (1,)
+
+            def fetchall(self):
+                return [(1,)]
+
+            def close(self) -> None:
+                pass
+
+        class _FakeDwsRaw:
+            autocommit = True
+
+            def cursor(self):
+                return _FakeDwsCursor()
+
+            def rollback(self) -> None:
+                events.append("ROLLBACK")
+
+            def commit(self) -> None:
+                events.append("COMMIT")
+
+        sess = ManagedDbSession(_FakeDwsRaw(), db_type="DWS", writable=True, supports_savepoint=True)
+        sess.begin()
+        # 1) SQL 语义错误 -> SAVEPOINT 回退并返回 None，会话依然健康
+        self.assertIsNone(sess.probe_one("SELECT BAD_SQL"))
+        self.assertFalse(sess.is_broken)
+        self.assertTrue(any("SAVEPOINT sp_probe_1" in e for e in events))
+        self.assertTrue(any("ROLLBACK TO SAVEPOINT sp_probe_1" in e for e in events))
+
+        # 2) InterruptedError -> 立即重抛
+        with self.assertRaises(InterruptedError):
+            sess.probe_one("SELECT USER_CANCEL")
+
+        # 3) TimeoutError -> 标记 is_broken=True 并立即重抛，绝不吞掉
+        with self.assertRaises(TimeoutError):
+            sess.probe_one("SELECT SLOW_TIMEOUT")
+        self.assertTrue(sess.is_broken)
+
+
 if __name__ == "__main__":
     unittest.main()

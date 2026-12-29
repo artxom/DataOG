@@ -1907,6 +1907,496 @@ TBLPROPERTIES (
             self.assertEqual(res["summary"]["created_count"], 1)
             self.assertIn("t_holo_prod", tgt_thrift.tables["brsk"])
 
+    def test_inceptor_sanitizer_hardening_acid_implicit_hyperdrive_external_partitions_and_cross_dialect(self) -> None:
+        # 1) Verbose ORC AcidOutputFormat + SerDe -> clean STORED AS ORC + transactional=true
+        acid_verbose = """
+        CREATE TABLE `brsk.t_acid_fmt`(
+          `id` bigint COMMENT '主键',
+          `amt` decimal(18,2)
+        )
+        CLUSTERED BY (`id`) INTO 8 BUCKETS
+        ROW FORMAT SERDE 'org.apache.hadoop.hive.ql.io.orc.OrcSerde'
+        STORED AS INPUTFORMAT 'org.apache.hadoop.hive.ql.io.orc.OrcInputFormat'
+        OUTPUTFORMAT 'io.transwarp.inceptor.AcidOutputFormat'
+        LOCATION 'hdfs://uat/warehouse/brsk.db/t_acid_fmt'
+        TBLPROPERTIES ('transactional'='true', 'numFiles'='4')
+        """
+        p_acid = sanitize_ddl_for_target(acid_verbose, target_dialect="INCEPTOR", source_schema="brsk", target_schema="prod")
+        s_acid = p_acid.executable_stmts[0][1]
+        self.assertIn("STORED AS ORC", s_acid)
+        self.assertNotIn("AcidOutputFormat", s_acid)
+        self.assertNotIn("OrcSerde", s_acid)
+        self.assertIn("'transactional'='true'", s_acid)
+        self.assertNotIn("numFiles", s_acid)
+
+        # 2) Implicit ORC ACID (CREATE TRANSACTIONAL TABLE / transactional=true without explicit STORED AS ORC)
+        implicit_acid = """
+        CREATE TRANSACTIONAL TABLE `brsk`.`t_imp_acid` (`id` bigint)
+        CLUSTERED BY (`id`) INTO 4 BUCKETS
+        TBLPROPERTIES ('transactional'='true', 'transient_lastDdlTime'='12345')
+        """
+        p_imp = sanitize_ddl_for_target(implicit_acid, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk")
+        s_imp = p_imp.executable_stmts[0][1]
+        self.assertNotIn("CREATE TRANSACTIONAL TABLE", s_imp.upper())
+        self.assertIn("STORED AS ORC", s_imp)
+        self.assertIn("'transactional'='true'", s_imp)
+        self.assertNotIn("transient_lastDdlTime", s_imp)
+
+        # 3) HYPERDRIVE / HYPERBASE keeps functional TBLPROPERTIES and strips volatile stats
+        hd_ddl = """
+        CREATE TABLE `brsk`.`t_hd` (`k` string, `v` string)
+        STORED AS HYPERDRIVE
+        TBLPROPERTIES (
+          'hbase.columns.mapping'=':key,cf:v',
+          'hyperdrive.table.name'='hd_t_hd',
+          'numFiles'='9',
+          'transient_lastDdlTime'='1734321111'
+        )
+        """
+        s_hd = sanitize_ddl_for_target(hd_ddl, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk").executable_stmts[0][1]
+        self.assertIn("'hbase.columns.mapping'=':key,cf:v'", s_hd)
+        self.assertIn("'hyperdrive.table.name'='hd_t_hd'", s_hd)
+        self.assertNotIn("numFiles", s_hd)
+        self.assertNotIn("transient_lastDdlTime", s_hd)
+
+        # 4) CREATE EXTERNAL TABLE with stripped LOCATION drops EXTERNAL and logs transformation note
+        ext_ddl = """
+        CREATE EXTERNAL TABLE `brsk`.`t_ext` (`id` string)
+        STORED AS PARQUET
+        LOCATION 'hdfs://uat/external/t_ext'
+        """
+        p_ext = sanitize_ddl_for_target(ext_ddl, target_dialect="INCEPTOR", source_schema="brsk", target_schema="prod")
+        s_ext = p_ext.executable_stmts[0][1]
+        self.assertNotIn("EXTERNAL", s_ext.upper())
+        self.assertNotIn("LOCATION", s_ext.upper())
+        self.assertTrue(any("EXTERNAL" in t for t in p_ext.transformations))
+
+        # 5) include_partitions=False strips SINGLE VALUE and SUBPARTITIONED BY; extract_ddl_column_names captures them
+        sv_ddl = """
+        CREATE TABLE `brsk`.`t_sv` (`id` bigint, `amt` decimal(18,2))
+        PARTITIONED BY SINGLE VALUE (`biz_dt` string)
+        SUBPARTITIONED BY (`region` string) PARTITIONS 4
+        STORED AS HOLODESK
+        """
+        self.assertEqual(extract_ddl_column_names(sv_ddl), ["id", "amt", "biz_dt"])
+        p_nopart = sanitize_ddl_for_target(
+            sv_ddl, target_dialect="INCEPTOR", source_schema="brsk", target_schema="brsk", include_partitions=False
+        )
+        s_nopart = p_nopart.executable_stmts[0][1]
+        self.assertNotIn("PARTITIONED BY", s_nopart.upper())
+        self.assertNotIn("SUBPARTITIONED BY", s_nopart.upper())
+
+        # 6) Inceptor -> PG / DWS cross-dialect sanitization
+        inc_to_dws_ddl = """
+        CREATE TABLE `brsk.t_hive_src` (
+          `id` bigint COMMENT '主键ID',
+          `flag` tinyint,
+          `name` string COMMENT '客户名',
+          `score` double,
+          `raw_bin` binary,
+          `is_vip` boolean,
+          `created_at` timestamp
+        )
+        COMMENT '源星环表'
+        PARTITIONED BY (`etl_dt` string COMMENT '分区日期')
+        CLUSTERED BY (`id`) INTO 8 BUCKETS
+        ROW FORMAT SERDE 'org.apache.hadoop.hive.ql.io.orc.OrcSerde'
+        STORED AS ORC
+        LOCATION 'hdfs://uat/brsk/t_hive_src'
+        TBLPROPERTIES ('transactional'='true')
+        """
+        p_dws = sanitize_ddl_for_target(
+            inc_to_dws_ddl,
+            target_dialect="DWS",
+            source_schema="brsk",
+            target_schema="rdam",
+            include_comments=True,
+        )
+        ct_dws = p_dws.executable_stmts[0][1]
+        self.assertIn('CREATE TABLE "rdam"."t_hive_src"', ct_dws)
+        self.assertIn('"id" bigint', ct_dws)
+        self.assertIn('"flag" smallint', ct_dws)
+        self.assertIn('"name" text', ct_dws)
+        self.assertIn('"score" double precision', ct_dws)
+        self.assertIn('"raw_bin" bytea', ct_dws)
+        self.assertIn('"is_vip" boolean', ct_dws)
+        self.assertIn('"created_at" timestamp', ct_dws)
+        self.assertIn('"etl_dt" text', ct_dws)
+        for forbidden in ("STORED AS", "TBLPROPERTIES", "CLUSTERED BY", "ROW FORMAT", "LOCATION", "`"):
+            self.assertNotIn(forbidden, ct_dws)
+        comment_sqls = [sql for kind, sql in p_dws.executable_stmts if kind == "COMMENT"]
+        self.assertTrue(any('COMMENT ON TABLE "rdam"."t_hive_src" IS \'源星环表\'' in s for s in comment_sqls))
+        self.assertTrue(any('COMMENT ON COLUMN "rdam"."t_hive_src"."id" IS \'主键ID\'' in s for s in comment_sqls))
+        self.assertTrue(any('COMMENT ON COLUMN "rdam"."t_hive_src"."etl_dt" IS \'分区日期\'' in s for s in comment_sqls))
+
+    def test_inceptor_timeout_decoupling_dead_socket_rollback_backtick_cleanup_and_plan_diff_warnings(self) -> None:
+        from backend.tools.ddl_sync import DdlSyncTool, _resolve_ddl_timeout_sec
+
+        # 1) Timeout decoupling: DWS preserves max(60, lock_timeout*6) & 60s RO; Inceptor defaults to 600s RW / 180s RO
+        self.assertEqual(_resolve_ddl_timeout_sec("DWS", {"lock_timeout_sec": 5, "timeout_sec": 0}, writable=True), 60)
+        self.assertEqual(_resolve_ddl_timeout_sec("DWS", {"lock_timeout_sec": 20, "timeout_sec": 0}, writable=True), 120)
+        self.assertEqual(_resolve_ddl_timeout_sec("DWS", {"lock_timeout_sec": 5, "timeout_sec": 0}, writable=False), 60)
+        self.assertEqual(_resolve_ddl_timeout_sec("INCEPTOR", {"lock_timeout_sec": 5, "timeout_sec": 0}, writable=True), 600)
+        self.assertEqual(_resolve_ddl_timeout_sec("INCEPTOR", {"lock_timeout_sec": 5, "timeout_sec": 0}, writable=False), 180)
+        self.assertEqual(_resolve_ddl_timeout_sec("INCEPTOR", {"lock_timeout_sec": 5, "timeout_sec": 420}, writable=True), 420)
+
+        # 2) Dead Thrift socket during restore_data_from_backup triggers fresh-session compensation rollback + explicit audit item
+        src_ddl = """CREATE TABLE `brsk`.`t_rb_sock`(
+  `id` bigint,
+  `amt` decimal(18,2)
+)
+PARTITIONED BY (`etl_dt` string)
+STORED AS HOLODESK"""
+        tgt_old_ddl = """CREATE TABLE `brsk`.`t_rb_sock`(
+  `id` string,
+  `amt` string,
+  `etl_dt` string
+)
+STORED AS ORC
+TBLPROPERTIES ('transactional'='true')"""
+
+        class _SocketDropTargetClient(_FakeInceptorThriftClient):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self.session_open_count = 0
+                self.opened_timeouts: List[int] = []
+                self.broken_once = False
+                self.fail_on_broken_instance = False
+
+            def make_handle(self, timeout_sec: int) -> Any:
+                self.session_open_count += 1
+                self.opened_timeouts.append(timeout_sec)
+                parent = self
+                state = {"dead": False}
+
+                class _Handle:
+                    def execute_query(self, sql: str, max_rows: int = 0) -> List[List[Any]]:
+                        if state["dead"]:
+                            raise BrokenPipeError("Thrift socket already closed")
+                        if sql.strip().upper().startswith("INSERT INTO") and not parent.broken_once:
+                            parent.broken_once = True
+                            state["dead"] = True
+                            raise TimeoutError("Thrift socket read timed out during restore")
+                        return parent.execute_query(sql, max_rows=max_rows)
+
+                    def close(self) -> None:
+                        return None
+
+                return _Handle()
+
+        src_thrift = _FakeInceptorThriftClient(
+            current_db="brsk",
+            databases=["default", "brsk"],
+            tables_by_db={
+                "brsk": {
+                    "t_rb_sock": {
+                        "name": "t_rb_sock",
+                        "columns": [("id", "bigint"), ("amt", "decimal(18,2)")],
+                        "part_columns": [("etl_dt", "string")],
+                        "ddl": src_ddl,
+                        "inputformat": "io.transwarp.inceptor.holodesk.HolodeskInputFormat",
+                        "acid": True,
+                        "rows": 3,
+                    }
+                }
+            },
+        )
+        tgt_mgr = _SocketDropTargetClient(
+            current_db="brsk",
+            databases=["default", "brsk"],
+            tables_by_db={
+                "brsk": {
+                    "t_rb_sock": {
+                        "name": "t_rb_sock",
+                        "columns": [("id", "string"), ("amt", "string"), ("etl_dt", "string")],
+                        "part_columns": [],
+                        "ddl": tgt_old_ddl,
+                        "acid": True,
+                        "rows": 7,
+                    },
+                    "t_rb_sock_bak_20261208_180000": {
+                        "name": "t_rb_sock_bak_20261208_180000",
+                        "columns": [("id", "string")],
+                        "part_columns": [],
+                        "ddl": "CREATE TABLE `brsk`.`t_rb_sock_bak_20261208_180000` (`id` string) STORED AS ORC",
+                        "acid": False,
+                        "rows": 1,
+                    },
+                }
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmpdir)
+            ctx = app.state.platform_ctx
+            for cid, name, host in (("conn_inc_s", "UAT-INC", "10.0.2.1"), ("conn_inc_t", "PROD-INC", "10.0.2.2")):
+                ctx.connection_hub._profiles[cid] = types.SimpleNamespace(
+                    connection_id=cid,
+                    name=name,
+                    db_type="INCEPTOR",
+                    host=host,
+                    port=10000,
+                    dbname="brsk",
+                    default_schema="brsk",
+                    sqlite_path="",
+                    standard_format="AUTO",
+                )
+
+            @contextlib.contextmanager
+            def _open_ro(cid: str, timeout_sec: int = 60):
+                if cid == "conn_inc_s":
+                    yield src_thrift
+                else:
+                    yield tgt_mgr.make_handle(timeout_sec)
+
+            @contextlib.contextmanager
+            def _open_rw(cid: str, timeout_sec: int = 60):
+                if cid == "conn_inc_s":
+                    yield src_thrift
+                else:
+                    yield tgt_mgr.make_handle(timeout_sec)
+
+            ctx.connection_hub.readonly_session = _open_ro
+            ctx.connection_hub.session = _open_rw
+
+            tool = DdlSyncTool()
+
+            # Step 2 Plan diff warnings: type change (CAST silent-NULL), storage engine change, partition key change
+            plan_res = tool.plan(
+                ctx,
+                {
+                    "mode": "direct_sync",
+                    "source_connection_id": "conn_inc_s",
+                    "target_connection_id": "conn_inc_t",
+                    "selected_tables": ["brsk.t_rb_sock"],
+                },
+            )
+            self.assertEqual(plan_res["summary"]["backup_rebuild"], 1)
+            warns = plan_res["tables"][0]["warnings"]
+            self.assertTrue(any("静默置为 NULL" in w for w in warns), msg=f"Missing CAST NULL warning: {warns}")
+            self.assertTrue(any("存储引擎" in w for w in warns), msg=f"Missing storage engine warning: {warns}")
+            self.assertTrue(any("分区键发生变更" in w for w in warns), msg=f"Missing partition key warning: {warns}")
+            # RO timeout for Inceptor should be 180s
+            self.assertIn(180, tgt_mgr.opened_timeouts)
+
+            # Execute triggers socket timeout on INSERT -> reconnects fresh session -> DROP + RENAME succeeds!
+            exec_res = tool.execute(
+                ctx,
+                {
+                    "mode": "direct_sync",
+                    "source_connection_id": "conn_inc_s",
+                    "target_connection_id": "conn_inc_t",
+                    "selected_tables": ["brsk.t_rb_sock"],
+                    "confirm_restore": True,
+                    "options": {"on_restore_error": "rollback"},
+                },
+            )
+            self.assertEqual(exec_res["status"], "FAILED")
+            self.assertIn("已自动还原原表", exec_res["tables"][0]["message"])
+            self.assertIn(600, tgt_mgr.opened_timeouts)
+            # Original table restored intact with 7 rows
+            self.assertIn("t_rb_sock", tgt_mgr.tables["brsk"])
+            self.assertEqual(tgt_mgr.tables["brsk"]["t_rb_sock"]["rows"], 7)
+
+            # Audit must record explicit COMPENSATION_ROLLBACK item with SUCCESS
+            from backend.audit import AuditService
+
+            detail = AuditService(ctx.store).get_run_detail(exec_res["run_id"], include_items=True)
+            rb_items = [it for it in detail["items"] if it["phase"] == "COMPENSATION_ROLLBACK"]
+            self.assertEqual(len(rb_items), 1)
+            self.assertEqual(rb_items[0]["action_type"], "ROLLBACK_RENAME_BACKUP")
+            self.assertEqual(rb_items[0]["status"], "SUCCESS")
+            self.assertIn("重连新会话", rb_items[0]["error_message"])
+
+            # 3) cleanup_backups strips backticks cleanly
+            clean_res = tool.cleanup_backups(
+                ctx,
+                {
+                    "connection_id": "conn_inc_t",
+                    "backup_tables": ["`brsk`.`t_rb_sock_bak_20261208_180000`"],
+                    "confirm_drop": True,
+                },
+            )
+            self.assertEqual(clean_res["status"], "SUCCESS")
+            self.assertEqual(clean_res["summary"]["dropped_count"], 1)
+            self.assertNotIn("t_rb_sock_bak_20261208_180000", tgt_mgr.tables["brsk"])
+
+    def test_dws_ddl_with_backtick_in_comment_or_literal_never_misrouted_as_inceptor(self) -> None:
+        """DWS 防回归：-- 注释、/* 注释 */、字符串 DEFAULT 与美元引号中的反引号绝不可误触发 Inceptor 跨方言分支."""
+        dws_ddl = """
+        -- 备注含反引号 `not_hive` 不应误判
+        CREATE TABLE rdam.fact_dws_bt (
+            /* 块注释里的 `id` 也不应误判 */
+            id bigint NOT NULL,
+            tag varchar2(32) DEFAULT '`ok`',
+            expr_txt text DEFAULT $$raw `backtick` literal$$,
+            biz_dt date NOT NULL
+        )
+        WITH (orientation=column, compression=low)
+        DISTRIBUTE BY HASH (id)
+        PARTITION BY RANGE (biz_dt) (
+            PARTITION p_202601 VALUES LESS THAN (TO_DATE('2026-02-01', 'YYYY-MM-DD')),
+            PARTITION p_max VALUES LESS THAN (MAXVALUE)
+        );
+        """
+        plan = sanitize_ddl_for_target(
+            dws_ddl,
+            target_dialect="DWS",
+            source_schema="rdam",
+            target_schema="rdam",
+        )
+        self.assertEqual(len(plan.executable_stmts), 1)
+        ct_sql = plan.executable_stmts[0][1]
+        self.assertIn("WITH (orientation=column, compression=low)", ct_sql)
+        self.assertIn("DISTRIBUTE BY HASH (id)", ct_sql)
+        self.assertIn("PARTITION BY RANGE (biz_dt)", ct_sql)
+        self.assertIn("DEFAULT '`ok`'", ct_sql)
+        self.assertFalse(any("Inceptor→DWS" in t for t in plan.transformations))
+
+    def test_inceptor_cancel_mid_restore_runs_compensation_rollback_on_fresh_non_cancelled_session(self) -> None:
+        """用户取消 Inceptor 回插时，补偿回滚必须使用独立未取消会话完成 DROP + RENAME，绝不将生产表滞留为 _bak_."""
+        from backend.audit import AuditService
+        from backend.run_lifecycle import ACTIVE_RUN_REGISTRY
+        from backend.tools.ddl_sync import DdlSyncTool
+
+        src_ddl = "CREATE TABLE `brsk`.`t_cancel_rb` (`id` bigint, `name` string) STORED AS ORC TBLPROPERTIES ('transactional'='true')"
+        tgt_ddl = "CREATE TABLE `brsk`.`t_cancel_rb` (`id` bigint, `name` string) STORED AS ORC TBLPROPERTIES ('transactional'='true')"
+
+        src_thrift = _FakeInceptorThriftClient(
+            current_db="brsk",
+            databases=["default", "brsk"],
+            tables_by_db={
+                "brsk": {
+                    "t_cancel_rb": {
+                        "name": "t_cancel_rb",
+                        "columns": [("id", "bigint"), ("name", "string")],
+                        "part_columns": [],
+                        "ddl": src_ddl,
+                        "acid": True,
+                        "rows": 3,
+                    }
+                }
+            },
+        )
+        tgt_store = _FakeInceptorThriftClient(
+            current_db="brsk",
+            databases=["default", "brsk"],
+            tables_by_db={
+                "brsk": {
+                    "t_cancel_rb": {
+                        "name": "t_cancel_rb",
+                        "columns": [("id", "bigint"), ("name", "string")],
+                        "part_columns": [],
+                        "ddl": tgt_ddl,
+                        "acid": True,
+                        "rows": 9,
+                    }
+                }
+            },
+        )
+
+        cancelled_box = {"triggered": False}
+        rb_cancel_states: List[bool] = []
+        opened_timeouts: List[int] = []
+
+        class _CancelAwareThriftHandle:
+            def __init__(self, timeout_sec: int) -> None:
+                self._timeout_sec = timeout_sec
+
+            def execute_statement(
+                self,
+                sql: str,
+                *,
+                timeout_sec: Optional[int] = None,
+                cancel_event: Any = None,
+                progress_cb: Any = None,
+            ) -> None:
+                _ = (timeout_sec, progress_cb)
+                up = sql.strip().upper()
+                if up.startswith("INSERT INTO") and not cancelled_box["triggered"]:
+                    cancelled_box["triggered"] = True
+                    # 模拟用户在回插中途触发中止：置位 run_handle.cancel_event 并抛出 InterruptedError
+                    for snap in ACTIVE_RUN_REGISTRY.snapshot():
+                        ACTIVE_RUN_REGISTRY.request_cancel(snap["run_id"], reason="用户取消测试", interrupt_sessions=False)
+                    raise InterruptedError("user cancelled mid-restore")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("cancel_event already set on rollback session!")
+                if up.startswith(("DROP TABLE", "ALTER TABLE")):
+                    rb_cancel_states.append(bool(cancel_event is not None and cancel_event.is_set()))
+                tgt_store.execute_query(sql, max_rows=0)
+
+            def execute_query(
+                self,
+                sql: str,
+                max_rows: Optional[int] = 5000,
+                *,
+                timeout_sec: Optional[int] = None,
+                cancel_event: Any = None,
+                progress_cb: Any = None,
+            ) -> List[List[Any]]:
+                _ = (timeout_sec, progress_cb)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("cancel_event already set!")
+                return tgt_store.execute_query(sql, max_rows=max_rows)
+
+            def close(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmpdir)
+            ctx = app.state.platform_ctx
+            for cid, name, host in (("conn_c_src", "UAT-C", "10.0.3.1"), ("conn_c_tgt", "PROD-C", "10.0.3.2")):
+                ctx.connection_hub._profiles[cid] = types.SimpleNamespace(
+                    connection_id=cid,
+                    name=name,
+                    db_type="INCEPTOR",
+                    host=host,
+                    port=10000,
+                    dbname="brsk",
+                    default_schema="brsk",
+                    sqlite_path="",
+                    standard_format="AUTO",
+                )
+
+            @contextlib.contextmanager
+            def _open_sess(cid: str, timeout_sec: int = 60, **_kw: Any):
+                if cid == "conn_c_src":
+                    yield src_thrift
+                else:
+                    opened_timeouts.append(int(timeout_sec))
+                    yield _CancelAwareThriftHandle(int(timeout_sec))
+
+            ctx.connection_hub.readonly_session = _open_sess
+            ctx.connection_hub.session = _open_sess
+
+            tool = DdlSyncTool()
+            res = tool.execute(
+                ctx,
+                {
+                    "mode": "direct_sync",
+                    "source_connection_id": "conn_c_src",
+                    "target_connection_id": "conn_c_tgt",
+                    "selected_tables": ["brsk.t_cancel_rb"],
+                    "confirm_restore": True,
+                    "options": {"on_restore_error": "rollback"},
+                },
+                cancel_check=lambda: cancelled_box["triggered"],
+            )
+            self.assertEqual(res["status"], "CANCELLED")
+            # 生产原表必须已通过独立非取消会话完整还原，绝不滞留为 _bak_
+            self.assertIn("t_cancel_rb", tgt_store.tables["brsk"])
+            self.assertEqual(tgt_store.tables["brsk"]["t_cancel_rb"]["rows"], 9)
+            self.assertFalse(any("_bak_" in t for t in tgt_store.tables["brsk"]))
+            # 补偿回滚会话超时应有界（<=120s）且 cancel_event 未置位
+            self.assertTrue(any(t <= 120 for t in opened_timeouts), msg=f"opened_timeouts={opened_timeouts}")
+            self.assertTrue(rb_cancel_states and all(st is False for st in rb_cancel_states))
+
+            detail = AuditService(ctx.store).get_run_detail(res["run_id"], include_items=True)
+            rb_items = [it for it in detail["items"] if it["phase"] == "COMPENSATION_ROLLBACK"]
+            self.assertEqual(len(rb_items), 1)
+            self.assertEqual(rb_items[0]["action_type"], "ROLLBACK_RENAME_BACKUP")
+            self.assertEqual(rb_items[0]["status"], "SUCCESS")
+
 
 if __name__ == "__main__":
     unittest.main()

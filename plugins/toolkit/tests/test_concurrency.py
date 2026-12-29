@@ -655,10 +655,22 @@ class TestConcurrencyPrimitives(unittest.TestCase):
         eff_ro, note_ro = resolve_effective_concurrency(4, db_type="SQLITE", item_count=6, writable=False)
         self.assertEqual((eff_ro, note_ro), (4, ""))
 
-        # 2. Non-SQLite -> capped to min(requested, item_count)
+        # 2. DWS / PostgreSQL -> unchanged 1..16 range, capped to min(requested, item_count)
         self.assertEqual(resolve_effective_concurrency(8, db_type="DWS", item_count=3, writable=True), (3, ""))
+        self.assertEqual(resolve_effective_concurrency(16, db_type="DWS", item_count=20, writable=True), (16, ""))
+        self.assertEqual(resolve_effective_concurrency(12, db_type="GAUSSDB", item_count=20, writable=True), (12, ""))
+        self.assertEqual(resolve_effective_concurrency(10, db_type="OPENGAUSS", item_count=20, writable=True), (10, ""))
         self.assertEqual(resolve_effective_concurrency(4, db_type="POSTGRESQL", item_count=10, writable=True), (4, ""))
-        self.assertEqual(resolve_effective_concurrency(20, db_type="INCEPTOR", item_count=20, writable=True), (16, ""))
+
+        # 2b. Inceptor / ArgoDB -> safe max cap of 4 (1..4 allowed as requested, >4 clamped with clear Chinese note)
+        self.assertEqual(resolve_effective_concurrency(2, db_type="INCEPTOR", item_count=10, writable=True), (2, ""))
+        self.assertEqual(resolve_effective_concurrency(4, db_type="INCEPTOR", item_count=10, writable=True), (4, ""))
+        eff_inc, note_inc = resolve_effective_concurrency(20, db_type="INCEPTOR", item_count=20, writable=True)
+        self.assertEqual(eff_inc, 4)
+        self.assertIn("4 线程", note_inc)
+        eff_argo, note_argo = resolve_effective_concurrency(8, db_type="ARGODB", item_count=10, writable=True)
+        self.assertEqual(eff_argo, 4)
+        self.assertIn("4 线程", note_argo)
 
         # 3. Single item or empty -> always (1, "")
         self.assertEqual(resolve_effective_concurrency(8, db_type="DWS", item_count=1, writable=True), (1, ""))
@@ -1749,6 +1761,108 @@ class TestDdlSyncConcurrency(unittest.TestCase):
             st_cn = {t["fq_name"]: t["status"] for t in prog_cn["tables"]}  # type: ignore[index]
             self.assertIn("CANCELLED", st_cn.values())
             self.assertTrue(AuditService(self.ctx.store).get_run_detail(res_cn["run_id"])["digest_valid"])
+
+
+class TestBrokenSessionReplacementAndReconnect(unittest.TestCase):
+    """验证 run_parallel_with_sessions 对损坏会话自动替换、状态重置与 worker_local.reconnect_session()."""
+
+    def test_broken_session_auto_replacement_and_explicit_reconnect_in_parallel_and_seq(self) -> None:
+        from backend.concurrency import WORKER_LOCAL
+
+        seq_num = {"n": 0}
+        closed_ids: List[int] = []
+        guard = threading.Lock()
+
+        class _FakeSess:
+            def __init__(self, sid: int) -> None:
+                self.sid = sid
+                self.is_broken = False
+
+            def mark_broken(self) -> None:
+                self.is_broken = True
+
+        @contextlib.contextmanager
+        def factory():
+            with guard:
+                seq_num["n"] += 1
+                s = _FakeSess(seq_num["n"])
+            try:
+                yield s
+            finally:
+                with guard:
+                    closed_ids.append(s.sid)
+
+        wloc = threading.local()
+
+        def worker(idx: int, item: str, sess: _FakeSess) -> Tuple[str, int, int]:
+            if not hasattr(wloc, "applied_session_sets"):
+                wloc.applied_session_sets = set()
+            if idx == 0:
+                wloc.applied_session_sets.add("set transaction.type=inceptor")
+                wloc.last_storage_engine = "ORC_ACID"
+                sess.mark_broken()
+                return (item, sess.sid, len(wloc.applied_session_sets))
+            if idx == 2:
+                # 显式触发 worker_local.reconnect_session()，获得全新会话
+                fresh = wloc.reconnect_session()
+                return (item, fresh.sid, len(wloc.applied_session_sets))
+            # idx == 1 应已自动换上全新会话且状态已清零
+            return (item, sess.sid, len(wloc.applied_session_sets))
+
+        # 顺序路径 (max_workers=1)
+        out_seq = run_parallel_with_sessions(
+            ["t0", "t1", "t2"],
+            max_workers=1,
+            session_factory=factory,
+            worker_fn=worker,
+            worker_local=wloc,
+        )
+        self.assertEqual(len(out_seq), 3)
+        sid0 = out_seq[0][1]  # type: ignore[index]
+        sid1 = out_seq[1][1]  # type: ignore[index]
+        sid2 = out_seq[2][1]  # type: ignore[index]
+        self.assertNotEqual(sid0, sid1, msg="损坏会话后下一项必须自动替换为新会话")
+        self.assertEqual(out_seq[1][2], 0, msg="自动换会话后 applied_session_sets 必须已清空")  # type: ignore[index]
+        self.assertNotEqual(sid1, sid2, msg="显式 reconnect_session() 必须返回新会话")
+        self.assertEqual(sorted(closed_ids), sorted([sid0, sid1, sid2]))
+
+        # 并行路径 + tuple 会话 ((sess, dialect)) 损坏自动替换
+        tuple_opened: List[int] = []
+        tuple_closed: List[int] = []
+
+        @contextlib.contextmanager
+        def tuple_factory():
+            with guard:
+                seq_num["n"] += 1
+                s = _FakeSess(seq_num["n"])
+                tuple_opened.append(s.sid)
+            try:
+                yield (s, "dialect_stub")
+            finally:
+                with guard:
+                    tuple_closed.append(s.sid)
+
+        def tuple_worker(idx: int, item: str, pair: Tuple[_FakeSess, str]) -> int:
+            s, _ = pair
+            if idx == 0:
+                s.mark_broken()
+                raise TimeoutError("boom_broken")
+            if idx == 1:
+                self.assertTrue(callable(getattr(WORKER_LOCAL, "reconnect_session", None)))
+            return s.sid
+
+        res_par = run_parallel_with_sessions(
+            ["a", "b", "c", "d"],
+            max_workers=2,
+            session_factory=tuple_factory,
+            worker_fn=tuple_worker,
+            on_worker_error=lambda idx, item, exc: -1,
+        )
+        self.assertEqual(res_par[0], -1)
+        self.assertTrue(all(isinstance(x, int) and x > 0 for x in res_par[1:]))
+        # 至少打开了 3 个会话（2 初始 + 1 自动替换），且全部干净关闭
+        self.assertGreaterEqual(len(tuple_opened), 3)
+        self.assertEqual(sorted(tuple_opened), sorted(tuple_closed))
 
 
 if __name__ == "__main__":

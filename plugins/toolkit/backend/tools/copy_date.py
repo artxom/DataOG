@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import inspect
+import random
 import re
 import threading
 import time
@@ -20,6 +23,8 @@ from ..concurrency import (
 from ..db_session import (
     ManagedDbSession,
     get_connection_profile_snapshot,
+    is_transient_cluster_error,
+    is_transport_broken_error,
     open_readonly_session,
     open_writable_session,
 )
@@ -45,7 +50,80 @@ _VALID_DATE_FORMATS = frozenset(
 _VALID_SPLIT_MODES = frozenset({"auto_maxvalue_and_gap", "maxvalue_only", "always_split", "disabled"})
 _VALID_INCEPTOR_MODES = frozenset({"auto", "insert_overwrite", "acid_dml"})
 _VALID_COMMIT_MODES = frozenset({"auto", "per_table", "per_day"})
-_VALID_VERIFY_MODES = frozenset({"auto", "always", "never"})
+_VALID_VERIFY_MODES = frozenset({"auto", "always", "never", "off"})
+
+# 瞬态故障退避基线（秒）：第 1 次 2s + jitter，第 2 次 5s + jitter，后续温和递增
+_RETRY_BASE_DELAYS: Tuple[float, ...] = (2.0, 5.0, 10.0, 15.0, 20.0)
+_RETRY_JITTER_MAX: float = 0.5
+_IDEMPOTENT_STEP_ACTIONS = frozenset(
+    {
+        "SET_SESSION",
+        "TRUNCATE_PARTITION",
+        "DROP_PARTITION",
+        "DELETE",
+        "INSERT_OVERWRITE",
+    }
+)
+_CLEANUP_RETRY_ACTIONS = frozenset({"DELETE", "TRUNCATE_PARTITION", "DROP_PARTITION"})
+
+
+def _is_step_idempotent_for_retry(step: DayStepAction, executed_sql: str) -> bool:
+    """判定单步 SQL 在重试时是否严格幂等（严禁对裸 INSERT INTO 盲目重试导致重复写入）."""
+    act = str(step.action_type or "").upper()
+    if act in _IDEMPOTENT_STEP_ACTIONS:
+        return True
+    if act in ("ADD_PARTITION", "CREATE_PARTITION"):
+        return "IF NOT EXISTS" in str(executed_sql or step.sql or "").upper()
+    return False
+
+
+def _compute_retry_backoff_sec(attempt_idx: int) -> float:
+    base = _RETRY_BASE_DELAYS[min(max(0, attempt_idx), len(_RETRY_BASE_DELAYS) - 1)]
+    jitter = random.uniform(0.0, max(0.0, float(_RETRY_JITTER_MAX))) if _RETRY_JITTER_MAX > 0 else 0.0
+    return max(0.0, float(base) + jitter)
+
+
+def _sleep_retry_backoff(
+    attempt_idx: int,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> bool:
+    """可中断的指数退避等待；返回 True 表示在等待期间收到取消信号."""
+    delay = _compute_retry_backoff_sec(attempt_idx)
+    if delay <= 0:
+        return bool((cancel_event is not None and cancel_event.is_set()) or (cancel_check and cancel_check()))
+    deadline = time.monotonic() + delay
+    while True:
+        if (cancel_event is not None and cancel_event.is_set()) or (cancel_check and cancel_check()):
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        slice_sec = min(0.1, rem)
+        if cancel_event is not None:
+            if cancel_event.wait(timeout=slice_sec):
+                return True
+        else:
+            time.sleep(slice_sec)
+
+
+def _fn_supports_kw(fn: Any, kw: str) -> bool:
+    target = getattr(fn, "side_effect", None)
+    check_fn = target if callable(target) else fn
+    try:
+        sig = inspect.signature(check_fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if p.name == kw and p.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 class _LiveProgressStore:
@@ -260,11 +338,13 @@ DEFAULT_OPTIONS: Dict[str, Any] = {
     "inceptor_write_mode": "auto",  # auto | insert_overwrite | acid_dml
     "inceptor_txn_type": "",
     "commit_mode": "auto",  # auto | per_table | per_day
-    "verify_rowcount": "auto",  # auto | always | never
+    "verify_rowcount": "auto",  # auto | always | never | off
     "escape_underscore_in_patterns": True,
     "max_days": 90,
     "timeout_sec": 120,
     "continue_on_error": True,
+    "retry_transient": True,
+    "max_retries": 2,
     "concurrency": DEFAULT_CONCURRENCY,
 }
 
@@ -278,6 +358,9 @@ def _merge_options(raw_opts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     merged["max_days"] = max(1, min(3660, int(merged.get("max_days") or 90)))
     merged["timeout_sec"] = max(10, min(3600, int(merged.get("timeout_sec") or 120)))
     merged["concurrency"] = normalize_concurrency(merged.get("concurrency"), default=DEFAULT_CONCURRENCY)
+    merged["retry_transient"] = bool(merged.get("retry_transient", True))
+    raw_mr = merged.get("max_retries")
+    merged["max_retries"] = max(0, min(5, int(2 if raw_mr is None else raw_mr)))
 
     fmt_ov = str(merged.get("date_format_override") or "auto").strip()
     if fmt_ov not in _VALID_DATE_FORMATS:
@@ -352,7 +435,7 @@ class CopyDateTool(BaseTool):
             tool_id="copy_date",
             name="批量日期数据复制",
             category=ToolCategory.DATA_OPS,
-            version="1.3.1",
+            version="1.4.0",
             summary=(
                 "脱胎于 rdam.copy_date 存储过程，支持多表精确勾选/通配批量按日复制、区间/离散多日补数、"
                 "DWS ORA 兼容模式与 MAXVALUE/空洞 SPLIT 分区、星环 Inceptor ORC ACID 与 ArgoDB Holodesk 表、单表原子回滚与不可变审计账本。"
@@ -400,11 +483,20 @@ class CopyDateTool(BaseTool):
         options: Dict[str, Any],
     ) -> Dict[str, Any]:
         src_rows = 0
+        src_count_failed = False
         if not meta.blockers and meta.date_column is not None:
             try:
                 src_rows = dialect.count_rows_for_date(session, meta, src_date)
             except Exception as exc:
-                meta.warnings.append(f"基准日行数统计失败: {exc}")
+                if isinstance(exc, InterruptedError):
+                    raise
+                src_count_failed = True
+                src_rows = -1
+                if is_transport_broken_error(exc) or session.is_broken:
+                    session.mark_broken(str(exc))
+                    meta.warnings.append(f"源日行数探测超时或断连（已标记会话重连，不误判为空源）: {exc}")
+                else:
+                    meta.warnings.append(f"基准日行数统计失败: {exc}")
 
         effective_days = [
             d for d in tgt_parsed.dates if not (d == src_date and bool(options.get("skip_source_date", True)))
@@ -419,6 +511,8 @@ class CopyDateTool(BaseTool):
         elif not effective_days:
             status = "SKIP"
             warnings.append("全部目标日期均与基准来源日重叠且已开启跳过来源日，无需变更")
+        elif src_count_failed:
+            status = "WARNING"
         elif src_rows == 0 and bool(options.get("skip_empty_source", True)):
             status = "SKIP"
             warnings.append(f"基准日 {src_date.isoformat()} 源数据为 0 行，已开启「空源自动跳过」保护")
@@ -476,7 +570,8 @@ class CopyDateTool(BaseTool):
         if progress_cb:
             progress_cb(10, "连接探测", f"正在探测 {prof_snap['connection_name']} 方言与目标物理表...", 0, 1)
 
-        with open_readonly_session(ctx, conn_id, timeout_sec=min(60, options["timeout_sec"])) as session:
+        ro_timeout = max(60, min(300, int(options["timeout_sec"])))
+        with open_readonly_session(ctx, conn_id, timeout_sec=ro_timeout) as session:
             dialect = create_dialect_adapter(
                 prof_snap["db_type"], default_schema=prof_snap["default_schema"], session=session
             )
@@ -538,7 +633,6 @@ class CopyDateTool(BaseTool):
             prog_lock = threading.Lock()
             done_cnt = 0
             worker_local = threading.local()
-            ro_timeout = min(60, options["timeout_sec"])
 
             def _check_plan_cancel() -> bool:
                 if plan_cancelled.is_set():
@@ -553,19 +647,63 @@ class CopyDateTool(BaseTool):
                         return True
                 return False
 
+            def _make_plan_error_entry(sch: str, tbl: str, exc: Exception) -> Dict[str, Any]:
+                fq = f"{sch}.{tbl}" if sch else tbl
+                reason = (
+                    f"源日元数据探测超时或断连（已标记会话重连）: {exc}"
+                    if is_transport_broken_error(exc)
+                    else f"元数据探测失败: {exc}"
+                )
+                return {
+                    "schema_name": sch,
+                    "table_name": tbl,
+                    "fq_name": fq,
+                    "object_type": "TABLE",
+                    "storage_engine": "UNKNOWN",
+                    "is_transactional": False,
+                    "date_column": "",
+                    "date_column_type": "",
+                    "detected_date_format": "",
+                    "format_detection_source": "error",
+                    "has_non_midnight_time": False,
+                    "is_partitioned": False,
+                    "partition_strategy": "none",
+                    "partition_keys": [],
+                    "date_col_is_partition_key": False,
+                    "is_date_column_partition_key": False,
+                    "partition_count": 0,
+                    "has_maxvalue_partition": False,
+                    "has_global_index": False,
+                    "pk_columns": [],
+                    "source_row_count": -1,
+                    "effective_target_days": len(tgt_parsed.dates),
+                    "strategy": "阻断（无法执行）",
+                    "status": "BLOCKED",
+                    "warnings": [],
+                    "blockers": [reason],
+                }
+
             def _inspect_worker(_idx: int, item: Tuple[str, str], session: ManagedDbSession) -> Optional[Dict[str, Any]]:
                 nonlocal done_cnt
                 if should_stop(_check_plan_cancel, plan_cancelled):
                     return None
                 sch, tbl = item
-                if getattr(worker_local, "session", None) is not session:
-                    worker_local.dialect = create_dialect_adapter(
-                        prof_snap["db_type"], default_schema=prof_snap["default_schema"], session=session
-                    )
-                    worker_local.session = session
-                w_dialect: DialectAdapter = worker_local.dialect
-                meta = w_dialect.inspect_table(session, sch, tbl, date_column, src_date, options)
-                entry = self._build_table_plan_entry(w_dialect, session, meta, src_date, tgt_parsed, options)
+                try:
+                    if getattr(worker_local, "session", None) is not session:
+                        worker_local.dialect = create_dialect_adapter(
+                            prof_snap["db_type"], default_schema=prof_snap["default_schema"], session=session
+                        )
+                        worker_local.session = session
+                    w_dialect: DialectAdapter = worker_local.dialect
+                    meta = w_dialect.inspect_table(session, sch, tbl, date_column, src_date, options)
+                    entry = self._build_table_plan_entry(w_dialect, session, meta, src_date, tgt_parsed, options)
+                except Exception as exc:
+                    if isinstance(exc, InterruptedError) or plan_cancelled.is_set() or _check_plan_cancel():
+                        plan_cancelled.set()
+                        return None
+                    if is_transport_broken_error(exc) or session.is_broken:
+                        session.mark_broken(str(exc))
+                    entry = _make_plan_error_entry(sch, tbl, exc)
                 with prog_lock:
                     done_cnt += 1
                     cur_done = done_cnt
@@ -574,12 +712,20 @@ class CopyDateTool(BaseTool):
                     progress_cb(pct, "逐表预检", f"[{cur_done}/{total}] 巡检 {sch}.{tbl}", cur_done, total)
                 return entry
 
+            def _on_plan_worker_error(_idx: int, item: Tuple[str, str], exc: Exception) -> Optional[Dict[str, Any]]:
+                if isinstance(exc, InterruptedError) or plan_cancelled.is_set() or _check_plan_cancel():
+                    plan_cancelled.set()
+                    return None
+                return _make_plan_error_entry(item[0], item[1], exc)
+
             raw_entries = run_parallel_with_sessions(
                 matched,
                 max_workers=plan_workers,
                 session_factory=lambda: open_readonly_session(ctx, conn_id, timeout_sec=ro_timeout),
                 worker_fn=_inspect_worker,
                 stop_event=plan_cancelled,
+                on_worker_error=_on_plan_worker_error,
+                worker_local=worker_local,
             )
             if plan_cancelled.is_set():
                 raise RuntimeError("预检任务已被用户取消")
@@ -671,7 +817,8 @@ class CopyDateTool(BaseTool):
             progress_cb(5, "初始化", f"正在解析 {prof_snap['connection_name']} 目标表与并发锁...", 0, 1)
 
         # 第 1 步：只读解析最终命中表清单，并在加锁前检查并发写冲突
-        with open_readonly_session(ctx, conn_id, timeout_sec=min(60, options["timeout_sec"])) as ro_sess:
+        ro_exec_timeout = max(60, min(300, int(options["timeout_sec"])))
+        with open_readonly_session(ctx, conn_id, timeout_sec=ro_exec_timeout) as ro_sess:
             ro_dialect = create_dialect_adapter(
                 prof_snap["db_type"], default_schema=prof_snap["default_schema"], session=ro_sess
             )
@@ -801,6 +948,8 @@ class CopyDateTool(BaseTool):
             total_ops = max(1, total_tables * max(1, tgt_parsed.total_days))
             verify_mode = str(options.get("verify_rowcount") or "auto").lower()
             continue_on_error = bool(options.get("continue_on_error", True))
+            retry_transient = bool(options.get("retry_transient", True))
+            max_retries = int(options.get("max_retries", 2))
 
             stop_event = threading.Event()
             cancel_flag = threading.Event()
@@ -815,6 +964,9 @@ class CopyDateTool(BaseTool):
             completed_ops = 0
             completed_tables = 0
             last_pct = 10
+
+            class _RetryWholeDaySignal(Exception):
+                """内部控制信号：触发当日从清理步骤重跑以规避裸 INSERT 重复写入."""
 
             def _check_user_cancel() -> bool:
                 if cancel_flag.is_set():
@@ -852,6 +1004,56 @@ class CopyDateTool(BaseTool):
                 if progress_cb:
                     progress_cb(pct, stage, detail, cur_tables, total_tables)
 
+            def _on_hs2_progress(info: Dict[str, Any]) -> None:
+                """接收 HiveServer2 异步轮询心跳，持续刷新 RunLifecycleGuard 与 Step 3 实时状态."""
+                guard.touch()
+                if not isinstance(info, dict):
+                    return
+                now_m = time.monotonic()
+                state_name = str(info.get("state") or "RUNNING").strip().upper()
+                last_m = float(getattr(worker_local, "last_hb_ui_mono", 0.0) or 0.0)
+                prev_st = str(getattr(worker_local, "last_hb_state", "") or "")
+                if (now_m - last_m) < 0.4 and state_name == prev_st:
+                    return
+                worker_local.last_hb_ui_mono = now_m
+                worker_local.last_hb_state = state_name
+                elapsed_s = max(0, int(round(float(info.get("elapsed_sec") or 0.0))))
+                act_ctx = getattr(worker_local, "active_ctx", None) or {}
+                base_stage = str(act_ctx.get("stage") or "按日复制")
+                live_stage = f"{base_stage} · HS2 {state_name} ({elapsed_s}s)"
+                t_idx_val = act_ctx.get("idx")
+                LIVE_PROGRESS_STORE.update(
+                    prog_key,
+                    active_stage=live_stage,
+                    table_idx=t_idx_val if isinstance(t_idx_val, int) else None,
+                    table_patch={"stage": live_stage} if isinstance(t_idx_val, int) else None,
+                )
+
+            @contextlib.contextmanager
+            def _open_worker_writable_session():
+                base_kw: Dict[str, Any] = {
+                    "timeout_sec": options["timeout_sec"],
+                    "supports_savepoint": supports_sp,
+                    "run_handle": guard.handle,
+                }
+                open_kw = dict(base_kw)
+                if _fn_supports_kw(open_writable_session, "cancel_event"):
+                    open_kw["cancel_event"] = guard.handle.cancel_event
+                if _fn_supports_kw(open_writable_session, "progress_cb"):
+                    open_kw["progress_cb"] = _on_hs2_progress
+                try:
+                    cm = open_writable_session(ctx, conn_id, **open_kw)
+                except TypeError as exc:
+                    if ("cancel_event" in str(exc) or "progress_cb" in str(exc)) and open_kw != base_kw:
+                        cm = open_writable_session(ctx, conn_id, **base_kw)
+                    else:
+                        raise
+                with cm as sess:
+                    set_cbs = getattr(sess, "set_callbacks", None)
+                    if callable(set_cbs):
+                        set_cbs(cancel_event=guard.handle.cancel_event, progress_cb=_on_hs2_progress)
+                    yield sess
+
             def _record_outcome(idx: int, outcome: Dict[str, Any]) -> Dict[str, Any]:
                 with results_lock:
                     slot_outcomes[idx] = outcome
@@ -865,6 +1067,18 @@ class CopyDateTool(BaseTool):
                     worker_local.applied_session_sets = set()
                     worker_local.session = session
                 return worker_local.dialect, worker_local.applied_session_sets
+
+            def _reconnect_worker_session(
+                cur_session: ManagedDbSession,
+                cur_dialect: DialectAdapter,
+                cur_applied: set[str],
+            ) -> Tuple[ManagedDbSession, DialectAdapter, set[str]]:
+                reconnect_fn = getattr(worker_local, "reconnect_session", None)
+                if callable(reconnect_fn):
+                    fresh_sess = reconnect_fn()
+                    fresh_dialect, fresh_applied = _get_worker_state(fresh_sess)
+                    return fresh_sess, fresh_dialect, fresh_applied
+                return cur_session, cur_dialect, cur_applied
 
             def _execute_single_table(
                 idx: int,
@@ -880,8 +1094,6 @@ class CopyDateTool(BaseTool):
                 with results_lock:
                     started_indices.add(idx)
 
-                dialect, applied_session_sets = _get_worker_state(session)
-
                 tbl_t0 = time.perf_counter()
                 tbl_del = 0
                 tbl_ins = 0
@@ -891,7 +1103,10 @@ class CopyDateTool(BaseTool):
                 tbl_days_done = 0
                 tbl_days_skipped = 0
                 tbl_steps_emitted = 0
+                tbl_verify_warnings = 0
+                meta: Optional[TableInspectMeta] = None
 
+                worker_local.active_ctx = {"idx": idx, "fq": fq_display, "stage": "探测元数据与分区"}
                 LIVE_PROGRESS_STORE.update(
                     prog_key,
                     percent=10,
@@ -909,160 +1124,267 @@ class CopyDateTool(BaseTool):
                 )
                 _emit_progress("执行复制", f"[{t_idx}/{total_tables}] 准备处理 {fq_display}...")
 
-                # 每次开始前重新探测该表实时元数据与分区边界
-                meta = dialect.inspect_table(session, sch, tbl, date_column, src_date, options)
-                if meta.blockers:
-                    reason = "; ".join(meta.blockers)
-                    tbl_ms = int((time.perf_counter() - tbl_t0) * 1000)
-                    audit.append_item(
-                        run_id=run_id,
-                        seq=_next_seq(),
-                        schema_name=sch,
-                        table_name=tbl,
-                        phase="PREPARE",
-                        action_type="BLOCKED",
-                        status="FAILED",
-                        error_message=reason,
-                    )
-                    audit.append_item(
-                        run_id=run_id,
-                        seq=_next_seq(),
-                        schema_name=sch,
-                        table_name=tbl,
-                        phase="TABLE_SUMMARY",
-                        action_type="BLOCKED",
-                        status="FAILED",
-                        duration_ms=tbl_ms,
-                        error_message=reason,
-                    )
-                    LIVE_PROGRESS_STORE.update(
-                        prog_key,
-                        done_steps_delta=tgt_parsed.total_days,
-                        table_idx=idx,
-                        table_patch={
-                            "status": "FAILED",
-                            "current_day": "",
-                            "stage": "阻断失败",
-                            "duration_ms": tbl_ms,
-                            "message": reason,
-                        },
-                    )
-                    _emit_progress(
-                        "执行复制",
-                        f"[{t_idx}/{total_tables}] {fq_display} 阻断失败",
-                        ops_delta=tgt_parsed.total_days,
-                        table_done_delta=1,
-                    )
-                    session.reset_idle_transaction()
-                    outcome = _record_outcome(
-                        idx,
-                        {
-                            "outcome": "FAILED",
-                            "del_rows": 0,
-                            "ins_rows": 0,
-                            "trunc_parts": 0,
-                            "add_parts": 0,
-                            "split_parts": 0,
-                            "table_result": {
-                                "fq_name": fq_display,
-                                "status": "FAILED",
-                                "storage_engine": meta.storage_engine,
-                                "date_format": meta.detected_date_format.value,
-                                "days_processed": 0,
-                                "days_skipped": tgt_parsed.total_days,
-                                "deleted_rows": 0,
-                                "inserted_rows": 0,
-                                "truncated_partitions": 0,
-                                "added_partitions": 0,
-                                "split_partitions": 0,
-                                "duration_ms": tbl_ms,
-                                "message": f"阻断失败: {reason}",
-                            },
-                            "report_line": f"❌ {fq_display} | 阻断失败: {reason}",
-                        },
-                    )
-                    if not continue_on_error:
-                        fail_fast_flag.set()
-                        stop_event.set()
-                    return outcome
+                try:
+                    dialect, applied_session_sets = _get_worker_state(session)
 
-                # 空源日保护
-                src_cnt = dialect.count_rows_for_date(session, meta, src_date)
-                session.reset_idle_transaction()
-                if src_cnt == 0 and bool(options.get("skip_empty_source", True)):
-                    reason = f"基准来源日 {src_date.isoformat()} 为 0 行（已启用空源跳过保护）"
-                    tbl_ms = int((time.perf_counter() - tbl_t0) * 1000)
-                    audit.append_item(
-                        run_id=run_id,
-                        seq=_next_seq(),
-                        schema_name=sch,
-                        table_name=tbl,
-                        phase="SKIP",
-                        action_type="EMPTY_SOURCE",
-                        status="SKIPPED",
-                        error_message=reason,
-                    )
-                    audit.append_item(
-                        run_id=run_id,
-                        seq=_next_seq(),
-                        schema_name=sch,
-                        table_name=tbl,
-                        phase="TABLE_SUMMARY",
-                        action_type="SKIP",
-                        status="SKIPPED",
-                        duration_ms=tbl_ms,
-                        error_message=reason,
-                    )
-                    LIVE_PROGRESS_STORE.update(
-                        prog_key,
-                        done_steps_delta=tgt_parsed.total_days,
-                        table_idx=idx,
-                        table_patch={
-                            "status": "SKIPPED",
-                            "current_day": "",
-                            "stage": "空源跳过",
-                            "duration_ms": tbl_ms,
-                            "message": reason,
-                        },
-                    )
-                    _emit_progress(
-                        "执行复制",
-                        f"[{t_idx}/{total_tables}] {fq_display} 空源跳过",
-                        ops_delta=tgt_parsed.total_days,
-                        table_done_delta=1,
-                    )
-                    return _record_outcome(
-                        idx,
-                        {
-                            "outcome": "SKIPPED",
-                            "del_rows": 0,
-                            "ins_rows": 0,
-                            "trunc_parts": 0,
-                            "add_parts": 0,
-                            "split_parts": 0,
-                            "table_result": {
-                                "fq_name": fq_display,
-                                "status": "SKIPPED",
-                                "storage_engine": meta.storage_engine,
-                                "date_format": meta.detected_date_format.value,
-                                "days_processed": 0,
-                                "days_skipped": tgt_parsed.total_days,
-                                "deleted_rows": 0,
-                                "inserted_rows": 0,
-                                "truncated_partitions": 0,
-                                "added_partitions": 0,
-                                "split_partitions": 0,
+                    # 每次开始前重新探测该表实时元数据与分区边界（全链路位于单表 try 保护内，支持瞬态/断连有限重试）
+                    inspect_attempts = (max_retries + 1) if retry_transient else 1
+                    for ins_att in range(inspect_attempts):
+                        try:
+                            meta = dialect.inspect_table(session, sch, tbl, date_column, src_date, options)
+                            break
+                        except Exception as ins_exc:
+                            if (
+                                isinstance(ins_exc, InterruptedError)
+                                or cancel_flag.is_set()
+                                or guard.handle.cancel_event.is_set()
+                                or guard.handle.reclaimed
+                                or _check_user_cancel()
+                            ):
+                                cancel_flag.set()
+                                stop_event.set()
+                                raise
+                            ins_broken = is_transport_broken_error(ins_exc) or session.is_broken
+                            ins_trans = is_transient_cluster_error(ins_exc, db_type=prof_snap["db_type"])
+                            if ins_broken:
+                                session.mark_broken(str(ins_exc))
+                            if retry_transient and ins_att < max_retries and (ins_broken or ins_trans):
+                                audit.append_item(
+                                    run_id=run_id,
+                                    seq=_next_seq(),
+                                    schema_name=sch,
+                                    table_name=tbl,
+                                    phase="PREPARE",
+                                    action_type="INSPECT_RETRY",
+                                    status="SKIPPED",
+                                    error_message=f"元数据探测遭遇瞬态异常（第 {ins_att + 1}/{max_retries} 次重试）: {ins_exc}",
+                                )
+                                if _sleep_retry_backoff(
+                                    ins_att,
+                                    cancel_event=guard.handle.cancel_event,
+                                    cancel_check=_check_user_cancel,
+                                ):
+                                    cancel_flag.set()
+                                    stop_event.set()
+                                    raise InterruptedError("任务已被用户取消") from ins_exc
+                                if ins_broken:
+                                    session, dialect, applied_session_sets = _reconnect_worker_session(
+                                        session, dialect, applied_session_sets
+                                    )
+                                continue
+                            raise
+
+                    assert meta is not None
+
+                    # 星环 Inceptor/ArgoDB 跨表引擎隔离：不同存储引擎（如 ORC_ACID <-> HIVE_NON_ACID）切换时重建干净会话，防止 transaction.type 等参数泄漏
+                    if dialect.capabilities.dialect_id in ("INCEPTOR", "ARGODB"):
+                        prev_engine = getattr(worker_local, "last_storage_engine", None)
+                        if prev_engine is not None and prev_engine != meta.storage_engine:
+                            session, dialect, applied_session_sets = _reconnect_worker_session(
+                                session, dialect, applied_session_sets
+                            )
+                        worker_local.last_storage_engine = meta.storage_engine
+
+                    if meta.blockers:
+                        reason = "; ".join(meta.blockers)
+                        tbl_ms = int((time.perf_counter() - tbl_t0) * 1000)
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=sch,
+                            table_name=tbl,
+                            phase="PREPARE",
+                            action_type="BLOCKED",
+                            status="FAILED",
+                            error_message=reason,
+                        )
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=sch,
+                            table_name=tbl,
+                            phase="TABLE_SUMMARY",
+                            action_type="BLOCKED",
+                            status="FAILED",
+                            duration_ms=tbl_ms,
+                            error_message=reason,
+                        )
+                        LIVE_PROGRESS_STORE.update(
+                            prog_key,
+                            done_steps_delta=tgt_parsed.total_days,
+                            table_idx=idx,
+                            table_patch={
+                                "status": "FAILED",
+                                "current_day": "",
+                                "stage": "阻断失败",
                                 "duration_ms": tbl_ms,
                                 "message": reason,
                             },
-                            "report_line": f"⏭️ {fq_display} | 跳过: {reason}",
-                        },
-                    )
+                        )
+                        _emit_progress(
+                            "执行复制",
+                            f"[{t_idx}/{total_tables}] {fq_display} 阻断失败",
+                            ops_delta=tgt_parsed.total_days,
+                            table_done_delta=1,
+                        )
+                        if not session.is_broken:
+                            session.reset_idle_transaction()
+                        outcome = _record_outcome(
+                            idx,
+                            {
+                                "outcome": "FAILED",
+                                "del_rows": 0,
+                                "ins_rows": 0,
+                                "trunc_parts": 0,
+                                "add_parts": 0,
+                                "split_parts": 0,
+                                "table_result": {
+                                    "fq_name": fq_display,
+                                    "status": "FAILED",
+                                    "storage_engine": meta.storage_engine,
+                                    "date_format": meta.detected_date_format.value,
+                                    "days_processed": 0,
+                                    "days_skipped": tgt_parsed.total_days,
+                                    "deleted_rows": 0,
+                                    "inserted_rows": 0,
+                                    "truncated_partitions": 0,
+                                    "added_partitions": 0,
+                                    "split_partitions": 0,
+                                    "duration_ms": tbl_ms,
+                                    "message": f"阻断失败: {reason}",
+                                },
+                                "report_line": f"❌ {fq_display} | 阻断失败: {reason}",
+                            },
+                        )
+                        if not continue_on_error:
+                            fail_fast_flag.set()
+                            stop_event.set()
+                        return outcome
 
-                live_part_info = meta.partition_info.clone()
-                table_stopped = False
+                    # 空源日保护（同样纳入单表 try 保护与瞬态/断连有限重试）
+                    src_cnt = 0
+                    cnt_attempts = (max_retries + 1) if retry_transient else 1
+                    for cnt_att in range(cnt_attempts):
+                        try:
+                            src_cnt = dialect.count_rows_for_date(session, meta, src_date)
+                            break
+                        except Exception as cnt_exc:
+                            if (
+                                isinstance(cnt_exc, InterruptedError)
+                                or cancel_flag.is_set()
+                                or guard.handle.cancel_event.is_set()
+                                or guard.handle.reclaimed
+                                or _check_user_cancel()
+                            ):
+                                cancel_flag.set()
+                                stop_event.set()
+                                raise
+                            cnt_broken = is_transport_broken_error(cnt_exc) or session.is_broken
+                            cnt_trans = is_transient_cluster_error(cnt_exc, db_type=prof_snap["db_type"])
+                            if cnt_broken:
+                                session.mark_broken(str(cnt_exc))
+                            if retry_transient and cnt_att < max_retries and (cnt_broken or cnt_trans):
+                                audit.append_item(
+                                    run_id=run_id,
+                                    seq=_next_seq(),
+                                    schema_name=sch,
+                                    table_name=tbl,
+                                    phase="PREPARE",
+                                    action_type="COUNT_RETRY",
+                                    status="SKIPPED",
+                                    error_message=f"基准日行数统计遭遇瞬态异常（第 {cnt_att + 1}/{max_retries} 次重试）: {cnt_exc}",
+                                )
+                                if _sleep_retry_backoff(
+                                    cnt_att,
+                                    cancel_event=guard.handle.cancel_event,
+                                    cancel_check=_check_user_cancel,
+                                ):
+                                    cancel_flag.set()
+                                    stop_event.set()
+                                    raise InterruptedError("任务已被用户取消") from cnt_exc
+                                if cnt_broken:
+                                    session, dialect, applied_session_sets = _reconnect_worker_session(
+                                        session, dialect, applied_session_sets
+                                    )
+                                    worker_local.last_storage_engine = meta.storage_engine
+                                continue
+                            raise
 
-                try:
+                    if not session.is_broken:
+                        session.reset_idle_transaction()
+                    if src_cnt == 0 and bool(options.get("skip_empty_source", True)):
+                        reason = f"基准来源日 {src_date.isoformat()} 为 0 行（已启用空源跳过保护）"
+                        tbl_ms = int((time.perf_counter() - tbl_t0) * 1000)
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=sch,
+                            table_name=tbl,
+                            phase="SKIP",
+                            action_type="EMPTY_SOURCE",
+                            status="SKIPPED",
+                            error_message=reason,
+                        )
+                        audit.append_item(
+                            run_id=run_id,
+                            seq=_next_seq(),
+                            schema_name=sch,
+                            table_name=tbl,
+                            phase="TABLE_SUMMARY",
+                            action_type="SKIP",
+                            status="SKIPPED",
+                            duration_ms=tbl_ms,
+                            error_message=reason,
+                        )
+                        LIVE_PROGRESS_STORE.update(
+                            prog_key,
+                            done_steps_delta=tgt_parsed.total_days,
+                            table_idx=idx,
+                            table_patch={
+                                "status": "SKIPPED",
+                                "current_day": "",
+                                "stage": "空源跳过",
+                                "duration_ms": tbl_ms,
+                                "message": reason,
+                            },
+                        )
+                        _emit_progress(
+                            "执行复制",
+                            f"[{t_idx}/{total_tables}] {fq_display} 空源跳过",
+                            ops_delta=tgt_parsed.total_days,
+                            table_done_delta=1,
+                        )
+                        return _record_outcome(
+                            idx,
+                            {
+                                "outcome": "SKIPPED",
+                                "del_rows": 0,
+                                "ins_rows": 0,
+                                "trunc_parts": 0,
+                                "add_parts": 0,
+                                "split_parts": 0,
+                                "table_result": {
+                                    "fq_name": fq_display,
+                                    "status": "SKIPPED",
+                                    "storage_engine": meta.storage_engine,
+                                    "date_format": meta.detected_date_format.value,
+                                    "days_processed": 0,
+                                    "days_skipped": tgt_parsed.total_days,
+                                    "deleted_rows": 0,
+                                    "inserted_rows": 0,
+                                    "truncated_partitions": 0,
+                                    "added_partitions": 0,
+                                    "split_partitions": 0,
+                                    "duration_ms": tbl_ms,
+                                    "message": reason,
+                                },
+                                "report_line": f"⏭️ {fq_display} | 跳过: {reason}",
+                            },
+                        )
+
+                    live_part_info = meta.partition_info.clone()
+                    table_stopped = False
+
                     if eff_commit_mode == "per_table" and dialect.capabilities.supports_dml_rollback:
                         session.begin()
 
@@ -1072,6 +1394,8 @@ class CopyDateTool(BaseTool):
                             break
 
                         d_str = tgt_d.isoformat()
+                        worker_local.active_ctx = {"idx": idx, "fq": fq_display, "stage": "按日复制"}
+                        worker_local.last_hb_ui_mono = 0.0
                         LIVE_PROGRESS_STORE.update(
                             prog_key,
                             active_table_idx=idx,
@@ -1128,7 +1452,8 @@ class CopyDateTool(BaseTool):
                         if eff_commit_mode == "per_day" and dialect.capabilities.supports_dml_rollback:
                             session.begin()
 
-                        steps = dialect.build_day_steps(meta, live_part_info, src_date, tgt_d, options)
+                        pre_day_part_info = live_part_info.clone()
+                        day_max_attempts = (max_retries + 1) if (retry_transient and not session.in_transaction) else 1
                         day_insert_rc_unreliable = False
                         day_del = 0
                         day_ins = 0
@@ -1136,105 +1461,270 @@ class CopyDateTool(BaseTool):
                         day_add = 0
                         day_split = 0
 
-                        for st_idx, step in enumerate(steps, start=1):
-                            # 同一写入会话内对已生效的 SET_SESSION 去重，避免多日区间重复执行与审计冗余
-                            if step.action_type == "SET_SESSION":
-                                norm_set = step.sql.strip().lower()
-                                if norm_set in applied_session_sets:
-                                    continue
+                        for day_attempt in range(day_max_attempts):
+                            if day_attempt > 0:
+                                live_part_info = pre_day_part_info.clone()
+                            day_insert_rc_unreliable = False
+                            day_del = 0
+                            day_ins = 0
+                            day_trunc = 0
+                            day_add = 0
+                            day_split = 0
 
-                            cur_step = step
-                            executed_sql = cur_step.sql
-                            action_type = cur_step.action_type
-                            res = None
-                            for recover_round in range(5):
-                                executed_sql = cur_step.sql
-                                action_type = cur_step.action_type
-                                try:
-                                    if cur_step.fallback_sql:
-                                        use_sp = bool(
-                                            cur_step.use_savepoint and session.in_transaction and supports_sp
-                                        )
-                                        sp_name = f"sp_tk_{t_idx}_{d_idx}_{st_idx}_{recover_round}"
+                            steps = dialect.build_day_steps(meta, live_part_info, src_date, tgt_d, options)
+                            day_has_safe_cleanup = any(
+                                st.action_type in _CLEANUP_RETRY_ACTIONS for st in steps
+                            )
+                            day_prep_sets = [st for st in steps if st.action_type == "SET_SESSION"]
+
+                            try:
+                                for st_idx, step in enumerate(steps, start=1):
+                                    # 同一写入会话内对已生效的 SET_SESSION 去重，避免多日区间重复执行与审计冗余
+                                    if step.action_type == "SET_SESSION":
+                                        norm_set = step.sql.strip().lower()
+                                        if norm_set in applied_session_sets:
+                                            continue
+
+                                    cur_step = step
+                                    executed_sql = cur_step.sql
+                                    action_type = cur_step.action_type
+                                    res = None
+                                    step_retry_count = 0
+                                    recover_round = 0
+
+                                    while True:
+                                        executed_sql = cur_step.sql
+                                        action_type = cur_step.action_type
                                         try:
-                                            if use_sp:
-                                                with session.savepoint(sp_name):
-                                                    res = session.execute(cur_step.sql)
+                                            if cur_step.fallback_sql:
+                                                use_sp = bool(
+                                                    cur_step.use_savepoint and session.in_transaction and supports_sp
+                                                )
+                                                sp_name = f"sp_tk_{t_idx}_{d_idx}_{st_idx}_{recover_round}"
+                                                try:
+                                                    if use_sp:
+                                                        with session.savepoint(sp_name):
+                                                            res = session.execute(cur_step.sql)
+                                                    else:
+                                                        res = session.execute(cur_step.sql)
+                                                except Exception as prim_exc:
+                                                    # 取消 / 网络断连 / 瞬态集群锁争用绝不可误走 fallback_sql 降级！
+                                                    if (
+                                                        isinstance(prim_exc, InterruptedError)
+                                                        or cancel_flag.is_set()
+                                                        or guard.handle.cancel_event.is_set()
+                                                        or guard.handle.reclaimed
+                                                        or is_transport_broken_error(prim_exc)
+                                                        or session.is_broken
+                                                        or is_transient_cluster_error(
+                                                            prim_exc, db_type=prof_snap["db_type"]
+                                                        )
+                                                    ):
+                                                        raise
+                                                    if not use_sp and session.in_transaction:
+                                                        # 事务内无 SAVEPOINT 时无法安全降级（PG/DWS 事务已污染），直接抛出由外层回滚
+                                                        raise
+                                                    audit.append_item(
+                                                        run_id=run_id,
+                                                        seq=_next_seq(),
+                                                        schema_name=sch,
+                                                        table_name=tbl,
+                                                        target_date=d_str,
+                                                        phase=cur_step.phase,
+                                                        action_type=f"{cur_step.action_type}_FALLBACK",
+                                                        status="SKIPPED",
+                                                        executed_sql=cur_step.sql,
+                                                        error_message=(
+                                                            f"{'SAVEPOINT 回退并' if use_sp else '主语句受限，自动'}降级为 "
+                                                            f"{cur_step.fallback_action_type or 'DELETE'}: {prim_exc}"
+                                                        ),
+                                                    )
+                                                    executed_sql = cur_step.fallback_sql
+                                                    action_type = cur_step.fallback_action_type or "DELETE"
+                                                    res = session.execute(executed_sql)
                                             else:
                                                 res = session.execute(cur_step.sql)
-                                        except Exception as prim_exc:
-                                            if not use_sp and session.in_transaction:
-                                                # 事务内无 SAVEPOINT 时无法安全降级（PG/DWS 事务已污染），直接抛出由外层回滚
+                                            break
+                                        except Exception as step_exc:
+                                            if (
+                                                isinstance(step_exc, InterruptedError)
+                                                or cancel_flag.is_set()
+                                                or guard.handle.cancel_event.is_set()
+                                                or guard.handle.reclaimed
+                                            ):
+                                                cancel_flag.set()
+                                                stop_event.set()
                                                 raise
-                                            audit.append_item(
-                                                run_id=run_id,
-                                                seq=_next_seq(),
-                                                schema_name=sch,
-                                                table_name=tbl,
-                                                target_date=d_str,
-                                                phase=cur_step.phase,
-                                                action_type=f"{cur_step.action_type}_FALLBACK",
-                                                status="SKIPPED",
-                                                executed_sql=cur_step.sql,
-                                                error_message=(
-                                                    f"{'SAVEPOINT 回退并' if use_sp else '主语句受限，自动'}降级为 "
-                                                    f"{cur_step.fallback_action_type or 'DELETE'}: {prim_exc}"
-                                                ),
+
+                                            step_broken = is_transport_broken_error(step_exc) or session.is_broken
+                                            step_transient = is_transient_cluster_error(
+                                                step_exc, db_type=prof_snap["db_type"]
                                             )
-                                            executed_sql = cur_step.fallback_sql
-                                            action_type = cur_step.fallback_action_type or "DELETE"
-                                            res = session.execute(executed_sql)
-                                    else:
-                                        res = session.execute(cur_step.sql)
-                                    break
-                                except Exception as step_exc:
-                                    if (
-                                        cancel_flag.is_set()
-                                        or guard.handle.cancel_event.is_set()
-                                        or guard.handle.reclaimed
-                                    ):
-                                        cancel_flag.set()
-                                        stop_event.set()
-                                        raise
-                                    recovery = None
-                                    if recover_round < 4 and not session.in_transaction:
-                                        recovery = dialect.try_recover_step_error(
-                                            session, meta, cur_step, src_date, tgt_d, step_exc, options
-                                        )
-                                    if recovery is not None:
-                                        prep_steps, retry_sql = recovery
-                                        pending_preps = [
-                                            ps
-                                            for ps in (prep_steps or [])
-                                            if not (
-                                                ps.action_type == "SET_SESSION"
-                                                and ps.sql.strip().lower() in applied_session_sets
-                                            )
-                                        ]
-                                        if pending_preps or (
-                                            retry_sql and retry_sql.strip() != executed_sql.strip()
-                                        ):
-                                            audit.append_item(
-                                                run_id=run_id,
-                                                seq=_next_seq(),
-                                                schema_name=sch,
-                                                table_name=tbl,
-                                                target_date=d_str,
-                                                phase=cur_step.phase,
-                                                action_type=f"{action_type}_RECOVER",
-                                                status="SKIPPED",
-                                                executed_sql=executed_sql,
-                                                error_message=f"触发自动兼容自愈并重试: {step_exc}",
-                                            )
-                                            executed_any_prep = False
-                                            for prep_step in pending_preps:
-                                                prep_sql = prep_step.sql
-                                                prep_act = prep_step.action_type
-                                                try:
-                                                    if prep_step.fallback_sql:
+                                            if step_broken:
+                                                session.mark_broken(str(step_exc))
+
+                                            if step_broken or step_transient:
+                                                if (
+                                                    retry_transient
+                                                    and not session.in_transaction
+                                                    and _is_step_idempotent_for_retry(cur_step, executed_sql)
+                                                    and step_retry_count < max_retries
+                                                ):
+                                                    audit.append_item(
+                                                        run_id=run_id,
+                                                        seq=_next_seq(),
+                                                        schema_name=sch,
+                                                        table_name=tbl,
+                                                        target_date=d_str,
+                                                        phase=cur_step.phase,
+                                                        action_type=f"{action_type}_RETRY",
+                                                        status="SKIPPED",
+                                                        executed_sql=executed_sql,
+                                                        error_message=(
+                                                            f"幂等步骤遭遇{'断连超时' if step_broken else '集群瞬态锁/抖动'}"
+                                                            f"（第 {step_retry_count + 1}/{max_retries} 次退避重试）: {step_exc}"
+                                                        ),
+                                                    )
+                                                    if _sleep_retry_backoff(
+                                                        step_retry_count,
+                                                        cancel_event=guard.handle.cancel_event,
+                                                        cancel_check=_check_user_cancel,
+                                                    ):
+                                                        cancel_flag.set()
+                                                        stop_event.set()
+                                                        raise InterruptedError("任务已被用户取消") from step_exc
+                                                    if step_broken:
+                                                        session, dialect, applied_session_sets = _reconnect_worker_session(
+                                                            session, dialect, applied_session_sets
+                                                        )
+                                                        worker_local.last_storage_engine = meta.storage_engine
+                                                        for ps in day_prep_sets:
+                                                            if ps.sql.strip().lower() != executed_sql.strip().lower():
+                                                                session.execute(ps.sql)
+                                                                applied_session_sets.add(ps.sql.strip().lower())
+                                                    step_retry_count += 1
+                                                    continue
+
+                                                # 严禁对非幂等 INSERT INTO 单独盲目重试；仅当日含清理步骤 (DELETE/TRUNCATE/DROP) 时重跑整日防重复写入
+                                                if (
+                                                    retry_transient
+                                                    and not session.in_transaction
+                                                    and cur_step.action_type == "INSERT"
+                                                    and day_has_safe_cleanup
+                                                    and day_attempt < max_retries
+                                                ):
+                                                    audit.append_item(
+                                                        run_id=run_id,
+                                                        seq=_next_seq(),
+                                                        schema_name=sch,
+                                                        table_name=tbl,
+                                                        target_date=d_str,
+                                                        phase=cur_step.phase,
+                                                        action_type="DAY_RETRY",
+                                                        status="SKIPPED",
+                                                        executed_sql=executed_sql,
+                                                        error_message=(
+                                                            f"INSERT 遭遇{'断连超时' if step_broken else '集群瞬态锁/抖动'}，"
+                                                            f"将从当日清理步骤重新执行防重复写入（第 {day_attempt + 1}/{max_retries} 次）: {step_exc}"
+                                                        ),
+                                                    )
+                                                    if _sleep_retry_backoff(
+                                                        day_attempt,
+                                                        cancel_event=guard.handle.cancel_event,
+                                                        cancel_check=_check_user_cancel,
+                                                    ):
+                                                        cancel_flag.set()
+                                                        stop_event.set()
+                                                        raise InterruptedError("任务已被用户取消") from step_exc
+                                                    if step_broken:
+                                                        session, dialect, applied_session_sets = _reconnect_worker_session(
+                                                            session, dialect, applied_session_sets
+                                                        )
+                                                        worker_local.last_storage_engine = meta.storage_engine
+                                                    raise _RetryWholeDaySignal() from step_exc
+
+                                                audit.append_item(
+                                                    run_id=run_id,
+                                                    seq=_next_seq(),
+                                                    schema_name=sch,
+                                                    table_name=tbl,
+                                                    target_date=d_str,
+                                                    phase=cur_step.phase,
+                                                    action_type=action_type,
+                                                    status="FAILED",
+                                                    executed_sql=executed_sql,
+                                                    error_message=str(step_exc),
+                                                )
+                                                raise
+
+                                            recovery = None
+                                            if recover_round < 4 and not session.in_transaction:
+                                                recovery = dialect.try_recover_step_error(
+                                                    session, meta, cur_step, src_date, tgt_d, step_exc, options
+                                                )
+                                            if recovery is not None:
+                                                prep_steps, retry_sql = recovery
+                                                pending_preps = [
+                                                    ps
+                                                    for ps in (prep_steps or [])
+                                                    if not (
+                                                        ps.action_type == "SET_SESSION"
+                                                        and ps.sql.strip().lower() in applied_session_sets
+                                                    )
+                                                ]
+                                                if pending_preps or (
+                                                    retry_sql and retry_sql.strip() != executed_sql.strip()
+                                                ):
+                                                    audit.append_item(
+                                                        run_id=run_id,
+                                                        seq=_next_seq(),
+                                                        schema_name=sch,
+                                                        table_name=tbl,
+                                                        target_date=d_str,
+                                                        phase=cur_step.phase,
+                                                        action_type=f"{action_type}_RECOVER",
+                                                        status="SKIPPED",
+                                                        executed_sql=executed_sql,
+                                                        error_message=f"触发自动兼容自愈并重试: {step_exc}",
+                                                    )
+                                                    executed_any_prep = False
+                                                    for prep_step in pending_preps:
+                                                        prep_sql = prep_step.sql
+                                                        prep_act = prep_step.action_type
                                                         try:
-                                                            prep_res = session.execute(prep_step.sql)
-                                                        except Exception as p_exc:
+                                                            if prep_step.fallback_sql:
+                                                                try:
+                                                                    prep_res = session.execute(prep_step.sql)
+                                                                except Exception as p_exc:
+                                                                    if (
+                                                                        isinstance(p_exc, InterruptedError)
+                                                                        or cancel_flag.is_set()
+                                                                        or guard.handle.cancel_event.is_set()
+                                                                        or is_transport_broken_error(p_exc)
+                                                                        or session.is_broken
+                                                                        or is_transient_cluster_error(
+                                                                            p_exc, db_type=prof_snap["db_type"]
+                                                                        )
+                                                                    ):
+                                                                        raise
+                                                                    audit.append_item(
+                                                                        run_id=run_id,
+                                                                        seq=_next_seq(),
+                                                                        schema_name=sch,
+                                                                        table_name=tbl,
+                                                                        target_date=d_str,
+                                                                        phase=prep_step.phase,
+                                                                        action_type=f"{prep_act}_FALLBACK",
+                                                                        status="SKIPPED",
+                                                                        executed_sql=prep_step.sql,
+                                                                        error_message=f"自愈语句主语法受限，自动降级重试: {p_exc}",
+                                                                    )
+                                                                    prep_sql = prep_step.fallback_sql
+                                                                    prep_act = prep_step.fallback_action_type or prep_act
+                                                                    prep_res = session.execute(prep_sql)
+                                                            else:
+                                                                prep_res = session.execute(prep_step.sql)
+                                                        except Exception as prep_exc:
                                                             audit.append_item(
                                                                 run_id=run_id,
                                                                 seq=_next_seq(),
@@ -1242,69 +1732,94 @@ class CopyDateTool(BaseTool):
                                                                 table_name=tbl,
                                                                 target_date=d_str,
                                                                 phase=prep_step.phase,
-                                                                action_type=f"{prep_act}_FALLBACK",
-                                                                status="SKIPPED",
-                                                                executed_sql=prep_step.sql,
-                                                                error_message=f"自愈语句主语法受限，自动降级重试: {p_exc}",
+                                                                action_type=prep_act,
+                                                                status="FAILED",
+                                                                executed_sql=prep_sql,
+                                                                error_message=str(prep_exc),
                                                             )
-                                                            prep_sql = prep_step.fallback_sql
-                                                            prep_act = prep_step.fallback_action_type or prep_act
-                                                            prep_res = session.execute(prep_sql)
-                                                    else:
-                                                        prep_res = session.execute(prep_step.sql)
-                                                except Exception as prep_exc:
-                                                    audit.append_item(
-                                                        run_id=run_id,
-                                                        seq=_next_seq(),
-                                                        schema_name=sch,
-                                                        table_name=tbl,
-                                                        target_date=d_str,
-                                                        phase=prep_step.phase,
-                                                        action_type=prep_act,
-                                                        status="FAILED",
-                                                        executed_sql=prep_sql,
-                                                        error_message=str(prep_exc),
-                                                    )
-                                                    raise
-                                                executed_any_prep = True
-                                                if prep_act == "SET_SESSION":
-                                                    applied_session_sets.add(prep_sql.strip().lower())
-                                                p_rc = prep_res.rowcount if prep_res.rowcount >= 0 else 0
-                                                if prep_act == "DELETE":
-                                                    day_del += p_rc
-                                                elif prep_act == "TRUNCATE_PARTITION":
-                                                    day_trunc += 1
-                                                elif prep_act in ("ADD_PARTITION", "CREATE_PARTITION"):
-                                                    day_add += 1
-                                                elif prep_act == "SPLIT_PARTITION":
-                                                    day_split += 1
-                                                audit.append_item(
-                                                    run_id=run_id,
-                                                    seq=_next_seq(),
-                                                    schema_name=sch,
-                                                    table_name=tbl,
-                                                    target_date=d_str,
-                                                    phase=prep_step.phase,
-                                                    action_type=prep_act,
-                                                    status="SUCCESS",
-                                                    affected_rows=p_rc,
-                                                    duration_ms=prep_res.elapsed_ms,
-                                                    executed_sql=prep_sql,
-                                                )
-                                            next_act = action_type
-                                            if (
-                                                action_type == "INSERT_OVERWRITE"
-                                                and retry_sql.lstrip().upper().startswith("INSERT INTO")
-                                            ):
-                                                next_act = "INSERT"
-                                            if executed_any_prep or retry_sql.strip() != executed_sql.strip():
-                                                cur_step = DayStepAction(
-                                                    phase=cur_step.phase,
-                                                    action_type=next_act,
-                                                    sql=retry_sql,
-                                                    description=cur_step.description,
-                                                )
-                                                continue
+                                                            raise
+                                                        executed_any_prep = True
+                                                        if prep_act == "SET_SESSION":
+                                                            applied_session_sets.add(prep_sql.strip().lower())
+                                                            day_prep_sets.append(prep_step)
+                                                        p_rc = prep_res.rowcount if prep_res.rowcount >= 0 else 0
+                                                        if prep_act == "DELETE":
+                                                            day_del += p_rc
+                                                            day_has_safe_cleanup = True
+                                                        elif prep_act == "TRUNCATE_PARTITION":
+                                                            day_trunc += 1
+                                                            day_has_safe_cleanup = True
+                                                        elif prep_act in ("ADD_PARTITION", "CREATE_PARTITION"):
+                                                            day_add += 1
+                                                        elif prep_act == "SPLIT_PARTITION":
+                                                            day_split += 1
+                                                        audit.append_item(
+                                                            run_id=run_id,
+                                                            seq=_next_seq(),
+                                                            schema_name=sch,
+                                                            table_name=tbl,
+                                                            target_date=d_str,
+                                                            phase=prep_step.phase,
+                                                            action_type=prep_act,
+                                                            status="SUCCESS",
+                                                            affected_rows=p_rc,
+                                                            duration_ms=prep_res.elapsed_ms,
+                                                            executed_sql=prep_sql,
+                                                        )
+                                                    next_act = action_type
+                                                    if (
+                                                        action_type == "INSERT_OVERWRITE"
+                                                        and retry_sql.lstrip().upper().startswith("INSERT INTO")
+                                                    ):
+                                                        next_act = "INSERT"
+                                                    same_sql = retry_sql.strip() == cur_step.sql.strip()
+                                                    if executed_any_prep or retry_sql.strip() != executed_sql.strip():
+                                                        cur_step = DayStepAction(
+                                                            phase=cur_step.phase,
+                                                            action_type=next_act,
+                                                            sql=retry_sql,
+                                                            description=cur_step.description,
+                                                            use_savepoint=cur_step.use_savepoint if same_sql else False,
+                                                            fallback_sql=cur_step.fallback_sql if same_sql else "",
+                                                            fallback_action_type=(
+                                                                cur_step.fallback_action_type if same_sql else ""
+                                                            ),
+                                                        )
+                                                        recover_round += 1
+                                                        continue
+
+                                            audit.append_item(
+                                                run_id=run_id,
+                                                seq=_next_seq(),
+                                                schema_name=sch,
+                                                table_name=tbl,
+                                                target_date=d_str,
+                                                phase=cur_step.phase,
+                                                action_type=action_type,
+                                                status="FAILED",
+                                                executed_sql=executed_sql,
+                                                error_message=str(step_exc),
+                                            )
+                                            raise
+
+                                    assert res is not None
+                                    if action_type == "SET_SESSION":
+                                        applied_session_sets.add(executed_sql.strip().lower())
+
+                                    rc = res.rowcount if res.rowcount >= 0 else 0
+                                    if action_type == "DELETE":
+                                        day_del += rc
+                                    elif action_type in ("INSERT", "INSERT_OVERWRITE"):
+                                        if res.rowcount < 0 or not dialect.capabilities.rowcount_reliable:
+                                            day_insert_rc_unreliable = True
+                                        else:
+                                            day_ins += rc
+                                    elif action_type == "TRUNCATE_PARTITION":
+                                        day_trunc += 1
+                                    elif action_type in ("ADD_PARTITION", "CREATE_PARTITION"):
+                                        day_add += 1
+                                    elif action_type == "SPLIT_PARTITION":
+                                        day_split += 1
 
                                     audit.append_item(
                                         run_id=run_id,
@@ -1312,48 +1827,18 @@ class CopyDateTool(BaseTool):
                                         schema_name=sch,
                                         table_name=tbl,
                                         target_date=d_str,
-                                        phase=cur_step.phase,
+                                        phase=step.phase,
                                         action_type=action_type,
-                                        status="FAILED",
+                                        status="SUCCESS",
+                                        affected_rows=rc,
+                                        duration_ms=res.elapsed_ms,
                                         executed_sql=executed_sql,
-                                        error_message=str(step_exc),
                                     )
-                                    raise
+                                break
+                            except _RetryWholeDaySignal:
+                                continue
 
-                            assert res is not None
-                            if action_type == "SET_SESSION":
-                                applied_session_sets.add(executed_sql.strip().lower())
-
-                            rc = res.rowcount if res.rowcount >= 0 else 0
-                            if action_type == "DELETE":
-                                day_del += rc
-                            elif action_type in ("INSERT", "INSERT_OVERWRITE"):
-                                if res.rowcount < 0 or not dialect.capabilities.rowcount_reliable:
-                                    day_insert_rc_unreliable = True
-                                else:
-                                    day_ins += rc
-                            elif action_type == "TRUNCATE_PARTITION":
-                                day_trunc += 1
-                            elif action_type in ("ADD_PARTITION", "CREATE_PARTITION"):
-                                day_add += 1
-                            elif action_type == "SPLIT_PARTITION":
-                                day_split += 1
-
-                            audit.append_item(
-                                run_id=run_id,
-                                seq=_next_seq(),
-                                schema_name=sch,
-                                table_name=tbl,
-                                target_date=d_str,
-                                phase=step.phase,
-                                action_type=action_type,
-                                status="SUCCESS",
-                                affected_rows=rc,
-                                duration_ms=res.elapsed_ms,
-                                executed_sql=executed_sql,
-                            )
-
-                        # JDBC / Inceptor rowcount 不可靠或开启强制核验时，按目标日核验实际写入行数
+                        # JDBC / Inceptor rowcount 不可靠或开启强制核验时，按目标日核验实际写入行数（off/never 跳过）
                         need_verify = (verify_mode == "always") or (
                             verify_mode == "auto" and day_insert_rc_unreliable
                         )
@@ -1364,23 +1849,81 @@ class CopyDateTool(BaseTool):
                                 meta.date_column.name, tgt_d, meta.detected_date_format, meta.date_column.raw_type
                             )
                             v_sql = f"SELECT COUNT(1) FROM {fq} WHERE {v_pred}"
-                            verified_cnt = int(session.query_scalar(v_sql, default=0) or 0)
-                            v_ms = int((time.perf_counter() - v_t0) * 1000)
-                            if day_insert_rc_unreliable:
-                                day_ins += verified_cnt
-                            audit.append_item(
-                                run_id=run_id,
-                                seq=_next_seq(),
-                                schema_name=sch,
-                                table_name=tbl,
-                                target_date=d_str,
-                                phase="VERIFY",
-                                action_type="VERIFY_COUNT",
-                                status="SUCCESS",
-                                affected_rows=verified_cnt,
-                                duration_ms=v_ms,
-                                executed_sql=v_sql,
-                            )
+                            worker_local.active_ctx = {"idx": idx, "fq": fq_display, "stage": "行数复核"}
+                            try:
+                                verified_cnt = int(session.query_scalar(v_sql, default=0) or 0)
+                                v_ms = int((time.perf_counter() - v_t0) * 1000)
+                                if day_insert_rc_unreliable:
+                                    day_ins += verified_cnt
+                                audit.append_item(
+                                    run_id=run_id,
+                                    seq=_next_seq(),
+                                    schema_name=sch,
+                                    table_name=tbl,
+                                    target_date=d_str,
+                                    phase="VERIFY",
+                                    action_type="VERIFY_COUNT",
+                                    status="SUCCESS",
+                                    affected_rows=verified_cnt,
+                                    duration_ms=v_ms,
+                                    executed_sql=v_sql,
+                                )
+                            except Exception as v_exc:
+                                v_ms = int((time.perf_counter() - v_t0) * 1000)
+                                if (
+                                    isinstance(v_exc, InterruptedError)
+                                    or cancel_flag.is_set()
+                                    or guard.handle.cancel_event.is_set()
+                                    or guard.handle.reclaimed
+                                ):
+                                    cancel_flag.set()
+                                    stop_event.set()
+                                    raise
+                                is_inc = dialect.capabilities.dialect_id in ("INCEPTOR", "ARGODB")
+                                v_broken = is_transport_broken_error(v_exc) or session.is_broken
+                                v_trans = is_transient_cluster_error(v_exc, db_type=prof_snap["db_type"])
+                                if v_broken:
+                                    session.mark_broken(str(v_exc))
+                                if verify_mode == "auto" and is_inc and (v_broken or v_trans):
+                                    # Inceptor INSERT 已提交落库；auto 模式下复核超时记录 WARNING 并估算行数，绝不推翻已提交的当日结果
+                                    est_rows = src_cnt if day_insert_rc_unreliable else 0
+                                    if day_insert_rc_unreliable:
+                                        day_ins += est_rows
+                                    tbl_verify_warnings += 1
+                                    audit.append_item(
+                                        run_id=run_id,
+                                        seq=_next_seq(),
+                                        schema_name=sch,
+                                        table_name=tbl,
+                                        target_date=d_str,
+                                        phase="VERIFY",
+                                        action_type="VERIFY_COUNT",
+                                        status="WARNING",
+                                        affected_rows=est_rows,
+                                        duration_ms=v_ms,
+                                        executed_sql=v_sql,
+                                        error_message=f"已写入，但行数复核超时（按源日行数 {src_cnt} 估算）: {v_exc}",
+                                    )
+                                    if session.is_broken and d_idx < tgt_parsed.total_days:
+                                        session, dialect, applied_session_sets = _reconnect_worker_session(
+                                            session, dialect, applied_session_sets
+                                        )
+                                        worker_local.last_storage_engine = meta.storage_engine
+                                else:
+                                    audit.append_item(
+                                        run_id=run_id,
+                                        seq=_next_seq(),
+                                        schema_name=sch,
+                                        table_name=tbl,
+                                        target_date=d_str,
+                                        phase="VERIFY",
+                                        action_type="VERIFY_COUNT",
+                                        status="FAILED",
+                                        duration_ms=v_ms,
+                                        executed_sql=v_sql,
+                                        error_message=str(v_exc),
+                                    )
+                                    raise
 
                         if eff_commit_mode == "per_day" and session.in_transaction:
                             session.commit()
@@ -1432,8 +1975,8 @@ class CopyDateTool(BaseTool):
                                     else "因其他表失败已中止，当前表未提交变更已回滚"
                                 ),
                             )
-                        session.reset_idle_transaction()
-                        # per_day 或非事务引擎模式下，此前已完成的天数已真实落库，必须如实纳入审计总计
+                        if not session.is_broken:
+                            session.reset_idle_transaction()
                         committed_partial = not (rolled_back_stop and eff_commit_mode == "per_table")
                         eff_del = tbl_del if committed_partial else 0
                         eff_ins = tbl_ins if committed_partial else 0
@@ -1519,7 +2062,8 @@ class CopyDateTool(BaseTool):
 
                     if eff_commit_mode == "per_table" and session.in_transaction:
                         session.commit()
-                    session.reset_idle_transaction()
+                    if not session.is_broken:
+                        session.reset_idle_transaction()
 
                     tbl_ms = int((time.perf_counter() - tbl_t0) * 1000)
                     if tbl_days_done == 0 and tbl_days_skipped > 0:
@@ -1548,7 +2092,12 @@ class CopyDateTool(BaseTool):
                         if tbl_del or not part_parts:
                             part_parts.append(f"删除 {tbl_del} 行")
                         clean_msg = " / ".join(part_parts)
-                        msg = f"完成 {tbl_days_done} 天（跳过 {tbl_days_skipped} 天）| 清理: {clean_msg} | 插入: {tbl_ins} 行"
+                        warn_tag = (
+                            f" | ⚠️ {tbl_verify_warnings} 天已写入但行数复核超时（按源日估算）"
+                            if tbl_verify_warnings > 0
+                            else ""
+                        )
+                        msg = f"完成 {tbl_days_done} 天（跳过 {tbl_days_skipped} 天）| 清理: {clean_msg} | 插入: {tbl_ins} 行{warn_tag}"
                         rep_line = f"✅ {fq_display} | {msg} | 耗时: {_format_duration_sec(tbl_ms)}"
 
                     audit.append_item(
@@ -1561,7 +2110,7 @@ class CopyDateTool(BaseTool):
                         status=t_status,
                         affected_rows=tbl_ins,
                         duration_ms=tbl_ms,
-                        error_message="" if t_status == "SUCCESS" else msg,
+                        error_message="" if (t_status == "SUCCESS" and tbl_verify_warnings == 0) else msg,
                     )
                     LIVE_PROGRESS_STORE.update(
                         prog_key,
@@ -1603,6 +2152,7 @@ class CopyDateTool(BaseTool):
                                 "truncated_partitions": tbl_trunc,
                                 "added_partitions": tbl_add,
                                 "split_partitions": tbl_split,
+                                "verify_warnings": tbl_verify_warnings,
                                 "duration_ms": tbl_ms,
                                 "message": msg,
                             },
@@ -1611,8 +2161,13 @@ class CopyDateTool(BaseTool):
                     )
 
                 except Exception as tbl_exc:
+                    if is_transport_broken_error(tbl_exc) or session.is_broken:
+                        session.mark_broken(str(tbl_exc))
+                    meta_engine = meta.storage_engine if meta is not None else "UNKNOWN"
+                    meta_fmt = meta.detected_date_format.value if meta is not None else ""
                     if (
-                        cancel_flag.is_set()
+                        isinstance(tbl_exc, InterruptedError)
+                        or cancel_flag.is_set()
                         or guard.handle.cancel_event.is_set()
                         or guard.handle.reclaimed
                         or _check_user_cancel()
@@ -1620,13 +2175,14 @@ class CopyDateTool(BaseTool):
                         cancel_flag.set()
                         stop_event.set()
                         rolled_back_cancel = False
-                        if session.in_transaction:
+                        if session.in_transaction and not session.is_broken:
                             try:
                                 session.rollback()
                                 rolled_back_cancel = True
                             except Exception:
                                 pass
-                        session.reset_idle_transaction()
+                        if not session.is_broken:
+                            session.reset_idle_transaction()
                         if rolled_back_cancel:
                             audit.append_item(
                                 run_id=run_id,
@@ -1688,8 +2244,8 @@ class CopyDateTool(BaseTool):
                                 "table_result": {
                                     "fq_name": fq_display,
                                     "status": "CANCELLED",
-                                    "storage_engine": meta.storage_engine,
-                                    "date_format": meta.detected_date_format.value,
+                                    "storage_engine": meta_engine,
+                                    "date_format": meta_fmt,
                                     "days_processed": 0 if not committed_partial else tbl_days_done,
                                     "days_skipped": tbl_days_skipped,
                                     "deleted_rows": eff_del,
@@ -1705,13 +2261,14 @@ class CopyDateTool(BaseTool):
                         )
                     # 单表失败：回滚当前事务（per_table 模式下整表所有日期原子撤销；per_day 模式仅撤销当日）
                     rolled_back = False
-                    if session.in_transaction:
+                    if session.in_transaction and not session.is_broken:
                         try:
                             session.rollback()
                             rolled_back = True
                         except Exception:
                             pass
-                    session.reset_idle_transaction()
+                    if not session.is_broken:
+                        session.reset_idle_transaction()
                     if rolled_back:
                         audit.append_item(
                             run_id=run_id,
@@ -1784,8 +2341,8 @@ class CopyDateTool(BaseTool):
                             "table_result": {
                                 "fq_name": fq_display,
                                 "status": "FAILED",
-                                "storage_engine": meta.storage_engine,
-                                "date_format": meta.detected_date_format.value,
+                                "storage_engine": meta_engine,
+                                "date_format": meta_fmt,
                                 "days_processed": 0 if full_table_rolled_back else tbl_days_done,
                                 "days_skipped": tbl_days_skipped,
                                 "deleted_rows": eff_del,
@@ -1806,21 +2363,94 @@ class CopyDateTool(BaseTool):
                         stop_event.set()
                     return outcome
 
+            def _on_exec_worker_error(
+                idx: int,
+                item: Tuple[str, str],
+                exc: Exception,
+            ) -> Optional[Dict[str, Any]]:
+                """兜底接管单表工作线程外层异常（如会话重连失败），防止单表异常误杀其他健康并发工作线程."""
+                sch, tbl = item
+                fq_display = f"{sch}.{tbl}" if sch else tbl
+                if (
+                    isinstance(exc, InterruptedError)
+                    or cancel_flag.is_set()
+                    or guard.handle.cancel_event.is_set()
+                    or guard.handle.reclaimed
+                    or _check_user_cancel()
+                ):
+                    cancel_flag.set()
+                    stop_event.set()
+                    return None
+                audit.append_item(
+                    run_id=run_id,
+                    seq=_next_seq(),
+                    schema_name=sch,
+                    table_name=tbl,
+                    phase="TABLE_SUMMARY",
+                    action_type="FAILED",
+                    status="FAILED",
+                    error_message=str(exc),
+                )
+                LIVE_PROGRESS_STORE.update(
+                    prog_key,
+                    done_steps_delta=tgt_parsed.total_days,
+                    table_idx=idx,
+                    table_patch={
+                        "status": "FAILED",
+                        "current_day": "",
+                        "stage": "执行失败",
+                        "message": str(exc),
+                    },
+                )
+                _emit_progress(
+                    "执行复制",
+                    f"[{idx + 1}/{total_tables}] {fq_display} 失败",
+                    ops_delta=tgt_parsed.total_days,
+                    table_done_delta=1,
+                )
+                outcome = _record_outcome(
+                    idx,
+                    {
+                        "outcome": "FAILED",
+                        "del_rows": 0,
+                        "ins_rows": 0,
+                        "trunc_parts": 0,
+                        "add_parts": 0,
+                        "split_parts": 0,
+                        "table_result": {
+                            "fq_name": fq_display,
+                            "status": "FAILED",
+                            "storage_engine": "UNKNOWN",
+                            "date_format": "",
+                            "days_processed": 0,
+                            "days_skipped": 0,
+                            "deleted_rows": 0,
+                            "inserted_rows": 0,
+                            "truncated_partitions": 0,
+                            "added_partitions": 0,
+                            "split_partitions": 0,
+                            "duration_ms": 0,
+                            "message": str(exc),
+                        },
+                        "report_line": f"❌ {fq_display} | 失败: {exc}",
+                    },
+                )
+                if not continue_on_error:
+                    fail_fast_flag.set()
+                    stop_event.set()
+                return outcome
+
             try:
                 if matched:
                     run_parallel_with_sessions(
                         matched,
                         max_workers=eff_workers,
-                        session_factory=lambda: open_writable_session(
-                            ctx,
-                            conn_id,
-                            timeout_sec=options["timeout_sec"],
-                            supports_savepoint=supports_sp,
-                            run_handle=guard.handle,
-                        ),
+                        session_factory=_open_worker_writable_session,
                         worker_fn=_execute_single_table,
                         stop_event=stop_event,
+                        on_worker_error=_on_exec_worker_error,
                         run_handle=guard.handle,
+                        worker_local=worker_local,
                     )
             except Exception as run_exc:
                 if (

@@ -1320,15 +1320,27 @@ def _extract_inceptor_tblproperties_pairs(tail: str) -> List[Tuple[str, str]]:
 
 
 def _detect_inceptor_storage_engine(header: str, tail: str, tbl_pairs: Sequence[Tuple[str, str]]) -> str:
-    """精确判定 Inceptor/ArgoDB 建表语句所属存储引擎：HOLODESK / ORC / PARQUET / TEXTFILE / OTHER."""
+    """精确判定 Inceptor/ArgoDB 建表语句所属存储引擎：HOLODESK / HYPERDRIVE / HYPERBASE / ORC_ACID / ORC / PARQUET / TEXTFILE / OTHER."""
     if re.match(r"^\s*CREATE\s+(?:(?:EXTERNAL|TEMP|TEMPORARY|TRANSACTIONAL)\s+)*HOLODESK\s+TABLE\b", header, re.IGNORECASE):
         return "HOLODESK"
 
     masked_tail = _mask_sql_literals_and_comments(tail)
     if re.search(r"\b(?:STORED\s+AS|USING)\s+HOLODESK\b", masked_tail, re.IGNORECASE):
         return "HOLODESK"
+    if re.search(r"\b(?:STORED\s+AS|USING)\s+HYPERDRIVE\b", masked_tail, re.IGNORECASE):
+        return "HYPERDRIVE"
+    if re.search(r"\b(?:STORED\s+AS|USING)\s+HYPERBASE\b", masked_tail, re.IGNORECASE):
+        return "HYPERBASE"
+
+    explicit_non_txn = any(k == "transactional" and v.lower() == "false" for k, v in tbl_pairs)
+    has_txn_true = any(k == "transactional" and v.lower() == "true" for k, v in tbl_pairs)
+    has_create_txn = bool(
+        re.match(r"^\s*CREATE\s+(?:(?:EXTERNAL|TEMP|TEMPORARY)\s+)*TRANSACTIONAL\s+TABLE\b", header, re.IGNORECASE)
+    )
 
     # 检查 STORED BY / ROW FORMAT SERDE / INPUTFORMAT / OUTPUTFORMAT 指向的存储类名
+    saw_orc_cls = False
+    saw_acid_output = False
     for m in re.finditer(
         r"\b(?:STORED\s+BY|ROW\s+FORMAT\s+SERDE|INPUTFORMAT|OUTPUTFORMAT)\s+(?:'([^']*)'|\"([^\"]*)\")",
         tail,
@@ -1337,21 +1349,35 @@ def _detect_inceptor_storage_engine(header: str, tail: str, tbl_pairs: Sequence[
         cls_name = (m.group(1) or m.group(2) or "").lower()
         if any(tok in cls_name for tok in ("holodesk", "argodb", "memstore2", "stargate")):
             return "HOLODESK"
-        if "orc" in cls_name:
-            return "ORC"
+        if "hyperdrive" in cls_name:
+            return "HYPERDRIVE"
+        if "hyperbase" in cls_name:
+            return "HYPERBASE"
+        if "acidoutputformat" in cls_name:
+            saw_acid_output = True
+            saw_orc_cls = True
+        elif "orc" in cls_name:
+            saw_orc_cls = True
         if "parquet" in cls_name:
             return "PARQUET"
         if "textinputformat" in cls_name or "textoutputformat" in cls_name:
             return "TEXTFILE"
 
+    if saw_acid_output or (saw_orc_cls and (has_txn_true or has_create_txn) and not explicit_non_txn):
+        return "ORC_ACID"
+    if saw_orc_cls:
+        return "ORC"
+
     if re.search(r"\bSTORED\s+AS\s+ORC\b", masked_tail, re.IGNORECASE):
+        if (has_txn_true or has_create_txn) and not explicit_non_txn:
+            return "ORC_ACID"
         return "ORC"
     if re.search(r"\bSTORED\s+AS\s+PARQUET\b", masked_tail, re.IGNORECASE):
         return "PARQUET"
     if re.search(r"\bSTORED\s+AS\s+TEXTFILE\b|\bROW\s+FORMAT\s+DELIMITED\b", masked_tail, re.IGNORECASE):
         return "TEXTFILE"
 
-    # 兜底：部分 ArgoDB/Inceptor SHOW CREATE TABLE 省略 STORED AS，仅在 TBLPROPERTIES 中暴露 holodesk.*/shiva.*/inceptor.crud
+    # 兜底：部分 ArgoDB/Inceptor SHOW CREATE TABLE 省略 STORED AS，仅在 TBLPROPERTIES 中暴露 holodesk.*/shiva.*/inceptor.crud/hyperdrive
     for k, v in tbl_pairs:
         vl = v.lower()
         if (
@@ -1364,6 +1390,14 @@ def _detect_inceptor_storage_engine(header: str, tail: str, tbl_pairs: Sequence[
             or (k == "storage_handler" and any(tok in vl for tok in ("holodesk", "argodb", "stargate")))
         ):
             return "HOLODESK"
+        if k.startswith("hyperdrive.") or (k == "storage_handler" and "hyperdrive" in vl):
+            return "HYPERDRIVE"
+        if k.startswith("hyperbase.") or (k == "storage_handler" and "hyperbase" in vl):
+            return "HYPERBASE"
+
+    # 隐式 ORC ACID：CREATE TRANSACTIONAL TABLE 或带 transactional=true 且无其他显式非 ORC 引擎
+    if (has_create_txn or has_txn_true) and not explicit_non_txn:
+        return "ORC_ACID"
 
     return "OTHER"
 
@@ -1452,6 +1486,103 @@ def _normalize_inceptor_holodesk_storage(header: str, tail: str, notes: List[str
     return out_head, out_tail
 
 
+def _normalize_inceptor_orc_storage(
+    header: str,
+    tail: str,
+    *,
+    is_acid: bool,
+    notes: List[str],
+) -> Tuple[str, str]:
+    """将冗长的 ORC / AcidOutputFormat SerDe/InputFormat/OutputFormat 或 CREATE TRANSACTIONAL TABLE 标准化为便携 `STORED AS ORC`."""
+    out_head = header
+    out_tail = tail
+    normalized = False
+    had_create_txn = False
+    had_acid_of = False
+
+    # 1. `CREATE [EXTERNAL] TRANSACTIONAL TABLE` -> `CREATE TABLE`（并在下方保障 STORED AS ORC + transactional=true）
+    nxt_head = re.sub(
+        r"^(CREATE\s+(?:(?:EXTERNAL|TEMP|TEMPORARY)\s+)*)TRANSACTIONAL\s+(TABLE\b)",
+        r"\1\2",
+        out_head,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    if nxt_head != out_head:
+        out_head = nxt_head
+        had_create_txn = True
+        normalized = True
+
+    # 2. 剥离标准 ORC SerDe 与 INPUTFORMAT/OUTPUTFORMAT（含 AcidOutputFormat），替换为规范 `STORED AS ORC`
+    serde_pat = r"\s*\bROW\s+FORMAT\s+SERDE\s+(?:'([^']*)'|\"([^\"]*)\")"
+    while True:
+        masked = _mask_sql_literals_and_comments(out_tail)
+        hit_s: Optional[re.Match[str]] = None
+        for cand in re.finditer(serde_pat, out_tail, re.IGNORECASE):
+            kw_pos = cand.start() + len(cand.group(0)) - len(cand.group(0).lstrip())
+            if kw_pos < len(masked) and masked[kw_pos] != " ":
+                cls_low = (cand.group(1) or cand.group(2) or "").lower()
+                if "orc" in cls_low:
+                    hit_s = cand
+                    break
+        if not hit_s:
+            break
+        out_tail = _strip_clause_with_optional_serdeprops(out_tail, hit_s.start(), hit_s.end())
+        normalized = True
+
+    io_pat = (
+        r"\s*\bSTORED\s+AS\s+INPUTFORMAT\s+(?:'([^']*)'|\"([^\"]*)\")\s+"
+        r"OUTPUTFORMAT\s+(?:'([^']*)'|\"([^\"]*)\")"
+    )
+    while True:
+        masked = _mask_sql_literals_and_comments(out_tail)
+        hit_io: Optional[re.Match[str]] = None
+        for cand in re.finditer(io_pat, out_tail, re.IGNORECASE):
+            kw_pos = cand.start() + len(cand.group(0)) - len(cand.group(0).lstrip())
+            if kw_pos < len(masked) and masked[kw_pos] != " ":
+                in_cls = (cand.group(1) or cand.group(2) or "").lower()
+                out_cls = (cand.group(3) or cand.group(4) or "").lower()
+                if "orc" in in_cls or "orc" in out_cls or "acidoutputformat" in out_cls:
+                    if "acidoutputformat" in out_cls:
+                        had_acid_of = True
+                    hit_io = cand
+                    break
+        if not hit_io:
+            break
+        out_tail = _strip_clause_with_optional_serdeprops(out_tail, hit_io.start(), hit_io.end())
+        normalized = True
+
+    # 3. 确保具备规范的 `STORED AS ORC`
+    if not _find_regex_outside_quotes(out_tail, r"\bSTORED\s+AS\s+ORC\b"):
+        m_tbl = _find_regex_outside_quotes(out_tail, r"\bTBLPROPERTIES\s*\(")
+        if m_tbl:
+            out_tail = out_tail[: m_tbl.start()].rstrip() + "\nSTORED AS ORC\n" + out_tail[m_tbl.start() :].lstrip()
+        else:
+            out_tail = out_tail.rstrip() + "\nSTORED AS ORC"
+        normalized = True
+
+    # 4. 若源表为隐式 ORC ACID（CREATE TRANSACTIONAL TABLE 或 AcidOutputFormat）且无显式 transactional 属性，自动补齐 'transactional'='true'
+    if is_acid or had_create_txn or had_acid_of:
+        pairs = _extract_inceptor_tblproperties_pairs(out_tail)
+        has_txn_key = any(k == "transactional" for k, _ in pairs)
+        if not has_txn_key:
+            m_tbl = _find_regex_outside_quotes(out_tail, r"\bTBLPROPERTIES\s*\(")
+            if m_tbl:
+                open_p = m_tbl.end() - 1
+                close_p = _scan_balanced_paren(out_tail, open_p, backslash_in_dquote=True)
+                inner = out_tail[open_p + 1 : max(open_p + 1, close_p - 1)].strip()
+                new_inner = f"{inner},\n  'transactional'='true'" if inner else "'transactional'='true'"
+                out_tail = out_tail[: open_p + 1] + "\n  " + new_inner + "\n)" + out_tail[close_p:]
+            else:
+                out_tail = out_tail.rstrip() + "\nTBLPROPERTIES (\n  'transactional'='true'\n)"
+            normalized = True
+
+    if normalized:
+        _add_note(notes, "标准化 ORC 存储声明为 STORED AS ORC")
+
+    return out_head, out_tail
+
+
 def _filter_inceptor_tblproperties(
     sql: str,
     volatile_keys: FrozenSet[str] = INCEPTOR_VOLATILE_TBLPROPERTIES,
@@ -1482,9 +1613,11 @@ def _filter_inceptor_tblproperties(
 
     entries = _split_top_level_csv_quoted(inner)
     eng = str(storage_engine or "OTHER").strip().upper()
+    is_orc_eng = eng in ("ORC", "ORC_ACID")
+    is_hyper_eng = eng in ("HYPERDRIVE", "HYPERBASE")
     if eng == "HOLODESK":
         allowed_keys: FrozenSet[str] = frozenset()
-    elif eng == "ORC":
+    elif is_orc_eng:
         allowed_keys = INCEPTOR_SAFE_TBLPROPERTIES_ORC
     elif eng == "PARQUET":
         allowed_keys = INCEPTOR_SAFE_TBLPROPERTIES_PARQUET
@@ -1495,7 +1628,7 @@ def _filter_inceptor_tblproperties(
     parsed_entries: List[Tuple[str, Optional[Tuple[str, str]]]] = [
         (entry, _split_kv_quoted(entry)) for entry in entries
     ]
-    orc_has_txn_true = eng == "ORC" and any(
+    orc_has_txn_true = is_orc_eng and any(
         kv is not None and kv[0] == "transactional" and kv[1].lower() == "true"
         for _, kv in parsed_entries
     )
@@ -1507,6 +1640,13 @@ def _filter_inceptor_tblproperties(
             removed.append(entry[:32].strip() or "<invalid>")
             continue
         k_clean, v_clean = kv
+        if is_hyper_eng:
+            # HyperDrive/HyperBase 依赖大量功能性 storage_handler / hbase.* / hyperdrive.* 映射属性，仅剥离易变统计属性
+            if k_clean in INCEPTOR_VOLATILE_TBLPROPERTIES:
+                removed.append(k_clean)
+                continue
+            kept.append(entry)
+            continue
         if k_clean not in allowed_keys:
             removed.append(k_clean)
             continue
@@ -1769,15 +1909,32 @@ def _sanitize_create_table_to_inceptor(
     tbl_pairs = _extract_inceptor_tblproperties_pairs(tail_part)
     storage_engine = _detect_inceptor_storage_engine(head_part, tail_part, tbl_pairs)
 
-    # 2. Holodesk 专项标准化：将内部 Java StorageHandler/SerDe/InputFormat 与 EXTERNAL 统一归一化为 `STORED AS HOLODESK`
+    # 2. Holodesk / ORC 专项标准化：将内部 Java StorageHandler/SerDe/InputFormat/AcidOutputFormat 归一化为便携语法
     if storage_engine == "HOLODESK":
         head_part, tail_part = _normalize_inceptor_holodesk_storage(head_part, tail_part, notes)
+        out = head_part + tail_part
+    elif storage_engine in ("ORC", "ORC_ACID"):
+        head_part, tail_part = _normalize_inceptor_orc_storage(
+            head_part,
+            tail_part,
+            is_acid=(storage_engine == "ORC_ACID"),
+            notes=notes,
+        )
         out = head_part + tail_part
 
     # 3. 剥离源集群 LOCATION（避免跨集群指向源 Nameservice 或同集群抢占目录）
     out, stripped_loc = _strip_inceptor_location(out)
     if stripped_loc:
         _add_note(notes, "剥离源集群 LOCATION（由目标库自动分配存储路径）")
+        if storage_engine != "HOLODESK" and re.match(r"^\s*CREATE\s+EXTERNAL\s+TABLE\b", out, re.IGNORECASE):
+            out = re.sub(
+                r"^(\s*CREATE\s+)EXTERNAL\s+(TABLE\b)",
+                r"\1\2",
+                out,
+                count=1,
+                flags=re.IGNORECASE,
+            )
+            _add_note(notes, "已剥离 LOCATION 并移除 EXTERNAL 修饰（转为目标库托管表）")
 
     # 4. 按存储引擎执行 TBLPROPERTIES 严格白名单净化
     out, removed_props = _filter_inceptor_tblproperties(
@@ -1792,25 +1949,355 @@ def _sanitize_create_table_to_inceptor(
         else:
             _add_note(notes, f"清理源库非便携 TBLPROPERTIES ({sample})")
 
-    # 5. 按策略可选剥离 PARTITIONED BY（兼容 Hive 单/多值分区及 Inceptor/ArgoDB RANGE / LIST 分区）
+    # 5. 按策略可选剥离 PARTITIONED BY / SUBPARTITIONED BY（兼容 Hive、SINGLE VALUE、RANGE / LIST 与二级子分区）
     if not include_partitions:
         open_col = out.find("(")
         if open_col != -1:
             t_start = _scan_balanced_paren(out, open_col, backslash_in_dquote=True)
             head, tail = out[:t_start], out[t_start:]
-            pm = _find_regex_outside_quotes(tail, r"\s+PARTITIONED\s+BY\s+(?:(?:RANGE|LIST)\s*)?\(")
+            stripped_any_part = False
+            pm = _find_regex_outside_quotes(
+                tail,
+                r"\s+PARTITIONED\s+BY\s+(?:(?:RANGE|LIST|SINGLE\s+VALUE|VALUE)\s*)?\(",
+            )
             if pm:
                 end_p = _scan_balanced_paren(tail, pm.end() - 1, backslash_in_dquote=True)
                 # 兼容 RANGE / LIST 分区后紧跟的分区定义括号 (...)
                 m_extra = re.match(r"^\s*\(", tail[end_p:])
                 if m_extra:
                     end_p = _scan_balanced_paren(tail, end_p + m_extra.end() - 1, backslash_in_dquote=True)
-                out = head + tail[: pm.start()] + tail[end_p:]
-                _add_note(notes, "按策略剥离 PARTITIONED BY 分区定义")
+                tail = tail[: pm.start()] + tail[end_p:]
+                stripped_any_part = True
+
+            # 同步剥离紧随其后或独立的 SUBPARTITIONED BY (...) [(...) | PARTITIONS N]
+            while True:
+                sm = _find_regex_outside_quotes(
+                    tail,
+                    r"\s+SUBPARTITIONED\s+BY\s+(?:(?:RANGE|LIST|SINGLE\s+VALUE|VALUE|HASH)\s*)?\(",
+                )
+                if not sm:
+                    break
+                end_s = _scan_balanced_paren(tail, sm.end() - 1, backslash_in_dquote=True)
+                m_sub_extra = re.match(r"^\s*\(", tail[end_s:])
+                if m_sub_extra:
+                    end_s = _scan_balanced_paren(tail, end_s + m_sub_extra.end() - 1, backslash_in_dquote=True)
+                else:
+                    m_sub_cnt = re.match(r"^\s*PARTITIONS\s+\d+\b", tail[end_s:], re.IGNORECASE)
+                    if m_sub_cnt:
+                        end_s += m_sub_cnt.end()
+                tail = tail[: sm.start()] + tail[end_s:]
+                stripped_any_part = True
+
+            if stripped_any_part:
+                out = head + tail
+                _add_note(notes, "按策略剥离 PARTITIONED BY / SUBPARTITIONED BY 分区定义")
 
     # 压缩因剥离 LOCATION / TBLPROPERTIES 产生的连续空行
     out = re.sub(r"\n[ \t]*\n+", "\n", out)
     return out.strip()
+
+
+def _has_unquoted_backtick(sql: str) -> bool:
+    """仅当反引号 `` ` `` 出现在 SQL 注释与引号/美元字面量外部（顶层标识符位置）时返回 True."""
+    s = str(sql or "")
+    n = len(s)
+    i = 0
+    in_sq = False
+    in_dq = False
+    in_line_cmt = False
+    block_depth = 0
+    dollar_tag: Optional[str] = None
+    while i < n:
+        ch = s[i]
+        ch2 = s[i : i + 2]
+        if in_line_cmt:
+            if ch == "\n":
+                in_line_cmt = False
+            i += 1
+            continue
+        if block_depth > 0:
+            if ch2 == "/*":
+                block_depth += 1
+                i += 2
+            elif ch2 == "*/":
+                block_depth -= 1
+                i += 2
+            else:
+                i += 1
+            continue
+        if dollar_tag is not None:
+            if s.startswith(dollar_tag, i):
+                i += len(dollar_tag)
+                dollar_tag = None
+            else:
+                i += 1
+            continue
+        if in_sq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == '"':
+                if i + 1 < n and s[i + 1] == '"':
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if ch2 == "--":
+            in_line_cmt = True
+            i += 2
+        elif ch2 == "/*":
+            block_depth = 1
+            i += 2
+        elif ch == "'":
+            in_sq = True
+            i += 1
+        elif ch == '"':
+            in_dq = True
+            i += 1
+        elif ch == "$":
+            m_tag = re.match(r"\$(?:[a-zA-Z_][a-zA-Z0-9_]*)?\$", s[i:])
+            if m_tag:
+                dollar_tag = m_tag.group(0)
+                i += len(dollar_tag)
+            else:
+                i += 1
+        elif ch == "`":
+            return True
+        else:
+            i += 1
+    return False
+
+
+def _is_inceptor_hive_create_table(sql: str) -> bool:
+    """判定 CREATE TABLE 语句是否源自 Inceptor/Hive/ArgoDB 语法（对原生 PG/DWS DDL 零误判）."""
+    if _has_unquoted_backtick(sql):
+        return True
+    masked = _mask_sql_literals_and_comments(sql)
+    return bool(
+        re.search(
+            r"\b(?:STORED\s+AS|STORED\s+BY|ROW\s+FORMAT|TBLPROPERTIES|CLUSTERED\s+BY|PARTITIONED\s+BY|USING\s+HOLODESK)\b"
+            r"|^CREATE\s+(?:(?:EXTERNAL|TEMP|TEMPORARY|TRANSACTIONAL)\s+)*HOLODESK\s+TABLE\b"
+            r"|^CREATE\s+(?:EXTERNAL\s+)?TRANSACTIONAL\s+TABLE\b"
+            r"|^CREATE\s+EXTERNAL\s+TABLE\b",
+            masked,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _unescape_hive_single_quoted(raw_literal: str) -> str:
+    """将 Hive/Inceptor 单引号字符串内容安全反转为纯文本."""
+    s = str(raw_literal or "")
+    s = s.replace("\\'", "'").replace("''", "'").replace("\\\\", "\\")
+    return s
+
+
+def _pg_quote_literal(val: str) -> str:
+    return "'" + str(val or "").replace("'", "''") + "'"
+
+
+def _map_inceptor_col_to_pg_dws(raw_col_clause: str) -> Optional[Tuple[str, str, str]]:
+    """将单条 Inceptor/Hive 列定义转换为 (raw_col_name, pg_dws_col_def, extracted_comment)."""
+    clean = strip_leading_comments(raw_col_clause).strip()
+    if not clean:
+        return None
+    m_col = re.match(rf"^({_IDENT_PART})\s+([\s\S]+)$", clean)
+    if not m_col:
+        return None
+    raw_ident = m_col.group(1)
+    col_name = _unquote_ident(raw_ident)
+    if not col_name:
+        return None
+    skip_heads = ("constraint", "primary", "unique", "check", "foreign", "index", "key", "shard", "like")
+    if not raw_ident.startswith(("`", '"')) and col_name.lower() in skip_heads:
+        return None
+
+    rest = m_col.group(2).strip()
+    # 提取并剥离列内联 COMMENT '...'
+    col_comment = ""
+    m_cmt = re.search(r"\bCOMMENT\s+'((?:[^'\\]|\\.|'')*)'", rest, re.IGNORECASE)
+    if m_cmt:
+        col_comment = _unescape_hive_single_quoted(m_cmt.group(1))
+        rest = (rest[: m_cmt.start()] + " " + rest[m_cmt.end() :]).strip()
+
+    has_not_null = bool(re.search(r"\bNOT\s+NULL\b", rest, re.IGNORECASE))
+    # 剥离 Inceptor/Hive 列修饰符（保留核心类型）
+    rest = re.sub(r"\b(?:NOT\s+NULL|NULL|NOT\s+ENFORCED|ENABLE|DISABLE|VALIDATE|NOVALIDATE|RELY|NORELY)\b", "", rest, flags=re.IGNORECASE)
+    rest = re.sub(r"\bDEFAULT\s+[\s\S]*$", "", rest, flags=re.IGNORECASE)
+    rest = re.sub(r"\s+", " ", rest).strip()
+
+    # 复杂嵌套类型统一映射为 text（PG/DWS 通用安全）
+    if re.match(r"^(?:array|map|struct|uniontype)\s*<", rest, re.IGNORECASE):
+        pg_type = "text"
+    else:
+        pg_type = rest
+        for pat, repl in (
+            (r"^string\b", "text"),
+            (r"^tinyint\b", "smallint"),
+            (r"^smallint\b", "smallint"),
+            (r"^(?:int|integer)\b", "integer"),
+            (r"^bigint\b", "bigint"),
+            (r"^float\b", "real"),
+            (r"^double(?:\s+precision)?\b", "double precision"),
+            (r"^(?:decimal|numeric|number)\s*(\(\s*\d+(?:\s*,\s*\d+)?\s*\))", r"numeric\1"),
+            (r"^(?:decimal|numeric|number)\b", "numeric"),
+            (r"^(?:nvarchar2?|varchar2?)\s*(\(\s*\d+\s*\))", r"character varying\1"),
+            (r"^(?:nvarchar2?|varchar2?)\b", "text"),
+            (r"^(?:nchar|char)\s*(\(\s*\d+\s*\))", r"character\1"),
+            (r"^(?:nchar|char)\b", "character(1)"),
+            (r"^(?:boolean|bool)\b", "boolean"),
+            (r"^(?:timestamp|datetime)\b(?:\s*\(\s*\d+\s*\))?", "timestamp without time zone"),
+            (r"^date\b", "date"),
+            (r"^(?:binary|varbinary|blob)\b", "bytea"),
+        ):
+            nxt = re.sub(pat, repl, pg_type, flags=re.IGNORECASE)
+            if nxt != pg_type:
+                pg_type = nxt
+                break
+        if not pg_type:
+            pg_type = "text"
+
+    nn_sql = " NOT NULL" if has_not_null else ""
+    col_sql = f"    {_quote_ident(col_name, '\"')} {pg_type}{nn_sql}"
+    return (col_name, col_sql, col_comment)
+
+
+def _convert_inceptor_create_table_to_pg_dws(
+    sql: str,
+    *,
+    target_dialect: str,
+    include_comments: bool,
+    notes: List[str],
+) -> Tuple[str, List[str]]:
+    """将 Inceptor/Hive/ArgoDB CREATE TABLE 跨方言清洗为 PG / DWS / SQLite 可执行建表语句及 COMMENT ON 语句."""
+    head_clean = strip_leading_comments(sql).strip()
+    open_col = head_clean.find("(")
+    if open_col == -1:
+        return head_clean, []
+    close_col = _scan_balanced_paren(head_clean, open_col, backslash_in_dquote=True)
+    if close_col <= open_col:
+        return head_clean, []
+
+    prefix = head_clean[:open_col]
+    col_body = head_clean[open_col + 1 : max(open_col + 1, close_col - 1)]
+    tail = head_clean[close_col:]
+
+    # 1. 提取表名（支持 `db.tbl`、`db`.`tbl`、db.tbl、tbl）
+    m_tgt = re.search(
+        rf"\bTABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?({_IDENT_PART})(?:\s*\.\s*({_IDENT_PART}))?",
+        prefix,
+        re.IGNORECASE,
+    )
+    sch_name = ""
+    tbl_name = ""
+    if m_tgt:
+        if m_tgt.group(2):
+            sch_name = _unquote_ident(m_tgt.group(1))
+            tbl_name = _unquote_ident(m_tgt.group(2))
+        else:
+            raw_t1 = m_tgt.group(1)
+            unq_t1 = _unquote_ident(raw_t1)
+            if len(raw_t1) >= 2 and raw_t1[0] == "`" and raw_t1[-1] == "`" and "." in unq_t1:
+                sch_name, tbl_name = [p.strip() for p in unq_t1.split(".", 1)]
+            else:
+                tbl_name = unq_t1
+    if not tbl_name:
+        return head_clean, []
+
+    if sch_name and target_dialect != "SQLITE":
+        fq_tbl = f"{_quote_ident(sch_name, '\"')}.{_quote_ident(tbl_name, '\"')}"
+    else:
+        fq_tbl = _quote_ident(tbl_name, '"')
+
+    # 2. 解析主列定义
+    col_defs: List[str] = []
+    seen_cols: set[str] = set()
+    col_comments: List[Tuple[str, str]] = []
+    for raw_item in _split_top_level_csv_quoted(col_body):
+        mapped = _map_inceptor_col_to_pg_dws(raw_item)
+        if not mapped:
+            continue
+        cname, cdef, ccmt = mapped
+        if cname.lower() not in seen_cols:
+            seen_cols.add(cname.lower())
+            col_defs.append(cdef)
+            if ccmt:
+                col_comments.append((cname, ccmt))
+
+    # 3. 提取表级 COMMENT '...'（位于主列定义之后、PARTITIONED BY 之前，注意 _find_regex_outside_quotes 会将引号串替换为空格，故不可带尾部 \s+）
+    table_comment = ""
+    m_part_pos = _find_regex_outside_quotes(
+        tail, r"\bPARTITIONED\s+BY\s+(?:(?:RANGE|LIST|SINGLE\s+VALUE|VALUE)\s*)?\("
+    )
+    tail_for_tcmt = tail[: m_part_pos.start()] if m_part_pos else tail
+    m_tcmt = _find_regex_outside_quotes(tail_for_tcmt, r"\bCOMMENT\b")
+    if m_tcmt:
+        m_lit = re.match(r"^\s*'((?:[^'\\]|\\.|'')*)'", tail_for_tcmt[m_tcmt.end() :])
+        if m_lit:
+            table_comment = _unescape_hive_single_quoted(m_lit.group(1))
+
+    # 4. 合并 Hive/Inceptor 独立分区列（如 PARTITIONED BY (biz_dt STRING)）到 PG/DWS 主列中防丢列
+    m_part = _find_regex_outside_quotes(
+        tail, r"\bPARTITIONED\s+BY\s+(?:(?:RANGE|LIST|SINGLE\s+VALUE|VALUE)\s*)?\("
+    )
+    merged_part_cols: List[str] = []
+    if m_part:
+        p_open = m_part.end() - 1
+        p_close = _scan_balanced_paren(tail, p_open, backslash_in_dquote=True)
+        p_body = tail[p_open + 1 : max(p_open + 1, p_close - 1)]
+        for p_item in _split_top_level_csv_quoted(p_body):
+            mapped_p = _map_inceptor_col_to_pg_dws(p_item)
+            if not mapped_p:
+                continue
+            pname, pdef, pcmt = mapped_p
+            if pname.lower() not in seen_cols:
+                seen_cols.add(pname.lower())
+                col_defs.append(pdef)
+                merged_part_cols.append(pname)
+                if pcmt:
+                    col_comments.append((pname, pcmt))
+        _add_note(notes, "剥离 Inceptor PARTITIONED BY（已将独立分区列合入主表列）" if merged_part_cols else "剥离 Inceptor PARTITIONED BY")
+
+    # 5. 记录剥离的 Hive/Inceptor 存储子句
+    masked_tail = _mask_sql_literals_and_comments(tail)
+    for kw_pat, note_lbl in (
+        (r"\b(?:STORED\s+AS|STORED\s+BY|USING\s+HOLODESK)\b", "剥离 Inceptor STORED AS/BY"),
+        (r"\bTBLPROPERTIES\b", "剥离 Inceptor TBLPROPERTIES"),
+        (r"\bCLUSTERED\s+BY\b", "剥离 Inceptor CLUSTERED BY"),
+        (r"\bROW\s+FORMAT\b", "剥离 Inceptor ROW FORMAT"),
+        (r"\bLOCATION\b", "剥离 Inceptor LOCATION"),
+    ):
+        if re.search(kw_pat, masked_tail, re.IGNORECASE):
+            _add_note(notes, note_lbl)
+
+    create_sql = f"CREATE TABLE {fq_tbl} (\n" + ",\n".join(col_defs) + "\n)"
+    _add_note(notes, f"跨方言适配 Inceptor→{target_dialect} 建表语法")
+
+    extra_comments: List[str] = []
+    if include_comments and target_dialect in ("POSTGRESQL", "DWS"):
+        if table_comment:
+            extra_comments.append(f"COMMENT ON TABLE {fq_tbl} IS {_pg_quote_literal(table_comment)}")
+        for cname, ccmt in col_comments:
+            extra_comments.append(
+                f"COMMENT ON COLUMN {fq_tbl}.{_quote_ident(cname, '\"')} IS {_pg_quote_literal(ccmt)}"
+            )
+        if extra_comments:
+            _add_note(notes, f"转换 Inceptor 内联注释为 {len(extra_comments)} 条 COMMENT ON")
+
+    if target_dialect == "SQLITE":
+        create_sql = _sanitize_create_table_to_sqlite(create_sql, notes)
+        extra_comments = []
+
+    return create_sql, extra_comments
 
 
 def _sanitize_create_table_to_sqlite(sql: str, notes: List[str]) -> str:
@@ -1981,17 +2468,25 @@ def sanitize_ddl_for_target(
 
         if kind == "CREATE_TABLE":
             cleaned = strip_leading_comments(raw_stmt)
-            if norm_target == "DWS":
-                cleaned = _sanitize_create_table_to_dws(cleaned, has_jsonb=target_has_jsonb, notes=plan.transformations)
-            elif norm_target == "SQLITE":
-                cleaned = _sanitize_create_table_to_sqlite(cleaned, notes=plan.transformations)
-            elif is_inceptor_target:
+            extra_comment_stmts: List[str] = []
+            if is_inceptor_target:
                 cleaned = _sanitize_create_table_to_inceptor(
                     cleaned,
                     include_partitions=include_partitions,
                     notes=plan.transformations,
                     target_dialect=norm_target,
                 )
+            elif _is_inceptor_hive_create_table(cleaned):
+                cleaned, extra_comment_stmts = _convert_inceptor_create_table_to_pg_dws(
+                    cleaned,
+                    target_dialect=norm_target,
+                    include_comments=include_comments,
+                    notes=plan.transformations,
+                )
+            elif norm_target == "DWS":
+                cleaned = _sanitize_create_table_to_dws(cleaned, has_jsonb=target_has_jsonb, notes=plan.transformations)
+            elif norm_target == "SQLITE":
+                cleaned = _sanitize_create_table_to_sqlite(cleaned, notes=plan.transformations)
             else:
                 cleaned = _sanitize_create_table_to_pg(cleaned, pg_ver_num=target_pg_ver_num, notes=plan.transformations)
             remapped = rewrite_statement_schema(
@@ -2000,6 +2495,11 @@ def sanitize_ddl_for_target(
             if remapped != cleaned and eff_source_schema.lower() == eff_target_schema.lower():
                 auto_qualified = True
             plan.executable_stmts.append((kind, remapped))
+            for c_stmt in extra_comment_stmts:
+                c_remapped = rewrite_statement_schema(
+                    c_stmt, "COMMENT", eff_source_schema, eff_target_schema, target_dialect=norm_target
+                )
+                plan.executable_stmts.append(("COMMENT", c_remapped))
             continue
 
         if kind == "CREATE_INDEX":
@@ -2087,7 +2587,7 @@ def build_restore_column_select_expr(
     q_old = quote_fn(old_col)
     o_low = str(old_type or "").strip().lower()
     n_low = str(new_type or "").strip().lower()
-    if o_low == n_low:
+    if not n_low or o_low == n_low:
         return q_old, False
 
     norm_d = str(target_dialect or "POSTGRESQL").strip().upper()
@@ -2201,21 +2701,25 @@ def extract_ddl_column_names(ddl_content: str) -> List[str]:
                 continue
             if ident and ident not in cols:
                 cols.append(ident)
-        # 兼容 Hive/Inceptor 独立分区列 `PARTITIONED BY (etl_dt STRING, ...)`（不含 RANGE/LIST 分区键）
+        # 兼容 Hive/Inceptor 独立分区列（含 SINGLE VALUE / RANGE / LIST 分区键）
         tail_after_cols = head[close_idx:]
-        m_part = _find_regex_outside_quotes(tail_after_cols, r"\bPARTITIONED\s+BY\s*\(")
+        m_part = _find_regex_outside_quotes(
+            tail_after_cols,
+            r"\bPARTITIONED\s+BY\s+(?:(?:RANGE|LIST|SINGLE\s+VALUE|VALUE)\s*)?\(",
+        )
         if m_part:
             p_open = m_part.end() - 1
             p_close = _scan_balanced_paren(tail_after_cols, p_open, backslash_in_dquote=True)
             p_body = tail_after_cols[p_open + 1 : max(p_open + 1, p_close - 1)]
             seen_low = {c.lower() for c in cols}
+            part_skip = {"partition", "values", "less", "than", "in", "maxvalue", "default", "constraint"}
             for p_item in _split_top_level_csv_quoted(p_body):
                 p_clean = strip_leading_comments(p_item)
-                mp = re.match(rf"^({_IDENT_PART})\s+", p_clean)
+                mp = re.match(rf"^({_IDENT_PART})(?:\s+|$)", p_clean)
                 if not mp:
                     continue
                 p_ident = _unquote_ident(mp.group(1))
-                if p_ident and p_ident.lower() not in seen_low:
+                if p_ident and p_ident.lower() not in part_skip and p_ident.lower() not in seen_low:
                     seen_low.add(p_ident.lower())
                     cols.append(p_ident)
         return cols

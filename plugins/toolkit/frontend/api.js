@@ -24,16 +24,23 @@ export const toolkitApi = {
       withRequestOpts({ method: "POST", body: payload }, opts)
     ),
 
-  executeCopyDate: (payload, opts = {}) =>
-    requestJson(
-      `${BASE}/tools/copy-date/execute`,
-      withRequestOpts({ method: "POST", body: payload }, opts)
-    ),
+  executeCopyDate: (payload, opts = {}) => {
+    const { asyncMode = true, ...reqOpts } = opts || {};
+    const qs = asyncMode ? "?async_mode=true" : "";
+    return requestJson(
+      `${BASE}/tools/copy-date/execute${qs}`,
+      withRequestOpts({ method: "POST", body: payload }, reqOpts)
+    );
+  },
 
-  getCopyDateProgress: (taskId) =>
-    requestJson(`${BASE}/tools/copy-date/progress/${encodeURIComponent(taskId)}`, {
+  getCopyDateProgress: (taskId, runId = "") => {
+    const cleanRunId = String(runId || "").trim();
+    const qs = cleanRunId ? `?run_id=${encodeURIComponent(cleanRunId)}` : "";
+    return requestJson(`${BASE}/tools/copy-date/progress/${encodeURIComponent(taskId)}${qs}`, {
       cache: "no-store",
-    }),
+      trackInRing: false,
+    });
+  },
 
   scanKillLock: (payload, opts = {}) =>
     requestJson(
@@ -50,6 +57,7 @@ export const toolkitApi = {
   getKillLockProgress: (taskId) =>
     requestJson(`${BASE}/tools/kill-lock/progress/${encodeURIComponent(taskId)}`, {
       cache: "no-store",
+      trackInRing: false,
     }),
 
   planDdlSync: (payload, opts = {}) =>
@@ -58,16 +66,23 @@ export const toolkitApi = {
       withRequestOpts({ method: "POST", body: payload }, opts)
     ),
 
-  executeDdlSync: (payload, opts = {}) =>
-    requestJson(
-      `${BASE}/tools/ddl-sync/execute`,
-      withRequestOpts({ method: "POST", body: payload }, opts)
-    ),
+  executeDdlSync: (payload, opts = {}) => {
+    const { asyncMode = true, ...reqOpts } = opts || {};
+    const qs = asyncMode ? "?async_mode=true" : "";
+    return requestJson(
+      `${BASE}/tools/ddl-sync/execute${qs}`,
+      withRequestOpts({ method: "POST", body: payload }, reqOpts)
+    );
+  },
 
-  getDdlSyncProgress: (taskId) =>
-    requestJson(`${BASE}/tools/ddl-sync/progress/${encodeURIComponent(taskId)}`, {
+  getDdlSyncProgress: (taskId, runId = "") => {
+    const cleanRunId = String(runId || "").trim();
+    const qs = cleanRunId ? `?run_id=${encodeURIComponent(cleanRunId)}` : "";
+    return requestJson(`${BASE}/tools/ddl-sync/progress/${encodeURIComponent(taskId)}${qs}`, {
       cache: "no-store",
-    }),
+      trackInRing: false,
+    });
+  },
 
   listDdlBackups: (payload) =>
     requestJson(`${BASE}/tools/ddl-sync/backups/list`, {
