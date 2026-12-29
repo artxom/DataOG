@@ -379,8 +379,17 @@ class _DevConnectionHub:
         return prof
 
     @contextlib.contextmanager
-    def readonly_session(self, connection_id: str, timeout_sec: int = 12):
-        _ = timeout_sec
+    def readonly_session(
+        self,
+        connection_id: str,
+        timeout_sec: int = 12,
+        *,
+        connect_timeout_sec: Optional[int] = None,
+        rpc_timeout_sec: Optional[int] = None,
+        statement_timeout_sec: Optional[int] = None,
+        **kwargs: Any,
+    ):
+        _ = (timeout_sec, connect_timeout_sec, rpc_timeout_sec, statement_timeout_sec, kwargs)
         self.require_profile(connection_id)
         conn = sqlite3.connect(f"file:{self.sample_db_path}?mode=ro", uri=True, timeout=10.0)
         conn.row_factory = sqlite3.Row
@@ -395,8 +404,24 @@ class _DevConnectionHub:
             conn.close()
 
     @contextlib.contextmanager
-    def probe_session(self, connection_id: str, timeout_sec: int = 12):
-        with self.readonly_session(connection_id, timeout_sec=timeout_sec) as conn:
+    def probe_session(
+        self,
+        connection_id: str,
+        timeout_sec: int = 12,
+        *,
+        connect_timeout_sec: Optional[int] = None,
+        rpc_timeout_sec: Optional[int] = None,
+        statement_timeout_sec: Optional[int] = None,
+        **kwargs: Any,
+    ):
+        with self.readonly_session(
+            connection_id,
+            timeout_sec=timeout_sec,
+            connect_timeout_sec=connect_timeout_sec,
+            rpc_timeout_sec=rpc_timeout_sec,
+            statement_timeout_sec=statement_timeout_sec,
+            **kwargs,
+        ) as conn:
             yield conn
 
     def close_warm_connections(self) -> None:
@@ -475,9 +500,11 @@ class _DevQueryEngine:
         sql: str,
         *,
         limit: int = 100,
+        max_limit_cap: int = 200,
         timeout_sec: int = 12,
+        **kwargs: Any,
     ) -> Any:
-        _ = timeout_sec
+        _ = (timeout_sec, max_limit_cap, kwargs)
         clean = str(sql or "").strip()
         if not clean:
             raise ValueError("SQL 语句不能为空")

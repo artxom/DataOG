@@ -8,6 +8,28 @@
 
 ---
 
+## [5.7.0] - 2026-12-29
+
+> **星环 Inceptor HiveServer2 原生异步执行、主动取消、三段解耦超时、跨平台 TCP 保活与安全加固引擎**：彻底攻克星环 Inceptor 长耗时语句卡死断链、无法取消服务端作业及大结果集流式拉取瓶颈，全链路贯通 `InceptorThriftClient`、`DriverManager`、`ConnectionHub`、`QueryEngine` 与 4.0 插件 SDK 沙箱。
+
+### Added
+- **星环 Inceptor HiveServer2 原生异步执行与服务端主动取消 (`core/platform/inceptor_client.py`)**：
+  - **HiveServer2 异步提交 (`runAsync=True`) 与自适应心跳轮询 (`GetOperationStatus`)**：采用 `(0.05s → 0.1s → 0.25s → 0.5s → 1.0s → 2.0s)` 阶梯退避轮询作业状态并支持 `on_poll` 回调，长耗时 SQL 不再受单次 Thrift RPC 读取超时阻断，同步兼容无异步响应时的安全降级；
+  - **线程安全作业取消 (`cancel()` / `reset_cancel()` / `CancelOperation`)**：执行期间随时响应 `cancel_event` 或跨线程 `client.cancel()`，在 0.5s 接收切片内中断等待并向服务端下发 Thrift `CancelOperation` 与 `CloseOperation` 释放集群资源；
+  - **三段解耦超时与跨平台 TCP 保活**：将原单一超时解耦为 `connect_timeout`（建连/握手）、`rpc_timeout`（单次 Thrift RPC 心跳）与 `statement_timeout`（整条语句总时长，支持 `set_statement_timeout` 动态调整）；开启跨平台 `SO_KEEPALIVE`（Linux/macOS/Windows `SIO_KEEPALIVE_VALS`）防内网防火墙与负载均衡静默斩断空闲长连接；
+  - **真分页流式批拉取 (`iter_query_batches`)**：按批次分页调用 `FetchResults` 流式产出结果与列元数据，原生支持 `max_rows`、`timeout_sec` 与 `cancel_event` 中断。
+- **Thrift 传输安全加固与只读硬隔离 (`core/platform/inceptor_client.py`, `core/platform/driver_manager.py`, `core/platform/connection_hub.py`, `core/platform/query_engine.py`, `core/platform/plugin_sdk_templates.py`)**：
+  - **协议帧与序列号强防线**：强化 Thrift 响应 `_seq_id` 严格匹配校验、UNFRAMED 模式完整消息探查、256 MB 单帧上限 (`MAX_FRAME_BYTES`) 与网络不可达快速短路，损坏连接自动置 `is_broken=True` 禁止复投；
+  - **`readonly=True` 强制执行护栏**：`InceptorThriftClient(..., readonly=True)` 与 `DriverManager.open_connection(..., readonly=True)` 全面联动 `readonly_guard` 校验（并精准放行 `SHOW LOCKS/TRANSACTIONS/SESSIONS/QUERIES/TBLPROPERTIES/COMPACTIONS` 只读诊断命令）；
+  - **`ConnectionHub` 健康探测与全链路超时透传**：`ConnectionHub` 温连接归还/借出前新增非阻塞 `select` + `MSG_PEEK` 套接字 EOF/错位残留字节与 `is_broken`/`_cancel_requested` 探活；`DriverManager.open_connection`、`ConnectionHub.{session,probe_session,readonly_session}` 与 `QueryEngine.{execute_readonly_sql,iter_readonly_batches}`（自动切换真分页流式批拉取）全链路透传三段超时参数；同步更新 `plugin_sdk_templates.py` 中 `_DevConnectionHub` 签名确保 4.0 插件 SDK 零漂移；
+  - 新增 `tests/test_inceptor_async.py`（13 项回归用例，基于真实 Loopback TCP 模拟 HiveServer2 覆盖异步轮询、服务端取消、三段超时、TCP Keepalive、`_seq_id`/UNFRAMED/大帧拦截、只读护栏、`iter_query_batches` 及 `ConnectionHub` 损坏连接隔离）。
+
+### Changed
+- **全仓版本声明与文档同步 (`app.py`, `core/app_kernel.py`, `core/platform/*`, `static/index.html`, `static/js/ui/system_menu.js`, `static/js/views/updates_view.js`, `README.md`, `AGENTS.md`)**：
+  - 升级主程序版本 `5.6.0 -> 5.7.0`（严格保持 `WORKSPACE_FORMAT_VERSION = "2.7.0"` 与 `v5.1.2` 实景 Wiki 基线不变），全仓 **281** 项主仓单测 100% 通过且 `app.py --smoke-test` 校验通过。
+
+---
+
 ## [5.6.0] - 2026-12-26
 
 > **全局 6 层插件无关运行态活动守护、零依赖原生系统资源采样、版本自动同步两阶段硬守护与 Apple HIG macOS「活动监视器」**：彻底杜绝版本自动同步与工作区切换打断正在执行的内置模块或外置插件长任务（含 Rust Sidecar / 后台线程 / 长 HTTP / SSE 流），同步开放顶部菜单栏实时活动胶囊与 `Alt+Shift+A` 毛玻璃「活动监视器」工作台。

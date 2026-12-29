@@ -14,7 +14,7 @@ import decimal
 import re
 import threading
 import time
-from typing import Any, Generator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Generator, List, Optional, Sequence, Tuple
 
 from core.platform.connection_hub import ConnectionHub
 from core.platform.diagnostics_hub import annotate_current_span, trace_span
@@ -137,7 +137,13 @@ class QueryEngine:
         )
         with trace_span("query", "execute_sql", {"db_type": profile.db_type, "limit": safe_limit}):
             try:
-                with self.connection_hub.session(connection_id, timeout_sec=min(15, safe_timeout)) as conn:
+                sess_extra: Dict[str, Any] = {}
+                if profile.db_type == "INCEPTOR":
+                    sess_extra["connect_timeout_sec"] = min(15, safe_timeout)
+                    sess_extra["statement_timeout_sec"] = safe_timeout
+                with self.connection_hub.session(
+                    connection_id, timeout_sec=min(15, safe_timeout), **sess_extra
+                ) as conn:
                     progress_cb(
                         45,
                         "执行 SQL 查询",
@@ -146,9 +152,14 @@ class QueryEngine:
                         1,
                     )
                     if isinstance(conn, InceptorThriftClient):
-                        cols_meta, raw_rows, truncated = conn.execute_query_with_meta(
-                            clean_sql, max_rows=safe_limit
-                        )
+                        try:
+                            cols_meta, raw_rows, truncated = conn.execute_query_with_meta(
+                                clean_sql, max_rows=safe_limit, timeout_sec=safe_timeout
+                            )
+                        except TypeError:
+                            cols_meta, raw_rows, truncated = conn.execute_query_with_meta(
+                                clean_sql, max_rows=safe_limit
+                            )
                         q_cols = [
                             QueryColumn(name=c.column_name, data_type=c.data_type)
                             for c in cols_meta
@@ -426,16 +437,25 @@ class QueryEngine:
         t0 = time.perf_counter()
         with trace_span("query", "execute_readonly_sql", {"db_type": profile.db_type, "limit": safe_limit}):
             try:
+                ro_extra: Dict[str, Any] = {}
+                if profile.db_type == "INCEPTOR":
+                    ro_extra["connect_timeout_sec"] = min(12, safe_timeout)
+                    ro_extra["statement_timeout_sec"] = safe_timeout
                 with self.connection_hub.readonly_session(
-                    connection_id, timeout_sec=min(12, safe_timeout)
+                    connection_id, timeout_sec=min(12, safe_timeout), **ro_extra
                 ) as conn:
                     if isinstance(conn, InceptorThriftClient):
                         bounded_sql = self._build_bounded_select_sql(
                             validated_sql, profile.db_type, safe_limit + 1
                         )
-                        cols_meta, raw_rows, truncated = conn.execute_query_with_meta(
-                            bounded_sql, max_rows=safe_limit
-                        )
+                        try:
+                            cols_meta, raw_rows, truncated = conn.execute_query_with_meta(
+                                bounded_sql, max_rows=safe_limit, timeout_sec=safe_timeout
+                            )
+                        except TypeError:
+                            cols_meta, raw_rows, truncated = conn.execute_query_with_meta(
+                                bounded_sql, max_rows=safe_limit
+                            )
                         q_cols = [
                             QueryColumn(name=c.column_name, data_type=c.data_type)
                             for c in cols_meta
@@ -656,8 +676,12 @@ class QueryEngine:
             "iter_readonly_batches",
             {"db_type": profile.db_type, "batch_size": safe_batch, "timeout_sec": safe_timeout},
         ):
+            ro_extra: Dict[str, Any] = {}
+            if profile.db_type == "INCEPTOR":
+                ro_extra["connect_timeout_sec"] = min(15, safe_timeout)
+                ro_extra["statement_timeout_sec"] = safe_timeout
             with self.connection_hub.readonly_session(
-                connection_id, timeout_sec=min(30, safe_timeout)
+                connection_id, timeout_sec=min(30, safe_timeout), **ro_extra
             ) as conn:
                 if cancel_event is not None and cancel_event.is_set():
                     return
@@ -668,6 +692,41 @@ class QueryEngine:
                         if row_cap > 0
                         else validated_sql
                     )
+                    use_streaming = callable(getattr(conn, "iter_query_batches", None)) and (
+                        type(conn).iter_query_batches is not InceptorThriftClient.iter_query_batches
+                        or type(conn).execute_query_with_meta is InceptorThriftClient.execute_query_with_meta
+                    )
+                    if use_streaming:
+                        try:
+                            yielded_any = False
+                            last_cols: List[QueryColumn] = []
+                            for cols_meta, batch in conn.iter_query_batches(
+                                eff_sql,
+                                batch_size=safe_batch,
+                                max_rows=row_cap,
+                                timeout_sec=safe_timeout,
+                                cancel_event=cancel_event,
+                            ):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    return
+                                q_cols = [
+                                    QueryColumn(name=c.column_name, data_type=c.data_type)
+                                    for c in cols_meta
+                                ]
+                                if q_cols:
+                                    last_cols = q_cols
+                                if not batch:
+                                    continue
+                                yielded_any = True
+                                yield (q_cols or last_cols), [list(r) for r in batch]
+                            if not yielded_any:
+                                yield last_cols, []
+                        except InterruptedError:
+                            if cancel_event is not None and cancel_event.is_set():
+                                return
+                            raise
+                        return
+
                     cols_meta, raw_rows, _trunc = conn.execute_query_with_meta(
                         eff_sql, max_rows=(row_cap if row_cap > 0 else 5_000_000)
                     )

@@ -645,6 +645,9 @@ class DriverManager:
         timeout_sec: int = 10,
         *,
         readonly: bool = False,
+        connect_timeout_sec: Optional[int] = None,
+        rpc_timeout_sec: Optional[int] = None,
+        statement_timeout_sec: Optional[int] = None,
     ) -> Any:
         """根据 ConnectionProfile 打开对应驱动连接（readonly=True 时强制开启数据库会话级硬件只读锁）."""
         track = (profile.driver_track or "NATIVE").strip().upper()
@@ -654,7 +657,14 @@ class DriverManager:
             "open_connection",
             {"db_type": db_type, "driver_track": track, "readonly": bool(readonly)},
         ):
-            return self._open_connection_impl(profile, timeout_sec, readonly=readonly)
+            return self._open_connection_impl(
+                profile,
+                timeout_sec,
+                readonly=readonly,
+                connect_timeout_sec=connect_timeout_sec,
+                rpc_timeout_sec=rpc_timeout_sec,
+                statement_timeout_sec=statement_timeout_sec,
+            )
 
     def _open_connection_impl(
         self,
@@ -662,14 +672,20 @@ class DriverManager:
         timeout_sec: int = 10,
         *,
         readonly: bool = False,
+        connect_timeout_sec: Optional[int] = None,
+        rpc_timeout_sec: Optional[int] = None,
+        statement_timeout_sec: Optional[int] = None,
     ) -> Any:
         track = (profile.driver_track or "NATIVE").strip().upper()
         db_type = (profile.db_type or "DWS").strip().upper()
+        eff_conn_timeout = (
+            int(connect_timeout_sec) if connect_timeout_sec is not None else int(timeout_sec)
+        )
 
         if track == "JDBC" or db_type in ("DM8", "ORACLE", "DB2", "GBASE", "CUSTOM_JDBC") or (
             db_type == "KINGBASE" and profile.jdbc_driver_id
         ):
-            adapter = self._open_jdbc_connection(profile, timeout_sec=timeout_sec)
+            adapter = self._open_jdbc_connection(profile, timeout_sec=eff_conn_timeout)
             if readonly:
                 try:
                     adapter.set_readonly_mode(True)
@@ -691,7 +707,7 @@ class DriverManager:
                 user=profile.user.strip(),
                 password=profile.password or "",
                 sslmode=(profile.sslmode or "prefer").strip(),
-                connect_timeout=max(3, int(timeout_sec)),
+                connect_timeout=max(3, int(eff_conn_timeout)),
             )
             if readonly:
                 try:
@@ -728,6 +744,22 @@ class DriverManager:
                 password=profile.password or "",
                 auth_mode=(profile.auth_mode or "LDAP").strip().upper(),
                 timeout=float(max(5, int(timeout_sec))),
+                connect_timeout=(
+                    float(max(1, int(connect_timeout_sec)))
+                    if connect_timeout_sec is not None
+                    else None
+                ),
+                rpc_timeout=(
+                    float(max(1, int(rpc_timeout_sec)))
+                    if rpc_timeout_sec is not None
+                    else None
+                ),
+                statement_timeout=(
+                    float(max(1, int(statement_timeout_sec)))
+                    if statement_timeout_sec is not None
+                    else None
+                ),
+                readonly=bool(readonly),
             )
             client.connect()
             return client

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import select
+import socket
 import threading
 import time
 import uuid
@@ -102,12 +104,50 @@ class ConnectionHub:
                 return False
             if not getattr(conn, "open", True):
                 return False
-            if (
-                isinstance(conn, InceptorThriftClient)
-                and hasattr(conn, "_sock")
-                and getattr(conn, "_sock") is None
-            ):
+            if getattr(conn, "is_broken", False):
                 return False
+            if isinstance(conn, InceptorThriftClient):
+                cancel_ev = getattr(conn, "_cancel_requested", None)
+                if (
+                    cancel_ev is not None
+                    and callable(getattr(cancel_ev, "is_set", None))
+                    and cancel_ev.is_set()
+                ):
+                    return False
+                if hasattr(conn, "_sock"):
+                    sock = getattr(conn, "_sock")
+                    if sock is None:
+                        return False
+                    if isinstance(sock, socket.socket):
+                        try:
+                            if sock.fileno() < 0:
+                                return False
+                            rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+                            if xlist:
+                                return False
+                            if rlist:
+                                prev_to = sock.gettimeout()
+                                try:
+                                    sock.settimeout(0.0)
+                                    peek_flags = getattr(socket, "MSG_PEEK", 0)
+                                    if hasattr(socket, "MSG_DONTWAIT"):
+                                        peek_flags |= socket.MSG_DONTWAIT
+                                    data = sock.recv(1, peek_flags)
+                                    if not data:
+                                        return False
+                                    # 空闲 Thrift 套接字出现未读残留字节，说明流已错位，禁止复用
+                                    return False
+                                except BlockingIOError:
+                                    pass
+                                except OSError:
+                                    return False
+                                finally:
+                                    try:
+                                        sock.settimeout(prev_to)
+                                    except OSError:
+                                        pass
+                        except (OSError, ValueError):
+                            return False
             if isinstance(conn, JdbcConnectionAdapter):
                 raw = getattr(conn, "raw_jdbc_conn", None)
                 if raw is not None and hasattr(raw, "isClosed") and raw.isClosed():
@@ -115,6 +155,22 @@ class ConnectionHub:
         except Exception:
             return False
         return True
+
+    @staticmethod
+    def _build_extra_timeout_kwargs(
+        *,
+        connect_timeout_sec: Optional[int] = None,
+        rpc_timeout_sec: Optional[int] = None,
+        statement_timeout_sec: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        extra: Dict[str, Any] = {}
+        if connect_timeout_sec is not None:
+            extra["connect_timeout_sec"] = int(connect_timeout_sec)
+        if rpc_timeout_sec is not None:
+            extra["rpc_timeout_sec"] = int(rpc_timeout_sec)
+        if statement_timeout_sec is not None:
+            extra["statement_timeout_sec"] = int(statement_timeout_sec)
+        return extra
 
     def close_warm_connections(self, connection_id: Optional[str] = None) -> None:
         to_close: List[Any] = []
@@ -357,15 +413,30 @@ class ConnectionHub:
         return ok
 
     @contextlib.contextmanager
-    def session(self, connection_id: str, timeout_sec: int = 12) -> Generator[Any, None, None]:
+    def session(
+        self,
+        connection_id: str,
+        timeout_sec: int = 12,
+        *,
+        connect_timeout_sec: Optional[int] = None,
+        rpc_timeout_sec: Optional[int] = None,
+        statement_timeout_sec: Optional[int] = None,
+    ) -> Generator[Any, None, None]:
         """按 connection_id 获取安全托管的数据库连接上下文，退出时自动关闭."""
         profile = self.require_profile(connection_id)
+        extra_to = self._build_extra_timeout_kwargs(
+            connect_timeout_sec=connect_timeout_sec,
+            rpc_timeout_sec=rpc_timeout_sec,
+            statement_timeout_sec=statement_timeout_sec,
+        )
         with self._io_scope(
             f"{profile.name} ({profile.db_type})",
             {"connection_id": connection_id, "db_type": profile.db_type, "mode": "rw"},
         ):
             with trace_span("db", "session_open", {"connection_id": connection_id, "db_type": profile.db_type}):
-                conn = self.driver_manager.open_connection(profile, timeout_sec=timeout_sec)
+                conn = self.driver_manager.open_connection(
+                    profile, timeout_sec=timeout_sec, **extra_to
+                )
             with self._warm_lock:
                 self._active_sessions += 1
             try:
@@ -379,11 +450,24 @@ class ConnectionHub:
                     pass
 
     @contextlib.contextmanager
-    def probe_session(self, connection_id: str, timeout_sec: int = 15) -> Generator[Any, None, None]:
+    def probe_session(
+        self,
+        connection_id: str,
+        timeout_sec: int = 15,
+        *,
+        connect_timeout_sec: Optional[int] = None,
+        rpc_timeout_sec: Optional[int] = None,
+        statement_timeout_sec: Optional[int] = None,
+    ) -> Generator[Any, None, None]:
         """按 connection_id 获取用于只读元数据探查的温连接复用会话（异常销毁，正常回滚后归还）."""
         profile = self.require_profile(connection_id)
+        extra_to = self._build_extra_timeout_kwargs(
+            connect_timeout_sec=connect_timeout_sec,
+            rpc_timeout_sec=rpc_timeout_sec,
+            statement_timeout_sec=statement_timeout_sec,
+        )
         if profile.db_type == "SQLITE" and not getattr(self, "_pool_sqlite_for_test", False):
-            with self.session(connection_id, timeout_sec=timeout_sec) as conn:
+            with self.session(connection_id, timeout_sec=timeout_sec, **extra_to) as conn:
                 yield conn
             return
 
@@ -437,7 +521,17 @@ class ConnectionHub:
                 annotate_current_span(pool_hit=pool_hit)
 
                 if conn is None:
-                    conn = cur_open_fn(profile, timeout_sec=timeout_sec)
+                    conn = cur_open_fn(profile, timeout_sec=timeout_sec, **extra_to)
+                elif hasattr(conn, "set_statement_timeout"):
+                    eff_stmt = (
+                        statement_timeout_sec
+                        if statement_timeout_sec is not None
+                        else timeout_sec
+                    )
+                    try:
+                        conn.set_statement_timeout(float(eff_stmt))
+                    except Exception:
+                        pass
 
             with self._warm_lock:
                 self._active_sessions += 1
@@ -476,10 +570,21 @@ class ConnectionHub:
 
     @contextlib.contextmanager
     def readonly_session(
-        self, connection_id: str, timeout_sec: int = 12
+        self,
+        connection_id: str,
+        timeout_sec: int = 12,
+        *,
+        connect_timeout_sec: Optional[int] = None,
+        rpc_timeout_sec: Optional[int] = None,
+        statement_timeout_sec: Optional[int] = None,
     ) -> Generator[Any, None, None]:
         """按 connection_id 获取硬件级只读隔离会话上下文，退出时无条件执行 rollback() 并关闭连接."""
         profile = self.require_profile(connection_id)
+        extra_to = self._build_extra_timeout_kwargs(
+            connect_timeout_sec=connect_timeout_sec,
+            rpc_timeout_sec=rpc_timeout_sec,
+            statement_timeout_sec=statement_timeout_sec,
+        )
         with self._io_scope(
             f"只读 {profile.name} ({profile.db_type})",
             {"connection_id": connection_id, "db_type": profile.db_type, "mode": "ro"},
@@ -490,7 +595,7 @@ class ConnectionHub:
                 {"connection_id": connection_id, "db_type": profile.db_type},
             ):
                 conn = self.driver_manager.open_connection(
-                    profile, timeout_sec=timeout_sec, readonly=True
+                    profile, timeout_sec=timeout_sec, readonly=True, **extra_to
                 )
             with self._warm_lock:
                 self._active_sessions += 1
