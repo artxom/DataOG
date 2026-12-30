@@ -1035,6 +1035,54 @@ def build_csv_projections(
     return projections, target_cols
 
 
+def explain_dws_zero_parse_csv(
+    *,
+    tgt_db_type: str,
+    csv_info: Dict[str, Any],
+    column_mappings: Sequence[Dict[str, Any]],
+    projections: Sequence[Dict[str, Any]],
+) -> Tuple[bool, List[str]]:
+    """判定是否满足华为 DWS / PGSQL 零解析直通 COPY FROM STDIN 条件，并返回可读阻塞原因列表."""
+    dt = normalize_dialect(tgt_db_type)
+    blockers: List[str] = []
+    if dt not in ("DWS", "PGSQL", "KINGBASE"):
+        blockers.append(f"目标库方言为 {dt}（非 DWS/PGSQL 协议族）")
+        return False, blockers
+    if has_active_masking(column_mappings):
+        blockers.append("已开启敏感列在线脱敏（需逐行改写）")
+    enc = normalize_encoding_input(csv_info.get("encoding", "utf-8"))
+    if enc not in ("utf-8", "utf-8-sig"):
+        blockers.append(f"文件编码为 {enc.upper()}（需流式转码为 UTF-8）")
+    if bool(csv_info.get("trim_whitespace", False)):
+        blockers.append("已启用去除单元格首尾空白")
+    delim = str(csv_info.get("delimiter") or ",")
+    quote = str(csv_info.get("quote_char") if csv_info.get("quote_char") is not None else '"')
+    esc = str(csv_info.get("escape_char") or "")
+    if len(delim) != 1 or ord(delim) >= 128 or delim in ("\r", "\n", "'", "\\"):
+        blockers.append("自定义分隔符不兼容原生 COPY CSV")
+    if len(quote) != 1 or ord(quote) >= 128 or quote == delim or quote in ("\r", "\n", "'", "\\"):
+        blockers.append("引号设置不兼容原生 COPY CSV")
+    if esc and esc != quote:
+        blockers.append("自定义转义符与引号不一致")
+    src_col_cnt = int(csv_info.get("column_count") or len(csv_info.get("columns") or []))
+    if src_col_cnt <= 0 or len(projections) != src_col_cnt:
+        blockers.append("目标列已裁剪或新增派生常量列（列数与原文件不同）")
+    else:
+        for i, proj in enumerate(projections):
+            if proj.get("csv_index") != i or proj.get("constant_value") is not None or proj.get("constant_is_null"):
+                blockers.append("列顺序已重排或包含派生常量列")
+                break
+    empty_as_null = bool(csv_info.get("empty_as_null", True))
+    null_vals = [str(x) for x in (csv_info.get("null_values") or []) if str(x) != ""]
+    if empty_as_null:
+        if len(null_vals) > 0:
+            blockers.append("同时启用了空串转 NULL 与自定义 NULL 标记")
+    else:
+        if not (len(null_vals) == 1 and len(null_vals[0]) <= 16 and "'" not in null_vals[0] and "\n" not in null_vals[0]):
+            blockers.append("自定义 NULL 标记数量或格式不兼容单参数 COPY NULL")
+    return (len(blockers) == 0), blockers
+
+
 def can_use_dws_zero_parse_csv(
     *,
     tgt_db_type: str,
@@ -1043,35 +1091,149 @@ def can_use_dws_zero_parse_csv(
     projections: Sequence[Dict[str, Any]],
 ) -> bool:
     """判定是否满足华为 DWS / PGSQL 零解析原始字节直通 COPY FROM STDIN 条件."""
-    if normalize_dialect(tgt_db_type) not in ("DWS", "PGSQL", "KINGBASE"):
-        return False
-    if has_active_masking(column_mappings):
-        return False
-    enc = normalize_encoding_input(csv_info.get("encoding", "utf-8"))
-    if enc not in ("utf-8", "utf-8-sig"):
-        return False
-    if bool(csv_info.get("trim_whitespace", False)):
-        return False
-    delim = str(csv_info.get("delimiter") or ",")
-    quote = str(csv_info.get("quote_char") if csv_info.get("quote_char") is not None else '"')
-    esc = str(csv_info.get("escape_char") or "")
-    if len(delim) != 1 or ord(delim) >= 128 or delim in ("\r", "\n", "'", "\\"):
-        return False
-    if len(quote) != 1 or ord(quote) >= 128 or quote == delim or quote in ("\r", "\n", "'", "\\"):
-        return False
-    if esc and esc != quote:
-        return False
-    src_col_cnt = int(csv_info.get("column_count") or len(csv_info.get("columns") or []))
-    if src_col_cnt <= 0 or len(projections) != src_col_cnt:
-        return False
-    for i, proj in enumerate(projections):
-        if proj.get("csv_index") != i or proj.get("constant_value") is not None or proj.get("constant_is_null"):
-            return False
-    empty_as_null = bool(csv_info.get("empty_as_null", True))
-    null_vals = [str(x) for x in (csv_info.get("null_values") or []) if str(x) != ""]
-    if empty_as_null:
-        return len(null_vals) == 0
-    return len(null_vals) == 1 and len(null_vals[0]) <= 16 and "'" not in null_vals[0] and "\n" not in null_vals[0]
+    ok, _ = explain_dws_zero_parse_csv(
+        tgt_db_type=tgt_db_type,
+        csv_info=csv_info,
+        column_mappings=column_mappings,
+        projections=projections,
+    )
+    return ok
+
+
+def preview_csv_mapped_rows(
+    store: Any,
+    *,
+    file_path: str,
+    csv_options: Optional[Dict[str, Any]] = None,
+    column_mappings: Sequence[Dict[str, Any]] = (),
+    derived_columns: Sequence[Dict[str, Any]] = (),
+    variables: Optional[Dict[str, Any]] = None,
+    mask_salt: str = "dataog-migrator",
+    limit: int = 10,
+) -> Dict[str, Any]:
+    """按当前列映射、派生常量与在线脱敏规则实时预演前 N 行将要落库的数据（毫秒级局部读取）."""
+    opts = dict(csv_options or {})
+    csv_info = inspect_csv_file(
+        store,
+        file_path,
+        encoding=str(opts.get("encoding") or "auto"),
+        delimiter=str(opts.get("delimiter") or "auto"),
+        quote_char=str(opts.get("quote_char") if opts.get("quote_char") is not None else '"'),
+        escape_char=str(opts.get("escape_char") or ""),
+        has_header=opts.get("has_header"),
+        skip_rows=int(opts.get("skip_rows") or 0),
+        null_values=opts.get("null_values"),
+        empty_as_null=bool(opts.get("empty_as_null", True)),
+        trim_whitespace=bool(opts.get("trim_whitespace", False)),
+        compression=str(opts.get("compression") or "auto"),
+    )
+    csv_cols = list(csv_info.get("columns") or [])
+    eff_maps = list(column_mappings or [])
+    if not eff_maps:
+        eff_maps = [
+            {
+                "source_column": c.get("column_name", ""),
+                "source_type": c.get("data_type", "VARCHAR(255)"),
+                "target_column": c.get("column_name", ""),
+                "target_type": c.get("data_type", "VARCHAR(255)"),
+                "keep": True,
+                "mask_rule": "none",
+            }
+            for c in csv_cols
+        ]
+
+    warnings: List[str] = []
+    try:
+        projections, target_cols = build_csv_projections(csv_cols, eff_maps, derived_columns or [], variables or {})
+    except Exception as exc:
+        warnings.append(str(exc))
+        projections, target_cols = build_csv_projections(csv_cols, eff_maps, [], {})
+
+    idx_by_exact = {str(c.get("column_name") or ""): int(c.get("index", i)) for i, c in enumerate(csv_cols) if c.get("column_name")}
+    idx_by_lower = {str(c.get("column_name") or "").lower(): int(c.get("index", i)) for i, c in enumerate(csv_cols) if c.get("column_name")}
+    kept_maps = [
+        m
+        for m in eff_maps
+        if m.get("keep", True)
+        and str(m.get("source_column") or "").strip()
+        and str(m.get("target_column") or m.get("source_column") or "").strip()
+        and idx_by_exact.get(
+            str(m.get("source_column") or "").strip(),
+            idx_by_lower.get(str(m.get("source_column") or "").strip().lower()),
+        )
+        is not None
+    ]
+    row_tf = compile_row_transformer(kept_maps, salt=mask_salt, always_clean_nul=True)
+
+    abs_path, _, _ = resolve_csv_file_path(store, file_path)
+    cap = max(1, min(50, int(limit or 10)))
+    cancel_tok = CancelToken()
+    csv_spec = {
+        "encoding": csv_info["encoding"],
+        "delimiter": csv_info["delimiter"],
+        "quote_char": csv_info["quote_char"],
+        "escape_char": csv_info["escape_char"],
+        "has_header": csv_info["has_header"],
+        "skip_rows": csv_info["skip_rows"],
+        "null_values": csv_info["null_values"],
+        "empty_as_null": csv_info["empty_as_null"],
+        "trim_whitespace": csv_info["trim_whitespace"],
+        "compression": csv_info["compression"],
+    }
+    mapped_rows: List[List[Any]] = []
+    for r in _iter_csv_projected_rows(abs_path, csv_spec, projections, cancel_tok):
+        out_r = row_tf(r) if row_tf is not None else r
+        mapped_rows.append(list(out_r))
+        if len(mapped_rows) >= cap:
+            break
+
+    col_descriptors: List[Dict[str, Any]] = []
+    for m in kept_maps:
+        rule = str(m.get("mask_rule") or "none").strip().lower()
+        col_descriptors.append(
+            {
+                "name": str(m.get("target_column") or m.get("source_column") or ""),
+                "source_column": str(m.get("source_column") or ""),
+                "data_type": str(m.get("target_type") or m.get("source_type") or "TEXT"),
+                "masked": rule not in ("", "none"),
+                "mask_rule": rule or "none",
+                "derived": False,
+                "is_partition_key": False,
+                "is_not_null": bool(m.get("is_not_null", False)),
+                "is_primary_key": bool(m.get("is_primary_key", False)),
+            }
+        )
+    for d in derived_columns or []:
+        if not d.get("keep", True):
+            continue
+        tc = str(d.get("target_column") or "").strip()
+        expr = str(d.get("expr") or "").strip()
+        if tc and expr:
+            col_descriptors.append(
+                {
+                    "name": tc,
+                    "source_column": "",
+                    "data_type": str(d.get("target_type") or "VARCHAR(64)"),
+                    "masked": False,
+                    "mask_rule": "none",
+                    "derived": True,
+                    "is_partition_key": False,
+                    "is_not_null": False,
+                    "is_primary_key": False,
+                }
+            )
+
+    return {
+        "csv_info": csv_info,
+        "projections": projections,
+        "target_cols": target_cols,
+        "columns": col_descriptors,
+        "rows": mapped_rows,
+        "raw_columns": [str(c.get("column_name") or "") for c in csv_cols],
+        "raw_rows": list(csv_info.get("preview_rows") or [])[:cap],
+        "row_count": len(mapped_rows),
+        "warnings": warnings,
+    }
 
 
 def _open_csv_text_stream(abs_path: str, compression: str, encoding: str) -> Any:
@@ -1468,6 +1630,10 @@ def run_builtin_csv_import_table(
     cancel_token: CancelToken,
     is_resume: bool = False,
     auto_create: bool = True,
+    upsert_conflict_mode: str = "update",
+    has_physical_unique_key: Optional[bool] = None,
+    truncate_method: str = "truncate",
+    allow_empty_delete: bool = False,
     target_partition_keys: Sequence[str] = (),
     target_table_columns: Sequence[Dict[str, Any]] = (),
     on_progress: Optional[Callable[[int, int, int], None]] = None,
@@ -1501,6 +1667,8 @@ def run_builtin_csv_import_table(
                         auto_create=auto_create,
                         is_resume=is_resume,
                         target_partition_keys=target_partition_keys,
+                        truncate_method=truncate_method,
+                        allow_empty_delete=allow_empty_delete,
                     )
                 )
             else:
@@ -1514,6 +1682,8 @@ def run_builtin_csv_import_table(
                         delete_where_sql=delete_where_sql,
                         auto_create=auto_create,
                         is_resume=is_resume,
+                        truncate_method=truncate_method,
+                        allow_empty_delete=allow_empty_delete,
                     )
                 )
             if use_staging:
@@ -1765,6 +1935,8 @@ def run_builtin_csv_import_table(
                             target_cols=target_cols,
                             key_cols=key_cols,
                             target_partition_keys=target_partition_keys,
+                            conflict_mode=upsert_conflict_mode,
+                            has_physical_unique_key=has_physical_unique_key,
                         )
                     else:
                         merge_sql = tgt_adapter.merge_staging_to_target(
@@ -1774,6 +1946,8 @@ def run_builtin_csv_import_table(
                             target_table=tgt_table,
                             target_cols=target_cols,
                             key_cols=key_cols,
+                            conflict_mode=upsert_conflict_mode,
+                            has_physical_unique_key=has_physical_unique_key,
                         )
                     sql_proofs.append(merge_sql)
                 tgt_adapter.drop_table_if_exists(mconn, tgt_schema, staging_table)

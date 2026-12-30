@@ -106,6 +106,7 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
     "gentle": {
         "id": "gentle",
         "name": "温和守护",
+        "short_name": "温和",
         "tag": "生产源库默认",
         "reader_concurrency": 2,
         "writer_concurrency": 4,
@@ -120,11 +121,12 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
         "lag_limit_ms": 2000,
         "shard_sleep_ms": 50,
         "null_fallback_shard": True,
-        "desc": "低并发护栏 · 主备延迟监测 · 零业务扰动",
+        "desc": "低并发低扰动，适合生产源库",
     },
     "balanced": {
         "id": "balanced",
         "name": "均衡高速",
+        "short_name": "均衡",
         "tag": "推荐",
         "reader_concurrency": 4,
         "writer_concurrency": 8,
@@ -139,11 +141,12 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
         "lag_limit_ms": 5000,
         "shard_sleep_ms": 0,
         "null_fallback_shard": True,
-        "desc": "读写解耦并发 · 64MB 大窗口提交 · 稳定高速",
+        "desc": "读写解耦并发，速度与负载平衡",
     },
     "turbo": {
         "id": "turbo",
         "name": "极速满血",
+        "short_name": "极速",
         "tag": "极速模式",
         "reader_concurrency": 12,
         "writer_concurrency": 16,
@@ -158,7 +161,7 @@ PERF_PRESETS: Dict[str, Dict[str, Any]] = {
         "lag_limit_ms": 0,
         "shard_sleep_ms": 0,
         "null_fallback_shard": True,
-        "desc": "自适应吃满本机内存缓存 + 自动硬盘中转抗反压 · 12 路极速搬运",
+        "desc": "大内存缓冲 + 硬盘中转，适合大表搬运",
     },
 }
 
@@ -235,6 +238,9 @@ def select_adaptive_highway(
     rust_sidecar_ready: bool,
     archive_compression: str = "gzip",
     csv_zero_parse: bool = False,
+    csv_zero_parse_blockers: Optional[Sequence[str]] = None,
+    csv_export_options: Optional[Dict[str, Any]] = None,
+    sidecar_status: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """根据两端指纹、方言家族、脱敏配置与 Rust Sidecar 就绪态自动择优决定数据通道."""
     mode = str(job_mode or "db2db").lower()
@@ -246,68 +252,112 @@ def select_adaptive_highway(
     coercion_on = has_active_coercion(column_mappings)
     row_transform_on = masking_on or coercion_on
 
+    if mode == "csv_export":
+        from .csv_export import analyze_csv_export_route
+
+        eff_sc = sidecar_status if sidecar_status is not None else {"available": bool(rust_sidecar_ready), "version": "1.8.0" if rust_sidecar_ready else ""}
+        return analyze_csv_export_route(
+            src_profile=src_profile,
+            export_opts=csv_export_options or {},
+            column_mappings=column_mappings,
+            sidecar_status=eff_sc,
+        )
+
     if mode == "csv_import":
+        zp_blockers = [str(b) for b in (csv_zero_parse_blockers or ()) if str(b).strip()]
         if rust_sidecar_ready and tgt_rust_ok:
             if tgt_dt in ("DWS", "PGSQL", "KINGBASE"):
                 if csv_zero_parse and not masking_on:
                     return {
                         "tier": 1,
                         "engine": "rust_sidecar",
+                        "route_mode": "dws_zero_parse_copy_in",
                         "highway": f"Tier 1 · Rust CSV 零解析并行 COPY ({tgt_dt})",
                         "zero_parse": True,
+                        "reason": "满足零解析直通条件（UTF-8、全列顺序一致、无脱敏或派生列），原始字节直接并发写入 COPY FROM STDIN",
+                        "blockers": [],
                     }
                 return {
                     "tier": 1,
                     "engine": "rust_sidecar",
+                    "route_mode": "dws_multicore_copy_in",
                     "highway": f"Tier 1 · Rust CSV 多核解析并行 COPY ({tgt_dt})",
                     "zero_parse": False,
+                    "reason": "使用 Rust 多核流式解析与列投影/转码后并行灌入 COPY FROM STDIN（64-128 MB 大窗口提交）",
+                    "blockers": zp_blockers,
                 }
             if tgt_dt == "INCEPTOR":
                 return {
                     "tier": 1,
                     "engine": "rust_sidecar",
+                    "route_mode": "inceptor_vector_csv_in",
                     "highway": "Tier 1 · Rust CSV 多核解析 + 超向量并发写 (INCEPTOR)",
                     "zero_parse": False,
+                    "reason": "Rust 多核流式解析并通过 Inceptor 超向量稀疏并发写入通道批量入库",
+                    "blockers": [],
                 }
             if tgt_dt in ("DORIS", "STARROCKS"):
                 return {
                     "tier": 1,
                     "engine": "rust_sidecar",
+                    "route_mode": "stream_load_csv_in",
                     "highway": f"Tier 1 · Rust CSV 并发 Stream Load ({tgt_dt})",
                     "zero_parse": False,
+                    "reason": f"Rust 多核流式切片并经由 {tgt_dt} HTTP Stream Load 并发导入",
+                    "blockers": [],
                 }
             return {
                 "tier": 2,
                 "engine": "rust_sidecar",
+                "route_mode": "rust_streaming_csv_in",
                 "highway": f"Tier 2 · Rust CSV 并发导入 ({tgt_dt})",
                 "zero_parse": False,
+                "reason": f"Rust 多核流式解析并经由原生协议并发写入 {tgt_dt}",
+                "blockers": [],
             }
+        fb_blockers = list(zp_blockers)
+        if not rust_sidecar_ready:
+            fb_blockers.append("未启用 Rust Sidecar 引擎，自动使用内置高速通道")
+        elif not tgt_rust_ok:
+            fb_blockers.append(f"目标连接 ({tgt_dt}) 为 JDBC 或非原生线协议轨道")
         if tgt_dt in ("DWS", "PGSQL", "KINGBASE"):
             return {
                 "tier": 3,
                 "engine": "builtin",
+                "route_mode": "builtin_pg_copy_in",
                 "highway": f"Tier 3 · 内置多连接 COPY FROM STDIN ({tgt_dt})",
                 "zero_parse": False,
+                "reason": f"通过内置多连接 psycopg2 copy_expert 并发写入 {tgt_dt}",
+                "blockers": fb_blockers,
             }
         if tgt_dt == "INCEPTOR":
             return {
                 "tier": 3,
                 "engine": "builtin",
+                "route_mode": "builtin_inceptor_csv_in",
                 "highway": "Tier 3 · 内置 Inceptor 多连接超向量导入",
                 "zero_parse": False,
+                "reason": "通过内置多连接 Inceptor 超向量批写通道并发入库",
+                "blockers": fb_blockers,
             }
         if tgt_dt in ("DM8", "ORACLE", "DB2", "CUSTOM_JDBC"):
             return {
                 "tier": 3,
                 "engine": "builtin",
+                "route_mode": "builtin_jdbc_csv_in",
                 "highway": f"Tier 3 · 内置 JDBC Batch CSV 导入 ({tgt_dt})",
                 "zero_parse": False,
+                "reason": f"通过内置 JDBC Batch 并发批量写入 {tgt_dt}",
+                "blockers": fb_blockers,
             }
         return {
             "tier": 3,
             "engine": "builtin",
+            "route_mode": "builtin_batch_csv_in",
             "highway": f"Tier 3 · 内置 CSV 并发批量导入 ({tgt_dt})",
             "zero_parse": False,
+            "reason": f"通过内置批量事务通道流式导入 {tgt_dt}",
+            "blockers": fb_blockers,
         }
 
     if mode == "export":
@@ -315,14 +365,20 @@ def select_adaptive_highway(
             return {
                 "tier": 1,
                 "engine": "rust_sidecar",
+                "route_mode": "rust_archive_export",
                 "highway": f"Rust {archive_compression.upper()} 并发归档",
                 "zero_parse": not masking_on,
+                "reason": "Rust 多分片并行读取并直接压缩写入 .dogarc 归档包",
+                "blockers": [],
             }
         return {
             "tier": 3,
             "engine": "builtin",
+            "route_mode": "builtin_archive_export",
             "highway": f"内置 {archive_compression.upper()} 流式归档",
             "zero_parse": False,
+            "reason": "内置流式分页读取并原子写入 .dogarc 归档包",
+            "blockers": [],
         }
 
     if mode == "restore":
@@ -330,14 +386,20 @@ def select_adaptive_highway(
             return {
                 "tier": 1,
                 "engine": "rust_sidecar",
+                "route_mode": "rust_archive_restore",
                 "highway": f"Rust 归档直灌 ({tgt_dt})",
                 "zero_parse": not masking_on,
+                "reason": "Rust 多分片并行解压直灌目标库",
+                "blockers": [],
             }
         return {
             "tier": 3,
             "engine": "builtin",
+            "route_mode": "builtin_archive_restore",
             "highway": f"内置批量还原 ({tgt_dt})",
             "zero_parse": False,
+            "reason": "内置分片解压并批量写入目标库",
+            "blockers": [],
         }
 
     # db2db
@@ -347,8 +409,11 @@ def select_adaptive_highway(
         return {
             "tier": 0,
             "engine": "in_db_pushdown",
+            "route_mode": "in_db_pushdown",
             "highway": "Tier 0 · 同实例库内直传 (0 网卡)",
             "zero_parse": True,
+            "reason": "源目标同实例且无脱敏/转换，直接下推 INSERT INTO ... SELECT",
+            "blockers": [],
         }
 
     if rust_sidecar_ready and src_rust_ok and tgt_rust_ok and not coercion_on:
@@ -356,32 +421,44 @@ def select_adaptive_highway(
             return {
                 "tier": 2,
                 "engine": "rust_sidecar",
+                "route_mode": "rust_stream_load",
                 "highway": "Tier 2 · Rust HTTP Stream Load 并发管道",
                 "zero_parse": False,
+                "reason": "Rust 读写解耦并经由 HTTP Stream Load 并发导入",
+                "blockers": [],
             }
         if src_dt in ("DWS", "PGSQL", "KINGBASE") and tgt_dt in ("DWS", "PGSQL", "KINGBASE") and not row_transform_on:
             return {
                 "tier": 1,
                 "engine": "rust_sidecar",
+                "route_mode": "rust_copy_zero_parse",
                 "highway": "Tier 1 · Rust COPY 零解析直通",
                 "zero_parse": True,
+                "reason": "同协议族且无在线脱敏，原始 COPY 字节直通转发",
+                "blockers": [],
             }
         if src_dt == "INCEPTOR" or tgt_dt == "INCEPTOR":
             return {
                 "tier": 2,
                 "engine": "rust_sidecar",
+                "route_mode": "rust_inceptor_pipe",
                 "highway": (
                     f"Tier 2 · Rust Inceptor 并发脱敏管道 ({src_dt}→{tgt_dt})"
                     if masking_on
                     else f"Tier 2 · Rust Inceptor 流式直通 ({src_dt}→{tgt_dt})"
                 ),
                 "zero_parse": False,
+                "reason": "Rust HS2 列式读取与超向量稀疏并发写管道",
+                "blockers": [],
             }
         return {
             "tier": 2,
             "engine": "rust_sidecar",
+            "route_mode": "rust_heterogeneous_pipe",
             "highway": "Tier 2 · Rust 并发脱敏管道" if masking_on else "Tier 2 · Rust 异构原生管道",
             "zero_parse": False,
+            "reason": "Rust 读写解耦原生二进制协议流式搬运",
+            "blockers": [],
         }
 
     # 内置纯 Python 协议高速通道
@@ -389,35 +466,50 @@ def select_adaptive_highway(
         return {
             "tier": 3,
             "engine": "builtin",
+            "route_mode": "builtin_pg_copy_pipe",
             "highway": "Tier 3 · 内置 psycopg2 COPY 流直通" if not row_transform_on else "Tier 3 · 内置 COPY + 脱敏/值兼容管道",
             "zero_parse": not row_transform_on,
+            "reason": "内置 psycopg2 COPY TO STDOUT / FROM STDIN 流式通道",
+            "blockers": [],
         }
     if tgt_dt in ("DORIS", "STARROCKS"):
         return {
             "tier": 3,
             "engine": "builtin",
+            "route_mode": "builtin_stream_load",
             "highway": "Tier 3 · 内置 HTTP Stream Load",
             "zero_parse": False,
+            "reason": "内置分批 HTTP Stream Load 通道",
+            "blockers": [],
         }
     if src_dt in ("DM8", "ORACLE", "DB2", "CUSTOM_JDBC") or tgt_dt in ("DM8", "ORACLE", "DB2", "CUSTOM_JDBC"):
         return {
             "tier": 3,
             "engine": "builtin",
+            "route_mode": "builtin_jdbc_batch",
             "highway": "Tier 3 · 内置 JDBC Batch 流式通道",
             "zero_parse": False,
+            "reason": "内置 JDBC 批量读写通道",
+            "blockers": [],
         }
     if src_dt == "INCEPTOR" or tgt_dt == "INCEPTOR":
         return {
             "tier": 3,
             "engine": "builtin",
+            "route_mode": "builtin_inceptor_batch",
             "highway": "Tier 3 · 内置 Inceptor 分区批量通道",
             "zero_parse": False,
+            "reason": "内置 Inceptor 分页读取与批量写入通道",
+            "blockers": [],
         }
     return {
         "tier": 3,
         "engine": "builtin",
+        "route_mode": "builtin_generic_batch",
         "highway": f"Tier 3 · 内置协议批量通道 ({src_dt}→{tgt_dt})",
         "zero_parse": False,
+        "reason": f"内置流式分批搬运 ({src_dt}→{tgt_dt})",
+        "blockers": [],
     }
 
 
@@ -2453,6 +2545,15 @@ def compute_job_fingerprint(
                 **(
                     {"csv_path": str(t.get("csv_path") or ""), "csv_size": int((t.get("csv_info") or {}).get("file_size_bytes") or 0)}
                     if str(job_mode or "").lower() == "csv_import"
+                    else {}
+                ),
+                **(
+                    {
+                        "source_sql": str(t.get("source_sql") or ""),
+                        "row_limit": int(t.get("row_limit") or 0),
+                        "output_filename": str(t.get("output_filename") or ""),
+                    }
+                    if str(job_mode or "").lower() == "csv_export"
                     else {}
                 ),
                 **(

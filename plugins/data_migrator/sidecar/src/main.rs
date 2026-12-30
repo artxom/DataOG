@@ -10,6 +10,7 @@
 //!                        and injecting credentials via DATAOG_SRC_* / DATAOG_TGT_* env vars
 
 mod archive;
+mod csv_export;
 mod csv_import;
 mod diag;
 mod inceptor_wire;
@@ -28,8 +29,8 @@ use crate::mysql_wire::open_mysql_conn;
 use crate::pg_wire::PgConn;
 use crate::pipeline::execute_job_envelope;
 use crate::protocol::{
-    CancelCoordinator, ColumnMappingSpec, CsvColumnSpec, CsvSourceSpec, Emitter, EndpointConfig,
-    JobEnvelope, PerfConfig, ShardSpec, PROTOCOL_VERSION, SIDECAR_VERSION,
+    CancelCoordinator, ColumnMappingSpec, CsvColumnSpec, CsvExportSpec, CsvSourceSpec, Emitter,
+    EndpointConfig, JobEnvelope, PerfConfig, ShardSpec, PROTOCOL_VERSION, SIDECAR_VERSION,
 };
 use crate::sqlite_engine::open_sqlite_readonly;
 use serde_json::{json, Value};
@@ -98,7 +99,9 @@ fn main() {
                     "connection_handshake_probe",
                     "diagnostic_trace_v1",
                     "csv_zero_parse_dws_copy",
-                    "csv_multicore_transcode_import"
+                    "csv_multicore_transcode_import",
+                    "csv_zero_parse_dws_copy_out",
+                    "csv_multicore_transcode_export"
                 ]
             });
             println!("{}", payload);
@@ -589,6 +592,24 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             .clamp(50, 60_000)
     });
 
+    let adv_truncate_method = manifest
+        .get("advanced")
+        .and_then(|v| v.get("truncate_method"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("truncate")
+        .to_string();
+    let adv_allow_empty_delete = manifest
+        .get("advanced")
+        .and_then(|v| v.get("allow_empty_delete"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let adv_conflict_mode = manifest
+        .get("advanced")
+        .and_then(|v| v.get("upsert_conflict_mode"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("update")
+        .to_string();
+
     let tables = manifest
         .get("tables")
         .and_then(|v| v.as_array())
@@ -686,6 +707,48 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
             }
         }
         if select_exprs.is_empty() {
+            if let Some(explicit_exprs) = tbl
+                .get("select_exprs")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            {
+                select_exprs = explicit_exprs
+                    .into_iter()
+                    .map(|s| render_vars(&s, &vars))
+                    .collect();
+            }
+            if target_cols.is_empty() {
+                if let Some(explicit_tcols) = tbl
+                    .get("target_cols")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                {
+                    target_cols = explicit_tcols;
+                }
+            }
+        }
+        let csv_export: Option<CsvExportSpec> = if job_mode == "csv_export" {
+            let mut spec: CsvExportSpec = tbl
+                .get("csv_export")
+                .or_else(|| manifest.get("csv_export"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            if !spec.source_sql.trim().is_empty() {
+                spec.source_sql = render_vars(&spec.source_sql, &vars);
+            }
+            if !spec.output_path.trim().is_empty() {
+                spec.output_path = render_vars(&spec.output_path, &vars);
+            }
+            if spec.headers.is_empty() && !target_cols.is_empty() {
+                spec.headers = target_cols.clone();
+            }
+            Some(spec)
+        } else {
+            None
+        };
+        let has_custom_export_sql = csv_export
+            .as_ref()
+            .map(|s| !s.source_sql.trim().is_empty())
+            .unwrap_or(false);
+        if select_exprs.is_empty() && !has_custom_export_sql && job_mode != "csv_export" {
             return Err(format!(
                 "表 {}.{} 清单缺少 column_mappings，请先在插件第 2 步完成体检后保存方案",
                 src_schema, src_table
@@ -703,7 +766,13 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
                     .collect()
             })
             .unwrap_or_default();
-        let cli_shards: Vec<ShardSpec> = if !custom_preds.is_empty() {
+        let explicit_shards: Vec<ShardSpec> = tbl
+            .get("shards")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let cli_shards: Vec<ShardSpec> = if !explicit_shards.is_empty() {
+            explicit_shards
+        } else if !custom_preds.is_empty() {
             custom_preds
                 .into_iter()
                 .enumerate()
@@ -886,8 +955,21 @@ fn run_headless_cli(args: &[String]) -> Result<(), String> {
                 .unwrap_or_default(),
             column_mappings: mappings,
             csv_source,
+            csv_export,
             mask_salt: env::var("DATAOG_MASK_SALT").unwrap_or_else(|_| "dataog-migrator".to_string()),
             write_mode,
+            upsert_conflict_mode: tbl
+                .get("upsert_conflict_mode")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&adv_conflict_mode)
+                .to_string(),
+            has_physical_unique_key: tbl
+                .get("has_physical_unique_key")
+                .and_then(|v| v.as_bool())
+                .or_else(|| tbl.get("physical_key_matched").and_then(|v| v.as_bool())),
+            truncate_method: adv_truncate_method.clone(),
+            allow_empty_delete: adv_allow_empty_delete,
             create_ddl: tbl
                 .get("create_ddl")
                 .and_then(|v| v.as_str())

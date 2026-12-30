@@ -141,6 +141,86 @@ fn default_csv_quote() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CsvExportSpec {
+    #[serde(default)]
+    pub output_path: String,
+    #[serde(default)]
+    pub source_sql: String,
+    #[serde(default = "default_export_enc")]
+    pub encoding: String, // utf-8-bom | utf-8 | gb18030 | gbk | utf-16le | utf-16be
+    #[serde(default = "default_csv_delim")]
+    pub delimiter: String,
+    #[serde(default = "default_csv_quote")]
+    pub quote_char: String,
+    #[serde(default)]
+    pub escape_char: String,
+    #[serde(default = "default_true")]
+    pub include_header: bool,
+    #[serde(default)]
+    pub headers: Vec<String>,
+    #[serde(default)]
+    pub null_token: String,
+    #[serde(default = "default_line_ending")]
+    pub line_ending: String, // lf | crlf
+    #[serde(default = "default_csv_comp")]
+    pub compression: String, // none | gzip | zstd
+    #[serde(default)]
+    pub split_rows: u64,
+    #[serde(default = "default_overwrite_policy")]
+    pub overwrite_policy: String, // overwrite | rename
+    #[serde(default)]
+    pub row_limit: u64,
+    #[serde(default = "default_true")]
+    pub allow_zero_parse: bool,
+}
+
+fn default_export_enc() -> String {
+    "utf-8-bom".to_string()
+}
+
+fn default_line_ending() -> String {
+    "lf".to_string()
+}
+
+fn default_overwrite_policy() -> String {
+    "overwrite".to_string()
+}
+
+impl Default for CsvExportSpec {
+    fn default() -> Self {
+        Self {
+            output_path: String::new(),
+            source_sql: String::new(),
+            encoding: default_export_enc(),
+            delimiter: default_csv_delim(),
+            quote_char: default_csv_quote(),
+            escape_char: String::new(),
+            include_header: true,
+            headers: Vec::new(),
+            null_token: String::new(),
+            line_ending: default_line_ending(),
+            compression: default_csv_comp(),
+            split_rows: 0,
+            overwrite_policy: default_overwrite_policy(),
+            row_limit: 0,
+            allow_zero_parse: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CsvExportFileSpec {
+    pub part_idx: usize,
+    pub file_path: String,
+    pub file_name: String,
+    pub rows: u64,
+    pub bytes: u64,
+    pub sha256: String,
+    pub compression: String,
+    pub encoding: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ArchiveShardSpec {
     #[serde(default)]
     pub shard_idx: usize,
@@ -283,10 +363,20 @@ pub struct JobEnvelope {
     pub column_mappings: Vec<ColumnMappingSpec>,
     #[serde(default)]
     pub csv_source: Option<CsvSourceSpec>,
+    #[serde(default)]
+    pub csv_export: Option<CsvExportSpec>,
     #[serde(default = "default_salt")]
     pub mask_salt: String,
     #[serde(default = "default_write_mode")]
     pub write_mode: String,
+    #[serde(default = "default_conflict_mode")]
+    pub upsert_conflict_mode: String, // "update" | "skip"
+    #[serde(default)]
+    pub has_physical_unique_key: Option<bool>,
+    #[serde(default = "default_truncate_method")]
+    pub truncate_method: String, // "truncate" | "delete"
+    #[serde(default)]
+    pub allow_empty_delete: bool,
     #[serde(default)]
     pub create_ddl: String,
     #[serde(default)]
@@ -326,6 +416,12 @@ fn default_salt() -> String {
 }
 fn default_write_mode() -> String {
     "append".to_string()
+}
+fn default_conflict_mode() -> String {
+    "update".to_string()
+}
+fn default_truncate_method() -> String {
+    "truncate".to_string()
 }
 fn default_comp() -> String {
     "zstd".to_string()

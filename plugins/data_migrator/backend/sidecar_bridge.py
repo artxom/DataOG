@@ -784,15 +784,52 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     plan_id = str(plan.get("plan_id") or "plan")
+    plan_mode = str(plan.get("job_mode") or "db2db").strip().lower()
     tgt_dt = normalize_dialect(getattr(tgt_prof, "db_type", "PGSQL")) if tgt_prof else ""
     tgt_conn_id = str(plan.get("tgt_conn_id") or "").strip()
     plan_write_mode = str(plan.get("write_mode") or "append").strip().lower()
+    plan_adv = dict(plan.get("advanced") or {})
+    plan_csv_exp_opts = dict(plan.get("csv_export_options") or plan_adv.get("csv_export_options") or {})
     cli_tables: List[Dict[str, Any]] = []
     for raw_t in (plan.get("tables") or []):
         t = dict(raw_t)
         eff_t_mode = str(t.get("write_mode") or plan_write_mode or "append").strip().lower()
         t_schema = str(t.get("tgt_schema") or t.get("src_schema") or "")
         t_table = str(t.get("tgt_table") or t.get("src_table") or "")
+        if plan_mode == "csv_export":
+            t_exp_opts = {**plan_csv_exp_opts, **dict(t.get("csv_export_options") or {})}
+            kept_cols = [c for c in (t.get("column_mappings") or []) if c.get("keep", True)]
+            headers = [
+                str(c.get("target_column") or c.get("source_column") or "").strip()
+                for c in kept_cols
+                if str(c.get("target_column") or c.get("source_column") or "").strip()
+            ]
+            out_dir = str(t_exp_opts.get("output_path") or "").strip()
+            if out_dir and _is_under_private_dir(ctx.store, out_dir):
+                out_dir = ""
+            fname = str(t.get("output_filename") or f"{t.get('src_table') or 'export'}.csv").strip()
+            if str(t_exp_opts.get("compression") or "none").lower() == "gzip" and not fname.lower().endswith(".gz"):
+                fname = fname + ".gz"
+            out_path = os.path.join(out_dir, fname) if (out_dir and not out_dir.lower().endswith((".csv", ".gz"))) else (out_dir or f"./{fname}")
+            t["csv_export"] = {
+                "output_path": out_path,
+                "source_sql": str(t.get("source_sql") or "").strip(),
+                "encoding": str(t_exp_opts.get("encoding") or "utf-8-bom"),
+                "delimiter": str(t_exp_opts.get("delimiter") or ","),
+                "quote_char": str(t_exp_opts.get("quote_char") if t_exp_opts.get("quote_char") is not None else '"'),
+                "escape_char": str(t_exp_opts.get("escape_char") or ""),
+                "include_header": bool(t_exp_opts.get("include_header", True)),
+                "headers": headers,
+                "null_token": str(t_exp_opts.get("null_token") if t_exp_opts.get("null_token") is not None else ""),
+                "line_ending": str(t_exp_opts.get("line_ending") or "lf"),
+                "compression": str(t_exp_opts.get("compression") or "none"),
+                "split_rows": int(t_exp_opts.get("split_rows") or 0),
+                "overwrite_policy": str(t_exp_opts.get("overwrite_policy") or "rename"),
+                "row_limit": int(t.get("row_limit") or 0),
+                "allow_zero_parse": bool(t_exp_opts.get("allow_zero_parse", True)),
+            }
+            cli_tables.append(t)
+            continue
         # 星环 Inceptor 已存在分区表导出无界面 CLI 清单时自动补齐分区键与目标列序，避免离线 worker 触发 10965/10044
         if (
             tgt_dt == "INCEPTOR"
@@ -819,6 +856,10 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
                         ]
             except Exception:
                 pass
+        raw_conflict = str(
+            t.get("upsert_conflict_mode") or plan_adv.get("upsert_conflict_mode") or "update"
+        ).strip().lower()
+        t["upsert_conflict_mode"] = "skip" if raw_conflict == "skip" else "update"
         if not t.get("create_ddl") and tgt_dt and (t.get("column_mappings") or []):
             try:
                 ddl_cols = list(t.get("column_mappings") or []) + [
@@ -829,12 +870,15 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
                     }
                     for d in (t.get("derived_columns") or [])
                 ]
+                recreate_inherit = bool(plan_adv.get("recreate_inherit_keys", True))
+                ddl_pks = [] if (eff_t_mode == "recreate" and not recreate_inherit) else (t.get("key_columns") or [])
                 t["create_ddl"] = build_create_table_ddl(
                     t_schema,
                     t_table,
                     ddl_cols,
                     tgt_dt,
-                    primary_keys=t.get("key_columns") or [],
+                    primary_keys=ddl_pks,
+                    distribute_keys=[] if (eff_t_mode == "recreate" and not recreate_inherit) else None,
                     enforce_financial_guard=bool(t.get("auto_create_target", True)),
                 )
             except Exception:
@@ -851,14 +895,13 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
         "archive_path": plan.get("archive_path", ""),
         "archive_compression": plan.get("archive_compression", "zstd"),
         "variables": plan.get("variables") or {},
-        "advanced": plan.get("advanced") or {},
+        "advanced": plan_adv,
         "source": _safe_endpoint(src_prof, "SRC"),
         "target": _safe_endpoint(tgt_prof, "TGT"),
         "tables": cli_tables,
         "security_note": "本清单物理剔除了全部数据库密码，运行时通过环境变量注入凭据。",
     }
 
-    plan_mode = str(plan.get("job_mode") or "db2db").strip().lower()
     var_flags = " ".join(f"--var {k}={v}" for k, v in (plan.get("variables") or {}).items())
     var_part = f" {var_flags}" if var_flags else ""
     if plan_mode in ("restore", "csv_import"):
@@ -868,6 +911,15 @@ def export_plan_cli_bundle(ctx: Any, plan: Dict[str, Any]) -> Dict[str, Any]:
         )
         win_cmd = (
             f"$env:DATAOG_TGT_USER='...'; $env:DATAOG_TGT_PASSWORD='...'\n"
+            f".\\data-migrator-worker.exe run --plan .\\{plan_id}.plan.json{var_part}"
+        )
+    elif plan_mode in ("export", "csv_export"):
+        unix_cmd = (
+            f"export DATAOG_SRC_USER='...' DATAOG_SRC_PASSWORD='...'\n"
+            f"data-migrator-worker run --plan ./{plan_id}.plan.json{var_part}"
+        )
+        win_cmd = (
+            f"$env:DATAOG_SRC_USER='...'; $env:DATAOG_SRC_PASSWORD='...'\n"
             f".\\data-migrator-worker.exe run --plan .\\{plan_id}.plan.json{var_part}"
         )
     else:

@@ -163,7 +163,8 @@ def _register_all_migrator_schemas(store: Any) -> None:
             compare_table_key TEXT NOT NULL DEFAULT '',
             compare_link_id TEXT NOT NULL DEFAULT '',
             compare_reversed INTEGER NOT NULL DEFAULT 0,
-            csv_options_json TEXT NOT NULL DEFAULT '{}'
+            csv_options_json TEXT NOT NULL DEFAULT '{}',
+            upsert_conflict_mode TEXT NOT NULL DEFAULT 'update'
         );
         """,
         [
@@ -188,6 +189,7 @@ def _register_all_migrator_schemas(store: Any) -> None:
             ("compare_link_id", "TEXT NOT NULL DEFAULT ''"),
             ("compare_reversed", "INTEGER NOT NULL DEFAULT 0"),
             ("csv_options_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("upsert_conflict_mode", "TEXT NOT NULL DEFAULT 'update'"),
         ],
         scope="workspace",
     )
@@ -276,6 +278,7 @@ def _register_all_migrator_schemas(store: Any) -> None:
             config_json TEXT NOT NULL DEFAULT '{}',
             summary_json TEXT NOT NULL DEFAULT '{}',
             reconcile_json TEXT NOT NULL DEFAULT '{}',
+            export_files_internal_json TEXT NOT NULL DEFAULT '[]',
             error_msg TEXT NOT NULL DEFAULT '',
             started_at TEXT NOT NULL,
             finished_at TEXT NOT NULL DEFAULT ''
@@ -307,6 +310,7 @@ def _register_all_migrator_schemas(store: Any) -> None:
             ("config_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("summary_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("reconcile_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("export_files_internal_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("error_msg", "TEXT NOT NULL DEFAULT ''"),
             ("started_at", "TEXT NOT NULL DEFAULT ''"),
             ("finished_at", "TEXT NOT NULL DEFAULT ''"),

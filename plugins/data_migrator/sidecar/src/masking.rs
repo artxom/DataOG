@@ -160,6 +160,32 @@ impl RowMasker {
         }
     }
 
+    /// Fast borrowed single-cell masking returning `Cow<'a, str>` with zero heap allocation
+    /// when a column has no active mask rule and no NUL bytes.
+    #[inline]
+    pub fn mask_cell_borrowed<'a>(&self, col_idx: usize, val: &'a str) -> std::borrow::Cow<'a, str> {
+        let mut cur: std::borrow::Cow<'a, str> = if self.clean_nul && val.as_bytes().contains(&0) {
+            std::borrow::Cow::Owned(val.replace('\0', ""))
+        } else {
+            std::borrow::Cow::Borrowed(val)
+        };
+        for (idx, rule) in &self.active_rules {
+            if *idx == col_idx {
+                let masked = match rule {
+                    MaskRule::None => return cur,
+                    MaskRule::Phone => mask_phone(&cur),
+                    MaskRule::IdCard | MaskRule::BankCard => mask_id_or_bank_card(&cur),
+                    MaskRule::Name => mask_name(&cur),
+                    MaskRule::HashSalt => mask_hash_salt(&cur, &self.salt),
+                    MaskRule::CtrlClean => clean_control_chars(&cur),
+                };
+                cur = std::borrow::Cow::Owned(masked);
+                break;
+            }
+        }
+        cur
+    }
+
     /// Transform a PostgreSQL COPY CSV chunk (`NULL '\N'`) in memory, returning transformed COPY CSV bytes & exact row count.
     /// Preserves distinction between unquoted `\N` (SQL NULL) and quoted `"\N"` (literal string `\N`).
     pub fn transform_pg_csv_chunk(&self, raw_csv: &[u8]) -> Result<(Vec<u8>, u64), String> {

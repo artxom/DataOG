@@ -5,27 +5,23 @@
 import { clearEl, el } from "/js/core/dom.js";
 import { Toast } from "/js/ui/toast.js";
 import { migratorApi } from "../api.js";
+import { fmtBytes, fmtDuration, shortEngineLabel, stripCsvPrefix } from "./csv_components.js";
+import { buildCsvFormatTags, toastRevealResult } from "./csv_sheets.js";
 import { openDiagnosticLogSheet, openSqlProofSheet } from "./sheets.js";
 
-function shortEngineLabel(raw) {
+function shortHistoryEngineLabel(raw) {
   const txt = String(raw || "");
   if (!txt) return "-";
-  if (txt.includes("降级")) return "内置降级";
-  if (txt.includes("Tier 0") || txt.includes("库内直传")) return "库内直传";
-  if (txt.includes("Rust") && txt.includes("CSV") && txt.includes("COPY")) return "Rust CSV COPY";
-  if (txt.includes("Rust") && txt.includes("CSV")) return "Rust CSV 极速";
-  if (txt.includes("Rust") && txt.includes("COPY")) return "Rust COPY";
-  if (txt.includes("Rust") && txt.includes("Inceptor")) return "Rust Inceptor";
-  if (txt.includes("Rust")) return "Rust 极速";
   if (txt === "reconciler") return "并发轧差";
   if (txt === "guard") return "安全护栏";
   if (txt === "index_guard") return "索引守卫";
-  return txt.length > 10 ? "内置通道" : txt;
+  return shortEngineLabel(txt);
 }
 
 const ACTION_LABELS = {
   migration: "库到库迁移",
   csv_import: "CSV 极速导入",
+  csv_export: "CSV 极速导出",
   archive_export: "本地归档导出",
   archive_restore: "归档还原",
   reconcile: "跨库轧差验收",
@@ -195,15 +191,29 @@ export class HistoryView {
       )
     );
 
+    const isCsvExport = cur.action_type === "csv_export";
+    const exportedFiles = Array.isArray(summary.exported_files) ? summary.exported_files : [];
+    const totalExportBytes = exportedFiles.reduce((acc, f) => acc + Number(f.bytes || 0), 0) || Number(summary.bytes_done || 0);
+    const kpiItems = isCsvExport
+      ? [
+          ["执行引擎", shortHistoryEngineLabel(cur.engine_used)],
+          ["导出行数", summary.total_rows !== undefined ? Number(summary.total_rows).toLocaleString() : "-"],
+          ["输出体积 / 耗时", `${fmtBytes(totalExportBytes)} · ${fmtDuration(cur.elapsed_ms)}`],
+        ]
+      : [
+          ["执行引擎", shortHistoryEngineLabel(cur.engine_used)],
+          [
+            cur.action_type === "csv_import" ? "导入行数" : "写入行数",
+            summary.total_rows !== undefined ? Number(summary.total_rows).toLocaleString() : "-",
+          ],
+          ["总耗时", cur.elapsed_ms >= 1000 ? fmtDuration(cur.elapsed_ms) : `${cur.elapsed_ms || 0} ms`],
+        ];
+
     detail.appendChild(
       el(
         "div",
         { className: "dm-kpi-grid", style: { gridTemplateColumns: "repeat(3, minmax(0, 1fr))" } },
-        [
-          ["执行引擎", shortEngineLabel(cur.engine_used)],
-          ["写入行数", summary.total_rows !== undefined ? Number(summary.total_rows).toLocaleString() : "-"],
-          ["总耗时", `${cur.elapsed_ms || 0} ms`],
-        ].map(([k, v]) =>
+        kpiItems.map(([k, v]) =>
           el("div", { className: "dm-kpi-tile", title: cur.engine_used || "" }, el("div", { className: "dm-kpi-val tnum", text: v }), el("div", { className: "dm-kpi-lbl", text: k }))
         )
       )
@@ -338,17 +348,103 @@ export class HistoryView {
       );
     }
 
-    if (Array.isArray(summary.tables) && summary.tables.length) {
+    if (isCsvExport && exportedFiles.length) {
+      const fCard = el("div", { className: "dm-card dm-list" });
+      exportedFiles.forEach((f, idx) => {
+        const fBtns = [];
+        if (f.downloadable && cur.job_id) {
+          fBtns.push(
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "2px 9px", fontSize: "11.5px" },
+              text: "下载",
+              onClick: async (e) => {
+                const btn = e.currentTarget;
+                if (btn.disabled) return;
+                btn.disabled = true;
+                btn.textContent = "下载中...";
+                try {
+                  await migratorApi.downloadCsvExport(cur.job_id, {
+                    part: exportedFiles.length > 1 ? idx : null,
+                    fallbackName: f.file_name || "export.csv",
+                  });
+                } catch (err) {
+                  Toast.error(err.message || "下载导出文件失败");
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = "下载";
+                }
+              },
+            })
+          );
+        }
+        if (f.revealable) {
+          fBtns.push(
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "2px 9px", fontSize: "11.5px" },
+              text: "定位",
+              onClick: async () => {
+                try {
+                  const res = await migratorApi.revealCsvExportOutput({
+                    job_id: cur.job_id || "",
+                    receipt_id: cur.receipt_id || "",
+                    file_index: idx,
+                  });
+                  toastRevealResult(res);
+                } catch (err) {
+                  Toast.error(err.message || "打开所在目录失败");
+                }
+              },
+            })
+          );
+        }
+        fCard.appendChild(
+          el(
+            "div",
+            { className: "dm-row dm-export-file-row", style: { padding: "9px 12px" } },
+            el(
+              "div",
+              { style: { minWidth: "0", flex: "1" } },
+              el(
+                "div",
+                { className: "dm-flex-row", style: { gap: "6px" } },
+                el("span", { className: "mono dm-title-sm", text: f.file_name || `part_${idx + 1}.csv` }),
+                ...buildCsvFormatTags(f)
+              ),
+              el("div", {
+                className: "dm-muted mono tnum",
+                style: { marginTop: "3px", fontSize: "11.5px" },
+                text: `${Number(f.rows || 0).toLocaleString()} 行 · ${fmtBytes(f.bytes)}${f.sha256 ? ` · SHA-256 ${String(f.sha256).slice(0, 12)}` : ""}`,
+              }),
+              f.display_path
+                ? el("div", {
+                    className: "dm-muted mono",
+                    style: { marginTop: "2px", fontSize: "11px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+                    title: f.display_path,
+                    text: f.display_path,
+                  })
+                : null
+            ),
+            fBtns.length ? el("div", { className: "dm-flex-row" }, ...fBtns) : null
+          )
+        );
+      });
+      detail.appendChild(fCard);
+    } else if (Array.isArray(summary.tables) && summary.tables.length) {
       const tCard = el("div", { className: "dm-card dm-list" });
       for (const t of summary.tables) {
         const tErrs = Array.isArray(t.errors) ? t.errors : [];
         const tErrDetails = Array.isArray(t.error_details) ? t.error_details : [];
         const tFailed = t.status === "failed" || tErrs.length > 0 || tErrDetails.length > 0;
+        const cleanSrcKey = stripCsvPrefix(t.table_key);
         const leftNodes = [
           el(
             "div",
             { className: "dm-flex-row" },
-            el("span", { className: "mono dm-title-sm", text: `${t.table_key} → ${t.tgt_key || ""}` }),
+            el("span", { className: "mono dm-title-sm", text: t.tgt_key ? `${cleanSrcKey} → ${t.tgt_key}` : cleanSrcKey }),
             el("span", {
               className: tFailed ? "dm-tag dm-tag-prod" : "dm-muted tnum",
               text: `${Number(t.rows_done || 0).toLocaleString()} 行 · ${t.status || ""}`,
@@ -432,6 +528,54 @@ export class HistoryView {
     }
 
     const footActs = el("div", { className: "dm-flex-row" });
+    const hasDownloadableExport = isCsvExport && cur.job_id && exportedFiles.some((f) => f.downloadable);
+    const hasRevealableExport = isCsvExport && exportedFiles.some((f) => f.revealable);
+    if (hasDownloadableExport) {
+      const dlLabel = exportedFiles.length > 1 ? "打包下载 (.zip)" : "下载 CSV";
+      footActs.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          text: dlLabel,
+          onClick: async (e) => {
+            const btn = e.currentTarget;
+            if (btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = "下载中...";
+            try {
+              await migratorApi.downloadCsvExport(cur.job_id, {
+                fallbackName: exportedFiles.length > 1 ? `${cur.job_id}.zip` : exportedFiles[0]?.file_name || "export.csv",
+              });
+            } catch (err) {
+              Toast.error(err.message || "下载导出文件失败");
+            } finally {
+              btn.disabled = false;
+              btn.textContent = dlLabel;
+            }
+          },
+        })
+      );
+    } else if (hasRevealableExport) {
+      footActs.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn mac-btn-primary",
+          text: "打开所在目录",
+          onClick: async () => {
+            try {
+              const res = await migratorApi.revealCsvExportOutput({
+                job_id: cur.job_id || "",
+                receipt_id: cur.receipt_id || "",
+                file_index: 0,
+              });
+              toastRevealResult(res);
+            } catch (err) {
+              Toast.error(err.message || "打开所在目录失败");
+            }
+          },
+        })
+      );
+    }
     if (canResume) {
       footActs.appendChild(
         el("button", {

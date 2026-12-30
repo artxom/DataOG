@@ -21,6 +21,8 @@ pub struct Telemetry {
     active_readers: Arc<AtomicUsize>,
     active_writers: Arc<AtomicUsize>,
     queue_depth: Arc<AtomicUsize>,
+    files_written: Arc<AtomicU64>,
+    route_mode: Arc<Mutex<String>>,
     phase: Arc<Mutex<String>>,
     phase_detail: Arc<Mutex<String>>,
     peak_rss_x10: Arc<AtomicU64>,
@@ -43,6 +45,8 @@ impl Telemetry {
             active_readers: Arc::new(AtomicUsize::new(0)),
             active_writers: Arc::new(AtomicUsize::new(0)),
             queue_depth: Arc::new(AtomicUsize::new(0)),
+            files_written: Arc::new(AtomicU64::new(0)),
+            route_mode: Arc::new(Mutex::new(String::new())),
             phase: Arc::new(Mutex::new("preparing".to_string())),
             phase_detail: Arc::new(Mutex::new("正在初始化 Rust 极速引擎...".to_string())),
             peak_rss_x10: Arc::new(AtomicU64::new(0)),
@@ -198,6 +202,29 @@ impl Telemetry {
         self.queue_depth.store(depth, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub fn inc_files_written(&self) -> u64 {
+        self.files_written.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[inline]
+    pub fn files_written(&self) -> u64 {
+        self.files_written.load(Ordering::Relaxed)
+    }
+
+    pub fn set_route_mode(&self, mode: &str) {
+        if let Ok(mut r) = self.route_mode.lock() {
+            *r = mode.to_string();
+        }
+    }
+
+    pub fn route_mode(&self) -> String {
+        self.route_mode
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     pub fn elapsed_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
@@ -321,6 +348,8 @@ impl Telemetry {
 
                 let phase = t.phase.lock().map(|g| g.clone()).unwrap_or_default();
                 let phase_detail = t.phase_detail.lock().map(|g| g.clone()).unwrap_or_default();
+                let route_mode = t.route_mode();
+                let files_written = t.files_written();
                 let q_depth = t.queue_depth.load(Ordering::Relaxed);
                 let mb_s_r = (mb_per_sec * 10000.0).round() / 10000.0;
                 let rps_u = rows_per_sec.round() as u64;
@@ -333,9 +362,13 @@ impl Telemetry {
                 emitter.emit(&json!({
                     "event": "progress",
                     "rows_done": r_written,
+                    "rows_written": r_written,
                     "rows_read": r_read,
                     "bytes_done": b_written,
+                    "bytes_written": b_written,
                     "bytes_read": b_read,
+                    "files_written": files_written,
+                    "route_mode": route_mode,
                     "mb_per_sec": mb_s_r,
                     "rows_per_sec": rps_u,
                     "avg_mb_per_sec": avg_mb_r,

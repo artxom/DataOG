@@ -6,6 +6,7 @@ import { clearEl, el } from "/js/core/dom.js";
 import { Modal } from "/js/ui/modal.js";
 import { Toast } from "/js/ui/toast.js";
 import { migratorApi } from "../api.js";
+import { formatEncodingLabel } from "./csv_components.js";
 import { openCliExportSheet } from "./sheets.js";
 
 export class PlansView {
@@ -191,9 +192,22 @@ export class PlansView {
           : plan.job_mode === "restore"
           ? "本地归档"
           : this._connName(plan.src_conn_id);
-      const subText = `${srcDisplay} → ${
-        plan.job_mode === "export" ? `.dogarc (${plan.archive_compression})` : this._connName(plan.tgt_conn_id)
-      } · ${plan.write_mode} · ${sched?.enabled ? `下次 ${sched.next_run_at || sched.cron_expr}` : "手动触发"}`;
+      const expOpts = plan.csv_export_options || plan.advanced?.csv_export_options || {};
+      const tgtDisplay =
+        plan.job_mode === "export"
+          ? `.dogarc (${plan.archive_compression})`
+          : plan.job_mode === "csv_export"
+          ? `CSV (${formatEncodingLabel(expOpts.encoding || "utf-8-bom")}${expOpts.compression === "gzip" ? "·GZ" : ""})`
+          : this._connName(plan.tgt_conn_id);
+      const modeDetail =
+        plan.job_mode === "csv_export"
+          ? expOpts.output_mode === "local"
+            ? "保存到本机"
+            : "浏览器下载"
+          : plan.write_mode;
+      const subText = `${srcDisplay} → ${tgtDisplay} · ${modeDetail} · ${
+        sched?.enabled ? `下次 ${sched.next_run_at || sched.cron_expr}` : "手动触发"
+      }`;
 
       const hasCompareTables = (plan.tables || []).some((t) => Boolean(t.compare_table_key));
       const actionBtns = [
@@ -331,7 +345,14 @@ export class PlansView {
               { className: "dm-flex-row" },
               el("span", { className: "dm-title-sm", text: plan.name }),
               plan.job_mode === "csv_import" ? el("span", { className: "dm-tag dm-tag-info", text: "CSV 导入" }) : null,
-              el("span", { className: "dm-tag dm-tag-muted tnum", text: `${plan.tables?.length || 0} 表` }),
+              plan.job_mode === "csv_export" ? el("span", { className: "dm-tag dm-tag-ok", text: "CSV 导出" }) : null,
+              el("span", {
+                className: "dm-tag dm-tag-muted tnum",
+                text:
+                  plan.job_mode === "csv_export" && (plan.tables || []).some((t) => t.source_sql)
+                    ? "自定义 SQL"
+                    : `${plan.tables?.length || 0} 表`,
+              }),
               hasCompareTables ? el("span", { className: "dm-tag dm-tag-ok", text: "对比映射" }) : null
             ),
             el("div", { className: "dm-muted", style: { marginTop: "4px" }, text: subText })

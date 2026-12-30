@@ -1324,6 +1324,43 @@ impl InceptorConn {
         Ok(extract_rows_from_rowset(rowset))
     }
 
+    /// Fetch HiveServer2 result-set column names via `GetResultSetMetadata`.
+    pub fn get_result_set_metadata(&mut self, encoded_op: &[u8]) -> Result<Vec<String>, String> {
+        let mut req = Vec::with_capacity(24 + encoded_op.len());
+        write_field_hdr(&mut req, T_STRUCT, 1);
+        write_field_hdr(&mut req, T_STRUCT, 1);
+        req.extend_from_slice(encoded_op);
+        req.push(T_STOP);
+
+        self.send_rpc_slices_into("GetResultSetMetadata", &[&req])?;
+        let parsed = parse_thrift_message(&self.recv_buf)?;
+        let res_struct = parsed
+            .get(&0)
+            .and_then(|v| v.as_struct())
+            .ok_or_else(|| "GetResultSetMetadata 响应为空".to_string())?;
+        check_tstatus(res_struct.get(&1))?;
+
+        let schema = match res_struct.get(&2).and_then(|v| v.as_struct()) {
+            Some(s) => s,
+            None => return Ok(Vec::new()),
+        };
+        let cols_list = match schema.get(&1).and_then(|v| v.as_list()) {
+            Some(l) => l,
+            None => return Ok(Vec::new()),
+        };
+        let mut out = Vec::with_capacity(cols_list.len());
+        for c in cols_list {
+            if let Some(m) = c.as_struct() {
+                if let Some(raw_name) = m.get(&1).and_then(|v| v.as_bytes()) {
+                    let s = String::from_utf8_lossy(raw_name);
+                    let clean = s.rsplit('.').next().unwrap_or(s.as_ref()).trim().to_string();
+                    out.push(clean);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Zero-AST single-pass direct `FetchResults` -> PG-compatible CSV streaming loop.
     /// Decodes BOTH HiveServer2 columnar `TRowSet.columns` (V6+) AND legacy row-oriented `TRowSet.rows` (V5-)
     /// directly from reused `self.recv_buf` into `buf` with zero per-cell `ThriftVal`/`String` heap trees.
@@ -1336,9 +1373,41 @@ impl InceptorConn {
         fanout_writers: usize,
         enable_warmup: bool,
         cancel: &CancelCoordinator,
+        on_chunk: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(Vec<u8>, u64) -> Result<(), String>,
+    {
+        self.stream_query_to_csv_with_headers(
+            select_sql,
+            batch_size,
+            chunk_bytes,
+            fanout_writers,
+            enable_warmup,
+            false,
+            cancel,
+            |_| {},
+            on_chunk,
+        )
+    }
+
+    /// Zero-AST single-pass direct `FetchResults` -> PG-compatible CSV streaming loop with optional
+    /// `GetResultSetMetadata` header discovery (for custom `SELECT` SQL CSV exports).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_query_to_csv_with_headers<H, F>(
+        &mut self,
+        select_sql: &str,
+        batch_size: usize,
+        chunk_bytes: usize,
+        fanout_writers: usize,
+        enable_warmup: bool,
+        discover_headers: bool,
+        cancel: &CancelCoordinator,
+        mut on_headers: H,
         mut on_chunk: F,
     ) -> Result<(), String>
     where
+        H: FnMut(Vec<String>),
         F: FnMut(Vec<u8>, u64) -> Result<(), String>,
     {
         if cancel.is_aborted() {
@@ -1398,6 +1467,13 @@ impl InceptorConn {
         if !has_rs {
             self.close_operation(&op_bytes);
             return Ok(());
+        }
+        if discover_headers {
+            if let Ok(cols) = self.get_result_set_metadata(&op_bytes) {
+                if !cols.is_empty() {
+                    on_headers(cols);
+                }
+            }
         }
 
         // Align steady FetchResults page size with batch_size (up to 50,000 rows) now that V6+ columnar
@@ -3082,6 +3158,8 @@ pub fn prepare_inceptor_target_table(
     auto_create: bool,
     is_resume: bool,
     target_partition_keys: &[String],
+    truncate_method: &str,
+    allow_empty_delete: bool,
 ) -> Result<Vec<String>, String> {
     let mut proofs = Vec::new();
     let fq = qualify_inceptor_table(schema_name, table_name);
@@ -3108,25 +3186,34 @@ pub fn prepare_inceptor_target_table(
 
     if !is_resume {
         if mode == "truncate" {
-            let sql = format!("TRUNCATE TABLE {}", fq);
-            match exec_with_lock_retry(conn, &sql, None) {
-                Ok(()) => proofs.push(sql),
-                Err(trunc_err) => {
-                    let low_t = trunc_err.to_lowercase();
-                    if !low_t.contains("non-managed") && !low_t.contains("external") {
-                        let del_all = format!("DELETE FROM {}", fq);
-                        if exec_dml_with_session_healing(conn, &del_all, false, None).is_ok() {
-                            proofs.push(del_all);
+            if truncate_method.trim().eq_ignore_ascii_case("delete") {
+                let del_all = format!("DELETE FROM {}", fq);
+                exec_dml_with_session_healing(conn, &del_all, false, None)?;
+                proofs.push(del_all);
+            } else {
+                let sql = format!("TRUNCATE TABLE {}", fq);
+                match exec_with_lock_retry(conn, &sql, None) {
+                    Ok(()) => proofs.push(sql),
+                    Err(trunc_err) => {
+                        let low_t = trunc_err.to_lowercase();
+                        if !low_t.contains("non-managed") && !low_t.contains("external") {
+                            let del_all = format!("DELETE FROM {}", fq);
+                            if exec_dml_with_session_healing(conn, &del_all, false, None).is_ok() {
+                                proofs.push(del_all);
+                            } else {
+                                return Err(trunc_err);
+                            }
                         } else {
                             return Err(trunc_err);
                         }
-                    } else {
-                        return Err(trunc_err);
                     }
                 }
             }
         } else if mode == "delete_insert" {
             let clean_where = delete_where_sql.trim();
+            if clean_where.is_empty() && !allow_empty_delete {
+                return Err("「按条件先删后写」必须设置目标删除条件；如需清空整表请改用「清表重灌」".to_string());
+            }
             let sql = if clean_where.is_empty() {
                 format!("DELETE FROM {}", fq)
             } else {
@@ -5101,6 +5188,8 @@ pub fn merge_inceptor_staging_to_target(
     target_cols: &[String],
     key_cols: &[String],
     target_partition_keys: &[String],
+    conflict_mode: &str,
+    _has_physical_unique_key: Option<bool>,
 ) -> Result<String, String> {
     let fq_stg = qualify_inceptor_table(schema_name, staging_table);
     let fq_tgt = qualify_inceptor_table(schema_name, target_table);
@@ -5121,6 +5210,7 @@ pub fn merge_inceptor_staging_to_target(
     if keys.is_empty() {
         return Err("主键合并模式 (STAGE_UPSERT) 必须至少指定 1 个主键列".to_string());
     }
+    let is_skip = conflict_mode.trim().eq_ignore_ascii_case("skip");
     let part_lowers: HashSet<String> = target_partition_keys
         .iter()
         .map(|k| clean_ident_name(k).to_lowercase())
@@ -5150,7 +5240,7 @@ pub fn merge_inceptor_staging_to_target(
         .collect::<Vec<_>>()
         .join(", ");
 
-    let sql = if !non_keys.is_empty() {
+    let sql = if !is_skip && !non_keys.is_empty() {
         let set_clause = non_keys
             .iter()
             .map(|c| format!("t.{} = s.{}", quote_inceptor_ident(c), quote_inceptor_ident(c)))
@@ -7457,12 +7547,17 @@ mod tests {
         let m_cols = vec!["id".to_string(), "val".to_string(), "dw_snsh_dt".to_string()];
         let m_keys = vec!["id".to_string()];
         let m_sql = merge_inceptor_staging_to_target(
-            &mut conn_m, "ods", "stg_t", "tgt_t", &m_cols, &m_keys, &pks,
+            &mut conn_m, "ods", "stg_t", "tgt_t", &m_cols, &m_keys, &pks, "update", None,
         ).unwrap();
         assert!(m_sql.contains("UPDATE SET t.`val` = s.`val`"));
         assert!(!m_sql.contains("UPDATE SET t.`dw_snsh_dt`"));
         assert!(!m_sql.contains(", t.`dw_snsh_dt` ="));
         assert!(m_sql.contains("INSERT (`id`, `val`, `dw_snsh_dt`)"));
+        let m_sql_skip = merge_inceptor_staging_to_target(
+            &mut conn_m, "ods", "stg_t", "tgt_t", &m_cols, &m_keys, &pks, "skip", None,
+        ).unwrap();
+        assert!(!m_sql_skip.contains("WHEN MATCHED THEN UPDATE"));
+        assert!(m_sql_skip.contains("WHEN NOT MATCHED THEN INSERT (`id`, `val`, `dw_snsh_dt`)"));
         drop(conn_m);
         let sqls_m = srv_m.join().unwrap();
         assert!(sqls_m.iter().any(|s| s == "SET transaction.type=inceptor"));

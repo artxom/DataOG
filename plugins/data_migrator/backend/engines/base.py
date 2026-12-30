@@ -307,11 +307,14 @@ class BaseProtocolAdapter:
         delete_where_sql: str = "",
         auto_create: bool = True,
         is_resume: bool = False,
+        truncate_method: str = "truncate",
+        allow_empty_delete: bool = False,
     ) -> List[str]:
         """执行建表与写前清理；铁律：处于断点续跑 (is_resume=True) 时严禁执行清表/删表/删除动作!"""
         executed_sqls: List[str] = []
         fq = qualify_table(schema_name, table_name, self.dialect_name)
         mode = str(write_mode or "append").lower()
+        trunc_m = str(truncate_method or "truncate").strip().lower()
         cur = raw_conn.cursor()
         current_sql = ""
         try:
@@ -335,13 +338,16 @@ class BaseProtocolAdapter:
 
             if not is_resume:
                 if mode == "truncate":
-                    trunc_sql = self._truncate_sql(fq)
+                    trunc_sql = f"DELETE FROM {fq}" if trunc_m == "delete" else self._truncate_sql(fq)
                     current_sql = trunc_sql
                     cur.execute(trunc_sql)
                     executed_sqls.append(trunc_sql)
                 elif mode == "delete_insert":
-                    if str(delete_where_sql or "").strip():
-                        del_sql = f"DELETE FROM {fq} WHERE {delete_where_sql}"
+                    clean_where = str(delete_where_sql or "").strip()
+                    if not clean_where and not allow_empty_delete:
+                        raise ValueError("「按条件先删后写」必须设置目标删除条件；如需清空整表请改用「清表重灌」")
+                    if clean_where:
+                        del_sql = f"DELETE FROM {fq} WHERE {clean_where}"
                     else:
                         del_sql = f"DELETE FROM {fq}"
                     current_sql = del_sql
@@ -407,20 +413,24 @@ class BaseProtocolAdapter:
         target_table: str,
         target_cols: Sequence[str],
         key_cols: Sequence[str],
+        conflict_mode: str = "update",
+        has_physical_unique_key: Optional[bool] = None,
     ) -> str:
         """默认 ANSI MERGE INTO 集合级合并（各子类可覆写为方言最优语法）."""
+        _ = has_physical_unique_key
         dt = self.dialect_name
         fq_stg = qualify_table(schema_name, staging_table, dt)
         fq_tgt = qualify_table(schema_name, target_table, dt)
         keys = resolve_target_key_cols(key_cols, target_cols)
         if not keys:
             raise ValueError("主键合并模式 (STAGE_UPSERT) 必须至少指定 1 个主键列")
+        cmode = "skip" if str(conflict_mode or "update").strip().lower() == "skip" else "update"
         key_lowers = {k.lower() for k in keys}
         non_keys = [c for c in target_cols if c.lower() not in key_lowers]
         on_clause = " AND ".join(f"t.{quote_ident(k, dt)} = s.{quote_ident(k, dt)}" for k in keys)
         cols_csv = ", ".join(quote_ident(c, dt) for c in target_cols)
         src_vals = ", ".join(f"s.{quote_ident(c, dt)}" for c in target_cols)
-        if non_keys:
+        if cmode == "update" and non_keys:
             set_clause = ", ".join(f"t.{quote_ident(c, dt)} = s.{quote_ident(c, dt)}" for c in non_keys)
             sql = (
                 f"MERGE INTO {fq_tgt} t USING {fq_stg} s ON ({on_clause}) "
@@ -527,6 +537,10 @@ def run_decoupled_db2db_table(
     cancel_token: CancelToken,
     is_resume: bool = False,
     auto_create: bool = True,
+    upsert_conflict_mode: str = "update",
+    has_physical_unique_key: Optional[bool] = None,
+    truncate_method: str = "truncate",
+    allow_empty_delete: bool = False,
     target_partition_keys: Sequence[str] = (),
     target_table_columns: Sequence[Dict[str, Any]] = (),
     on_shard_update: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -644,6 +658,8 @@ def run_decoupled_db2db_table(
                     auto_create=auto_create,
                     is_resume=is_resume,
                     target_partition_keys=target_partition_keys,
+                    truncate_method=truncate_method,
+                    allow_empty_delete=allow_empty_delete,
                 )
             else:
                 prep_sqls = tgt_adapter.prepare_target_table(
@@ -655,6 +671,8 @@ def run_decoupled_db2db_table(
                     delete_where_sql=delete_where_sql,
                     auto_create=auto_create,
                     is_resume=is_resume,
+                    truncate_method=truncate_method,
+                    allow_empty_delete=allow_empty_delete,
                 )
             sql_proofs.extend(prep_sqls)
             if prep_sqls:
@@ -1717,6 +1735,8 @@ def run_decoupled_db2db_table(
                                 target_cols=target_cols,
                                 key_cols=key_cols,
                                 target_partition_keys=target_partition_keys,
+                                conflict_mode=upsert_conflict_mode,
+                                has_physical_unique_key=has_physical_unique_key,
                             )
                         else:
                             merge_sql = tgt_adapter.merge_staging_to_target(
@@ -1726,6 +1746,8 @@ def run_decoupled_db2db_table(
                                 target_table=tgt_table,
                                 target_cols=target_cols,
                                 key_cols=key_cols,
+                                conflict_mode=upsert_conflict_mode,
+                                has_physical_unique_key=has_physical_unique_key,
                             )
                         sql_proofs.append(merge_sql)
                         merge_ms = int((time.perf_counter() - merge_t0) * 1000)

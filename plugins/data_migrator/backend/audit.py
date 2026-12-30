@@ -187,7 +187,7 @@ def attach_reconcile_to_receipt(store: Any, job_id: str, reconcile_result: Dict[
             """
             UPDATE plg_data_migrator_audit_receipts
             SET reconcile_json = ?
-            WHERE job_id = ? AND action_type IN ('migration', 'csv_import', 'archive_restore', 'archive_export')
+            WHERE job_id = ? AND action_type IN ('migration', 'csv_import', 'csv_export', 'archive_restore', 'archive_export')
             """,
             (json.dumps(reconcile_result, ensure_ascii=False), job_id),
         )
@@ -330,6 +330,31 @@ def render_receipt_html(receipt: Dict[str, Any], *, scope: str = "all") -> str:
             f"<td>{rt.get('row_diff', '-')}</td><td>{'一致' if rt.get('matched') else '存在差异'}</td></tr>"
         )
 
+    is_csv_export = str(receipt.get("action_type") or job_meta.get("job_mode") or "").lower() == "csv_export"
+    exported_files = summary.get("exported_files") or []
+    export_file_rows: List[str] = []
+    for ef in exported_files:
+        if not isinstance(ef, dict):
+            continue
+        ef_name = str(ef.get("file_name") or "")
+        ef_fmt = f"{ef.get('encoding') or 'utf-8-bom'}" + (f" · {str(ef.get('compression')).upper()}" if str(ef.get("compression") or "none") != "none" else "")
+        ef_sha = str(ef.get("sha256") or "")[:16]
+        export_file_rows.append(
+            f"<tr><td><code>{esc(ef_name)}</code></td>"
+            f"<td class='num'>{int(ef.get('rows') or 0):,}</td>"
+            f"<td class='num'>{int(ef.get('bytes') or 0):,} B</td>"
+            f"<td>{esc(ef_fmt)}</td>"
+            f"<td><code>{esc(ef_sha or '-')}</code></td></tr>"
+        )
+    export_files_block = (
+        f"<h3>CSV 导出文件明细 ({len(export_file_rows)} 个文件)</h3>"
+        "<table><thead><tr><th>文件名</th><th>导出行数</th><th>文件体积</th><th>编码/压缩</th><th>SHA-256 (前16位)</th></tr></thead>"
+        f"<tbody>{''.join(export_file_rows)}</tbody></table>"
+        if export_file_rows
+        else ""
+    )
+    row_kpi_label = "导出行数" if is_csv_export else "写入行数"
+
     meta_strip = ""
     if job_meta:
         meta_bits = [
@@ -468,10 +493,11 @@ th{{color:#6e6e73;font-weight:600;background:#fafafa}} code{{font-family:ui-mono
 {meta_strip}
 <div class="grid">
 <div class="kpi"><b>{esc(str(receipt.get('status','')))}</b><span>作业状态</span></div>
-<div class="kpi"><b>{int(summary.get('total_rows') if summary.get('total_rows') is not None else (receipt.get('rows_done') or 0)):,}</b><span>写入行数</span></div>
+<div class="kpi"><b>{int(summary.get('total_rows') if summary.get('total_rows') is not None else (receipt.get('rows_done') or 0)):,}</b><span>{row_kpi_label}</span></div>
 <div class="kpi"><b>{esc(str(receipt.get('engine_used') or '-'))}</b><span>执行引擎</span></div>
 <div class="kpi"><b>{int(receipt.get('elapsed_ms') or 0):,} ms</b><span>总耗时</span></div>
 </div>
+{export_files_block}
 {diag_html_block}
 {('<h3>异常诊断明细 (' + str(len(err_cards_html)) + ' 项)</h3>' + ''.join(err_cards_html)) if err_cards_html else ''}
 {('<h3>失败分片清单 (' + str(len(shard_rows_html)) + ' 片)</h3><table><thead><tr><th>表对象</th><th>分片</th><th>分区 / 条件</th><th>进度 / 耗时</th><th>错误摘要</th></tr></thead><tbody>' + ''.join(shard_rows_html) + '</tbody></table>') if shard_rows_html else ''}

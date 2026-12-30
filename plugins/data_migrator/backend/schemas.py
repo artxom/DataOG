@@ -79,6 +79,49 @@ class CsvSmartMatchPayload(BaseModel):
     mode: str = "smart"  # smart | positional
 
 
+class CsvPreviewMappedPayload(BaseModel):
+    file_path: str = Field(..., min_length=1, max_length=2000)
+    csv_options: Dict[str, Any] = Field(default_factory=dict)
+    tgt_conn_id: str = ""
+    tgt_schema: str = ""
+    tgt_table: str = ""
+    write_mode: str = "append"
+    column_mappings: List[Dict[str, Any]] = Field(default_factory=list)
+    derived_columns: List[Dict[str, Any]] = Field(default_factory=list)
+    variables: Dict[str, Any] = Field(default_factory=dict)
+    limit: int = Field(default=10, ge=1, le=50)
+
+
+class CsvExportPickOutputPayload(BaseModel):
+    mode: str = "file"  # file | folder
+    default_name: str = "export.csv"
+
+
+class CsvExportRevealPayload(BaseModel):
+    job_id: str = ""
+    receipt_id: str = ""
+    file_index: int = Field(default=0, ge=0, le=10000)
+
+
+class CsvExportPreviewTableItem(BaseModel):
+    src_schema: str = ""
+    src_table: str = ""
+    where_sql: str = ""
+    row_limit: int = Field(default=0, ge=0, le=1000000000)
+    output_filename: str = ""
+    column_mappings: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class CsvExportPreviewPayload(BaseModel):
+    src_conn_id: str = Field(..., min_length=1)
+    source_mode: str = "tables"  # tables | sql
+    tables: List[CsvExportPreviewTableItem] = Field(default_factory=list)
+    source_sql: str = ""
+    variables: Dict[str, Any] = Field(default_factory=dict)
+    csv_export_options: Dict[str, Any] = Field(default_factory=dict)
+    sample_limit: int = Field(default=10, ge=1, le=50)
+
+
 class TableSpecPayload(BaseModel):
     src_schema: str = ""
     src_table: str = ""
@@ -93,6 +136,7 @@ class TableSpecPayload(BaseModel):
     shard_count: int = Field(default=0, ge=0, le=64)
     custom_predicates: List[str] = Field(default_factory=list)
     key_columns: List[str] = Field(default_factory=list)
+    upsert_conflict_mode: str = ""
     column_mappings: List[ColumnMappingItem] = Field(default_factory=list)
     derived_columns: List[DerivedColumnItem] = Field(default_factory=list)
     reconcile_columns: List[str] = Field(default_factory=list)
@@ -103,6 +147,10 @@ class TableSpecPayload(BaseModel):
     compare_reversed: bool = False
     csv_path: str = ""
     csv_options: Dict[str, Any] = Field(default_factory=dict)
+    source_sql: str = ""
+    row_limit: int = Field(default=0, ge=0, le=1000000000)
+    output_filename: str = ""
+    csv_export_options: Dict[str, Any] = Field(default_factory=dict)
 
 
 class CompareImportPayload(BaseModel):
@@ -121,7 +169,7 @@ class SmartMatchPayload(BaseModel):
 
 
 class PreflightPayload(BaseModel):
-    job_mode: str = "db2db"  # db2db | csv_import | export | restore
+    job_mode: str = "db2db"  # db2db | csv_import | csv_export | export | restore
     src_conn_id: str = ""
     tgt_conn_id: str = ""
     archive_path: str = ""
@@ -130,6 +178,9 @@ class PreflightPayload(BaseModel):
     perf_preset: str = "balanced"
     variables: Dict[str, Any] = Field(default_factory=dict)
     advanced: Dict[str, Any] = Field(default_factory=dict)
+    csv_export_options: Dict[str, Any] = Field(default_factory=dict)
+    source_mode: str = ""  # "" | tables | sql
+    source_sql: str = ""
     tables: List[TableSpecPayload] = Field(default_factory=list)
 
 

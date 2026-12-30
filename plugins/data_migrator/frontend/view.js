@@ -42,6 +42,7 @@ export class PluginView {
     this.planCount = 0;
     this.receiptCount = 0;
     this.pendingIndexCount = 0;
+    this.nativeDialogSupported = true;
 
     // 左侧目录栏 + SidebarResizer
     this.treeHost = el("div", { className: "dm-tree-wrap" });
@@ -91,13 +92,17 @@ export class PluginView {
       getDiagnostic: () => this.diagnostic,
       onOpenDiagnosticSettings: () => this._openDiagnosticSettings(),
       onStepChanged: (step) => {
-        // 渐进聚焦：第 1 步（库到库/归档导出）展示对象树，CSV 导入/归档还原及第 2-4 步自动收起让居中卡片独享呼吸感
-        this.sidebarVisible = step === 1 && !["csv_import", "restore"].includes(this.wizardView.jobMode);
+        this.sidebarVisible = this._shouldShowSidebar(step, this.wizardView.jobMode);
         this._applySidebarVisibility();
         this.refreshHeader?.();
       },
       onModeChanged: (mode) => {
-        this.sidebarVisible = this.wizardView.step === 1 && !["csv_import", "restore"].includes(mode);
+        this.sidebarVisible = this._shouldShowSidebar(this.wizardView.step, mode);
+        this._applySidebarVisibility();
+        this.refreshHeader?.();
+      },
+      onCsvExportSourceModeChanged: () => {
+        this.sidebarVisible = this._shouldShowSidebar(this.wizardView.step, this.wizardView.jobMode);
         this._applySidebarVisibility();
         this.refreshHeader?.();
       },
@@ -199,6 +204,13 @@ export class PluginView {
     }
   }
 
+  _shouldShowSidebar(step, mode) {
+    if (step !== 1) return false;
+    if (mode === "csv_import" || mode === "restore") return false;
+    if (mode === "csv_export" && this.wizardView?.csvExportSourceMode === "sql") return false;
+    return true;
+  }
+
   _applySidebarVisibility() {
     const show = this.activeTab === "wizard" && this.sidebarVisible;
     this.sidebarEl.classList.toggle("is-collapsed", !show);
@@ -261,8 +273,7 @@ export class PluginView {
           onClick: () => {
             this.activeTab = id;
             if (id === "wizard") {
-              this.sidebarVisible =
-                this.wizardView.step === 1 && !["csv_import", "restore"].includes(this.wizardView.jobMode);
+              this.sidebarVisible = this._shouldShowSidebar(this.wizardView.step, this.wizardView.jobMode);
             }
             this._mountActiveTab();
             if (id === "plans") this.plansView.load();
@@ -369,6 +380,9 @@ export class PluginView {
       this.planCount = Number(res.plan_count || 0);
       this.receiptCount = Number(res.receipt_count || 0);
       this.pendingIndexCount = Number(res.pending_index_count || 0);
+      if (typeof res.native_dialog_supported === "boolean") {
+        this.nativeDialogSupported = res.native_dialog_supported;
+      }
 
       this.wizardView.syncOverview({
         connections: this.connections,
@@ -376,6 +390,7 @@ export class PluginView {
         lastTgtConnId: res.last_tgt_conn_id,
         sidecar: this.sidecar,
         comparePairCount: Number(res.compare_pair_count || 0),
+        nativeDialogSupported: this.nativeDialogSupported,
       });
 
       const activeSrc = this.wizardView.srcConnId || this.connections[0]?.connection_id || "";

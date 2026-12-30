@@ -14,89 +14,37 @@ import { Modal } from "/js/ui/modal.js";
 import { Toast } from "/js/ui/toast.js";
 import { isAbortError, migratorApi } from "../api.js";
 import {
-  openAdvancedSheet,
+  fmtBytes,
+  fmtDuration,
+  fmtRows,
+  fmtSpeed,
+  formatConnOptionLabel,
+  formatEncodingLabel,
+  formatSpeedRouteLabel,
+  shortEngineLabel,
+  stripCsvPrefix,
+  suggestExportFilename,
+  svgEl,
+} from "./csv_components.js";
+import { renderCsvExportStep1Cards, renderCsvExportStep2 } from "./csv_export_ui.js";
+import { renderCsvImportStep1Cards, renderCsvImportStep2 } from "./csv_import_ui.js";
+import { buildCsvFormatTags, toastRevealResult } from "./csv_sheets.js";
+import {
   openCompareImportSheet,
-  openCsvPreviewSheet,
   openDiagnosticLogSheet,
   openMappingSheet,
   openSqlProofSheet,
   tierTagClass,
 } from "./sheets.js";
-
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-function svgEl(tag, attrs = {}, children = []) {
-  const node = document.createElementNS(SVG_NS, tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v !== undefined && v !== null) node.setAttribute(k, String(v));
-  }
-  for (const ch of children) {
-    if (ch) node.appendChild(ch);
-  }
-  return node;
-}
-
-function fmtRows(n) {
-  const num = Number(n || 0);
-  if (num >= 100000000) return `${(num / 100000000).toFixed(2)} 亿`;
-  if (num >= 10000) return `${(num / 10000).toFixed(num >= 1000000 ? 0 : 1)} 万`;
-  return num.toLocaleString();
-}
-
-function fmtSpeed(mbPerSec) {
-  const v = Number(mbPerSec || 0);
-  if (!Number.isFinite(v) || v <= 0) return "0.0 MB/s";
-  if (v < 0.1) return `${(v * 1024).toFixed(1)} KB/s`;
-  if (v < 10) return `${v.toFixed(2)} MB/s`;
-  return `${v.toFixed(1)} MB/s`;
-}
-
-function fmtBytes(n) {
-  const b = Number(n || 0);
-  if (!Number.isFinite(b) || b <= 0) return "0 B";
-  if (b >= 1024 * 1024 * 1024) return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${b} B`;
-}
-
-function shortEngineLabel(raw) {
-  const txt = String(raw || "");
-  if (!txt) return "内置通道";
-  if (txt.includes("降级")) return "内置降级";
-  if (txt.includes("Tier 0") || txt.includes("库内直传")) return "库内直传";
-  if (txt.includes("Rust") && txt.includes("CSV") && txt.includes("COPY")) return "Rust CSV COPY";
-  if (txt.includes("Rust") && txt.includes("CSV")) return "Rust CSV 极速";
-  if (txt.includes("Rust") && txt.includes("COPY")) return "Rust COPY";
-  if (txt.includes("Rust") && txt.includes("Inceptor")) return "Rust Inceptor";
-  if (txt.includes("Rust") && txt.includes("Stream Load")) return "Rust Stream";
-  if (txt.includes("Rust")) return "Rust 极速";
-  if (txt.includes("CSV") && txt.includes("COPY")) return "CSV COPY";
-  if (txt.includes("CSV")) return "CSV 极速";
-  if (txt.includes("JDBC")) return "JDBC Batch";
-  if (txt.includes("Stream Load")) return "Stream Load";
-  if (txt.includes("归档")) return "原子归档";
-  return txt.length > 10 ? "内置通道" : txt;
-}
-
-function formatConnOptionLabel(c) {
-  const name = String(c.name || c.connection_id || "");
-  const dbType = String(c.db_type || "").trim();
-  const hasType = dbType && name.toLowerCase().includes(dbType.toLowerCase());
-  const base = hasType || !dbType ? name : `${name} (${dbType})`;
-  return `${base} · ${c.env_tier || "未定级"}${c.write_locked ? " 🔒" : ""}`;
-}
-
-function fmtDuration(ms) {
-  const sec = Math.max(0, Math.floor(Number(ms || 0) / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (h > 0) {
-    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  }
-  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
+import {
+  clearTableStrategyDraft,
+  getEffectiveTableDeleteWhere,
+  getEffectiveTableKeys,
+  getEffectiveTableWhere,
+  renderCompactPerfBar,
+  renderStrategyHeroCard,
+  resetStrategyUiState,
+} from "./strategy_card.js";
 
 export class WizardView {
   constructor(hooks) {
@@ -106,7 +54,7 @@ export class WizardView {
     this.root.appendChild(this.stage);
 
     this.step = 1; // 1 | 2 | 3 | 4
-    this.jobMode = "db2db"; // db2db | csv_import | export | restore
+    this.jobMode = "db2db"; // db2db | csv_import | csv_export | export | restore
     this.srcConnId = "";
     this.tgtConnId = "";
     this.selectedTables = []; // [{ schema_name, table_name }]
@@ -117,6 +65,9 @@ export class WizardView {
     // CSV 高速导入状态（支持单文件与多文件批量）
     this.csvItems = [];
     this.csvActiveIdx = 0;
+    this.csvStep2ActiveIdx = 0;
+    this.csvMapFilter = "all"; // all | mapped | unmapped | attention
+    this.csvMapSearch = "";
     this.csvBusy = false;
     this.csvUploadPct = 0;
     this.csvDragOver = false;
@@ -128,6 +79,34 @@ export class WizardView {
     this._csvCatalogDebounce = null;
     this.csvSmartMatching = false;
     this.csvInlineDerivedOpen = false;
+
+    // CSV 极速导出状态
+    this.nativeDialogSupported = true;
+    this._outputModeInitialized = false;
+    this.csvExportSourceMode = "tables"; // tables | sql
+    this.csvExportSql = "";
+    this.csvExportSqlPreview = null;
+    this.csvExportSqlBusy = false;
+    this.csvExportSqlError = "";
+    this.csvExportOutputMode = "local"; // local | managed
+    this.csvExportPickingOutput = false;
+    this.csvExportOptions = {
+      output_path: "",
+      output_filename: "",
+      filename_template: "{table}.csv",
+      encoding: "utf-8-bom",
+      delimiter: ",",
+      quote_char: '"',
+      escape_char: "",
+      include_header: true,
+      null_token: "",
+      line_ending: "lf",
+      compression: "none",
+      split_rows: 0,
+      overwrite_policy: "rename",
+    };
+    this.csvExportActiveTabIdx = 0;
+    this.csvExportColSearch = "";
 
     this.writeMode = "append";
     this.perfPreset = "balanced";
@@ -205,10 +184,17 @@ export class WizardView {
     }
   }
 
-  syncOverview({ connections, lastSrcConnId, lastTgtConnId, sidecar, comparePairCount }) {
+  syncOverview({ connections, lastSrcConnId, lastTgtConnId, sidecar, comparePairCount, nativeDialogSupported }) {
     const list = connections || [];
     if (typeof comparePairCount === "number") {
       this.comparePairCount = comparePairCount;
+    }
+    if (typeof nativeDialogSupported === "boolean") {
+      this.nativeDialogSupported = nativeDialogSupported;
+      if (!this._outputModeInitialized && !nativeDialogSupported && !this.csvExportOptions.output_path) {
+        this.csvExportOutputMode = "managed";
+      }
+      this._outputModeInitialized = true;
     }
     if (!this.srcConnId || !list.some((c) => c.connection_id === this.srcConnId)) {
       this.srcConnId =
@@ -235,6 +221,7 @@ export class WizardView {
     if (connId && connId !== this.srcConnId) {
       this.srcConnId = connId;
       this.tableOverrides.clear();
+      resetStrategyUiState(this);
       this.preflightData = null;
     }
     if (Array.isArray(focusTables)) {
@@ -289,6 +276,9 @@ export class WizardView {
       pct: 0,
       elapsed_ms: 0,
     };
+    if (this.jobSnap?.job_mode) {
+      this.jobMode = this.jobSnap.job_mode;
+    }
     this._elapsedAnchor = performance.now() - Number(this.jobSnap.elapsed_ms || 0);
     this._pRefs = null;
     this.step = 3;
@@ -321,8 +311,92 @@ export class WizardView {
       tgt_mode: "existing", // existing | new
       tgt_schema: "",
       tgt_table: "",
-      formatOpen: false,
+      pasteOpen: false,
     };
+  }
+
+  async _probeCsvExportSql() {
+    const sql = String(this.csvExportSql || "").trim();
+    if (!sql) {
+      Toast.error("请先输入只读 SELECT 查询语句");
+      return;
+    }
+    if (!this.srcConnId) {
+      Toast.error("请先选择来源数据源");
+      return;
+    }
+    this.csvExportSqlBusy = true;
+    this.csvExportSqlError = "";
+    this.render();
+    try {
+      const res = await migratorApi.previewCsvExport({
+        src_conn_id: this.srcConnId,
+        source_mode: "sql",
+        source_sql: sql,
+        variables: { ...this.extraVariables, biz_date: this.bizDate },
+        csv_export_options: { ...this.csvExportOptions, output_mode: this.csvExportOutputMode },
+        sample_limit: 10,
+      });
+      const first = Array.isArray(res?.tables) ? res.tables[0] : null;
+      this.csvExportSqlPreview = first || null;
+      if (first?.suggested_filename && !this.csvExportOptions.output_filename) {
+        this.csvExportOptions.output_filename = suggestExportFilename(
+          first.suggested_filename,
+          this.csvExportOptions.compression
+        );
+      }
+      Toast.success(`只读 SQL 验证通过（${(first?.columns || []).length} 列）`);
+    } catch (err) {
+      this.csvExportSqlPreview = null;
+      this.csvExportSqlError = err.message || "SQL 验证失败（仅支持只读 SELECT）";
+      Toast.error(this.csvExportSqlError);
+    } finally {
+      this.csvExportSqlBusy = false;
+      this.render();
+    }
+  }
+
+  async _handlePickCsvExportOutput(mode = "file", defaultName = "") {
+    if (this.csvExportPickingOutput) return;
+    this.csvExportPickingOutput = true;
+    this.render();
+    try {
+      const res = await migratorApi.pickCsvExportOutput({
+        mode,
+        default_name: defaultName || "",
+      });
+      if (res?.cancelled) return;
+      if (res?.supported === false) {
+        this.nativeDialogSupported = false;
+        this.csvExportOutputMode = "managed";
+        Toast.info("当前环境不支持系统文件对话框，已自动切换为「浏览器下载」");
+        return;
+      }
+      if (res?.path) {
+        this.csvExportOptions.output_path = res.path;
+        this.preflightData = null;
+      }
+    } catch (err) {
+      Toast.error(err.message || "打开系统输出路径选择器失败");
+    } finally {
+      this.csvExportPickingOutput = false;
+      this.render();
+    }
+  }
+
+  async _resumeJobById(jobId) {
+    if (this.resumingJob || !jobId) return;
+    this.resumingJob = true;
+    this.render();
+    try {
+      const res = await migratorApi.resumeJob(jobId, "unfinished");
+      this.resumingJob = false;
+      this.attachRunningJob(res.job_id || res.job?.job_id, res.job);
+    } catch (err) {
+      this.resumingJob = false;
+      Toast.error(err.message || "续跑失败");
+      if (this.step !== 3) this.render();
+    }
   }
 
   _ensureCsvItems() {
@@ -495,26 +569,30 @@ export class WizardView {
     if (res.variables?.biz_date) this.bizDate = String(res.variables.biz_date);
 
     this.tableOverrides.clear();
+    resetStrategyUiState(this);
     const nextTables = [];
     for (const t of res.tables) {
       const sch = t.src_schema || "main";
       const tbl = t.src_table;
       if (!tbl) continue;
       nextTables.push({ schema_name: sch, table_name: tbl });
-      this.tableOverrides.set(`${sch}.${tbl}`, {
+      const cmpOv = {
         tgt_schema: t.tgt_schema || "",
         tgt_table: t.tgt_table || tbl,
         where_sql: t.where_sql || "",
         delete_where_sql: t.delete_where_sql || t.tgt_where_sql || "",
         tgt_where_sql: t.tgt_where_sql || t.delete_where_sql || "",
-        key_columns: Array.isArray(t.key_columns) ? t.key_columns : [],
         column_mappings: Array.isArray(t.column_mappings) ? t.column_mappings : [],
         derived_columns: Array.isArray(t.derived_columns) ? t.derived_columns : [],
         mapping_source: t.mapping_source || (res.reversed ? "compare_reverse" : "compare"),
         compare_table_key: t.compare_table_key || "",
         compare_link_id: t.compare_link_id || "",
         compare_reversed: Boolean(t.compare_reversed || res.reversed),
-      });
+      };
+      if (Array.isArray(t.key_columns) && t.key_columns.length) {
+        cmpOv.key_columns = t.key_columns;
+      }
+      this.tableOverrides.set(`${sch}.${tbl}`, cmpOv);
     }
     this.selectedTables = nextTables;
     this.preflightData = null;
@@ -536,6 +614,12 @@ export class WizardView {
 
   loadPlanForEdit(plan) {
     if (!plan) return;
+    this._stopLiveStream();
+    this._pRefs = null;
+    this.stoppingMode = "";
+    this.activeJobId = "";
+    this.jobSnap = null;
+    this.step = 1;
     this.editingPlanId = String(plan.plan_id || "");
     this.editingPlanName = String(plan.name || "");
     this.editingPlanDesc = String(plan.description || "");
@@ -552,6 +636,7 @@ export class WizardView {
     this.extraVariables = vars;
 
     this.tableOverrides.clear();
+    resetStrategyUiState(this);
     if (this.jobMode === "csv_import") {
       this.csvItems = [];
       for (const t of plan.tables || []) {
@@ -566,25 +651,99 @@ export class WizardView {
         item.tgt_table = String(t.tgt_table || "");
         this.csvItems.push(item);
         const key = `csv.${item.display_name}`;
-        this.tableOverrides.set(key, {
+        const csvOv = {
           tgt_schema: item.tgt_schema,
           tgt_table: item.tgt_table,
           write_mode: t.write_mode && t.write_mode !== this.writeMode ? t.write_mode : "",
+          upsert_conflict_mode: t.upsert_conflict_mode || "",
           delete_where_sql: t.delete_where_sql || t.tgt_where_sql || "",
           tgt_where_sql: t.tgt_where_sql || t.delete_where_sql || "",
-          key_columns: Array.isArray(t.key_columns) ? t.key_columns : [],
           column_mappings: Array.isArray(t.column_mappings) ? t.column_mappings : [],
           derived_columns: Array.isArray(t.derived_columns) ? t.derived_columns : [],
           auto_create_target: t.auto_create_target,
           mapping_source: t.mapping_source || "",
           csv_path: fpath,
           csv_options: item.csv_options,
-        });
+        };
+        if (Array.isArray(t.key_columns) && t.key_columns.length) {
+          csvOv.key_columns = t.key_columns;
+        }
+        this.tableOverrides.set(key, csvOv);
       }
       this.csvActiveIdx = 0;
+      this.csvStep2ActiveIdx = 0;
+      this.csvMapFilter = "all";
+      this.csvMapSearch = "";
       this.selectedTables = [];
       this.preflightData = null;
       this.hooks.onModeChanged?.("csv_import");
+      this.runPreflightAndProceed();
+      return;
+    }
+
+    if (this.jobMode === "csv_export") {
+      const expOpts = { ...(plan.advanced?.csv_export_options || {}), ...(plan.csv_export_options || {}) };
+      this.csvExportOutputMode = expOpts.output_mode === "local" ? "local" : "managed";
+      this.csvExportOptions = {
+        ...this.csvExportOptions,
+        output_path: expOpts.output_path || "",
+        output_filename: expOpts.output_filename || "",
+        filename_template: expOpts.filename_template || "{table}.csv",
+        encoding: expOpts.encoding || "utf-8-bom",
+        delimiter: expOpts.delimiter ?? ",",
+        quote_char: expOpts.quote_char ?? '"',
+        escape_char: expOpts.escape_char || "",
+        include_header: expOpts.include_header !== false,
+        null_token: expOpts.null_token ?? "",
+        line_ending: expOpts.line_ending || "lf",
+        compression: expOpts.compression || "none",
+        split_rows: Number(expOpts.split_rows || 0),
+        overwrite_policy: expOpts.overwrite_policy || "rename",
+      };
+      const planTables = Array.isArray(plan.tables) ? plan.tables : [];
+      const firstSql = planTables.find((t) => String(t.source_sql || t.csv_options?.source_sql || "").trim());
+      if (firstSql) {
+        this.csvExportSourceMode = "sql";
+        this.csvExportSql = String(firstSql.source_sql || firstSql.csv_options?.source_sql || "");
+        this.csvExportOptions.output_filename = String(
+          firstSql.output_filename || firstSql.csv_options?.output_filename || this.csvExportOptions.output_filename || ""
+        );
+        this.selectedTables = [];
+        const key = firstSql.src_schema
+          ? `${firstSql.src_schema}.${firstSql.src_table || "custom_sql"}`
+          : firstSql.src_table || "custom_sql";
+        this.tableOverrides.set(key, {
+          source_sql: this.csvExportSql,
+          row_limit: Number(firstSql.row_limit || firstSql.csv_options?.row_limit || 0),
+          output_filename: this.csvExportOptions.output_filename,
+          column_mappings: Array.isArray(firstSql.column_mappings) ? firstSql.column_mappings : [],
+        });
+      } else {
+        this.csvExportSourceMode = "tables";
+        this.csvExportSql = "";
+        const nextTables = [];
+        for (const t of planTables) {
+          const sch = t.src_schema || "main";
+          const tbl = t.src_table;
+          if (!tbl) continue;
+          nextTables.push({ schema_name: sch, table_name: tbl });
+          this.tableOverrides.set(`${sch}.${tbl}`, {
+            where_sql: t.where_sql || "",
+            row_limit: Number(t.row_limit || t.csv_options?.row_limit || 0),
+            output_filename: String(t.output_filename || t.csv_options?.output_filename || ""),
+            column_mappings: Array.isArray(t.column_mappings) ? t.column_mappings : [],
+          });
+        }
+        this.selectedTables = nextTables;
+        if (this.srcConnId) {
+          this.hooks.onSyncTreeSelection?.(this.srcConnId, this.selectedTables, { switchConn: true });
+        }
+      }
+      this.csvExportActiveTabIdx = 0;
+      this.csvExportColSearch = "";
+      this.preflightData = null;
+      this.hooks.onModeChanged?.("csv_export");
+      this.hooks.onCsvExportSourceModeChanged?.(this.csvExportSourceMode);
       this.runPreflightAndProceed();
       return;
     }
@@ -595,10 +754,11 @@ export class WizardView {
       const tbl = t.src_table;
       if (!tbl) continue;
       nextTables.push({ schema_name: sch, table_name: tbl });
-      this.tableOverrides.set(`${sch}.${tbl}`, {
+      const planOv = {
         tgt_schema: t.tgt_schema || "",
         tgt_table: t.tgt_table || "",
         write_mode: t.write_mode && t.write_mode !== this.writeMode ? t.write_mode : "",
+        upsert_conflict_mode: t.upsert_conflict_mode || "",
         where_sql: t.where_sql || "",
         delete_where_sql: t.delete_where_sql || t.tgt_where_sql || "",
         tgt_where_sql: t.tgt_where_sql || t.delete_where_sql || "",
@@ -606,7 +766,6 @@ export class WizardView {
         shard_column: t.shard_column || "",
         shard_count: Number(t.shard_count || 0),
         custom_predicates: Array.isArray(t.custom_predicates) ? t.custom_predicates : [],
-        key_columns: Array.isArray(t.key_columns) ? t.key_columns : [],
         column_mappings: Array.isArray(t.column_mappings) ? t.column_mappings : [],
         derived_columns: Array.isArray(t.derived_columns) ? t.derived_columns : [],
         reconcile_columns: Array.isArray(t.reconcile_columns) ? t.reconcile_columns : [],
@@ -615,7 +774,11 @@ export class WizardView {
         compare_table_key: t.compare_table_key || "",
         compare_link_id: t.compare_link_id || "",
         compare_reversed: Boolean(t.compare_reversed),
-      });
+      };
+      if (Array.isArray(t.key_columns) && t.key_columns.length) {
+        planOv.key_columns = t.key_columns;
+      }
+      this.tableOverrides.set(`${sch}.${tbl}`, planOv);
     }
     this.selectedTables = nextTables;
     this.preflightData = null;
@@ -640,8 +803,10 @@ export class WizardView {
         const effTgtSchema = ov.tgt_schema || it.tgt_schema || pfT?.tgt_schema || "";
         const effTgtTable =
           ov.tgt_table || it.tgt_table || pfT?.tgt_table || it.csv_info?.suggested_table_name || "";
-        const effTgtWhere =
-          ov.tgt_where_sql || ov.delete_where_sql || pfT?.tgt_where_sql || pfT?.delete_where_sql || "";
+        const hasExplicitTgtWhere = ov.delete_where_sql !== undefined || ov.tgt_where_sql !== undefined;
+        const effTgtWhere = hasExplicitTgtWhere
+          ? String(ov.delete_where_sql ?? ov.tgt_where_sql ?? "")
+          : String(pfT?.delete_where_sql || pfT?.tgt_where_sql || "");
         const csvOpts = { ...(it.csv_options || {}), ...(ov.csv_options || {}), file_path: it.file_path.trim() };
         return {
           src_schema: "csv",
@@ -649,15 +814,16 @@ export class WizardView {
           tgt_schema: effTgtSchema,
           tgt_table: effTgtTable,
           write_mode: ov.write_mode || this.writeMode,
+          upsert_conflict_mode:
+            ov.upsert_conflict_mode || this.advanced.upsert_conflict_mode || pfT?.upsert_conflict_mode || "update",
           where_sql: "",
-          delete_where_sql: ov.delete_where_sql || effTgtWhere,
+          delete_where_sql: effTgtWhere,
           tgt_where_sql: effTgtWhere,
           shard_strategy: "auto",
           shard_column: "",
           shard_count: 0,
           custom_predicates: [],
-          key_columns:
-            Array.isArray(ov.key_columns) && ov.key_columns.length ? ov.key_columns : pfT?.key_columns || [],
+          key_columns: Array.isArray(ov.key_columns) ? ov.key_columns : pfT?.key_columns || [],
           column_mappings:
             Array.isArray(ov.column_mappings) && ov.column_mappings.length
               ? ov.column_mappings
@@ -690,6 +856,93 @@ export class WizardView {
       };
     }
 
+    if (this.jobMode === "csv_export") {
+      const expOpts = {
+        output_mode: this.csvExportOutputMode,
+        output_path: this.csvExportOutputMode === "local" ? String(this.csvExportOptions.output_path || "").trim() : "",
+        filename_template: this.csvExportOptions.filename_template || "{table}.csv",
+        encoding: this.csvExportOptions.encoding || "utf-8-bom",
+        delimiter: this.csvExportOptions.delimiter ?? ",",
+        quote_char: this.csvExportOptions.quote_char ?? '"',
+        escape_char: this.csvExportOptions.escape_char || "",
+        include_header: this.csvExportOptions.include_header !== false,
+        null_token: this.csvExportOptions.null_token ?? "",
+        line_ending: this.csvExportOptions.line_ending || "lf",
+        compression: this.csvExportOptions.compression || "none",
+        split_rows: Number(this.csvExportOptions.split_rows || 0),
+        overwrite_policy: this.csvExportOptions.overwrite_policy || "rename",
+      };
+      const isSql = this.csvExportSourceMode === "sql";
+      let tables = [];
+      if (isSql) {
+        const pfFirst = (this.preflightData?.tables || [])[0] || null;
+        const key = pfFirst?.table_key || "custom_sql";
+        const ov = this.tableOverrides.get(key) || this.tableOverrides.get("custom_sql") || {};
+        const outFile =
+          ov.output_filename ||
+          this.csvExportOptions.output_filename ||
+          pfFirst?.output_filename ||
+          suggestExportFilename("query_export", expOpts.compression);
+        tables = [
+          {
+            src_schema: pfFirst?.src_schema || "",
+            src_table: pfFirst?.src_table || "custom_sql",
+            tgt_schema: "",
+            tgt_table: outFile,
+            source_sql: this.csvExportSql.trim(),
+            where_sql: "",
+            row_limit: Number(ov.row_limit ?? pfFirst?.row_limit ?? 0),
+            output_filename: outFile,
+            column_mappings:
+              Array.isArray(ov.column_mappings) && ov.column_mappings.length
+                ? ov.column_mappings
+                : pfFirst?.column_mappings || [],
+          },
+        ];
+      } else {
+        const single = this.selectedTables.length === 1;
+        tables = this.selectedTables.map((t) => {
+          const key = `${t.schema_name || "main"}.${t.table_name}`;
+          const ov = this.tableOverrides.get(key) || {};
+          const pfT = pfByKey.get(key) || null;
+          const outFile =
+            ov.output_filename ||
+            (single ? this.csvExportOptions.output_filename : "") ||
+            pfT?.output_filename ||
+            "";
+          return {
+            src_schema: t.schema_name || "main",
+            src_table: t.table_name,
+            tgt_schema: "",
+            tgt_table: outFile || t.table_name,
+            source_sql: "",
+            where_sql: ov.where_sql ?? pfT?.where_sql ?? "",
+            row_limit: Number(ov.row_limit ?? pfT?.row_limit ?? 0),
+            output_filename: outFile,
+            column_mappings:
+              Array.isArray(ov.column_mappings) && ov.column_mappings.length
+                ? ov.column_mappings
+                : pfT?.column_mappings || [],
+          };
+        });
+      }
+      return {
+        job_mode: "csv_export",
+        source_mode: isSql ? "sql" : "tables",
+        source_sql: isSql ? this.csvExportSql.trim() : "",
+        src_conn_id: this.srcConnId,
+        tgt_conn_id: "",
+        archive_path: "",
+        archive_compression: "none",
+        write_mode: "append",
+        perf_preset: this.perfPreset,
+        variables: { ...this.extraVariables, biz_date: this.bizDate },
+        advanced: this.advanced,
+        csv_export_options: expOpts,
+        tables,
+      };
+    }
+
     const sameConn = this.jobMode === "db2db" && this.srcConnId && this.srcConnId === this.tgtConnId;
     const srcTables =
       this.jobMode === "restore" && this.archiveInfo?.tables?.length
@@ -704,15 +957,21 @@ export class WizardView {
       const defaultTgt = sameConn ? `${t.table_name}_mig` : "";
       const effTgtSchema = ov.tgt_schema || pfT?.tgt_schema || "";
       const effTgtTable = ov.tgt_table || pfT?.tgt_table || defaultTgt;
-      const effTgtWhere = ov.tgt_where_sql || ov.delete_where_sql || pfT?.tgt_where_sql || pfT?.delete_where_sql || "";
+      const effWhereSql = ov.where_sql !== undefined ? String(ov.where_sql || "") : String(pfT?.where_sql || "");
+      const hasExplicitTgtWhere = ov.delete_where_sql !== undefined || ov.tgt_where_sql !== undefined;
+      const effTgtWhere = hasExplicitTgtWhere
+        ? String(ov.delete_where_sql ?? ov.tgt_where_sql ?? "")
+        : String(pfT?.delete_where_sql || pfT?.tgt_where_sql || "");
       return {
         src_schema: t.schema_name || "main",
         src_table: t.table_name,
         tgt_schema: effTgtSchema,
         tgt_table: effTgtTable,
         write_mode: ov.write_mode || this.writeMode,
-        where_sql: ov.where_sql || pfT?.where_sql || "",
-        delete_where_sql: ov.delete_where_sql || effTgtWhere,
+        upsert_conflict_mode:
+          ov.upsert_conflict_mode || this.advanced.upsert_conflict_mode || pfT?.upsert_conflict_mode || "update",
+        where_sql: effWhereSql,
+        delete_where_sql: effTgtWhere,
         tgt_where_sql: effTgtWhere,
         shard_strategy: ov.shard_strategy || pfT?.shard_strategy || "auto",
         shard_column: ov.shard_column || pfT?.shard_column || "",
@@ -721,8 +980,7 @@ export class WizardView {
           Array.isArray(ov.custom_predicates) && ov.custom_predicates.length
             ? ov.custom_predicates
             : pfT?.custom_predicates || [],
-        key_columns:
-          Array.isArray(ov.key_columns) && ov.key_columns.length ? ov.key_columns : pfT?.key_columns || [],
+        key_columns: Array.isArray(ov.key_columns) ? ov.key_columns : pfT?.key_columns || [],
         column_mappings:
           Array.isArray(ov.column_mappings) && ov.column_mappings.length
             ? ov.column_mappings
@@ -800,7 +1058,10 @@ export class WizardView {
       } else if (this.step === 2) {
         const activeEl = document.activeElement;
         const editingInput = Boolean(
-          silentRefresh && activeEl && this.stage.contains(activeEl) && activeEl.tagName === "INPUT"
+          silentRefresh &&
+            activeEl &&
+            this.stage.contains(activeEl) &&
+            ["INPUT", "SELECT", "TEXTAREA"].includes(activeEl.tagName)
         );
         if (!editingInput) {
           this.render();
@@ -829,13 +1090,40 @@ export class WizardView {
 
   async _confirmAndStartJob() {
     if (this.startingJob) return;
+
+    // 写入策略前置门禁校验：主键合并必选合并键、按条件先删后写禁止空删全表
+    if (!["export", "csv_export"].includes(this.jobMode)) {
+      const pfTables = this.preflightData?.tables || [];
+      if (this.writeMode === "upsert") {
+        const missingKeyTbl = pfTables.find((t) => getEffectiveTableKeys(this, t).length === 0);
+        if (missingKeyTbl) {
+          const name = missingKeyTbl.tgt_table || missingKeyTbl.src_table || missingKeyTbl.table_key;
+          Toast.error(`表「${name}」尚未设置合并依据键，请先在「目标写入策略」中选择至少 1 列`);
+          return;
+        }
+      }
+      if (this.writeMode === "delete_insert") {
+        const emptyDelTbl = pfTables.find(
+          (t) => !getEffectiveTableDeleteWhere(this, t, { jobMode: this.jobMode })
+        );
+        if (emptyDelTbl) {
+          const name = emptyDelTbl.tgt_table || emptyDelTbl.src_table || emptyDelTbl.table_key;
+          Toast.error(`表「${name}」未设置目标删除条件（禁止空删全表），请先补充条件或改用「清表重灌」`);
+          return;
+        }
+      }
+    }
+
     const tgt = this._getConn(this.tgtConnId);
     const destructive =
-      this.jobMode !== "export" && ["truncate", "recreate", "delete_insert"].includes(this.writeMode);
+      !["export", "csv_export"].includes(this.jobMode) &&
+      ["truncate", "recreate", "delete_insert"].includes(this.writeMode);
     if (destructive) {
+      const wmLabel =
+        (this.hooks.getWriteModes?.() || []).find((m) => m.id === this.writeMode)?.label || this.writeMode;
       const ok = await Modal.confirm({
         title: "确认写入变更",
-        message: `目标数据源「${tgt?.name || this.tgtConnId}」将执行「${this.writeMode}」写入策略（含自动审计存证，断点续跑时自动禁清表）。确认开始？`,
+        message: `目标数据源「${tgt?.name || this.tgtConnId}」将执行「${wmLabel}」写入策略（含自动审计存证，断点续跑时自动禁清表）。确认开始？`,
         confirmText: "确认并开始",
         danger: tgt?.env_tier === "PROD" || this.writeMode === "recreate",
       });
@@ -862,6 +1150,9 @@ export class WizardView {
   _handleLiveSnapshot(snap) {
     if (!snap) return;
     this.jobSnap = snap;
+    if (snap.job_mode) {
+      this.jobMode = snap.job_mode;
+    }
     if (typeof snap.elapsed_ms === "number" && snap.elapsed_ms >= 0) {
       this._elapsedAnchor = performance.now() - snap.elapsed_ms;
     }
@@ -987,6 +1278,12 @@ export class WizardView {
   render() {
     this._pRefs = null;
     this._preflightElapsedEl = null;
+    this._step1NextBtn = null;
+    this._step1HintEl = null;
+    this.stage.classList.toggle(
+      "dm-stage-cockpit",
+      this.step === 2 && ["csv_import", "csv_export"].includes(this.jobMode)
+    );
     clearEl(this.stage);
     this.stage.appendChild(this._renderStepper());
     if (this.step === 1) this._renderStep1();
@@ -996,12 +1293,27 @@ export class WizardView {
   }
 
   _renderStepper() {
-    const steps = [
-      [1, "选定对象"],
-      [2, "体检与映射"],
-      [3, "执行进度"],
-      [4, "完成回执"],
-    ];
+    const steps =
+      this.jobMode === "csv_import"
+        ? [
+            [1, "选文件与目标"],
+            [2, "列映射与核对"],
+            [3, "写入进度"],
+            [4, "导入回执"],
+          ]
+        : this.jobMode === "csv_export"
+        ? [
+            [1, "选数据与输出"],
+            [2, "列筛选与核对"],
+            [3, "导出进度"],
+            [4, "导出回执"],
+          ]
+        : [
+            [1, "选定对象"],
+            [2, "体检与映射"],
+            [3, "执行进度"],
+            [4, "完成回执"],
+          ];
     const bar = el("div", { className: "dm-stepper" });
     steps.forEach(([num, label], idx) => {
       const isCur = this.step === num;
@@ -1037,15 +1349,16 @@ export class WizardView {
     const conns = this.hooks.getConnections() || [];
     const srcConn = this._getConn(this.srcConnId);
     const tgtConn = this._getConn(this.tgtConnId);
-    const tgtLocked = this.jobMode !== "export" && Boolean(tgtConn?.write_locked);
+    const tgtLocked = !["export", "csv_export"].includes(this.jobMode) && Boolean(tgtConn?.write_locked);
 
     const modeSeg = el(
       "div",
       { className: "dm-seg" },
       [
-        ["db2db", "库到库同步"],
+        ["db2db", "跨库同步"],
         ["csv_import", "CSV 导入"],
-        ["export", "导出本地归档"],
+        ["csv_export", "CSV 导出"],
+        ["export", "归档导出"],
         ["restore", "归档还原"],
       ].map(([id, label]) =>
         el("button", {
@@ -1073,8 +1386,16 @@ export class WizardView {
     const countText =
       this.jobMode === "csv_import"
         ? validCsvItems.length
-          ? `${validCsvItems.length} 个 CSV${csvTotalRows ? ` · 约 ${fmtRows(csvTotalRows)} 行` : ""}`
-          : "选择本地 CSV 文件"
+          ? `${validCsvItems.length} 个文件${csvTotalRows ? ` · 约 ${fmtRows(csvTotalRows)} 行` : ""}`
+          : ""
+        : this.jobMode === "csv_export"
+        ? this.csvExportSourceMode === "sql"
+          ? this.csvExportSqlPreview
+            ? `SQL · ${(this.csvExportSqlPreview.columns || []).length} 列`
+            : ""
+          : this.selectedTables.length
+          ? `已选 ${this.selectedTables.length} 张表`
+          : ""
         : this.jobMode === "restore"
         ? this.archiveInfo
           ? `归档含 ${this.archiveInfo.tables?.length || 0} 张表`
@@ -1101,293 +1422,25 @@ export class WizardView {
         })
       );
     }
-    topRightBar.appendChild(el("span", { className: "dm-tag dm-tag-info tnum", text: countText }));
+    if (countText) {
+      topRightBar.appendChild(el("span", { className: "dm-tag dm-tag-info tnum", text: countText }));
+    }
 
     this.stage.appendChild(el("div", { className: "dm-flex-between" }, modeSeg, topRightBar));
 
-    const cardA = el("div", { className: "dm-card dm-end-card" });
+    let cardA;
+    let cardB;
     if (this.jobMode === "csv_import") {
-      if (this.tgtConnId && this.csvTargetCatalogConnId !== this.tgtConnId) {
-        this._fetchCsvTargetCatalog(this.tgtConnId);
-      }
-      const item = this._ensureCsvItems();
-      const info = item.csv_info;
-      const isManagedToken = String(item.file_path || "").startsWith("@csv_upload:");
-      cardA.classList.add("dm-csv-dropzone");
-      if (this.csvDragOver) cardA.classList.add("is-dragover");
-      cardA.addEventListener("dragover", (e) => {
-        e.preventDefault();
-        if (!this.csvDragOver) {
-          this.csvDragOver = true;
-          cardA.classList.add("is-dragover");
-        }
-      });
-      cardA.addEventListener("dragleave", (e) => {
-        if (!cardA.contains(e.relatedTarget)) {
-          this.csvDragOver = false;
-          cardA.classList.remove("is-dragover");
-        }
-      });
-      cardA.addEventListener("drop", (e) => {
-        e.preventDefault();
-        this.csvDragOver = false;
-        cardA.classList.remove("is-dragover");
-        const dropped = e.dataTransfer?.files?.[0];
-        if (dropped) {
-          this._handleCsvUploadFile(item, dropped);
-        }
-      });
-
-      const pathInp = el("input", {
-        type: "text",
-        className: "mac-input mono",
-        placeholder: "选择或粘贴本机 CSV / GZ / ZST 路径（大文件零拷贝直读）",
-        value: isManagedToken ? item.display_name || "已上传文件" : item.file_path,
-        readOnly: isManagedToken,
-        style: { flex: "1", minWidth: "160px", fontSize: "12px" },
-        onInput: (e) => {
-          item.file_path = e.target.value;
-          item.csv_info = null;
-          this.preflightData = null;
-        },
-        onKeydown: (e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            this._inspectCsvItem(item);
-          }
-        },
-      });
-
-      const browseBtn = el("button", {
-        type: "button",
-        className: "mac-btn",
-        disabled: this.csvBusy,
-        style: { padding: "5px 10px", fontSize: "12px" },
-        text: this.csvBusy && this.csvUploadPct > 0 ? `上传 ${this.csvUploadPct}%` : "选择文件",
-        title: "调用系统文件对话框零拷贝直读超大 CSV",
-        onClick: () => this._handleCsvBrowse(item),
-      });
-
-      const uploadBtn = el("button", {
-        type: "button",
-        className: "mac-btn",
-        disabled: this.csvBusy,
-        style: { padding: "5px 9px", fontSize: "12px" },
-        text: "上传",
-        title: "拖拽或从浏览器上传文件（≤2 GB）",
-        onClick: () => this._handleCsvUploadPick(item),
-      });
-
-      const inspectBtn =
-        !isManagedToken && item.file_path.trim() && !info
-          ? el("button", {
-              type: "button",
-              className: "mac-btn mac-btn-primary",
-              disabled: this.csvBusy,
-              style: { padding: "5px 10px", fontSize: "12px" },
-              text: this.csvBusy ? "解析中..." : "解析",
-              onClick: () => this._inspectCsvItem(item),
-            })
-          : null;
-
-      cardA.append(
-        el(
-          "div",
-          { className: "dm-flex-between" },
-          el("span", { className: "dm-muted", text: "来源 CSV 文件" }),
-          el(
-            "div",
-            { className: "dm-flex-row", style: { gap: "6px" } },
-            info
-              ? el("span", {
-                  className: "dm-tag dm-tag-ok tnum",
-                  text: `${fmtBytes(info.file_size_bytes)} · ${info.column_count} 列`,
-                })
-              : el("span", { className: "dm-tag dm-tag-muted", text: "支持拖放 / GZ / ZST" }),
-            this.csvItems.length > 1 || info
-              ? el("button", {
-                  type: "button",
-                  className: "mac-btn",
-                  style: { padding: "2px 8px", fontSize: "11px" },
-                  text: "+ 添加",
-                  title: "添加更多 CSV 批量导入",
-                  onClick: () => {
-                    const nxt = this._newCsvItem();
-                    nxt.tgt_schema = item.tgt_schema || "";
-                    this.csvItems.push(nxt);
-                    this.csvActiveIdx = this.csvItems.length - 1;
-                    this.render();
-                  },
-                })
-              : null
-          )
-        )
-      );
-      if (this.csvItems.length > 1) {
-        cardA.appendChild(
-          el(
-            "div",
-            { className: "dm-chips" },
-            this.csvItems.map((ci, idx) =>
-              el(
-                "span",
-                {
-                  className: "dm-chip mono",
-                  style: {
-                    cursor: "pointer",
-                    borderColor: idx === this.csvActiveIdx ? "var(--os-accent)" : "",
-                    color: idx === this.csvActiveIdx ? "var(--os-accent)" : "",
-                  },
-                  onClick: () => {
-                    this.csvActiveIdx = idx;
-                    this.render();
-                  },
-                },
-                el("span", { text: ci.display_name || `文件 ${idx + 1}` }),
-                el("button", {
-                  type: "button",
-                  className: "dm-chip-x",
-                  text: "×",
-                  onClick: (e) => {
-                    e.stopPropagation();
-                    this.csvItems.splice(idx, 1);
-                    this.csvActiveIdx = Math.max(0, Math.min(this.csvActiveIdx, this.csvItems.length - 1));
-                    this.preflightData = null;
-                    this.render();
-                  },
-                })
-              )
-            )
-          )
-        );
-      }
-      cardA.appendChild(el("div", { className: "dm-flex-row", style: { gap: "6px" } }, pathInp, browseBtn, uploadBtn, inspectBtn));
-
-      if (info) {
-        const metaTxt = `约 ${fmtRows(info.estimated_rows)} 行 · ${String(info.encoding || "utf-8").toUpperCase()} · ${
-          info.delimiter_label || info.delimiter
-        }${info.compression && info.compression !== "none" ? ` · ${String(info.compression).toUpperCase()}` : ""}`;
-        cardA.appendChild(
-          el(
-            "div",
-            { className: "dm-csv-meta-strip" },
-            el("span", { className: "dm-muted tnum", text: metaTxt }),
-            el(
-              "div",
-              { className: "dm-flex-row", style: { gap: "6px" } },
-              el("button", {
-                type: "button",
-                className: "mac-btn",
-                style: { padding: "3px 9px", fontSize: "11.5px" },
-                text: "预览",
-                onClick: () => openCsvPreviewSheet({ csvInfo: info }),
-              }),
-              el("button", {
-                type: "button",
-                className: `mac-btn ${item.formatOpen ? "is-active-soft" : ""}`.trim(),
-                style: { padding: "3px 9px", fontSize: "11.5px" },
-                text: item.formatOpen ? "收起格式" : "格式",
-                onClick: () => {
-                  item.formatOpen = !item.formatOpen;
-                  this.render();
-                },
-              })
-            )
-          )
-        );
-      }
-
-      if (item.formatOpen && info) {
-        const opts = item.csv_options;
-        const encSel = el(
-          "select",
-          {
-            className: "mac-input mono",
-            style: { padding: "3px 6px", fontSize: "11.5px", width: "106px" },
-            onChange: (e) => {
-              opts.encoding = e.target.value;
-              this._inspectCsvItem(item, { silent: true });
-            },
-          },
-          [
-            ["auto", "自动识别"],
-            ["utf-8", "UTF-8"],
-            ["utf-8-sig", "UTF-8 BOM"],
-            ["gb18030", "GB18030/GBK"],
-            ["utf-16le", "UTF-16LE"],
-            ["latin1", "Latin1"],
-          ].map(([v, l]) => el("option", { value: v, selected: (opts.encoding || "auto") === v, text: l }))
-        );
-        const delimSel = el(
-          "select",
-          {
-            className: "mac-input",
-            style: { padding: "3px 6px", fontSize: "11.5px", width: "106px" },
-            onChange: (e) => {
-              opts.delimiter = e.target.value;
-              this._inspectCsvItem(item, { silent: true });
-            },
-          },
-          [
-            ["auto", "自动识别"],
-            [",", "逗号 (,)"],
-            ["\t", "制表符 (Tab)"],
-            ["|", "竖线 (|)"],
-            [";", "分号 (;)"],
-            ["\x01", "Hive \\x01"],
-          ].map(([v, l]) => el("option", { value: v, selected: (opts.delimiter || "auto") === v, text: l }))
-        );
-        const hdrOn = opts.has_header !== null && opts.has_header !== undefined ? Boolean(opts.has_header) : Boolean(info.has_header);
-        const hdrSw = el("button", {
-          type: "button",
-          className: `dm-switch ${hdrOn ? "is-on" : ""}`,
-          onClick: () => {
-            opts.has_header = !hdrOn;
-            this._inspectCsvItem(item, { silent: true });
-          },
-        });
-        const emptyNullSw = el("button", {
-          type: "button",
-          className: `dm-switch ${opts.empty_as_null !== false ? "is-on" : ""}`,
-          onClick: () => {
-            opts.empty_as_null = opts.empty_as_null === false;
-            this._inspectCsvItem(item, { silent: true });
-          },
-        });
-        const trimSw = el("button", {
-          type: "button",
-          className: `dm-switch ${opts.trim_whitespace ? "is-on" : ""}`,
-          onClick: () => {
-            opts.trim_whitespace = !opts.trim_whitespace;
-            this._inspectCsvItem(item, { silent: true });
-          },
-        });
-        const skipInp = el("input", {
-          type: "number",
-          min: "0",
-          max: "1000",
-          className: "mac-input mono tnum",
-          value: String(opts.skip_rows || 0),
-          style: { width: "68px", padding: "3px 6px", fontSize: "11.5px", textAlign: "center" },
-          onChange: (e) => {
-            opts.skip_rows = Math.max(0, Number(e.target.value || 0));
-            this._inspectCsvItem(item, { silent: true });
-          },
-        });
-        cardA.appendChild(
-          el(
-            "div",
-            { className: "dm-csv-fmt-grid" },
-            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "字符编码" }), encSel),
-            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "列分隔符" }), delimSel),
-            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "首行为列名" }), hdrSw),
-            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "跳过前置行" }), skipInp),
-            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "空串转 NULL" }), emptyNullSw),
-            el("div", { className: "dm-csv-fmt-field" }, el("span", { className: "dm-muted", text: "去首尾空格" }), trimSw)
-          )
-        );
-      }
-    } else if (this.jobMode === "restore") {
+      const pair = renderCsvImportStep1Cards(this, conns, tgtConn, tgtLocked);
+      cardA = pair.cardA;
+      cardB = pair.cardB;
+    } else if (this.jobMode === "csv_export") {
+      const pair = renderCsvExportStep1Cards(this, conns, srcConn);
+      cardA = pair.cardA;
+      cardB = pair.cardB;
+    } else {
+      cardA = el("div", { className: "dm-card dm-end-card" });
+      if (this.jobMode === "restore") {
       const arcInp = el("input", {
         type: "text",
         className: "mac-input mono",
@@ -1396,6 +1449,7 @@ export class WizardView {
         style: { width: "100%" },
         onInput: (e) => {
           this.archivePath = e.target.value;
+          this._syncStep1NextState();
         },
       });
       const inspectBtn = el("button", {
@@ -1495,8 +1549,8 @@ export class WizardView {
       );
     }
 
-    const cardB = el("div", { className: "dm-card dm-end-card" });
-    if (this.jobMode === "export") {
+      cardB = el("div", { className: "dm-card dm-end-card" });
+      if (this.jobMode === "export") {
       const dirInp = el("input", {
         type: "text",
         className: "mac-input mono",
@@ -1505,6 +1559,7 @@ export class WizardView {
         style: { width: "100%" },
         onInput: (e) => {
           this.archivePath = e.target.value;
+          this._syncStep1NextState();
         },
       });
       const compSeg = el(
@@ -1545,13 +1600,6 @@ export class WizardView {
           onChange: (e) => {
             this.tgtConnId = e.target.value;
             this.preflightData = null;
-            if (this.jobMode === "csv_import") {
-              for (const ci of this.csvItems) {
-                ci.tgt_schema = "";
-                if (ci.tgt_mode === "existing") ci.tgt_table = "";
-              }
-              this._fetchCsvTargetCatalog(this.tgtConnId);
-            }
             this.render();
           },
         },
@@ -1567,7 +1615,7 @@ export class WizardView {
         el(
           "div",
           { className: "dm-flex-between" },
-          el("span", { className: "dm-muted", text: this.jobMode === "csv_import" ? "目标表" : "目标端" }),
+          el("span", { className: "dm-muted", text: "目标端" }),
           el("span", {
             className: tgtLocked ? "dm-tag dm-tag-prod" : "dm-tag dm-tag-ok",
             text: tgtLocked ? `${tgtConn?.env_tier || "未定级"} · 写入锁定` : `${tgtConn?.env_tier || "DEV"} · 允许写入`,
@@ -1580,148 +1628,6 @@ export class WizardView {
         })
       );
 
-      if (this.jobMode === "csv_import") {
-        const item = this._ensureCsvItems();
-        const cat = this.csvTargetCatalog;
-        const schemas = cat?.schemas?.length ? [...cat.schemas] : [item.tgt_schema || tgtConn?.default_schema || "main"];
-        if (item.tgt_schema && !schemas.includes(item.tgt_schema)) schemas.unshift(item.tgt_schema);
-
-        const tgtModeSeg = el(
-          "div",
-          { className: "dm-seg" },
-          [
-            ["existing", "已有目标表"],
-            ["new", "新建目标表"],
-          ].map(([mId, mLbl]) =>
-            el("button", {
-              type: "button",
-              className: `dm-seg-btn ${item.tgt_mode === mId ? "is-active" : ""}`.trim(),
-              text: mLbl,
-              onClick: () => {
-                const prevMode = item.tgt_mode;
-                item.tgt_mode = mId;
-                if (mId === "new" && item.csv_info?.suggested_table_name) {
-                  const isExistingCatTbl = (cat?.tables || []).some(
-                    (ct) => String(ct.table_name || "").toLowerCase() === String(item.tgt_table || "").toLowerCase()
-                  );
-                  if (!item.tgt_table || (prevMode === "existing" && isExistingCatTbl)) {
-                    item.tgt_table = item.csv_info.suggested_table_name;
-                  }
-                }
-                this.preflightData = null;
-                this.render();
-              },
-            })
-          )
-        );
-        cardB.appendChild(el("div", { className: "dm-flex-between", style: { marginTop: "2px" } }, tgtModeSeg));
-
-        if (item.tgt_mode === "existing") {
-          const schSel = el(
-            "select",
-            {
-              className: "mac-input mono",
-              style: { width: "120px", padding: "4px 8px", fontSize: "12px" },
-              onChange: (e) => {
-                item.tgt_schema = e.target.value;
-                item.tgt_table = "";
-                this._fetchCsvTargetCatalog(this.tgtConnId, item.tgt_schema, this.csvTargetFilter);
-                this.render();
-              },
-            },
-            schemas.map((sn) => el("option", { value: sn, selected: sn === item.tgt_schema, text: sn }))
-          );
-
-          const wasCsvFilterFocused =
-            typeof document !== "undefined" && document.activeElement?.dataset?.csvTgtFilter === "1";
-          const filterInp = el("input", {
-            type: "text",
-            className: "mac-input",
-            placeholder: "筛选表名...",
-            value: this.csvTargetFilter,
-            dataset: { csvTgtFilter: "1" },
-            style: { width: "104px", padding: "4px 8px", fontSize: "12px" },
-            onInput: (e) => {
-              this.csvTargetFilter = e.target.value.trim().toLowerCase();
-              this.render();
-              if (this._csvCatalogDebounce) clearTimeout(this._csvCatalogDebounce);
-              if (this.csvTargetCatalogEverTruncated || this.csvTargetCatalog?.truncated) {
-                this._csvCatalogDebounce = setTimeout(() => {
-                  this._csvCatalogDebounce = null;
-                  this._fetchCsvTargetCatalog(this.tgtConnId, item.tgt_schema, this.csvTargetFilter);
-                }, 180);
-              }
-            },
-          });
-
-          const catTables = (cat?.tables || []).filter((t) => {
-            if (item.tgt_schema && String(t.schema_name || "").toLowerCase() !== item.tgt_schema.toLowerCase()) {
-              return false;
-            }
-            if (this.csvTargetFilter && !String(t.table_name || "").toLowerCase().includes(this.csvTargetFilter)) {
-              return false;
-            }
-            return true;
-          });
-          const tblOpts = catTables.map((t) => t.table_name);
-          if (item.tgt_table && !tblOpts.some((n) => n.toLowerCase() === item.tgt_table.toLowerCase())) {
-            tblOpts.unshift(item.tgt_table);
-          }
-
-          const tblSel = el(
-            "select",
-            {
-              className: "mac-input mono",
-              style: { flex: "1", minWidth: "140px", padding: "4px 8px", fontSize: "12px" },
-              onChange: (e) => {
-                item.tgt_table = e.target.value;
-                this.tableOverrides.delete(`csv.${item.display_name}`);
-                this.preflightData = null;
-                this.render();
-              },
-            },
-            tblOpts.length
-              ? [
-                  el("option", { value: "", selected: !item.tgt_table, text: "— 选择目标表 —" }),
-                  ...tblOpts.map((tn) =>
-                    el("option", {
-                      value: tn,
-                      selected: item.tgt_table && tn.toLowerCase() === item.tgt_table.toLowerCase(),
-                      text: tn,
-                    })
-                  ),
-                ]
-              : [el("option", { value: "", text: cat ? "当前 Schema 无表（可切换新建表）" : "加载目录中..." })]
-          );
-          cardB.appendChild(el("div", { className: "dm-flex-row", style: { gap: "6px" } }, schSel, filterInp, tblSel));
-          if (wasCsvFilterFocused) {
-            setTimeout(() => filterInp.focus(), 0);
-          }
-        } else {
-          const schInp = el("input", {
-            type: "text",
-            className: "mac-input mono",
-            placeholder: "Schema",
-            value: item.tgt_schema || tgtConn?.default_schema || "",
-            style: { width: "110px", padding: "4px 8px", fontSize: "12px" },
-            onInput: (e) => {
-              item.tgt_schema = e.target.value.trim();
-            },
-          });
-          const tblInp = el("input", {
-            type: "text",
-            className: "mac-input mono",
-            placeholder: "新表名（自动建表）",
-            value: item.tgt_table,
-            style: { flex: "1", minWidth: "150px", padding: "4px 8px", fontSize: "12px" },
-            onInput: (e) => {
-              item.tgt_table = e.target.value.trim();
-              this.preflightData = null;
-            },
-          });
-          cardB.appendChild(el("div", { className: "dm-flex-row", style: { gap: "6px" } }, schInp, tblInp));
-        }
-      }
       if (tgtLocked && tgtConn) {
         cardB.appendChild(
           el(
@@ -1737,6 +1643,7 @@ export class WizardView {
             })
           )
         );
+      }
       }
     }
 
@@ -1776,6 +1683,30 @@ export class WizardView {
       );
     }
 
+    const { canProceed, step1FooterHint } = this._computeStep1FooterState();
+    this._step1HintEl = el("span", { className: "dm-muted tnum", text: step1FooterHint });
+    this._step1NextBtn = el("button", {
+      type: "button",
+      className: "mac-btn mac-btn-primary",
+      disabled: !canProceed,
+      text: this.loadingPreflight
+        ? "分析中..."
+        : this.jobMode === "csv_import"
+        ? "下一步：列映射 →"
+        : this.jobMode === "csv_export"
+        ? "下一步：列筛选与核对 →"
+        : "体检并继续 →",
+      onClick: () => this.runPreflightAndProceed(),
+    });
+
+    this.stage.appendChild(el("div", { className: "dm-flex-between" }, this._step1HintEl, this._step1NextBtn));
+  }
+
+  _computeStep1FooterState() {
+    const tgtConn = this._getConn(this.tgtConnId);
+    const tgtLocked = !["export", "csv_export"].includes(this.jobMode) && Boolean(tgtConn?.write_locked);
+    const validCsvItems = (this.csvItems || []).filter((it) => String(it.file_path || "").trim());
+
     const csvReady =
       this.jobMode === "csv_import" &&
       validCsvItems.length > 0 &&
@@ -1784,40 +1715,65 @@ export class WizardView {
           Boolean(ci.file_path.trim()) &&
           Boolean(ci.tgt_table.trim() || (ci.tgt_mode === "new" && ci.csv_info?.suggested_table_name))
       );
+    const csvExportHasSource =
+      this.csvExportSourceMode === "sql"
+        ? Boolean(String(this.csvExportSql || "").trim())
+        : this.selectedTables.length > 0;
+    const csvExportHasOutput =
+      this.csvExportOutputMode === "managed" || Boolean(String(this.csvExportOptions.output_path || "").trim());
+    const csvExportReady =
+      this.jobMode === "csv_export" && Boolean(this.srcConnId) && csvExportHasSource && csvExportHasOutput;
+
     const canProceed =
       !this.loadingPreflight &&
       !this.csvBusy &&
+      !this.csvExportSqlBusy &&
       !tgtLocked &&
       (this.jobMode === "csv_import"
         ? csvReady && Boolean(this.tgtConnId)
+        : this.jobMode === "csv_export"
+        ? csvExportReady
         : (this.jobMode === "restore" && Boolean(this.archivePath.trim())) || this.selectedTables.length > 0);
 
-    this.stage.appendChild(
-      el(
-        "div",
-        { className: "dm-flex-between" },
-        el("span", {
-          className: "dm-muted",
-          text:
-            this.jobMode === "csv_import"
-              ? "华为 DWS 走并发 COPY 直灌，星环 Inceptor 走多核超向量批量写"
-              : this.jobMode === "db2db" && this.srcConnId && this.srcConnId === this.tgtConnId
-              ? "同库复制将自动为目标表添加 _mig 后缀防覆盖"
-              : "体检将自动推导跨库类型、零重叠分片与最优传输通道",
-        }),
-        el("button", {
-          type: "button",
-          className: "mac-btn mac-btn-primary",
-          disabled: !canProceed,
-          text: this.loadingPreflight
-            ? "体检分析中..."
-            : this.jobMode === "csv_import"
-            ? "下一步：列映射 →"
-            : "体检并继续 →",
-          onClick: () => this.runPreflightAndProceed(),
-        })
-      )
-    );
+    let step1FooterHint = "";
+    if (this.jobMode === "csv_import") {
+      const firstItem = validCsvItems[0];
+      if (csvReady && firstItem) {
+        const tgtName = firstItem.tgt_table || firstItem.csv_info?.suggested_table_name || "";
+        const schPrefix = firstItem.tgt_schema ? `${firstItem.tgt_schema}.` : "";
+        step1FooterHint =
+          validCsvItems.length > 1
+            ? `已就绪 ${validCsvItems.length} 个 CSV 文件 → ${tgtConn?.name || ""}`
+            : `${firstItem.display_name || "CSV"} → ${schPrefix}${tgtName}`;
+      } else {
+        step1FooterHint = "选择文件并指定目标表以继续";
+      }
+    } else if (this.jobMode === "csv_export") {
+      const fmtDesc = `${formatEncodingLabel(this.csvExportOptions.encoding)}${
+        this.csvExportOptions.compression === "gzip" ? " · Gzip" : ""
+      } · ${this.csvExportOutputMode === "local" ? "保存到本机" : "浏览器下载"}`;
+      if (this.csvExportSourceMode === "sql") {
+        step1FooterHint = this.csvExportSql.trim() ? `自定义只读 SQL → ${fmtDesc}` : "输入只读 SELECT 查询并设置导出格式";
+      } else {
+        step1FooterHint = this.selectedTables.length
+          ? `已选 ${this.selectedTables.length} 张表 → ${fmtDesc}`
+          : "在左侧目录树勾选来源表以继续";
+      }
+    } else if (this.jobMode === "db2db" && this.srcConnId && this.srcConnId === this.tgtConnId) {
+      step1FooterHint = "同库复制将自动为目标表添加 _mig 后缀防覆盖";
+    } else {
+      step1FooterHint = "体检将自动推导跨库类型、零重叠分片与最优传输通道";
+    }
+    return { canProceed, step1FooterHint };
+  }
+
+  _syncStep1NextState() {
+    if (this.step !== 1 || !this._step1NextBtn) return;
+    const { canProceed, step1FooterHint } = this._computeStep1FooterState();
+    this._step1NextBtn.disabled = !canProceed;
+    if (this._step1HintEl) {
+      this._step1HintEl.textContent = step1FooterHint;
+    }
   }
 
   // ---------- STEP 2: 体检与映射 ----------
@@ -1825,6 +1781,14 @@ export class WizardView {
     const pf = this.preflightData;
     if (!pf) {
       this.goStep(1);
+      return;
+    }
+    if (this.jobMode === "csv_import") {
+      renderCsvImportStep2(this, pf);
+      return;
+    }
+    if (this.jobMode === "csv_export") {
+      renderCsvExportStep2(this, pf);
       return;
     }
     const tables = pf.tables || [];
@@ -1850,25 +1814,6 @@ export class WizardView {
         el(
           "div",
           { className: "dm-flex-row" },
-          el("button", {
-            type: "button",
-            className: "mac-btn",
-            disabled: this.startingJob || this.loadingPreflightVisible,
-            text: "高级调优",
-            onClick: () =>
-              openAdvancedSheet({
-                advanced: { ...pf.perf_config, ...this.advanced },
-                onSave: (nextAdv) => {
-                  this.advanced = nextAdv;
-                  this.preflightData = {
-                    ...pf,
-                    perf_config: { ...pf.perf_config, ...nextAdv },
-                  };
-                  this.render();
-                  this.runPreflightAndProceed({ silentRefresh: true });
-                },
-              }),
-          }),
           el("button", {
             type: "button",
             className: "mac-btn",
@@ -1957,24 +1902,13 @@ export class WizardView {
       if (t.mask_count > 0) {
         rightParts.push(el("span", { className: "dm-tag dm-tag-info tnum", text: `脱敏 ${t.mask_count} 列` }));
       }
-      if (this.jobMode === "csv_import" && t.csv_info) {
-        rightParts.push(
-          el("button", {
-            type: "button",
-            className: "mac-btn",
-            style: { padding: "4px 9px", fontSize: "12px" },
-            text: "预览",
-            onClick: () => openCsvPreviewSheet({ csvInfo: t.csv_info }),
-          })
-        );
-      }
       rightParts.push(
         diagTag,
         el("button", {
           type: "button",
           className: "mac-btn",
           style: { padding: "4px 10px", fontSize: "12px" },
-          text: this.jobMode === "csv_import" ? (tables.length === 1 ? "更多设置 ›" : "列映射 ›") : "映射与切片 ›",
+          text: "映射与切片 ›",
           onClick: () =>
             openMappingSheet({
               tablePlan: t,
@@ -1984,6 +1918,7 @@ export class WizardView {
               maskRules: this.hooks.getMaskRules(),
               onSave: (ov) => {
                 this.tableOverrides.set(t.table_key, { ...(this.tableOverrides.get(t.table_key) || {}), ...ov });
+                clearTableStrategyDraft(this, t.table_key);
                 this.runPreflightAndProceed();
               },
             }),
@@ -2015,6 +1950,44 @@ export class WizardView {
             })
           : null;
 
+      const effWhere = getEffectiveTableWhere(this, t);
+      const effDel = getEffectiveTableDeleteWhere(this, t, { jobMode: this.jobMode });
+      const effKeys = getEffectiveTableKeys(this, t);
+      const truncateEcho = (txt, maxLen = 30) => (txt.length > maxLen ? `${txt.slice(0, maxLen)}…` : txt);
+
+      const echoChips = [];
+      if (effWhere) {
+        echoChips.push(
+          el("span", {
+            className: "dm-tag dm-tag-info mono dm-echo-chip",
+            title: `源表筛选：${effWhere}`,
+            text: `筛选: ${truncateEcho(effWhere)}`,
+          })
+        );
+      }
+      if (this.jobMode !== "export" && this.writeMode === "delete_insert") {
+        echoChips.push(
+          effDel
+            ? el("span", {
+                className: "dm-tag dm-tag-uat mono dm-echo-chip",
+                title: `目标删除条件：${effDel}`,
+                text: `删旧: ${truncateEcho(effDel)}`,
+              })
+            : el("span", { className: "dm-tag dm-tag-prod", text: "未设删除条件" })
+        );
+      }
+      if (this.jobMode !== "export" && this.writeMode === "upsert") {
+        echoChips.push(
+          effKeys.length
+            ? el("span", {
+                className: "dm-tag dm-tag-ok mono dm-echo-chip",
+                title: `合并依据键：${effKeys.join(", ")}`,
+                text: `合并键: ${truncateEcho(effKeys.join(", "), 24)}`,
+              })
+            : el("span", { className: "dm-tag dm-tag-prod", text: "未设合并键" })
+        );
+      }
+
       listCard.appendChild(
         el(
           "div",
@@ -2043,7 +2016,8 @@ export class WizardView {
               el("span", {
                 className: (t.shards?.length || 0) > 1 ? "dm-tag dm-tag-info" : "dm-tag dm-tag-muted",
                 text: t.shard_strategy_label || "单流",
-              })
+              }),
+              ...echoChips
             )
           ),
           el("div", { className: "dm-flex-row" }, ...rightParts)
@@ -2052,106 +2026,11 @@ export class WizardView {
     }
     this.stage.appendChild(listCard);
 
-    // 单文件 CSV 导入模式：在第 2 步直接呈现苹果风格内联交互列映射卡片（无需额外点开弹窗即可一键映射）
-    if (this.jobMode === "csv_import" && tables.length === 1) {
-      this.stage.appendChild(this._renderInlineCsvMappingCard(tables[0]));
-    }
-
     if (this.jobMode !== "export") {
-      const writeModes = this.hooks.getWriteModes();
-      const wmSeg = el(
-        "div",
-        { className: "dm-seg" },
-        writeModes.map((m) =>
-          el("button", {
-            type: "button",
-            className: `dm-seg-btn ${this.writeMode === m.id ? "is-active" : ""}`.trim(),
-            text: m.label,
-            onClick: () => {
-              // 0ms 即时切换，同步刷新表级策略覆盖（防止编辑方案时旧表级 write_mode 锁死全局策略！）
-              this.writeMode = m.id;
-              for (const ov of this.tableOverrides.values()) {
-                if (ov && ov.write_mode) ov.write_mode = "";
-              }
-              this.render();
-            },
-          })
-        )
-      );
-      const wmCard = el(
-        "div",
-        { className: "dm-card dm-card-pad", style: { display: "flex", flexDirection: "column", gap: "10px" } },
-        el("div", { className: "dm-flex-between" }, el("span", { className: "dm-muted", text: "目标写入策略" }), wmSeg)
-      );
-      const hasBizDateExpr = tables.some((t) =>
-        (t.derived_columns || []).some((d) => String(d.expr || "").includes("${biz_date}"))
-      );
-      if (this.writeMode === "delete_insert" || hasBizDateExpr) {
-        wmCard.appendChild(
-          el(
-            "div",
-            { className: "dm-flex-between", style: { paddingTop: "8px", borderTop: "1px solid var(--os-border)" } },
-            el("span", { className: "dm-muted mono", text: "业务日期变量 ${biz_date}" }),
-            el("input", {
-              type: "text",
-              className: "mac-input mono tnum",
-              value: this.bizDate,
-              style: { width: "130px", textAlign: "center" },
-              onInput: (e) => {
-                this.bizDate = e.target.value;
-              },
-            })
-          )
-        );
-      } else if (this.writeMode === "upsert") {
-        wmCard.appendChild(
-          el("div", {
-            className: "dm-muted",
-            text: "高速临时表批量灌入后执行服务端单句 MERGE / ON CONFLICT，绝不逐行 UPDATE。",
-          })
-        );
-      }
-      this.stage.appendChild(wmCard);
+      this.stage.appendChild(renderStrategyHeroCard(this, pf, { jobMode: this.jobMode }));
     }
 
-    const presets = this.hooks.getPresets() || [];
-    const pGrid = el(
-      "div",
-      { className: "dm-preset-grid" },
-      presets.map((p) => {
-        const selected = this.perfPreset === p.id;
-        return el(
-          "button",
-          {
-            type: "button",
-            className: `dm-preset-card ${selected ? "is-selected" : ""}`.trim(),
-            onClick: () => {
-              // 0ms 即时切换预设并在后台静默重算分片（绝不冻结界面！）
-              this.perfPreset = p.id;
-              this.advanced = {};
-              if (this.preflightData) {
-                this.preflightData = { ...this.preflightData, perf_config: { ...this.preflightData.perf_config, ...p } };
-              }
-              this.render();
-              this.runPreflightAndProceed({ silentRefresh: true });
-            },
-          },
-          el(
-            "div",
-            { className: "dm-flex-between" },
-            el("span", { className: "dm-title-sm", text: p.name }),
-            el("span", { className: selected ? "dm-tag dm-tag-info" : "dm-tag dm-tag-muted", text: p.tag })
-          ),
-          el("div", {
-            className: "tnum",
-            style: { fontSize: "12px", fontWeight: "600" },
-            text: `读 ${p.reader_concurrency} · 写 ${p.writer_concurrency} · ${p.table_concurrency || 1} 表并行 · ${p.memory_budget_mb} MB${p.disk_spill_enabled ? " + 盘中转" : ""}`,
-          }),
-          el("div", { className: "dm-muted", text: p.desc })
-        );
-      })
-    );
-    this.stage.appendChild(pGrid);
+    this.stage.appendChild(renderCompactPerfBar(this, pf, { jobMode: this.jobMode }));
 
     const diagCfg = this.hooks.getDiagnostic?.();
     this.stage.appendChild(
@@ -2195,459 +2074,18 @@ export class WizardView {
     );
   }
 
-  _renderInlineCsvMappingCard(t) {
-    const mappings = Array.isArray(t.column_mappings) ? t.column_mappings : [];
-    const derived = Array.isArray(t.derived_columns) ? t.derived_columns : [];
-    const tgtCols = Array.isArray(t.target_columns) ? t.target_columns : [];
-    const useTgtDrop = Boolean(t.target_exists) && this.writeMode !== "recreate" && tgtCols.length > 0;
-    const tgtColMap = new Map(tgtCols.map((tc) => [String(tc.column_name || "").toLowerCase(), tc]));
-    const partKeySet = new Set((t.target_partition_keys || []).map((k) => String(k || "").toLowerCase()));
-    const maskRules = this.hooks.getMaskRules() || [];
-
-    const syncOverrideAndRefresh = ({ silent = true, fullRender = true } = {}) => {
-      const keptCnt = mappings.filter((m) => m.keep !== false && String(m.target_column || "").trim()).length;
-      t.kept_col_count = keptCnt;
-      const prevOv = this.tableOverrides.get(t.table_key) || {};
-      this.tableOverrides.set(t.table_key, {
-        ...prevOv,
-        tgt_schema: t.tgt_schema,
-        tgt_table: t.tgt_table,
-        auto_create_target: !t.target_exists || this.writeMode === "recreate",
-        mapping_source: t.mapping_source || "manual",
-        column_mappings: mappings.map((m) => ({ ...m })),
-        derived_columns: derived.map((d) => ({ ...d })),
-      });
-      if (fullRender) this.render();
-      if (silent) this.runPreflightAndProceed({ silentRefresh: true });
-    };
-
-    const runCsvRematch = async (mode) => {
-      if (this.csvSmartMatching || !t.target_exists) return;
-      this.csvSmartMatching = true;
-      this.render();
-      try {
-        const res = await migratorApi.smartMatchCsvColumns({
-          file_path: t.csv_path || "",
-          csv_columns: t.csv_info?.columns || [],
-          csv_options: t.csv_options || {},
-          tgt_conn_id: this.tgtConnId,
-          tgt_schema: t.tgt_schema,
-          tgt_table: t.tgt_table,
-          mode,
-        });
-        const prevBySrc = new Map(mappings.map((m) => [String(m.source_column || "").toLowerCase(), m]));
-        const nextMaps = (res.column_mappings || []).map((m) => {
-          const old = prevBySrc.get(String(m.source_column || "").toLowerCase());
-          return { ...m, mask_rule: old?.mask_rule || m.mask_rule || "none" };
-        });
-        t.column_mappings = nextMaps;
-        t.mapping_source = mode === "positional" ? "csv_positional" : "csv_smart";
-        const prevOv = this.tableOverrides.get(t.table_key) || {};
-        this.tableOverrides.set(t.table_key, {
-          ...prevOv,
-          mapping_source: t.mapping_source,
-          column_mappings: nextMaps,
-          derived_columns: derived.map((d) => ({ ...d })),
-        });
-        Toast.success(
-          `${mode === "positional" ? "按列序映射" : "智能配对"} ${res.matched_count}/${res.total_source_columns} 列`
-        );
-        this.csvSmartMatching = false;
-        this.runPreflightAndProceed({ silentRefresh: true });
-        this.render();
-      } catch (err) {
-        this.csvSmartMatching = false;
-        Toast.error(err.message || "列配对失败");
-        this.render();
-      }
-    };
-
-    const keptCount = mappings.filter((m) => m.keep !== false && String(m.target_column || "").trim()).length;
-    const allKept = mappings.length > 0 && keptCount === mappings.length;
-
-    const toolbar = el(
-      "div",
-      { className: "dm-flex-row", style: { gap: "6px" } },
-      useTgtDrop
-        ? el("button", {
-            type: "button",
-            className: "mac-btn",
-            disabled: this.csvSmartMatching,
-            style: { padding: "3px 9px", fontSize: "12px" },
-            text: this.csvSmartMatching ? "配对中..." : "⚡ 智能配对",
-            onClick: () => runCsvRematch("smart"),
-          })
-        : null,
-      useTgtDrop
-        ? el("button", {
-            type: "button",
-            className: "mac-btn",
-            disabled: this.csvSmartMatching,
-            style: { padding: "3px 9px", fontSize: "12px" },
-            text: "按列序",
-            onClick: () => runCsvRematch("positional"),
-          })
-        : null,
-      el("button", {
-        type: "button",
-        className: "mac-btn",
-        style: { padding: "3px 9px", fontSize: "12px" },
-        text: allKept ? "清空勾选" : "全选",
-        onClick: () => {
-          for (const m of mappings) {
-            if (allKept) {
-              m.keep = false;
-              if (useTgtDrop) m.target_column = "";
-            } else {
-              m.keep = true;
-              if (!m.target_column && !useTgtDrop) m.target_column = m.source_column;
-            }
-          }
-          t.mapping_source = "manual";
-          syncOverrideAndRefresh();
-        },
-      }),
-      el("button", {
-        type: "button",
-        className: "mac-btn",
-        style: { padding: "3px 9px", fontSize: "12px" },
-        text: "+ 常量列",
-        onClick: () => {
-          this.csvInlineDerivedOpen = !this.csvInlineDerivedOpen;
-          this.render();
-        },
-      })
-    );
-
-    const card = el("div", { className: "dm-card dm-csv-map-card" });
-    card.appendChild(
-      el(
-        "div",
-        { className: "dm-csv-map-hd" },
-        el(
-          "div",
-          { className: "dm-flex-row" },
-          el("span", { className: "dm-title-sm", text: "列映射" }),
-          el("span", { className: "dm-tag dm-tag-info tnum", text: `${keptCount} / ${mappings.length} 列` }),
-          derived.length
-            ? el("span", { className: "dm-tag dm-tag-ok tnum", text: `+${derived.length} 常量` })
-            : null
-        ),
-        toolbar
-      )
-    );
-
-    // 未映射的目标表必填列 / Inceptor 分区键一键补齐护栏
-    const missingReqs = Array.isArray(t.missing_required_target_cols) ? t.missing_required_target_cols : [];
-    const uncoveredReqs = missingReqs.filter((req) => {
-      const low = String(req.column_name || "").toLowerCase();
-      return (
-        !mappings.some((m) => m.keep !== false && String(m.target_column || "").toLowerCase() === low) &&
-        !derived.some((d) => d.keep !== false && String(d.target_column || "").toLowerCase() === low)
-      );
-    });
-    if (uncoveredReqs.length) {
-      const addReqDerived = (req) => {
-        if (!derived.some((d) => String(d.target_column || "").toLowerCase() === String(req.column_name).toLowerCase())) {
-          derived.push({
-            expr: req.suggested_expr || "'${biz_date}'",
-            target_column: req.column_name,
-            target_type: req.data_type || "VARCHAR(64)",
-            keep: true,
-          });
-        }
-      };
-      card.appendChild(
-        el(
-          "div",
-          { style: { padding: "10px 14px", borderBottom: "1px solid var(--os-border)" } },
-          el(
-            "div",
-            { className: "dm-danger-banner" },
-            el(
-              "div",
-              { className: "dm-flex-between" },
-              el("span", {
-                className: "dm-title-sm",
-                style: { color: "var(--status-danger)" },
-                text: `目标表有 ${uncoveredReqs.length} 个必填/分区列未映射`,
-              }),
-              el("button", {
-                type: "button",
-                className: "mac-btn",
-                style: { padding: "3px 10px", fontSize: "12px" },
-                text: "全部补值",
-                onClick: () => {
-                  for (const req of uncoveredReqs) addReqDerived(req);
-                  t.derived_columns = derived;
-                  syncOverrideAndRefresh();
-                },
-              })
-            ),
-            el(
-              "div",
-              { className: "dm-chips" },
-              uncoveredReqs.map((req) =>
-                el(
-                  "span",
-                  { className: "dm-chip mono" },
-                  el("span", { text: `${req.column_name}${req.is_partition_key ? " [分区]" : ""}` }),
-                  el("button", {
-                    type: "button",
-                    className: "mac-btn",
-                    style: { padding: "1px 6px", fontSize: "11px" },
-                    text: `+ ${req.suggested_expr || "'${biz_date}'"}`,
-                    onClick: () => {
-                      addReqDerived(req);
-                      t.derived_columns = derived;
-                      syncOverrideAndRefresh();
-                    },
-                  })
-                )
-              )
-            )
-          )
-        )
-      );
-    }
-
-    const scroll = el("div", { className: "dm-csv-map-scroll" });
-    scroll.appendChild(
-      el(
-        "div",
-        { className: "dm-csv-map-row is-head" },
-        el("span", { text: "" }),
-        el("span", { text: "CSV 来源列 · 样本" }),
-        el("span", { text: "" }),
-        el("span", { text: "目标表字段" }),
-        el("span", { text: "目标类型" }),
-        el("span", { text: "脱敏" })
-      )
-    );
-
-    for (const col of mappings) {
-      const isKept = col.keep !== false && Boolean(String(col.target_column || "").trim() || !useTgtDrop);
-      const sampleVal =
-        Array.isArray(col.sample_values) && col.sample_values.length ? String(col.sample_values[0]) : "";
-
-      const cb = el("input", {
-        type: "checkbox",
-        checked: isKept,
-        onChange: (e) => {
-          col.keep = e.target.checked;
-          if (col.keep && !col.target_column && !useTgtDrop) {
-            col.target_column = col.source_column;
-          }
-          t.mapping_source = "manual";
-          syncOverrideAndRefresh();
-        },
-      });
-
-      const srcCell = el(
-        "div",
-        { style: { minWidth: "0" } },
-        el(
-          "div",
-          { className: "dm-flex-row", style: { gap: "5px" } },
-          el("span", { className: "mono dm-title-sm", text: col.source_column || "" }),
-          col.match_reason && isKept && !["精确同名", "同名推导"].includes(col.match_reason)
-            ? el("span", { className: "dm-muted", style: { fontSize: "10.5px" }, text: col.match_reason })
-            : null
-        ),
-        el(
-          "div",
-          { className: "dm-flex-row", style: { gap: "5px", marginTop: "2px" } },
-          el("span", { className: "mono dm-muted", style: { fontSize: "11px" }, text: col.source_type || "TEXT" }),
-          sampleVal
-            ? el("span", {
-                className: "dm-csv-sample-pill mono",
-                title: sampleVal,
-                text: sampleVal.length > 18 ? `${sampleVal.slice(0, 18)}…` : sampleVal,
-              })
-            : null
-        )
-      );
-
-      let tgtControl;
-      let typeControl;
-      if (useTgtDrop) {
-        const curTgt = String(col.target_column || "");
-        const opts = [el("option", { value: "", selected: !curTgt, text: "— 忽略此列 —" })];
-        for (const tc of tgtCols) {
-          const cn = String(tc.column_name || "");
-          const ct = String(tc.data_type || "");
-          const mark = partKeySet.has(cn.toLowerCase())
-            ? " [分区]"
-            : tc.is_primary_key
-            ? " [PK]"
-            : tc.is_not_null
-            ? " *"
-            : "";
-          opts.push(
-            el("option", {
-              value: cn,
-              selected: curTgt.toLowerCase() === cn.toLowerCase(),
-              text: `${cn} (${ct})${mark}`,
-            })
-          );
-        }
-        tgtControl = el(
-          "select",
-          {
-            className: "mac-input mono",
-            style: { width: "100%", padding: "3px 7px", fontSize: "12px" },
-            onChange: (e) => {
-              const v = e.target.value;
-              col.target_column = v;
-              col.keep = Boolean(v);
-              const hit = tgtColMap.get(v.toLowerCase());
-              col.target_type = hit ? String(hit.data_type || "") : "";
-              col.match_reason = v ? "手工选定" : "未映射";
-              t.mapping_source = "manual";
-              syncOverrideAndRefresh();
-            },
-          },
-          opts
-        );
-        typeControl = el("span", {
-          className: "mono dm-muted",
-          style: { fontSize: "11px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-          title: col.target_type || "",
-          text: col.target_type || "—",
-        });
-      } else {
-        tgtControl = el("input", {
-          type: "text",
-          className: "mac-input mono",
-          value: col.target_column || col.source_column || "",
-          style: { width: "100%", padding: "3px 7px", fontSize: "12px" },
-          onChange: (e) => {
-            col.target_column = e.target.value.trim();
-            t.mapping_source = "manual";
-            syncOverrideAndRefresh({ fullRender: false });
-          },
-        });
-        typeControl = el("input", {
-          type: "text",
-          className: "mac-input mono",
-          value: col.target_type || col.source_type || "VARCHAR(255)",
-          style: { width: "100%", padding: "3px 6px", fontSize: "11.5px" },
-          onChange: (e) => {
-            col.target_type = e.target.value.trim();
-            syncOverrideAndRefresh({ fullRender: false });
-          },
-        });
-      }
-
-      const maskSel = el(
-        "select",
-        {
-          className: "mac-input",
-          style: { width: "100%", padding: "3px 5px", fontSize: "11.5px" },
-          onChange: (e) => {
-            col.mask_rule = e.target.value;
-            syncOverrideAndRefresh({ fullRender: false });
-          },
-        },
-        maskRules.map((r) =>
-          el("option", { value: r.id, selected: (col.mask_rule || "none") === r.id, text: r.label })
-        )
-      );
-
-      scroll.appendChild(
-        el(
-          "div",
-          { className: `dm-csv-map-row ${isKept ? "" : "is-unkept"}`.trim() },
-          cb,
-          srcCell,
-          el("span", { className: "dm-muted", style: { textAlign: "center" }, text: "→" }),
-          tgtControl,
-          typeControl,
-          maskSel
-        )
-      );
-    }
-    card.appendChild(scroll);
-
-    if (derived.length || this.csvInlineDerivedOpen) {
-      const foot = el("div", { className: "dm-csv-map-foot" });
-      if (derived.length) {
-        foot.appendChild(
-          el(
-            "div",
-            { className: "dm-chips" },
-            derived.map((d, dIdx) =>
-              el(
-                "span",
-                { className: "dm-chip mono" },
-                el("span", { text: `${d.expr} → ${d.target_column}` }),
-                el("button", {
-                  type: "button",
-                  className: "dm-chip-x",
-                  text: "×",
-                  onClick: () => {
-                    derived.splice(dIdx, 1);
-                    t.derived_columns = derived;
-                    syncOverrideAndRefresh();
-                  },
-                })
-              )
-            )
-          )
-        );
-      }
-      if (this.csvInlineDerivedOpen) {
-        const colInp = el("input", {
-          type: "text",
-          className: "mac-input mono",
-          placeholder: "目标列名（如 dt）",
-          style: { width: "150px", padding: "4px 8px", fontSize: "12px" },
-        });
-        const valInp = el("input", {
-          type: "text",
-          className: "mac-input mono",
-          placeholder: "常量或日期变量，如 '${biz_date}'",
-          value: "'${biz_date}'",
-          style: { flex: "1", minWidth: "180px", padding: "4px 8px", fontSize: "12px" },
-        });
-        foot.appendChild(
-          el(
-            "div",
-            { className: "dm-flex-row", style: { gap: "6px" } },
-            colInp,
-            valInp,
-            el("button", {
-              type: "button",
-              className: "mac-btn mac-btn-primary",
-              style: { padding: "4px 10px", fontSize: "12px" },
-              text: "添加",
-              onClick: () => {
-                const tc = colInp.value.trim();
-                const ex = valInp.value.trim();
-                if (!tc || !ex) return Toast.error("请填写目标列名与常量值");
-                derived.push({ expr: ex, target_column: tc, target_type: "VARCHAR(64)", keep: true });
-                t.derived_columns = derived;
-                this.csvInlineDerivedOpen = false;
-                syncOverrideAndRefresh();
-              },
-            })
-          )
-        );
-      }
-      card.appendChild(foot);
-    }
-
-    return card;
-  }
-
   _openSavePlanModal() {
     const firstTbl =
       this.jobMode === "csv_import"
         ? this.csvItems[0]?.tgt_table || this.csvItems[0]?.display_name || "CSV"
+        : this.jobMode === "csv_export" && this.csvExportSourceMode === "sql"
+        ? "自定义SQL"
         : this.selectedTables[0]?.table_name || this.archiveInfo?.tables?.[0]?.table_name || "任务";
     const totalT =
       this.jobMode === "csv_import"
         ? this.csvItems.filter((x) => x.file_path.trim()).length || 1
+        : this.jobMode === "csv_export" && this.csvExportSourceMode === "sql"
+        ? 1
         : this.selectedTables.length || this.archiveInfo?.tables?.length || 1;
     const defaultPlanName =
       this.editingPlanName ||
@@ -2655,6 +2093,8 @@ export class WizardView {
         ? `归档导出 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 表` : ""}`
         : this.jobMode === "csv_import"
         ? `CSV 导入 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 文件` : ""}`
+        : this.jobMode === "csv_export"
+        ? `CSV 导出 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 表` : ""}`
         : `异构同步 · ${firstTbl}${totalT > 1 ? ` 等 ${totalT} 表` : ""}`);
     const nameInp = el("input", {
       type: "text",
@@ -2765,6 +2205,15 @@ export class WizardView {
       el("div", { className: "dm-ring-overlay" }, pctEl, shardSubEl)
     );
 
+    const byteBarFill = el("div", { className: "dm-byte-bar-fill", style: { width: "0%" } });
+    const byteBarLabel = el("div", { className: "dm-muted tnum", style: { fontSize: "11px" }, text: "" });
+    const byteBarWrap = el(
+      "div",
+      { className: "dm-byte-bar-wrap", style: { display: "none" } },
+      el("div", { className: "dm-byte-bar-track" }, byteBarFill),
+      byteBarLabel
+    );
+
     const tableEl = el("span", { className: "mono dm-title-sm", text: "准备通道中..." });
     const highwayTagEl = el("span", { className: "dm-tag dm-tag-info", text: "初始化" });
     const diagTagEl = el("span", {
@@ -2828,11 +2277,19 @@ export class WizardView {
       style: { width: "100%", maxWidth: "520px", textAlign: "left" },
     });
 
+    const modeNow = this.jobSnap?.job_mode || this.jobMode;
+    const isCsvImport = modeNow === "csv_import";
+    const isCsvExport = modeNow === "csv_export";
+
+    const pauseLabelDefault = isCsvImport ? "安全暂停" : "安全暂停（保断点）";
+    const abortLabelDefault = isCsvExport ? "中止导出" : isCsvImport ? "中止任务" : "强行中止（秒级撤查）";
+
     const pauseBtn = el("button", {
       type: "button",
       className: "mac-btn",
+      style: isCsvExport ? { display: "none" } : undefined,
       disabled: Boolean(this.stoppingMode),
-      text: this.stoppingMode === "graceful" ? "正在安全暂停..." : "安全暂停（保断点）",
+      text: this.stoppingMode === "graceful" ? "正在安全暂停..." : pauseLabelDefault,
       onClick: async () => {
         if (this.stoppingMode) return;
         this.stoppingMode = "graceful";
@@ -2844,7 +2301,7 @@ export class WizardView {
         } catch (err) {
           this.stoppingMode = "";
           pauseBtn.disabled = false;
-          pauseBtn.textContent = "安全暂停（保断点）";
+          pauseBtn.textContent = pauseLabelDefault;
           Toast.error(err.message || "暂停请求失败");
         }
       },
@@ -2852,24 +2309,24 @@ export class WizardView {
 
     const abortBtn = el("button", {
       type: "button",
-      className: "mac-btn btn-danger",
+      className: isCsvExport ? "mac-btn" : "mac-btn btn-danger",
       disabled: this.stoppingMode === "abort",
-      text: this.stoppingMode === "abort" ? "正在强行中止..." : "强行中止（秒级撤查）",
+      text: this.stoppingMode === "abort" ? "正在中止..." : abortLabelDefault,
       onClick: async () => {
         if (this.stoppingMode === "abort") return;
         this.stoppingMode = "abort";
         pauseBtn.disabled = true;
         abortBtn.disabled = true;
-        abortBtn.textContent = "正在强行中止...";
+        abortBtn.textContent = "正在中止...";
         try {
           const res = await migratorApi.stopJob(this.activeJobId, "abort");
-          Toast.info(res.message || "已发送秒级强停指令");
+          Toast.info(res.message || (isCsvExport ? "已中止导出并清理临时文件" : "已发送秒级强停指令"));
         } catch (err) {
           this.stoppingMode = "";
           pauseBtn.disabled = false;
           abortBtn.disabled = false;
-          abortBtn.textContent = "强行中止（秒级撤查）";
-          Toast.error(err.message || "强停失败");
+          abortBtn.textContent = abortLabelDefault;
+          Toast.error(err.message || "中止失败");
         }
       },
     });
@@ -2902,6 +2359,7 @@ export class WizardView {
         "div",
         { className: "dm-card dm-progress-hero" },
         ringBox,
+        byteBarWrap,
         el(
           "div",
           { style: { display: "flex", flexDirection: "column", alignItems: "center", gap: "8px", width: "100%" } },
@@ -2929,6 +2387,9 @@ export class WizardView {
       ringArc,
       pctEl,
       shardSubEl,
+      byteBarWrap,
+      byteBarFill,
+      byteBarLabel,
       tableEl,
       highwayTagEl,
       diagTagEl,
@@ -2973,17 +2434,61 @@ export class WizardView {
     const r = this._pRefs;
     if (!r) return;
     const snap = this.jobSnap || {};
-    const pct = Math.max(0, Math.min(100, Number(snap.pct || 0)));
-    const dashOffset = r.circ * (1 - pct / 100);
-    r.ringArc.setAttribute("stroke-dashoffset", dashOffset.toFixed(1));
-    r.pctEl.textContent = `${pct}%`;
-    r.shardSubEl.textContent = `${snap.done_shards || 0} / ${snap.total_shards || 1} 分片`;
+    const modeNow = snap.job_mode || this.jobMode;
+    const isCsvImport = modeNow === "csv_import";
+    const isCsvExport = modeNow === "csv_export";
 
-    r.tableEl.textContent = snap.current_table || "准备通道中...";
-    const hw = snap.active_highway || snap.engine_used || "初始化";
+    const pct = Math.max(0, Math.min(100, Number(snap.pct || 0)));
+    const estRows = Number(snap.total_estimated_rows || 0);
+    const visualPct = isCsvExport && estRows <= 0 && pct === 0 ? 18 : pct;
+    const dashOffset = r.circ * (1 - visualPct / 100);
+    r.ringArc.setAttribute("stroke-dashoffset", dashOffset.toFixed(1));
+    r.pctEl.textContent = isCsvExport && estRows <= 0 && pct === 0 ? "流式" : `${pct}%`;
+
+    const bytesRead = Number(snap.bytes_read || 0);
+    const bytesDone = Number(snap.bytes_done || snap.bytes_written || 0);
+    const bytesTotal = Number(snap.total_bytes || snap.bytes_total || 0);
+    const filesWritten = Number(snap.files_written || (snap.exported_files || []).length || 0);
+
+    if (isCsvImport) {
+      if (bytesTotal > 0) {
+        const bPct = Math.max(0, Math.min(100, Math.round((Math.max(bytesRead, bytesDone) / bytesTotal) * 100)));
+        r.shardSubEl.textContent = `${fmtBytes(Math.max(bytesRead, bytesDone))} / ${fmtBytes(bytesTotal)}`;
+        r.byteBarWrap.style.display = "flex";
+        r.byteBarFill.style.width = `${bPct}%`;
+        r.byteBarLabel.textContent = `文件读取进度 ${bPct}%`;
+      } else if (Math.max(bytesRead, bytesDone) > 0) {
+        r.shardSubEl.textContent = `已读 ${fmtBytes(Math.max(bytesRead, bytesDone))}`;
+        r.byteBarWrap.style.display = "flex";
+        r.byteBarFill.style.width = `${pct}%`;
+        r.byteBarLabel.textContent = `已传输 ${fmtBytes(Math.max(bytesRead, bytesDone))}`;
+      } else {
+        r.shardSubEl.textContent = `${snap.done_shards || 0} / ${snap.total_shards || 1} 文件`;
+        r.byteBarWrap.style.display = "none";
+      }
+    } else if (isCsvExport) {
+      r.byteBarWrap.style.display = "none";
+      if (estRows <= 0 && pct < 100) {
+        r.shardSubEl.textContent = filesWritten > 0 ? `已写 ${filesWritten} 文件` : "流式导出中";
+      } else {
+        r.shardSubEl.textContent =
+          filesWritten > 1 ? `${filesWritten} 分卷` : `${snap.done_shards || 0} / ${snap.total_shards || 1} 分片`;
+      }
+    } else {
+      r.byteBarWrap.style.display = "none";
+      r.shardSubEl.textContent = `${snap.done_shards || 0} / ${snap.total_shards || 1} 分片`;
+    }
+
+    r.tableEl.textContent = stripCsvPrefix(snap.current_table) || "准备通道中...";
+    const routeDisp = snap.route_mode
+      ? formatSpeedRouteLabel({ route_mode: snap.route_mode, highway: snap.active_highway || snap.engine_used, engine: String(snap.engine_used || "").includes("Rust") ? "rust_sidecar" : "builtin" })
+      : null;
+    const hw = routeDisp ? routeDisp.label : snap.active_highway || snap.engine_used || "初始化";
     r.highwayTagEl.textContent = hw;
     r.highwayTagEl.className = hw.includes("降级")
       ? "dm-tag dm-tag-uat"
+      : routeDisp
+      ? `dm-tag dm-tag-${routeDisp.tone}`
       : hw.includes("Rust")
       ? "dm-tag dm-tag-ok"
       : "dm-tag dm-tag-info";
@@ -3006,12 +2511,13 @@ export class WizardView {
     r.phaseDetailEl.textContent = `${detail}${rwInfo}`;
 
     // Metrics
-    const rowsDone = Number(snap.rows_done || 0);
+    const rowsDone = Number(snap.rows_done || snap.rows_written || 0);
     const rowsRead = Number(snap.rows_read || 0);
-    const estRows = Number(snap.total_estimated_rows || 0);
     const spillMb = Number(snap.spill_mb || 0);
     r.rowsVal.textContent = `${fmtRows(rowsDone)} 行`;
-    if (rowsDone === 0 && rowsRead > 0) {
+    if (isCsvExport) {
+      r.rowsSub.textContent = estRows > 0 ? `预估 ${fmtRows(estRows)} 行` : "已导出行数";
+    } else if (rowsDone === 0 && rowsRead > 0) {
       r.rowsSub.textContent = `已读 ${fmtRows(rowsRead)} 行 · 写入中`;
     } else if (spillMb >= 1 && rowsRead > rowsDone + 1000) {
       r.rowsSub.textContent = `已读 ${fmtRows(rowsRead)} · 盘中转排空中`;
@@ -3028,15 +2534,24 @@ export class WizardView {
     r.speedSub.textContent = rps > 0 ? `${fmtRows(rps)} 行/s` : `均速 ${fmtSpeed(avgMb)}`;
     r.sparkAvgEl.textContent = `${fmtSpeed(liveMb)} (均 ${fmtSpeed(avgMb)})`;
 
-    const memMb = Number(snap.mem_mb || 0);
-    const budgetMb = Number(snap.mem_budget_mb || 1024);
-    r.memVal.textContent = `${memMb.toFixed(1)} MB`;
-    const bufMb = Number(snap.buffer_mb || 0);
-    if (spillMb >= 1) {
-      const spillTxt = spillMb >= 1024 ? `${(spillMb / 1024).toFixed(1)} GB` : `${spillMb.toFixed(0)} MB`;
-      r.memSub.textContent = `缓冲 ${bufMb.toFixed(0)}/${budgetMb} MB · 盘中转 ${spillTxt}`;
+    if (isCsvExport) {
+      const outBytes = Number(snap.bytes_written || snap.bytes_done || 0);
+      r.memVal.textContent = fmtBytes(outBytes);
+      r.memSub.textContent = filesWritten > 1 ? `已写 ${filesWritten} 分卷` : `${Math.max(1, filesWritten)} 文件 · 输出体积`;
+    } else if (isCsvImport && Math.max(bytesRead, bytesDone) > 0) {
+      r.memVal.textContent = fmtBytes(Math.max(bytesRead, bytesDone));
+      r.memSub.textContent = bytesTotal > 0 ? `总计 ${fmtBytes(bytesTotal)}` : "已读取体积";
     } else {
-      r.memSub.textContent = bufMb > 0.5 ? `缓冲 ${bufMb.toFixed(0)} / ${budgetMb} MB` : `上限 ${budgetMb} MB`;
+      const memMb = Number(snap.mem_mb || 0);
+      const budgetMb = Number(snap.mem_budget_mb || 1024);
+      r.memVal.textContent = `${memMb.toFixed(1)} MB`;
+      const bufMb = Number(snap.buffer_mb || 0);
+      if (spillMb >= 1) {
+        const spillTxt = spillMb >= 1024 ? `${(spillMb / 1024).toFixed(1)} GB` : `${spillMb.toFixed(0)} MB`;
+        r.memSub.textContent = `缓冲 ${bufMb.toFixed(0)}/${budgetMb} MB · 盘中转 ${spillTxt}`;
+      } else {
+        r.memSub.textContent = bufMb > 0.5 ? `缓冲 ${bufMb.toFixed(0)} / ${budgetMb} MB` : `上限 ${budgetMb} MB`;
+      }
     }
 
     const liveElapsed = Math.max(Number(snap.elapsed_ms || 0), performance.now() - this._elapsedAnchor);
@@ -3069,7 +2584,7 @@ export class WizardView {
         r.pillTrack.appendChild(
           el("span", {
             className: `dm-shard-pill ${s.status === "done" ? "is-done" : s.status === "running" ? "is-running" : s.status === "failed" ? "is-failed" : ""}`.trim(),
-            title: `${s.table_key || ""} · ${s.label || ""} (${s.status})`,
+            title: `${stripCsvPrefix(s.table_key || "")} · ${s.label || ""} (${s.status})`,
           })
         );
       }
@@ -3078,7 +2593,7 @@ export class WizardView {
       for (let i = 0; i < shards.length && i < nodes.length; i += 1) {
         const s = shards[i];
         nodes[i].className = `dm-shard-pill ${s.status === "done" ? "is-done" : s.status === "running" ? "is-running" : s.status === "failed" ? "is-failed" : ""}`.trim();
-        nodes[i].title = `${s.table_key || ""} · ${s.label || ""} (${s.status})`;
+        nodes[i].title = `${stripCsvPrefix(s.table_key || "")} · ${s.label || ""} (${s.status})`;
       }
     }
 
@@ -3091,7 +2606,11 @@ export class WizardView {
       clearEl(r.queueCard);
       for (const ts of tblStates) {
         const iconSpan = el("span", { style: { fontWeight: "700", width: "14px", textAlign: "center" } });
-        const nameSpan = el("span", { className: "mono", style: { fontSize: "12px", fontWeight: "500" }, text: ts.table_key });
+        const nameSpan = el("span", {
+          className: "mono",
+          style: { fontSize: "12px", fontWeight: "500" },
+          text: stripCsvPrefix(ts.table_key),
+        });
         const countSpan = el("span", { className: "dm-muted tnum" });
         r.queueCard.appendChild(
           el("div", { className: "dm-row", style: { padding: "9px 14px" } }, el("div", { className: "dm-flex-row" }, iconSpan, nameSpan), countSpan)
@@ -3118,7 +2637,7 @@ export class WizardView {
           ? `${fmtRows(tRows)} 行`
           : ts.status === "running"
           ? tRows > 0
-            ? `${fmtRows(tRows)} 行 · 写入中`
+            ? `${fmtRows(tRows)} 行 · ${isCsvExport ? "导出中" : "写入中"}`
             : "传输中..."
           : ts.status === "failed"
           ? "失败"
@@ -3135,16 +2654,28 @@ export class WizardView {
     }
     const isDone = snap.status === "done";
     const isPaused = snap.status === "paused";
+    const isCsvImport = snap.job_mode === "csv_import";
+    const isCsvExport = snap.job_mode === "csv_export";
     const statusCls = isDone ? "is-ok" : isPaused ? "is-warn" : "is-err";
     const statusGlyph = isDone ? "✓" : isPaused ? "❚❚" : "✕";
     const titleText = isDone
-      ? snap.job_mode === "export"
+      ? isCsvImport
+        ? "CSV 导入已完成"
+        : isCsvExport
+        ? "CSV 导出已完成"
+        : snap.job_mode === "export"
         ? "本地归档已原子落盘"
         : "迁移已完成"
       : isPaused
       ? "已安全暂停（断点已留存）"
       : snap.status === "aborted"
-      ? "任务已强行中止"
+      ? isCsvExport
+        ? "导出已中止"
+        : "任务已强行中止"
+      : isCsvImport
+      ? "CSV 导入部分或全部失败"
+      : isCsvExport
+      ? "CSV 导出部分或全部失败"
       : "迁移部分或全部失败";
 
     const card = el("div", { className: "dm-card dm-receipt-card" });
@@ -3296,15 +2827,39 @@ export class WizardView {
       );
     }
 
+    const exportedFiles = Array.isArray(snap.exported_files)
+      ? snap.exported_files
+      : Array.isArray(snap.receipt?.summary?.exported_files)
+      ? snap.receipt.summary.exported_files
+      : [];
+    const totalExportBytes =
+      exportedFiles.reduce((acc, f) => acc + Number(f.bytes || 0), 0) || Number(snap.bytes_done || snap.bytes_written || 0);
+
+    const kpiData = isCsvExport
+      ? [
+          ["导出行数", fmtRows(snap.rows_done || snap.rows_written)],
+          ["输出体积", fmtBytes(totalExportBytes)],
+          ["生成文件", `${exportedFiles.length || Number(snap.files_written || 0)} 文件`],
+          ["平均吞吐", fmtSpeed(snap.avg_mb_per_sec)],
+        ]
+      : isCsvImport
+      ? [
+          ["导入行数", fmtRows(snap.rows_done)],
+          ["数据体积", fmtBytes(snap.bytes_done || snap.bytes_read)],
+          ["平均吞吐", fmtSpeed(snap.avg_mb_per_sec)],
+          ["总耗时", fmtDuration(snap.elapsed_ms)],
+        ]
+      : [
+          ["完成分片", `${snap.done_shards || 0} / ${snap.total_shards || 0}`],
+          ["写入行数", fmtRows(snap.rows_done)],
+          ["平均吞吐", fmtSpeed(snap.avg_mb_per_sec)],
+          ["执行引擎", snap.is_resume ? "断点续跑" : shortEngineLabel(snap.engine_used)],
+        ];
+
     const kpiGrid = el(
       "div",
       { className: "dm-kpi-grid" },
-      [
-        ["完成分片", `${snap.done_shards || 0} / ${snap.total_shards || 0}`],
-        ["写入行数", fmtRows(snap.rows_done)],
-        ["平均吞吐", fmtSpeed(snap.avg_mb_per_sec)],
-        ["执行引擎", snap.is_resume ? "断点续跑" : shortEngineLabel(snap.engine_used)],
-      ].map(([lbl, val]) =>
+      kpiData.map(([lbl, val]) =>
         el(
           "div",
           { className: "dm-kpi-tile", title: snap.engine_used || "" },
@@ -3385,7 +2940,7 @@ export class WizardView {
             el(
               "div",
               { className: "dm-flex-between", style: { fontSize: "12px" } },
-              el("span", { className: "mono", text: `${rt.table_key} → ${rt.target_key}` }),
+              el("span", { className: "mono", text: `${stripCsvPrefix(rt.table_key)} → ${rt.target_key}` }),
               el("span", {
                 className: "mono tnum",
                 text: `行数 ${rt.source_rows}/${rt.target_rows}(差 ${rt.row_diff})${sumTxt ? " · " + sumTxt : ""}`,
@@ -3397,198 +2952,340 @@ export class WizardView {
       card.appendChild(recBox);
     }
 
-    const tblList = el("div", { className: "dm-card dm-list" });
-    for (const ts of snap.table_states || []) {
-      const tErrs = Array.isArray(ts.errors) ? ts.errors : [];
-      const tErrDetails = Array.isArray(ts.error_details) ? ts.error_details : [];
-      const tFailed = ts.status === "failed" || tErrs.length > 0 || tErrDetails.length > 0;
-      const metaNodes = [
-        el(
-          "div",
-          { className: "dm-flex-row" },
-          el("span", { className: "mono dm-title-sm", text: `${ts.table_key} → ${ts.tgt_key || ""}` }),
-          el("span", {
-            className: tFailed ? "dm-tag dm-tag-prod" : "dm-muted tnum",
-            text: `${fmtRows(ts.rows_done)} 行 · ${ts.status}`,
-          })
-        ),
-      ];
-      if (tFailed) {
-        const firstMsg = tErrDetails[0]?.message || tErrs[0] || "执行失败，请查看详细日志";
-        metaNodes.push(
-          el("div", {
-            className: "dm-table-err-line mono",
-            title: firstMsg,
-            text: `${tErrDetails[0]?.stage_label ? `[${tErrDetails[0].stage_label}] ` : ""}${firstMsg}`,
-          })
+    if (isCsvExport && exportedFiles.length) {
+      const filesCard = el("div", { className: "dm-card dm-list" });
+      exportedFiles.forEach((f, idx) => {
+        const fBtns = [];
+        if (f.downloadable) {
+          fBtns.push(
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "3px 10px", fontSize: "12px" },
+              text: "下载",
+              onClick: async (e) => {
+                const btn = e.currentTarget;
+                if (btn.disabled) return;
+                btn.disabled = true;
+                btn.textContent = "下载中...";
+                try {
+                  await migratorApi.downloadCsvExport(snap.job_id, {
+                    part: exportedFiles.length > 1 ? idx : null,
+                    fallbackName: f.file_name || "export.csv",
+                  });
+                } catch (err) {
+                  Toast.error(err.message || "下载导出文件失败");
+                } finally {
+                  btn.disabled = false;
+                  btn.textContent = "下载";
+                }
+              },
+            })
+          );
+        }
+        if (f.revealable) {
+          fBtns.push(
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "3px 10px", fontSize: "12px" },
+              text: "定位",
+              onClick: async () => {
+                try {
+                  const res = await migratorApi.revealCsvExportOutput({
+                    job_id: snap.job_id,
+                    receipt_id: snap.receipt?.receipt_id || "",
+                    file_index: idx,
+                  });
+                  toastRevealResult(res);
+                } catch (err) {
+                  Toast.error(err.message || "打开所在目录失败");
+                }
+              },
+            })
+          );
+        }
+        filesCard.appendChild(
+          el(
+            "div",
+            { className: "dm-row dm-export-file-row", style: { padding: "10px 14px" } },
+            el(
+              "div",
+              { style: { minWidth: "0", flex: "1" } },
+              el(
+                "div",
+                { className: "dm-flex-row", style: { gap: "6px" } },
+                el("span", { className: "mono dm-title-sm", text: f.file_name || `export_${idx + 1}.csv` }),
+                ...buildCsvFormatTags(f)
+              ),
+              el("div", {
+                className: "dm-muted mono tnum",
+                style: { marginTop: "3px", fontSize: "11.5px" },
+                text: `${fmtRows(f.rows)} 行 · ${fmtBytes(f.bytes)}${f.sha256 ? ` · SHA-256 ${String(f.sha256).slice(0, 12)}` : ""}`,
+              }),
+              f.display_path
+                ? el("div", {
+                    className: "dm-muted mono",
+                    style: { marginTop: "2px", fontSize: "11px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+                    title: f.display_path,
+                    text: f.display_path,
+                  })
+                : null
+            ),
+            fBtns.length ? el("div", { className: "dm-flex-row" }, ...fBtns) : null
+          )
         );
-      }
-      if (ts.fallback_reason) {
-        metaNodes.push(
-          el("div", {
-            className: "dm-muted mono",
-            style: { fontSize: "11px", marginTop: "3px", color: "var(--status-warn, #b45309)" },
-            text: `Rust 握手降级原因：${ts.fallback_reason}`,
-          })
-        );
-      }
-      const rowBtns = [];
-      if (tFailed) {
+      });
+      card.appendChild(filesCard);
+    } else {
+      const tblList = el("div", { className: "dm-card dm-list" });
+      for (const ts of snap.table_states || []) {
+        const tErrs = Array.isArray(ts.errors) ? ts.errors : [];
+        const tErrDetails = Array.isArray(ts.error_details) ? ts.error_details : [];
+        const tFailed = ts.status === "failed" || tErrs.length > 0 || tErrDetails.length > 0;
+        const cleanSrc = stripCsvPrefix(ts.table_key);
+        const metaNodes = [
+          el(
+            "div",
+            { className: "dm-flex-row" },
+            el("span", { className: "mono dm-title-sm", text: ts.tgt_key ? `${cleanSrc} → ${ts.tgt_key}` : cleanSrc }),
+            el("span", {
+              className: tFailed ? "dm-tag dm-tag-prod" : "dm-muted tnum",
+              text: `${fmtRows(ts.rows_done)} 行 · ${ts.status}`,
+            })
+          ),
+        ];
+        if (tFailed) {
+          const firstMsg = tErrDetails[0]?.message || tErrs[0] || "执行失败，请查看详细日志";
+          metaNodes.push(
+            el("div", {
+              className: "dm-table-err-line mono",
+              title: firstMsg,
+              text: `${tErrDetails[0]?.stage_label ? `[${tErrDetails[0].stage_label}] ` : ""}${firstMsg}`,
+            })
+          );
+        }
+        if (ts.fallback_reason) {
+          metaNodes.push(
+            el("div", {
+              className: "dm-muted mono",
+              style: { fontSize: "11px", marginTop: "3px", color: "var(--status-warn, #b45309)" },
+              text: `Rust 握手降级原因：${ts.fallback_reason}`,
+            })
+          );
+        }
+        const rowBtns = [];
+        if (tFailed) {
+          rowBtns.push(
+            el("button", {
+              type: "button",
+              className: "mac-btn",
+              style: { padding: "3px 10px", fontSize: "12px" },
+              text: "失败详情",
+              onClick: () => openLogViewer(ts.table_key),
+            })
+          );
+        }
         rowBtns.push(
           el("button", {
             type: "button",
             className: "mac-btn",
             style: { padding: "3px 10px", fontSize: "12px" },
-            text: "失败详情",
-            onClick: () => openLogViewer(ts.table_key),
+            text: "SQL 存证",
+            onClick: () => openSqlProofSheet({ title: cleanSrc, sqls: ts.sql_proofs || [] }),
           })
         );
+        tblList.appendChild(
+          el(
+            "div",
+            { className: "dm-row", style: { padding: "10px 14px" } },
+            el("div", { style: { minWidth: "0", flex: "1" } }, ...metaNodes),
+            el("div", { className: "dm-flex-row" }, ...rowBtns)
+          )
+        );
       }
-      rowBtns.push(
-        el("button", {
-          type: "button",
-          className: "mac-btn",
-          style: { padding: "3px 10px", fontSize: "12px" },
-          text: "SQL 存证",
-          onClick: () => openSqlProofSheet({ title: ts.table_key, sqls: ts.sql_proofs || [] }),
-        })
-      );
-      tblList.appendChild(
-        el(
-          "div",
-          { className: "dm-row", style: { padding: "10px 14px" } },
-          el("div", { style: { minWidth: "0", flex: "1" } }, ...metaNodes),
-          el("div", { className: "dm-flex-row" }, ...rowBtns)
-        )
-      );
+      card.appendChild(tblList);
     }
-    card.appendChild(tblList);
 
     const sha = snap.receipt?.sha256_digest || "";
     const actions = el("div", { className: "dm-flex-row" });
-    if (!isDone) {
+
+    const hasDownloadable = isCsvExport && isDone && exportedFiles.some((f) => f.downloadable);
+    const hasRevealable = isCsvExport && isDone && exportedFiles.some((f) => f.revealable);
+
+    if (!isDone && !isCsvExport) {
       actions.appendChild(
         el("button", {
           type: "button",
           className: "mac-btn mac-btn-primary",
           disabled: this.resumingJob,
-          text: this.resumingJob ? "续跑启动中..." : "续跑未完成分片（禁清表）",
-          onClick: async () => {
-            if (this.resumingJob) return;
-            this.resumingJob = true;
-            this.render();
-            try {
-              const res = await migratorApi.resumeJob(snap.job_id, "unfinished");
-              this.resumingJob = false;
-              this.attachRunningJob(res.job_id || res.job?.job_id, res.job);
-            } catch (err) {
-              this.resumingJob = false;
-              Toast.error(err.message || "续跑失败");
-              if (this.step !== 3) this.render();
-            }
-          },
+          text: this.resumingJob ? "续跑启动中..." : "续跑未完成分片",
+          onClick: () => this._resumeJobById(snap.job_id),
         })
       );
     }
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        className: "mac-btn",
-        text: hasDiag ? "诊断剖析" : "详细日志",
-        onClick: () => openLogViewer("", hasDiag && !hasFailure ? "perf" : ""),
-      })
-    );
-    if (snap.receipt?.receipt_id || snap.job_id) {
-      actions.appendChild(
-        el("button", {
-          type: "button",
-          className: "mac-btn",
-          text: hasDiag ? "导出 .md" : "导出详细日志",
-          onClick: async (e) => {
-            const btn = e.currentTarget;
-            if (btn.disabled) return;
-            const orig = btn.textContent;
-            btn.disabled = true;
-            btn.textContent = "导出中...";
-            try {
-              const fmt = hasDiag ? "md" : "log";
-              if (snap.receipt?.receipt_id) {
-                await migratorApi.downloadReceipt(snap.receipt.receipt_id, fmt);
-              } else {
-                await migratorApi.downloadJobDiagnosticLog(snap.job_id, fmt);
-              }
-            } catch (err) {
-              Toast.error(err.message || "导出详细日志失败");
-            } finally {
-              btn.disabled = false;
-              btn.textContent = orig;
-            }
-          },
-        })
-      );
-      if (hasDiag) {
+
+    if (isCsvExport) {
+      const allSqlProofs = (snap.table_states || []).flatMap((t) => t.sql_proofs || []);
+      if (allSqlProofs.length) {
         actions.appendChild(
           el("button", {
             type: "button",
             className: "mac-btn",
-            text: "导出 .jsonl",
+            text: "SQL 存证",
+            onClick: () => openSqlProofSheet({ title: snap.job_id, sqls: allSqlProofs }),
+          })
+        );
+      }
+      actions.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          text: "详细日志",
+          onClick: () => openLogViewer("", hasDiag && !hasFailure ? "perf" : ""),
+        })
+      );
+      actions.appendChild(
+        el("button", {
+          type: "button",
+          className: "mac-btn",
+          text: "保存方案",
+          onClick: () => this._openSavePlanModal(),
+        })
+      );
+      actions.appendChild(
+        el("button", {
+          type: "button",
+          className: !hasDownloadable && !hasRevealable && isDone ? "mac-btn mac-btn-primary" : "mac-btn",
+          text: "再导一笔",
+          onClick: () => {
+            this.activeJobId = "";
+            this.preflightData = null;
+            this.goStep(1);
+          },
+        })
+      );
+      if (hasDownloadable) {
+        const dlText = exportedFiles.length > 1 ? "打包下载 (.zip)" : "下载 CSV";
+        actions.appendChild(
+          el("button", {
+            type: "button",
+            className: "mac-btn mac-btn-primary",
+            text: dlText,
             onClick: async (e) => {
               const btn = e.currentTarget;
               if (btn.disabled) return;
               btn.disabled = true;
-              btn.textContent = "导出中...";
+              btn.textContent = "下载中...";
               try {
-                if (snap.receipt?.receipt_id) {
-                  await migratorApi.downloadReceipt(snap.receipt.receipt_id, "jsonl");
-                } else {
-                  await migratorApi.downloadJobDiagnosticLog(snap.job_id, "jsonl");
-                }
+                await migratorApi.downloadCsvExport(snap.job_id, {
+                  fallbackName: exportedFiles.length > 1 ? `${snap.job_id}.zip` : exportedFiles[0]?.file_name || "export.csv",
+                });
               } catch (err) {
-                Toast.error(err.message || "导出 JSONL 轨迹失败");
+                Toast.error(err.message || "下载导出文件失败");
               } finally {
                 btn.disabled = false;
-                btn.textContent = "导出 .jsonl";
+                btn.textContent = dlText;
+              }
+            },
+          })
+        );
+      } else if (hasRevealable) {
+        actions.appendChild(
+          el("button", {
+            type: "button",
+            className: "mac-btn mac-btn-primary",
+            text: "打开所在目录",
+            onClick: async () => {
+              try {
+                const res = await migratorApi.revealCsvExportOutput({
+                  job_id: snap.job_id,
+                  receipt_id: snap.receipt?.receipt_id || "",
+                  file_index: 0,
+                });
+                toastRevealResult(res);
+              } catch (err) {
+                Toast.error(err.message || "打开所在目录失败");
               }
             },
           })
         );
       }
-    }
-    if (snap.receipt?.receipt_id) {
+    } else {
       actions.appendChild(
         el("button", {
           type: "button",
           className: "mac-btn",
-          text: "导出 HTML 凭证",
-          onClick: async (e) => {
-            const btn = e.currentTarget;
-            if (btn.disabled) return;
-            btn.disabled = true;
-            btn.textContent = "导出中...";
-            try {
-              await migratorApi.downloadReceipt(snap.receipt.receipt_id, "html");
-            } catch (err) {
-              Toast.error(err.message || "导出验收凭证失败");
-            } finally {
-              btn.disabled = false;
-              btn.textContent = "导出 HTML 凭证";
-            }
+          text: hasDiag ? "诊断剖析" : "详细日志",
+          onClick: () => openLogViewer("", hasDiag && !hasFailure ? "perf" : ""),
+        })
+      );
+      if (!isCsvImport && (snap.receipt?.receipt_id || snap.job_id)) {
+        actions.appendChild(
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: hasDiag ? "导出 .md" : "导出详细日志",
+            onClick: async (e) => {
+              const btn = e.currentTarget;
+              if (btn.disabled) return;
+              const orig = btn.textContent;
+              btn.disabled = true;
+              btn.textContent = "导出中...";
+              try {
+                const fmt = hasDiag ? "md" : "log";
+                if (snap.receipt?.receipt_id) {
+                  await migratorApi.downloadReceipt(snap.receipt.receipt_id, fmt);
+                } else {
+                  await migratorApi.downloadJobDiagnosticLog(snap.job_id, fmt);
+                }
+              } catch (err) {
+                Toast.error(err.message || "导出详细日志失败");
+              } finally {
+                btn.disabled = false;
+                btn.textContent = orig;
+              }
+            },
+          })
+        );
+      }
+      if (snap.receipt?.receipt_id) {
+        actions.appendChild(
+          el("button", {
+            type: "button",
+            className: "mac-btn",
+            text: isCsvImport ? "导出凭证" : "导出 HTML 凭证",
+            onClick: async (e) => {
+              const btn = e.currentTarget;
+              if (btn.disabled) return;
+              const orig = btn.textContent;
+              btn.disabled = true;
+              btn.textContent = "导出中...";
+              try {
+                await migratorApi.downloadReceipt(snap.receipt.receipt_id, "html");
+              } catch (err) {
+                Toast.error(err.message || "导出验收凭证失败");
+              } finally {
+                btn.disabled = false;
+                btn.textContent = orig;
+              }
+            },
+          })
+        );
+      }
+      actions.appendChild(
+        el("button", {
+          type: "button",
+          className: isDone ? "mac-btn mac-btn-primary" : "mac-btn",
+          text: "再来一笔",
+          onClick: () => {
+            this.activeJobId = "";
+            this.preflightData = null;
+            this.goStep(1);
           },
         })
       );
     }
-    actions.appendChild(
-      el("button", {
-        type: "button",
-        className: isDone ? "mac-btn mac-btn-primary" : "mac-btn",
-        text: "再来一笔",
-        onClick: () => {
-          this.activeJobId = "";
-          this.preflightData = null;
-          this.goStep(1);
-        },
-      })
-    );
 
     card.appendChild(
       el(

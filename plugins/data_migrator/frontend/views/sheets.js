@@ -1304,6 +1304,7 @@ export function openMappingSheet({
     }
   };
 
+  let keySearchText = "";
   const renderKeyPills = () => {
     clearEl(keysBarEl);
     const activeTargetCols = [];
@@ -1330,28 +1331,58 @@ export function openMappingSheet({
       keysBarEl.appendChild(el("span", { className: "dm-muted", text: "暂无可选合并主键" }));
       return;
     }
-    // 优先展示已选键与目标主键，其余展示前 10 列防过长
+    // 覆盖全部映射目标列（绝不截断），支持即时搜索筛选
     const pkLowers = new Set(targetPrimaryKeys.map((k) => String(k).toLowerCase()));
     const sorted = [...activeTargetCols].sort((a, b) => {
       const aScore = (selectedKeys.has(a) ? 2 : 0) + (pkLowers.has(a.toLowerCase()) ? 1 : 0);
       const bScore = (selectedKeys.has(b) ? 2 : 0) + (pkLowers.has(b.toLowerCase()) ? 1 : 0);
       return bScore - aScore;
     });
-    for (const colName of sorted.slice(0, 12)) {
-      const active = selectedKeys.has(colName);
+
+    const pillsWrap = el("div", { className: "dm-chips dm-key-scroll-box" });
+    const renderFilteredPills = () => {
+      clearEl(pillsWrap);
+      const q = keySearchText.trim().toLowerCase();
+      const visible = q ? sorted.filter((c) => c.toLowerCase().includes(q)) : sorted;
+      if (!visible.length) {
+        pillsWrap.appendChild(el("span", { className: "dm-muted", text: "无匹配列" }));
+        return;
+      }
+      for (const colName of visible) {
+        const active = selectedKeys.has(colName);
+        const isPk = pkLowers.has(colName.toLowerCase());
+        pillsWrap.appendChild(
+          el("button", {
+            type: "button",
+            className: `dm-key-pill ${active ? "is-active" : ""}`.trim(),
+            text: `${active ? "✓ " : ""}${colName}${isPk ? " [PK]" : ""}`,
+            onClick: () => {
+              if (selectedKeys.has(colName)) selectedKeys.delete(colName);
+              else selectedKeys.add(colName);
+              renderKeyPills();
+            },
+          })
+        );
+      }
+    };
+
+    if (sorted.length > 10) {
       keysBarEl.appendChild(
-        el("button", {
-          type: "button",
-          className: `dm-key-pill ${active ? "is-active" : ""}`.trim(),
-          text: active ? `✓ ${colName}` : colName,
-          onClick: () => {
-            if (selectedKeys.has(colName)) selectedKeys.delete(colName);
-            else selectedKeys.add(colName);
-            renderKeyPills();
+        el("input", {
+          type: "search",
+          className: "mac-input",
+          placeholder: `搜索全部 ${sorted.length} 列...`,
+          value: keySearchText,
+          style: { width: "100%", marginBottom: "6px", padding: "4px 8px", fontSize: "12px" },
+          onInput: (e) => {
+            keySearchText = e.target.value;
+            renderFilteredPills();
           },
         })
       );
     }
+    renderFilteredPills();
+    keysBarEl.appendChild(pillsWrap);
   };
 
   const applySmartMatchForTarget = async (sch, tbl, matchMode = "smart") => {
@@ -2240,7 +2271,105 @@ export function openMappingSheet({
   });
 }
 
-export function openAdvancedSheet({ advanced, onSave }) {
+export function openDdlPreviewSheet({ tables = [] }) {
+  const list = Array.isArray(tables) ? tables : [];
+  let activeIdx = 0;
+
+  const tabsHost = el("div", { className: "dm-scope-bar", style: { borderBottom: "none", padding: "0" } });
+  const metaLine = el("div", { className: "dm-muted mono" });
+  const codePre = el("pre", { className: "dm-code-block", style: { maxHeight: "52vh" } });
+
+  const getCurDdl = () => {
+    const t = list[activeIdx];
+    return String(t?.create_ddl || "").trim() || "-- 当前表尚未生成建表 DDL（请确认目标表映射列）";
+  };
+
+  const renderActive = () => {
+    const t = list[activeIdx];
+    if (list.length > 1) {
+      clearEl(
+        tabsHost,
+        ...list.map((item, idx) =>
+          el("button", {
+            type: "button",
+            className: `dm-scope-pill mono ${idx === activeIdx ? "is-active" : ""}`.trim(),
+            text: item.tgt_table || item.src_table || item.table_key || `表 ${idx + 1}`,
+            onClick: () => {
+              activeIdx = idx;
+              renderActive();
+            },
+          })
+        )
+      );
+    }
+    const tgtRef = t
+      ? `${t.tgt_schema ? `${t.tgt_schema}.` : ""}${t.tgt_table || t.src_table || ""}`
+      : "";
+    const dialect = t?.tgt_db_type ? `方言 ${t.tgt_db_type}` : "";
+    metaLine.textContent = [tgtRef, dialect].filter(Boolean).join(" · ");
+    codePre.textContent = getCurDdl();
+  };
+
+  renderActive();
+
+  const body = el(
+    "div",
+    { style: { display: "flex", flexDirection: "column", gap: "10px" } },
+    list.length > 1 ? tabsHost : null,
+    metaLine,
+    codePre
+  );
+
+  const footer = [
+    el("button", {
+      type: "button",
+      className: "mac-btn",
+      text: "复制当前 DDL",
+      onClick: () => {
+        copyText(getCurDdl());
+        Toast.success("已复制建表 DDL");
+      },
+    }),
+  ];
+  if (list.length > 1) {
+    footer.push(
+      el("button", {
+        type: "button",
+        className: "mac-btn",
+        text: "复制全部 DDL",
+        onClick: () => {
+          const allTxt = list
+            .map((t) => {
+              const title = `${t.tgt_schema ? `${t.tgt_schema}.` : ""}${t.tgt_table || t.src_table || ""}`;
+              return `-- ${title}\n${String(t.create_ddl || "-- 无 DDL").trim()}`;
+            })
+            .join("\n\n");
+          copyText(allTxt);
+          Toast.success(`已复制全部 ${list.length} 张表 DDL`);
+        },
+      })
+    );
+  }
+  footer.push(
+    el("button", {
+      type: "button",
+      className: "mac-btn mac-btn-primary",
+      text: "关闭",
+      onClick: () => Modal.close("done"),
+    })
+  );
+
+  Modal.open({
+    title: "建表 DDL 预览",
+    width: "min(700px, 92vw)",
+    body,
+    footer,
+  });
+}
+
+export function openAdvancedSheet({ advanced, jobMode = "db2db", onSave }) {
+  const isCsvExport = jobMode === "csv_export";
+  const isExport = jobMode === "export" || isCsvExport;
   const cur = {
     reader_concurrency: advanced?.reader_concurrency ?? 4,
     writer_concurrency: advanced?.writer_concurrency ?? 8,
@@ -2254,6 +2383,9 @@ export function openAdvancedSheet({ advanced, onSave }) {
     drop_indexes: advanced?.drop_indexes !== false,
     null_fallback_shard: advanced?.null_fallback_shard !== false,
     lag_limit_ms: advanced?.lag_limit_ms ?? 5000,
+    truncate_method: advanced?.truncate_method === "delete" ? "delete" : "truncate",
+    recreate_inherit_keys: advanced?.recreate_inherit_keys !== false,
+    ...(advanced?.upsert_conflict_mode ? { upsert_conflict_mode: advanced.upsert_conflict_mode } : {}),
   };
 
   const makeNumRow = (label, key, min, max, step = 1, unit = "") => {
@@ -2293,24 +2425,48 @@ export function openAdvancedSheet({ advanced, onSave }) {
   };
   syncSpillLimitState(cur.disk_spill_enabled);
 
-  const card = el(
-    "div",
-    { className: "dm-card dm-list" },
+  const truncSeg = el("div", { className: "dm-seg" });
+  const renderTruncSeg = () => {
+    clearEl(
+      truncSeg,
+      ...[
+        ["truncate", "TRUNCATE 极速"],
+        ["delete", "DELETE 事务"],
+      ].map(([mid, mlbl]) =>
+        el("button", {
+          type: "button",
+          className: `dm-seg-btn ${cur.truncate_method === mid ? "is-active" : ""}`.trim(),
+          text: mlbl,
+          onClick: () => {
+            cur.truncate_method = mid;
+            renderTruncSeg();
+          },
+        })
+      )
+    );
+  };
+  renderTruncSeg();
+
+  const cardRows = [
     makeNumRow("源端读取并发 (R)", "reader_concurrency", 1, 16, 1, " 路"),
-    makeNumRow("目标写入并发 (W)", "writer_concurrency", 1, 24, 1, " 路"),
+    isCsvExport ? null : makeNumRow("目标写入并发 (W)", "writer_concurrency", 1, 24, 1, " 路"),
     makeNumRow("多表并行度", "table_concurrency", 1, 8, 1, " 表"),
     makeNumRow("单块传输大小", "chunk_bytes_mb", 1, 32, 1, " MB"),
-    makeNumRow("持久化提交窗口 (DWS/PG)", "commit_bytes_mb", 8, 256, 8, " MB"),
+    isCsvExport ? null : makeNumRow("持久化提交窗口 (DWS/PG)", "commit_bytes_mb", 8, 256, 8, " MB"),
     makeNumRow("本机内存配额上限", "memory_budget_mb", 128, 32768, 128, " MB"),
-    makeToggleRow("内存满后启用硬盘临时中转", "disk_spill_enabled", syncSpillLimitState),
-    spillLimitRow,
-    makeNumRow("非 COPY 模式批大小", "batch_size", 1000, 50000, 1000, " 行"),
-    makeToggleRow("导入前合并备份并临时卸载二级索引", "drop_indexes"),
-    makeToggleRow("默认开启空值兜底分片 (IS NULL 防漏数)", "null_fallback_shard")
-  );
+    isCsvExport ? null : makeToggleRow("内存满后启用硬盘临时中转", "disk_spill_enabled", syncSpillLimitState),
+    isCsvExport ? null : spillLimitRow,
+    isCsvExport ? null : makeNumRow("非 COPY 模式批大小", "batch_size", 1000, 50000, 1000, " 行"),
+    isExport ? null : el("div", { className: "dm-row" }, el("span", { className: "dm-title-sm", text: "清表重灌方式" }), truncSeg),
+    isExport ? null : makeToggleRow("删表重建继承主键与分布键", "recreate_inherit_keys"),
+    isCsvExport ? null : makeToggleRow("导入前合并备份并临时卸载二级索引", "drop_indexes"),
+    makeToggleRow("默认开启空值兜底分片 (IS NULL 防漏数)", "null_fallback_shard"),
+  ].filter(Boolean);
+
+  const card = el("div", { className: "dm-card dm-list" }, ...cardRows);
 
   Modal.open({
-    title: "高级调优与护栏参数",
+    title: isCsvExport ? "导出性能调优" : "高级调优与护栏参数",
     width: "min(540px, 92vw)",
     body: card,
     footer: [

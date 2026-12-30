@@ -175,3 +175,63 @@ def reconcile_target_against_expected(
         "matched": matched,
         "elapsed_ms": elapsed_ms,
     }
+
+
+def reconcile_source_against_exported(
+    ctx: Any,
+    *,
+    src_conn_id: str,
+    src_schema: str,
+    src_table: str,
+    exported_rows: int,
+    src_where: str = "",
+    source_sql: str = "",
+    row_limit: int = 0,
+    variables: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """核对 CSV 导出产物行数与源表或只读 SQL 结果行数是否一致."""
+    t0 = time.perf_counter()
+    clean_sql = str(source_sql or "").strip()
+    if clean_sql:
+        prof = ctx.connection_hub.require_profile(src_conn_id)
+        dt = normalize_dialect(getattr(prof, "db_type", ""))
+        rendered_sql = render_sql_variables(clean_sql, variables).rstrip(";").strip()
+        cnt_sql = f"SELECT COUNT(*) FROM ({rendered_sql}) AS _dog_rec_cnt"
+        if dt in ("ORACLE", "DM8"):
+            cnt_sql = f"SELECT COUNT(*) FROM ({rendered_sql}) _dog_rec_cnt"
+        row = None
+        with open_readonly_conn(ctx, src_conn_id, timeout_sec=120) as conn:
+            if dt == "INCEPTOR" or not hasattr(conn, "cursor"):
+                if hasattr(conn, "execute_query"):
+                    rows = conn.execute_query(cnt_sql, max_rows=1) or []
+                    row = rows[0] if rows else None
+            else:
+                cur = conn.cursor()
+                try:
+                    cur.execute(cnt_sql)
+                    row = cur.fetchone()
+                finally:
+                    cur.close()
+        src_rows = int(row[0] or 0) if row else 0
+        tkey = src_table or "custom_sql"
+    else:
+        w_src = render_sql_variables(src_where, variables)
+        src_res = _query_side_metrics(ctx, src_conn_id, src_schema, src_table, [], w_src)
+        src_rows = int(src_res["row_count"])
+        tkey = f"{src_schema}.{src_table}" if src_schema else src_table
+
+    if int(row_limit or 0) > 0:
+        src_rows = min(src_rows, int(row_limit))
+    exp = max(0, int(exported_rows))
+    row_diff = exp - src_rows
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    return {
+        "table_key": tkey,
+        "target_key": "CSV 导出文件",
+        "source_rows": src_rows,
+        "target_rows": exp,
+        "row_diff": row_diff,
+        "columns": [],
+        "matched": row_diff == 0,
+        "elapsed_ms": elapsed_ms,
+    }

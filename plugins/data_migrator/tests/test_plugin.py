@@ -2211,8 +2211,11 @@ class TestDataMigratorPlugin(unittest.TestCase):
 
             with open(os.path.join(_ROOT, "frontend", "views", "wizard_view.js"), "r", encoding="utf-8") as fh:
                 wiz_js = fh.read()
-            self.assertIn("function fmtSpeed(", wiz_js)
-            self.assertIn("KB/s", wiz_js)
+            with open(os.path.join(_ROOT, "frontend", "views", "csv_components.js"), "r", encoding="utf-8") as fh:
+                comp_js = fh.read()
+            wiz_bundle = wiz_js + "\n" + comp_js
+            self.assertIn("function fmtSpeed(", wiz_bundle)
+            self.assertIn("KB/s", wiz_bundle)
             self.assertIn("Math.max(...pts, 0.05)", wiz_js)
             self.assertIn('btn.textContent = "保存中..."', wiz_js)
 
@@ -6109,6 +6112,7 @@ class TestDataMigratorPlugin(unittest.TestCase):
             p_del_empty = adapter.prepare_target_table(
                 _PrepEdgeConn("del_empty"), schema_name="ods", table_name="t1", create_ddl="",
                 write_mode="delete_insert", delete_where_sql="", auto_create=False, is_resume=False,
+                allow_empty_delete=True,
             )
             self.assertIn("TRUNCATE TABLE `ods`.`t1`", p_del_empty)
             with self.assertRaises(RuntimeError):
@@ -9150,6 +9154,2182 @@ class TestDataMigratorPlugin(unittest.TestCase):
                     for m in re.finditer(r"pickLocalFile\s*\(([^)]*)\)", code_only):
                         arg = m.group(1).strip()
                         self.assertFalse(arg.startswith("{"), f"{fn} 中 pickLocalFile 禁止传对象参数: {arg}")
+
+    def test_45_csv_export_preview_sqlite_multitable_custom_sql_split_gzip_masking_and_download(self) -> None:
+        """端到端验证高速 CSV 导出与 CSV 导入预览新能力：
+        1) 单表/多表/自定义只读 SQL 预览 + ReadOnlySqlGuard 严防 DML/DDL/多语句注入；
+        2) SQLite 端到端导出（Rust Sidecar 与 Python 内置通道）：UTF-8 BOM、GB18030、Gzip .csv.gz、
+           split_rows 按行分卷且每卷重复表头、列裁剪/重排/别名/脱敏、${biz_date} WHERE 过滤、原子落盘、
+           0 行仍提交合法表头文件、SHA-256 回执、托管 /download 单文件与自动 .zip 打包下载（严禁泄露 Layer 2 路径！）；
+        3) 方案保存/重载/复跑、历史账本回执与 /csv/preview-mapped 映射落地预览。"""
+        import csv as _csv
+        import gzip
+        import hashlib
+        import io as _io
+        import types
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "app_data")
+            out_root = os.path.join(tmp, "user_exports")
+            os.makedirs(app_dir, exist_ok=True)
+            os.makedirs(out_root, exist_ok=True)
+            app = dev_host.create_dev_app(_ROOT, data_dir=app_dir)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+            priv_dir = os.path.dirname(os.path.abspath(str(ctx.store.private_db_path)))
+
+            # 0) /overview 暴露 native_dialog_supported 布尔字段，且 conn_demo_sqlite 保持写锁状态（导出无需解锁！）
+            ov = client.get("/api/modules/data_migrator/overview")
+            self.assertEqual(ov.status_code, 200, ov.text)
+            ov_data = ov.json()
+            self.assertIn("native_dialog_supported", ov_data)
+            self.assertIsInstance(ov_data["native_dialog_supported"], bool)
+            self.assertTrue(ov_data["connections"][0]["write_locked"])
+
+            # 1) /csv-export/preview：单表、多表、自定义只读 SELECT SQL
+            r_pv1 = client.post(
+                "/api/modules/data_migrator/csv-export/preview",
+                json={
+                    "src_conn_id": "conn_demo_sqlite",
+                    "source_mode": "tables",
+                    "tables": [{"src_schema": "main", "src_table": "dim_customer"}],
+                    "csv_export_options": {"encoding": "utf-8-bom", "delimiter": ","},
+                },
+            )
+            self.assertEqual(r_pv1.status_code, 200, r_pv1.text)
+            pv1 = r_pv1.json()
+            self.assertTrue(pv1["ok"])
+            self.assertEqual(len(pv1["tables"]), 1)
+            self.assertEqual(pv1["tables"][0]["estimated_rows"], 3)
+            self.assertEqual(len(pv1["tables"][0]["sample_rows"]), 3)
+            self.assertTrue(pv1["tables"][0]["suggested_filename"].endswith(".csv"))
+            self.assertIn("route_mode", pv1["tables"][0]["route"])
+            self.assertIn("reason", pv1["tables"][0]["route"])
+
+            r_pv2 = client.post(
+                "/api/modules/data_migrator/csv-export/preview",
+                json={
+                    "src_conn_id": "conn_demo_sqlite",
+                    "source_mode": "tables",
+                    "tables": [
+                        {"src_schema": "main", "src_table": "dim_customer"},
+                        {"src_schema": "main", "src_table": "fact_transactions"},
+                    ],
+                },
+            )
+            self.assertEqual(r_pv2.status_code, 200, r_pv2.text)
+            self.assertEqual(len(r_pv2.json()["tables"]), 2)
+
+            r_pvs = client.post(
+                "/api/modules/data_migrator/csv-export/preview",
+                json={
+                    "src_conn_id": "conn_demo_sqlite",
+                    "source_mode": "sql",
+                    "source_sql": (
+                        "SELECT c.cust_id, c.cust_name, t.tx_amt "
+                        "FROM dim_customer c JOIN fact_transactions t ON c.cust_id = t.cust_id "
+                        "WHERE t.tx_amt >= 10000 ORDER BY c.cust_id"
+                    ),
+                },
+            )
+            self.assertEqual(r_pvs.status_code, 200, r_pvs.text)
+            pvs = r_pvs.json()["tables"][0]
+            self.assertEqual([c["column_name"] for c in pvs["columns"]], ["cust_id", "cust_name", "tx_amt"])
+            self.assertEqual(len(pvs["sample_rows"]), 2)
+            self.assertEqual(pvs["sample_rows"][0][0], "C001")
+
+            # ReadOnlySqlGuard 严防 DML / DDL / 多语句注入与危险 WHERE
+            for bad_sql in (
+                "DELETE FROM dim_customer",
+                "DROP TABLE dim_customer",
+                "UPDATE dim_customer SET cust_name = 'hack'",
+                "INSERT INTO dim_customer VALUES ('X','Y','1','L','2026-01-01')",
+                "SELECT * FROM dim_customer; DROP TABLE dim_customer",
+            ):
+                r_bad = client.post(
+                    "/api/modules/data_migrator/csv-export/preview",
+                    json={"src_conn_id": "conn_demo_sqlite", "source_mode": "sql", "source_sql": bad_sql},
+                )
+                self.assertEqual(r_bad.status_code, 400, f"应拦截危险 SQL: {bad_sql} -> {r_bad.status_code} {r_bad.text}")
+
+            r_bad_where = client.post(
+                "/api/modules/data_migrator/csv-export/preview",
+                json={
+                    "src_conn_id": "conn_demo_sqlite",
+                    "source_mode": "tables",
+                    "tables": [{"src_schema": "main", "src_table": "dim_customer", "where_sql": "1=1; DROP TABLE dim_customer"}],
+                },
+            )
+            self.assertEqual(r_bad_where.status_code, 400, r_bad_where.text)
+
+            # 2) 构建独立 SQLite 源库（2 张表：exp_users 15 行含中文/引号/逗号/NULL/手机号/biz_dt，exp_orders 6 行）
+            src_db = os.path.join(tmp, "csv_export_src.sqlite3")
+            with contextlib.closing(sqlite3.connect(src_db)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE exp_users (
+                        id INTEGER PRIMARY KEY,
+                        cust_name TEXT,
+                        mobile TEXT,
+                        amt REAL,
+                        biz_dt TEXT,
+                        memo TEXT
+                    );
+                    CREATE TABLE exp_orders (
+                        ord_id TEXT PRIMARY KEY,
+                        user_id INTEGER,
+                        amount REAL,
+                        biz_dt TEXT
+                    );
+                    """
+                )
+                user_rows = []
+                for i in range(1, 16):
+                    dt = "20261223" if i <= 10 else "20261222"
+                    nm = f'客户_{i:02d}' if i != 3 else '张三,含"引号"'
+                    amt = None if i == 5 else round(i * 100.25, 2)
+                    memo = f"备注_{i}" if i != 7 else "第一行\n第二行"
+                    user_rows.append((i, nm, f"138{i:08d}", amt, dt, memo))
+                conn.executemany("INSERT INTO exp_users VALUES (?, ?, ?, ?, ?, ?)", user_rows)
+                conn.executemany(
+                    "INSERT INTO exp_orders VALUES (?, ?, ?, ?)",
+                    [(f"ORD{i:03d}", i, i * 50.5, "20261223") for i in range(1, 7)],
+                )
+                conn.commit()
+
+            ctx.connection_hub._profiles["csv_exp_sq"] = types.SimpleNamespace(
+                connection_id="csv_exp_sq",
+                name="CSV导出源SQLite",
+                db_type="SQLITE",
+                driver_track="NATIVE",
+                host="",
+                port=0,
+                sqlite_path=src_db,
+                dbname=src_db,
+                default_schema="main",
+            )
+            orig_get_meta = ctx.metadata_hub.get_table_metadata
+            orig_ro = ctx.connection_hub.readonly_session
+
+            def _fake_exp_meta(cid: str, sch: str, tbl: str):
+                if cid == "csv_exp_sq" and tbl == "exp_users":
+                    return {
+                        "columns": [
+                            {"column_name": "id", "data_type": "INTEGER", "is_primary_key": True, "is_not_null": True},
+                            {"column_name": "cust_name", "data_type": "TEXT", "is_not_null": False},
+                            {"column_name": "mobile", "data_type": "TEXT", "is_not_null": False},
+                            {"column_name": "amt", "data_type": "REAL", "is_not_null": False},
+                            {"column_name": "biz_dt", "data_type": "TEXT", "is_not_null": False},
+                            {"column_name": "memo", "data_type": "TEXT", "is_not_null": False},
+                        ],
+                        "primary_keys": ["id"],
+                    }
+                if cid == "csv_exp_sq" and tbl == "exp_orders":
+                    return {
+                        "columns": [
+                            {"column_name": "ord_id", "data_type": "TEXT", "is_primary_key": True, "is_not_null": True},
+                            {"column_name": "user_id", "data_type": "INTEGER"},
+                            {"column_name": "amount", "data_type": "REAL"},
+                            {"column_name": "biz_dt", "data_type": "TEXT"},
+                        ],
+                        "primary_keys": ["ord_id"],
+                    }
+                return orig_get_meta(cid, sch, tbl)
+
+            @contextlib.contextmanager
+            def _sq_exp_ro(cid: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                if cid == "csv_exp_sq":
+                    c = sqlite3.connect(f"file:{src_db}?mode=ro", uri=True, timeout=10.0)
+                    try:
+                        yield c
+                    finally:
+                        c.close()
+                else:
+                    with orig_ro(cid, timeout_sec=timeout_sec) as c:
+                        yield c
+
+            ctx.metadata_hub.get_table_metadata = _fake_exp_meta
+            ctx.connection_hub.readonly_session = _sq_exp_ro
+            try:
+                # 2a) 本地零拷贝导出（Rust Sidecar）：先校验禁止写入 Layer 2 私有目录的安全拦截，再验证正常本地导出
+                r_sec_blk = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "csv_exp_sq",
+                        "run_sync": True,
+                        "csv_export_options": {
+                            "output_mode": "local",
+                            "output_path": os.path.join(priv_dir, "escape.csv"),
+                        },
+                        "tables": [{"src_schema": "main", "src_table": "exp_users"}],
+                    },
+                )
+                self.assertEqual(r_sec_blk.status_code, 200, r_sec_blk.text)
+                self.assertEqual(r_sec_blk.json()["job"]["status"], "failed")
+                self.assertIn("私有目录", r_sec_blk.json()["job"].get("error_msg", ""))
+
+                local_out_dir = os.path.join(out_root, "local_exports")
+                os.makedirs(local_out_dir, exist_ok=True)
+                local_csv_path = os.path.join(local_out_dir, "users_bom.csv")
+
+                client.put("/api/modules/data_migrator/sidecar", json={"enabled": True})
+                r_loc = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "csv_exp_sq",
+                        "variables": {"biz_date": "20261223"},
+                        "run_sync": True,
+                        "csv_export_options": {
+                            "output_mode": "local",
+                            "output_path": local_csv_path,
+                            "encoding": "utf-8-bom",
+                            "delimiter": ",",
+                            "include_header": True,
+                            "null_token": "NULL",
+                            "line_ending": "lf",
+                            "compression": "none",
+                            "split_rows": 0,
+                            "overwrite_policy": "overwrite",
+                        },
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "exp_users",
+                                "where_sql": "biz_dt = '${biz_date}'",
+                                "column_mappings": [
+                                    {"source_column": "cust_name", "target_column": "客户名称", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "mobile", "target_column": "手机号", "keep": True, "mask_rule": "phone"},
+                                    {"source_column": "amt", "target_column": "交易金额", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "memo", "target_column": "备注", "keep": True, "mask_rule": "none"},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_loc.status_code, 200, r_loc.text)
+                j_loc = r_loc.json()["job"]
+                self.assertEqual(j_loc["status"], "done", j_loc)
+                self.assertEqual(j_loc["rows_done"], 10)
+                self.assertEqual(j_loc["receipt"]["action_type"], "csv_export")
+                self.assertTrue(j_loc["receipt"]["digest_valid"])
+                self.assertEqual(len(j_loc["exported_files"]), 1)
+                f0 = j_loc["exported_files"][0]
+                self.assertEqual(f0["rows"], 10)
+                self.assertTrue(f0["revealable"])
+                self.assertEqual(f0["display_path"], os.path.abspath(local_csv_path))
+                self.assertNotIn(priv_dir, r_loc.text)
+
+                # 校验原子落盘无残留 .tmp 文件，字节级 UTF-8 BOM、表头、脱敏、多行引号、NULL 与 SHA-256
+                self.assertEqual([fn for fn in os.listdir(local_out_dir) if ".tmp." in fn], [])
+                with open(local_csv_path, "rb") as fh:
+                    raw_bom = fh.read()
+                self.assertTrue(raw_bom.startswith(b"\xef\xbb\xbf"))
+                self.assertEqual(hashlib.sha256(raw_bom).hexdigest(), f0["sha256"])
+                self.assertEqual(len(raw_bom), f0["bytes"])
+                parsed_loc = list(_csv.reader(_io.StringIO(raw_bom[3:].decode("utf-8"))))
+                self.assertEqual(parsed_loc[0], ["客户名称", "手机号", "交易金额", "备注"])
+                self.assertEqual(len(parsed_loc), 11)  # 1 header + 10 data rows
+                by_name = {r[0]: r for r in parsed_loc[1:]}
+                self.assertEqual(by_name['张三,含"引号"'][1], "138****0003")
+                self.assertEqual(by_name["客户_05"][2], "NULL")
+                self.assertEqual(by_name["客户_07"][3], "第一行\n第二行")
+
+                # Reconcile 核验导出行数与源库一致
+                r_rec = client.post("/api/modules/data_migrator/reconcile", json={"job_id": j_loc["job_id"]})
+                self.assertEqual(r_rec.status_code, 200, r_rec.text)
+                self.assertTrue(r_rec.json()["matched"], r_rec.json())
+
+                # 2b) 托管模式（Rust Sidecar）：GB18030 + Gzip .csv.gz + split_rows=4（10 行拆 3 卷，每卷重复表头）
+                #     + /download 单卷与自动 .zip 打包 + 严防 Layer 2 路径泄露 + 禁止 reveal 托管目录！
+                r_mng = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "csv_exp_sq",
+                        "variables": {"biz_date": "20261223"},
+                        "run_sync": True,
+                        "csv_export_options": {
+                            "output_mode": "managed",
+                            "encoding": "gb18030",
+                            "delimiter": "|",
+                            "include_header": True,
+                            "null_token": "",
+                            "line_ending": "crlf",
+                            "compression": "gzip",
+                            "split_rows": 4,
+                        },
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "exp_users",
+                                "where_sql": "biz_dt = '${biz_date}'",
+                                "output_filename": "cn_users_${biz_date}.csv.gz",
+                                "column_mappings": [
+                                    {"source_column": "id", "target_column": "编号", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "cust_name", "target_column": "姓名", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "mobile", "target_column": "手机", "keep": True, "mask_rule": "phone"},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_mng.status_code, 200, r_mng.text)
+                self.assertNotIn(priv_dir, r_mng.text)
+                j_mng = r_mng.json()["job"]
+                self.assertEqual(j_mng["status"], "done", j_mng)
+                self.assertEqual(j_mng["rows_done"], 10)
+                exp_files = j_mng["exported_files"]
+                self.assertEqual(len(exp_files), 3, exp_files)
+                self.assertEqual([f["rows"] for f in exp_files], [4, 4, 2])
+                for ef in exp_files:
+                    self.assertTrue(ef["downloadable"])
+                    self.assertFalse(ef["revealable"])
+                    self.assertEqual(ef["display_path"], "")
+                    self.assertTrue(ef["file_name"].endswith(".csv.gz"), ef["file_name"])
+
+                # 校验 GET /jobs/{id}, GET /receipts, GET /receipts/{id}/download?fmt=json|html|log 均零 Layer 2 路径泄露
+                mng_jid = j_mng["job_id"]
+                mng_rid = j_mng["receipt"]["receipt_id"]
+                for chk_url in (
+                    f"/api/modules/data_migrator/jobs/{mng_jid}",
+                    "/api/modules/data_migrator/receipts?action_type=csv_export",
+                    f"/api/modules/data_migrator/receipts/{mng_rid}/download?fmt=json",
+                    f"/api/modules/data_migrator/receipts/{mng_rid}/download?fmt=html",
+                    f"/api/modules/data_migrator/receipts/{mng_rid}/download?fmt=log",
+                ):
+                    r_chk = client.get(chk_url)
+                    self.assertEqual(r_chk.status_code, 200, f"{chk_url}: {r_chk.text}")
+                    self.assertNotIn(priv_dir, r_chk.text, f"Layer 2 路径严禁出现在 {chk_url}")
+
+                # 禁止 reveal-output 打开托管私有目录（403）
+                r_rev_blk = client.post(
+                    "/api/modules/data_migrator/csv-export/reveal-output",
+                    json={"job_id": mng_jid, "file_index": 0},
+                )
+                self.assertEqual(r_rev_blk.status_code, 403, r_rev_blk.text)
+
+                # 下载单个分卷 (?part=0)，校验 Gzip + GB18030 + CRLF + SHA-256 + 脱敏
+                r_dl0 = client.get(f"/api/modules/data_migrator/jobs/{mng_jid}/csv-export/download?part=0")
+                self.assertEqual(r_dl0.status_code, 200)
+                self.assertIn("attachment", r_dl0.headers.get("content-disposition", "").lower())
+                self.assertEqual(hashlib.sha256(r_dl0.content).hexdigest(), exp_files[0]["sha256"])
+                raw_p0 = gzip.decompress(r_dl0.content)
+                self.assertIn(b"\r\n", raw_p0)
+                txt_p0 = raw_p0.decode("gb18030")
+                rows_p0 = list(_csv.reader(_io.StringIO(txt_p0), delimiter="|"))
+                self.assertEqual(rows_p0[0], ["编号", "姓名", "手机"])
+                self.assertEqual(len(rows_p0), 5)  # header + 4 rows
+                self.assertEqual(rows_p0[1][2], "138****0001")
+
+                # 不带 part 下载 -> 自动打包为 .zip 包含全部 3 个 .csv.gz 且每卷均重复表头
+                r_dlz = client.get(f"/api/modules/data_migrator/jobs/{mng_jid}/csv-export/download")
+                self.assertEqual(r_dlz.status_code, 200)
+                self.assertIn(".zip", r_dlz.headers.get("content-disposition", "").lower())
+                with zipfile.ZipFile(_io.BytesIO(r_dlz.content), "r") as zf:
+                    znames = zf.namelist()
+                    self.assertEqual(len(znames), 3, znames)
+                    total_zip_rows = 0
+                    for zn, ef in zip(znames, exp_files):
+                        zb = zf.read(zn)
+                        self.assertEqual(hashlib.sha256(zb).hexdigest(), ef["sha256"])
+                        p_rows = list(_csv.reader(_io.StringIO(gzip.decompress(zb).decode("gb18030")), delimiter="|"))
+                        self.assertEqual(p_rows[0], ["编号", "姓名", "手机"])
+                        total_zip_rows += len(p_rows) - 1
+                    self.assertEqual(total_zip_rows, 10)
+
+                # 2c) Python 内置回退通道：多表批量导出 + 自定义只读 SQL 导出 + 0 行导出仍提交合法表头文件
+                client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+                r_multi = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "csv_exp_sq",
+                        "run_sync": True,
+                        "csv_export_options": {"output_mode": "managed", "encoding": "utf-8-bom", "compression": "none"},
+                        "tables": [
+                            {"src_schema": "main", "src_table": "exp_users", "where_sql": "id <= 3"},
+                            {"src_schema": "main", "src_table": "exp_orders"},
+                        ],
+                    },
+                )
+                self.assertEqual(r_multi.status_code, 200, r_multi.text)
+                j_multi = r_multi.json()["job"]
+                self.assertEqual(j_multi["status"], "done", j_multi)
+                self.assertEqual(j_multi["rows_done"], 9)
+                self.assertEqual(len(j_multi["exported_files"]), 2)
+                self.assertNotIn(priv_dir, r_multi.text)
+
+                r_sql_job = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "csv_exp_sq",
+                        "source_mode": "sql",
+                        "source_sql": (
+                            "SELECT u.id, u.cust_name, o.ord_id, o.amount "
+                            "FROM exp_users u JOIN exp_orders o ON u.id = o.user_id "
+                            "WHERE o.biz_dt = '${biz_date}' ORDER BY u.id"
+                        ),
+                        "variables": {"biz_date": "20261223"},
+                        "run_sync": True,
+                        "csv_export_options": {"output_mode": "managed", "encoding": "utf-8-bom"},
+                        "tables": [{"output_filename": "joined_orders.csv"}],
+                    },
+                )
+                self.assertEqual(r_sql_job.status_code, 200, r_sql_job.text)
+                j_sql = r_sql_job.json()["job"]
+                self.assertEqual(j_sql["status"], "done", j_sql)
+                self.assertEqual(j_sql["rows_done"], 6)
+                r_sql_dl = client.get(f"/api/modules/data_migrator/jobs/{j_sql['job_id']}/csv-export/download")
+                self.assertEqual(r_sql_dl.status_code, 200)
+                self.assertTrue(r_sql_dl.content.startswith(b"\xef\xbb\xbf"))
+                sql_rows = list(_csv.reader(_io.StringIO(r_sql_dl.content[3:].decode("utf-8"))))
+                self.assertEqual(sql_rows[0], ["id", "cust_name", "ord_id", "amount"])
+                self.assertEqual(len(sql_rows), 7)
+
+                # 0 行结果仍提交 1 份带 BOM + 表头的合法 CSV 文件，下载不 404
+                r_zero = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "csv_exp_sq",
+                        "run_sync": True,
+                        "csv_export_options": {"output_mode": "managed", "encoding": "utf-8-bom", "include_header": True},
+                        "tables": [{"src_schema": "main", "src_table": "exp_users", "where_sql": "id < 0"}],
+                    },
+                )
+                self.assertEqual(r_zero.status_code, 200, r_zero.text)
+                j_zero = r_zero.json()["job"]
+                self.assertEqual(j_zero["status"], "done", j_zero)
+                self.assertEqual(j_zero["rows_done"], 0)
+                self.assertEqual(len(j_zero["exported_files"]), 1)
+                self.assertGreater(j_zero["exported_files"][0]["bytes"], 3)
+                r_zero_dl = client.get(f"/api/modules/data_migrator/jobs/{j_zero['job_id']}/csv-export/download")
+                self.assertEqual(r_zero_dl.status_code, 200)
+                self.assertTrue(r_zero_dl.content.startswith(b"\xef\xbb\xbf"))
+                self.assertIn("cust_name", r_zero_dl.content[3:].decode("utf-8"))
+
+                # 3) 方案保存 / 重载 / 一键复跑 + History Wallet 回执校验
+                client.put("/api/modules/data_migrator/sidecar", json={"enabled": True})
+                r_plan = client.post(
+                    "/api/modules/data_migrator/plans",
+                    json={
+                        "name": "每日用户CSV导出方案",
+                        "job_mode": "csv_export",
+                        "src_conn_id": "csv_exp_sq",
+                        "variables": {"biz_date": "20261223"},
+                        "csv_export_options": {
+                            "output_mode": "managed",
+                            "encoding": "utf-8-bom",
+                            "delimiter": ",",
+                            "compression": "none",
+                        },
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "exp_users",
+                                "where_sql": "biz_dt = '${biz_date}'",
+                                "output_filename": "daily_users_${biz_date}.csv",
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_plan.status_code, 200, r_plan.text)
+                pid = r_plan.json()["item"]["plan_id"]
+
+                r_plist = client.get("/api/modules/data_migrator/plans")
+                self.assertEqual(r_plist.status_code, 200, r_plist.text)
+                found_plan = next((p for p in r_plist.json()["items"] if p["plan_id"] == pid), None)
+                self.assertIsNotNone(found_plan)
+                self.assertEqual(found_plan["job_mode"], "csv_export")
+                self.assertEqual(found_plan["csv_export_options"]["encoding"], "utf-8-bom")
+                self.assertEqual(found_plan["tables"][0]["where_sql"], "biz_dt = '${biz_date}'")
+
+                # 用 20261222 覆盖复跑（应导出 5 行：id 11..15）
+                r_prun = client.post(
+                    f"/api/modules/data_migrator/plans/{pid}/run",
+                    json={"variables": {"biz_date": "20261222"}, "run_sync": True},
+                )
+                self.assertEqual(r_prun.status_code, 200, r_prun.text)
+                self.assertEqual(r_prun.json()["job"]["status"], "done", r_prun.json()["job"])
+                self.assertEqual(r_prun.json()["job"]["rows_done"], 5)
+
+                r_rcps = client.get("/api/modules/data_migrator/receipts?action_type=csv_export")
+                self.assertEqual(r_rcps.status_code, 200, r_rcps.text)
+                self.assertGreaterEqual(len(r_rcps.json()["items"]), 4)
+                self.assertTrue(all(x["digest_valid"] for x in r_rcps.json()["items"]))
+
+                # 4) CSV 导入 Step 2 新端点：POST /csv/preview-mapped（映射 + 脱敏 + 常量列 + 路由解释 + 缺失非空警告）
+                sample_imp = os.path.join(tmp, "preview_imp.csv")
+                with open(sample_imp, "wb") as fh:
+                    fh.write(b"\xef\xbb\xbfcust_id,cust_name,phone_raw\nC101,\xe5\xbc\xa0\xe4\xb8\x89,13812345678\nC102,\xe6\x9d\x8e\xe5\x9b\x9b,13987654321\n")
+                r_pm = client.post(
+                    "/api/modules/data_migrator/csv/preview-mapped",
+                    json={
+                        "file_path": sample_imp,
+                        "tgt_conn_id": "conn_demo_sqlite",
+                        "tgt_schema": "main",
+                        "tgt_table": "dim_customer",
+                        "write_mode": "append",
+                        "variables": {"biz_date": "2026-12-23"},
+                        "column_mappings": [
+                            {"source_column": "cust_id", "target_column": "cust_id", "keep": True, "mask_rule": "none"},
+                            {"source_column": "cust_name", "target_column": "cust_name", "keep": True, "mask_rule": "none"},
+                            {"source_column": "phone_raw", "target_column": "id_no", "keep": True, "mask_rule": "phone"},
+                        ],
+                        "derived_columns": [
+                            {"target_column": "open_date", "expr": "'${biz_date}'", "target_type": "TEXT", "keep": True}
+                        ],
+                        "limit": 5,
+                    },
+                )
+                self.assertEqual(r_pm.status_code, 200, r_pm.text)
+                pm = r_pm.json()
+                self.assertTrue(pm["ok"])
+                self.assertEqual([c["name"] for c in pm["columns"]], ["cust_id", "cust_name", "id_no", "open_date"])
+                self.assertEqual(pm["rows"][0], ["C101", "张三", "138****5678", "2026-12-23"])
+                self.assertEqual(len(pm["raw_rows"]), 2)
+                self.assertIn("route_mode", pm["route"])
+                self.assertIn("reason", pm["route"])
+                # risk_grade 为 NOT NULL 且未映射，应在 warnings 中给出明确提示
+                self.assertTrue(any("risk_grade" in w for w in pm["warnings"]), pm["warnings"])
+            finally:
+                ctx.metadata_hub.get_table_metadata = orig_get_meta
+                ctx.connection_hub.readonly_session = orig_ro
+
+    def test_46_csv_export_real_tcp_dws_copy_stdout_zero_parse_and_transcode(self) -> None:
+        """在 localhost 启动真实华为 DWS (PG v3) 协议服务（支持 COPY (...) TO STDOUT），
+        端到端压测：
+        1) Rust Sidecar 零解析直出 COPY TO STDOUT（50,000 行含中文/多行引号/空值 + UTF-8 BOM + SHA-256）；
+        2) Rust Sidecar 多核转码 COPY TO STDOUT（10,000 行 GB18030 + 竖线 + CRLF + 手机脱敏 + split_rows 分卷 + .csv.gz）；
+        3) Built-in Python psycopg2 copy_expert 回退（零解析 UTF-8 BOM 与多核转码分卷压缩双通道）。"""
+        import csv as _csv
+        import gzip
+        import hashlib
+        import io as _io
+        import socket
+        import struct
+        import threading
+        import time
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "app_data")
+            out_root = os.path.join(tmp, "dws_exports")
+            os.makedirs(app_dir, exist_ok=True)
+            os.makedirs(out_root, exist_ok=True)
+            app = dev_host.create_dev_app(_ROOT, data_dir=app_dir)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.sidecar_bridge import probe_sidecar_status, resolve_active_sidecar_binary
+
+            binary = resolve_active_sidecar_binary(ctx.store)
+            self.assertIsNotNone(binary, "测试前必须已编译最新 Rust Sidecar v1.8.0 二进制")
+            sc_stat = probe_sidecar_status(ctx.store, force_refresh=True)
+            feats = set(sc_stat.get("capabilities", {}).get("features") or [])
+            self.assertIn("csv_zero_parse_dws_copy_out", feats)
+            self.assertIn("csv_multicore_transcode_export", feats)
+
+            copy_sqls: list[str] = []
+            copy_lock = threading.Lock()
+            dataset_rows = [50_000]
+
+            def _send_be(sock: socket.socket, tag: bytes, payload: bytes) -> None:
+                sock.sendall(tag + struct.pack("!I", len(payload) + 4) + payload)
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    ch = sock.recv(n - len(buf))
+                    if not ch:
+                        raise EOFError("eof")
+                    buf.extend(ch)
+                return bytes(buf)
+
+            def _recv_fe(sock: socket.socket) -> tuple[bytes, bytes]:
+                hdr = _recv_exact(sock, 5)
+                mlen = struct.unpack("!I", hdr[1:5])[0]
+                body = _recv_exact(sock, mlen - 4) if mlen > 4 else b""
+                return hdr[:1], body
+
+            def _serve_dws_out(conn: socket.socket) -> None:
+                try:
+                    raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                    body = _recv_exact(conn, raw_len - 4)
+                    if raw_len == 8 and body == b"\x04\xd2\x16\x2f":
+                        conn.sendall(b"N")
+                        raw_len = struct.unpack("!I", _recv_exact(conn, 4))[0]
+                        _recv_exact(conn, raw_len - 4)
+
+                    salt = b"\x09\x08\x07\x06"
+                    _send_be(conn, b"R", struct.pack("!i", 5) + salt)
+                    ptag, pbody = _recv_fe(conn)
+                    assert ptag == b"p"
+                    got_pwd = pbody.rstrip(b"\x00").decode("ascii")
+                    inner = hashlib.md5(b"dws_passdws_user").hexdigest().encode("ascii")
+                    assert got_pwd == "md5" + hashlib.md5(inner + salt).hexdigest()
+
+                    _send_be(conn, b"R", struct.pack("!i", 0))
+                    _send_be(conn, b"S", b"client_encoding\x00UTF8\x00")
+                    _send_be(conn, b"S", b"server_encoding\x00UTF8\x00")
+                    _send_be(conn, b"S", b"standard_conforming_strings\x00on\x00")
+                    _send_be(conn, b"K", struct.pack("!ii", 4101, 4102))
+                    _send_be(conn, b"Z", b"I")
+
+                    tx = b"I"
+                    while True:
+                        tag, payload = _recv_fe(conn)
+                        if tag == b"X":
+                            break
+                        sql = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+                        up = sql.upper()
+                        if up.startswith("BEGIN"):
+                            tx = b"T"
+                            _send_be(conn, b"C", b"BEGIN\x00")
+                            _send_be(conn, b"Z", tx)
+                        elif up.startswith("COMMIT"):
+                            tx = b"I"
+                            _send_be(conn, b"C", b"COMMIT\x00")
+                            _send_be(conn, b"Z", tx)
+                        elif up.startswith("ROLLBACK"):
+                            tx = b"I"
+                            _send_be(conn, b"C", b"ROLLBACK\x00")
+                            _send_be(conn, b"Z", tx)
+                        elif "TO STDOUT" in up and up.startswith("COPY "):
+                            with copy_lock:
+                                copy_sqls.append(sql)
+                            nrows = dataset_rows[0]
+                            use_pg_null = "\\N" in sql
+                            null_tok = "\\N" if use_pg_null else ""
+                            want_hdr = "HEADER TRUE" in up or "CSV HEADER" in up
+                            _send_be(conn, b"H", struct.pack("!BH" + "H" * 5, 0, 5, 0, 0, 0, 0, 0))
+                            buf_lines: list[bytes] = []
+                            if want_hdr:
+                                buf_lines.append(b"id,cust_name,mobile,amt,memo\n")
+                            for i in range(1, nrows + 1):
+                                if i % 2500 == 0:
+                                    buf_lines.append(
+                                        f'{i},"客户_{i:06d},含""引号""",138{i:08d},{i}.50,"第一行\n第二行_{i}"\n'.encode("utf-8")
+                                    )
+                                elif i % 500 == 0:
+                                    buf_lines.append(
+                                        f"{i},客户_{i:06d},138{i:08d},{null_tok},null_amt_row\n".encode("utf-8")
+                                    )
+                                else:
+                                    buf_lines.append(
+                                        f"{i},客户_{i:06d},138{i:08d},{i}.25,dws_export_fast_payload_{i:06d}\n".encode("utf-8")
+                                    )
+                                if len(buf_lines) >= 1000:
+                                    _send_be(conn, b"d", b"".join(buf_lines))
+                                    buf_lines.clear()
+                            if buf_lines:
+                                _send_be(conn, b"d", b"".join(buf_lines))
+                            _send_be(conn, b"c", b"")
+                            _send_be(conn, b"C", f"COPY {nrows}\x00".encode("ascii"))
+                            _send_be(conn, b"Z", tx)
+                        else:
+                            _send_be(conn, b"C", b"SET\x00" if up.startswith("SET ") else b"OK\x00")
+                            _send_be(conn, b"Z", tx)
+                except EOFError:
+                    pass
+                finally:
+                    conn.close()
+
+            stop_srv = threading.Event()
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(32)
+            srv.settimeout(0.2)
+            dws_port = srv.getsockname()[1]
+
+            def _accept() -> None:
+                while not stop_srv.is_set():
+                    try:
+                        c, _ = srv.accept()
+                        threading.Thread(target=_serve_dws_out, args=(c,), daemon=True).start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            ath = threading.Thread(target=_accept, daemon=True)
+            ath.start()
+
+            ctx.connection_hub._profiles["mock_dws_src"] = types.SimpleNamespace(
+                connection_id="mock_dws_src",
+                name="Mock华为DWS源库",
+                db_type="DWS",
+                driver_track="NATIVE",
+                host="127.0.0.1",
+                port=dws_port,
+                dbname="gaussdb",
+                default_schema="dw",
+                user="dws_user",
+                password="dws_pass",
+                sslmode="disable",
+                sqlite_path="",
+                extra_props={},
+            )
+            orig_meta = ctx.metadata_hub.get_table_metadata
+            orig_ro = ctx.connection_hub.readonly_session
+
+            def _fake_dws_meta(cid: str, sch: str, tbl: str):
+                if cid == "mock_dws_src" and tbl == "fact_dws_big":
+                    return {
+                        "columns": [
+                            {"column_name": "id", "data_type": "BIGINT", "is_primary_key": True},
+                            {"column_name": "cust_name", "data_type": "VARCHAR(64)"},
+                            {"column_name": "mobile", "data_type": "VARCHAR(32)"},
+                            {"column_name": "amt", "data_type": "NUMERIC(18,2)"},
+                            {"column_name": "memo", "data_type": "TEXT"},
+                        ],
+                        "primary_keys": ["id"],
+                    }
+                return orig_meta(cid, sch, tbl)
+
+            ctx.metadata_hub.get_table_metadata = _fake_dws_meta
+            try:
+                # Part A: Rust Sidecar 零解析直出 COPY TO STDOUT — 50,000 行 UTF-8 BOM 压测！
+                dataset_rows[0] = 50_000
+                out_zp = os.path.join(out_root, "dws_50k_zp.csv")
+                client.put("/api/modules/data_migrator/sidecar", json={"enabled": True})
+
+                r_pf_a = client.post(
+                    "/api/modules/data_migrator/preflight",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "mock_dws_src",
+                        "csv_export_options": {"output_mode": "local", "output_path": out_zp, "encoding": "utf-8-bom"},
+                        "tables": [{"src_schema": "dw", "src_table": "fact_dws_big"}],
+                    },
+                )
+                self.assertEqual(r_pf_a.status_code, 200, r_pf_a.text)
+                hw_a = r_pf_a.json()["tables"][0]["highway"]
+                self.assertEqual(hw_a["route_mode"], "dws_zero_parse_copy_out", hw_a)
+                self.assertTrue(hw_a["zero_parse"], hw_a)
+
+                t0_a = time.perf_counter()
+                r_a = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "mock_dws_src",
+                        "perf_preset": "turbo",
+                        "run_sync": True,
+                        "csv_export_options": {
+                            "output_mode": "local",
+                            "output_path": out_zp,
+                            "encoding": "utf-8-bom",
+                            "delimiter": ",",
+                            "include_header": True,
+                            "null_token": "",
+                            "line_ending": "lf",
+                            "compression": "none",
+                            "split_rows": 0,
+                        },
+                        "tables": [{"src_schema": "dw", "src_table": "fact_dws_big"}],
+                    },
+                )
+                dt_a = time.perf_counter() - t0_a
+                self.assertEqual(r_a.status_code, 200, r_a.text)
+                j_a = r_a.json()["job"]
+                self.assertEqual(j_a["status"], "done", j_a)
+                self.assertEqual(j_a["rows_done"], 50_000)
+                self.assertEqual(j_a["route_mode"], "dws_zero_parse_copy_out")
+                self.assertLess(dt_a, 8.0, f"50,000 行 DWS 零解析 COPY TO STDOUT 应极速完成，实际 {dt_a:.2f}s")
+                self.assertTrue(any("TO STDOUT" in s.upper() for s in copy_sqls), copy_sqls)
+
+                with open(out_zp, "rb") as fh:
+                    raw_a = fh.read()
+                self.assertTrue(raw_a.startswith(b"\xef\xbb\xbf"))
+                self.assertEqual(hashlib.sha256(raw_a).hexdigest(), j_a["exported_files"][0]["sha256"])
+                parsed_a = list(_csv.reader(_io.StringIO(raw_a[3:].decode("utf-8"))))
+                self.assertEqual(parsed_a[0], ["id", "cust_name", "mobile", "amt", "memo"])
+                self.assertEqual(len(parsed_a), 50_001)
+                self.assertEqual(parsed_a[1], ["1", "客户_000001", "13800000001", "1.25", "dws_export_fast_payload_000001"])
+                self.assertEqual(parsed_a[500][3], "")
+                self.assertEqual(parsed_a[2500][1], '客户_002500,含"引号"')
+                self.assertEqual(parsed_a[2500][4], "第一行\n第二行_2500")
+                self.assertEqual(parsed_a[50_000][0], "50000")
+
+                # Part B: Rust Sidecar 多核转码 COPY TO STDOUT — 10,000 行 GB18030 + 竖线 + CRLF + 手机脱敏 + split_rows=3500 + .csv.gz
+                copy_sqls.clear()
+                dataset_rows[0] = 10_000
+                out_tc = os.path.join(out_root, "dws_10k_tc.csv.gz")
+                r_b = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "mock_dws_src",
+                        "perf_preset": "turbo",
+                        "run_sync": True,
+                        "csv_export_options": {
+                            "output_mode": "local",
+                            "output_path": out_tc,
+                            "encoding": "gb18030",
+                            "delimiter": "|",
+                            "include_header": True,
+                            "null_token": "NULL",
+                            "line_ending": "crlf",
+                            "compression": "gzip",
+                            "split_rows": 3500,
+                        },
+                        "tables": [
+                            {
+                                "src_schema": "dw",
+                                "src_table": "fact_dws_big",
+                                "column_mappings": [
+                                    {"source_column": "id", "target_column": "流水ID", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "cust_name", "target_column": "客户名", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "mobile", "target_column": "脱敏手机", "keep": True, "mask_rule": "phone"},
+                                    {"source_column": "amt", "target_column": "金额", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "memo", "target_column": "备注", "keep": True, "mask_rule": "none"},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_b.status_code, 200, r_b.text)
+                j_b = r_b.json()["job"]
+                self.assertEqual(j_b["status"], "done", j_b)
+                self.assertEqual(j_b["rows_done"], 10_000)
+                self.assertEqual(j_b["route_mode"], "dws_transcode_copy_out")
+                self.assertEqual([f["rows"] for f in j_b["exported_files"]], [3500, 3500, 3000])
+
+                total_b_rows = 0
+                seen_row1 = None
+                seen_row500 = None
+                for ef in j_b["exported_files"]:
+                    fp = ef["display_path"]
+                    self.assertTrue(os.path.isfile(fp), fp)
+                    with open(fp, "rb") as fh:
+                        gz_bytes = fh.read()
+                    self.assertEqual(hashlib.sha256(gz_bytes).hexdigest(), ef["sha256"])
+                    raw_dec = gzip.decompress(gz_bytes)
+                    self.assertIn(b"\r\n", raw_dec)
+                    p_rows = list(_csv.reader(_io.StringIO(raw_dec.decode("gb18030")), delimiter="|"))
+                    self.assertEqual(p_rows[0], ["流水ID", "客户名", "脱敏手机", "金额", "备注"])
+                    total_b_rows += len(p_rows) - 1
+                    for r in p_rows[1:]:
+                        if r[0] == "1":
+                            seen_row1 = r
+                        elif r[0] == "500":
+                            seen_row500 = r
+                self.assertEqual(total_b_rows, 10_000)
+                self.assertEqual(seen_row1, ["1", "客户_000001", "138****0001", "1.25", "dws_export_fast_payload_000001"])
+                self.assertEqual(seen_row500[3], "NULL")
+
+                # Part C: 关闭 Sidecar，校验 Built-in Python psycopg2 copy_expert 双通道回退（零解析 + 转码分卷压缩）
+                try:
+                    import psycopg2
+                    has_pg2 = True
+                except Exception:
+                    psycopg2 = None  # type: ignore[assignment]
+                    has_pg2 = False
+                if has_pg2:
+                    client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+
+                    @contextlib.contextmanager
+                    def _pg2_ro(cid: str, timeout_sec: int = 30):
+                        if cid == "mock_dws_src":
+                            c = psycopg2.connect(
+                                host="127.0.0.1",
+                                port=dws_port,
+                                dbname="gaussdb",
+                                user="dws_user",
+                                password="dws_pass",
+                                sslmode="disable",
+                            )
+                            try:
+                                yield c
+                            finally:
+                                c.close()
+                        else:
+                            with orig_ro(cid, timeout_sec=timeout_sec) as c:
+                                yield c
+
+                    ctx.connection_hub.readonly_session = _pg2_ro
+                    dataset_rows[0] = 5_000
+
+                    # C1: 内置零解析 COPY TO STDOUT (UTF-8 BOM)
+                    out_py_zp = os.path.join(out_root, "py_dws_5k_zp.csv")
+                    r_c1 = client.post(
+                        "/api/modules/data_migrator/jobs/start",
+                        json={
+                            "job_mode": "csv_export",
+                            "src_conn_id": "mock_dws_src",
+                            "run_sync": True,
+                            "csv_export_options": {"output_mode": "local", "output_path": out_py_zp, "encoding": "utf-8-bom"},
+                            "tables": [{"src_schema": "dw", "src_table": "fact_dws_big"}],
+                        },
+                    )
+                    self.assertEqual(r_c1.status_code, 200, r_c1.text)
+                    j_c1 = r_c1.json()["job"]
+                    self.assertEqual(j_c1["status"], "done", j_c1)
+                    self.assertEqual(j_c1["rows_done"], 5_000)
+                    with open(out_py_zp, "rb") as fh:
+                        raw_c1 = fh.read()
+                    self.assertTrue(raw_c1.startswith(b"\xef\xbb\xbf"))
+                    self.assertEqual(hashlib.sha256(raw_c1).hexdigest(), j_c1["exported_files"][0]["sha256"])
+                    rows_c1 = list(_csv.reader(_io.StringIO(raw_c1[3:].decode("utf-8"))))
+                    self.assertEqual(len(rows_c1), 5_001)
+                    self.assertEqual(rows_c1[2500][4], "第一行\n第二行_2500")
+
+                    # C2: 内置转码 COPY TO STDOUT (GB18030 + 脱敏 + split_rows=2000 + .csv.gz)
+                    out_py_tc = os.path.join(out_root, "py_dws_5k_tc.csv.gz")
+                    r_c2 = client.post(
+                        "/api/modules/data_migrator/jobs/start",
+                        json={
+                            "job_mode": "csv_export",
+                            "src_conn_id": "mock_dws_src",
+                            "run_sync": True,
+                            "csv_export_options": {
+                                "output_mode": "local",
+                                "output_path": out_py_tc,
+                                "encoding": "gb18030",
+                                "compression": "gzip",
+                                "split_rows": 2000,
+                            },
+                            "tables": [
+                                {
+                                    "src_schema": "dw",
+                                    "src_table": "fact_dws_big",
+                                    "column_mappings": [
+                                        {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                                        {"source_column": "cust_name", "target_column": "cust_name", "keep": True, "mask_rule": "none"},
+                                        {"source_column": "mobile", "target_column": "mobile", "keep": True, "mask_rule": "phone"},
+                                        {"source_column": "amt", "target_column": "amt", "keep": True, "mask_rule": "none"},
+                                        {"source_column": "memo", "target_column": "memo", "keep": True, "mask_rule": "none"},
+                                    ],
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(r_c2.status_code, 200, r_c2.text)
+                    j_c2 = r_c2.json()["job"]
+                    self.assertEqual(j_c2["status"], "done", j_c2)
+                    self.assertEqual(j_c2["rows_done"], 5_000)
+                    self.assertEqual([f["rows"] for f in j_c2["exported_files"]], [2000, 2000, 1000])
+                    with open(j_c2["exported_files"][0]["display_path"], "rb") as fh_c2:
+                        raw_c2_p0 = fh_c2.read()
+                    p0_rows_c2 = list(_csv.reader(_io.StringIO(gzip.decompress(raw_c2_p0).decode("gb18030"))))
+                    self.assertEqual(p0_rows_c2[1][2], "138****0001")
+            finally:
+                ctx.metadata_hub.get_table_metadata = orig_meta
+                ctx.connection_hub.readonly_session = orig_ro
+                stop_srv.set()
+                srv.close()
+                ath.join(timeout=2)
+
+    def test_47_csv_export_real_tcp_inceptor_columnar_and_frontend_contracts(self) -> None:
+        """在 localhost 启动真实星环 Inceptor (HS2-V6+ 列式 Thrift SASL-PLAIN) 协议服务，
+        端到端验证：
+        1) Rust Sidecar 25,000 行列式 FetchResults（含 TColumn.nulls 位图、TBinaryColumn、脱敏、UTF-8 BOM）表导出；
+        2) Rust Sidecar 自定义只读 SQL + GetResultSetMetadata 表头自动探测 + GB18030 转码导出；
+        3) Built-in Python Inceptor 流式回退导出（表导出 + 自定义 SQL）；
+        4) 全部前端 JS/CSS 零 XSS 与 CSV 导入/导出契约静态扫描。"""
+        import csv as _csv
+        import hashlib
+        import io as _io
+        import re
+        import socket
+        import struct
+        import threading
+        import time
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "app_data")
+            out_root = os.path.join(tmp, "inc_exports")
+            os.makedirs(app_dir, exist_ok=True)
+            os.makedirs(out_root, exist_ok=True)
+            app = dev_host.create_dev_app(_ROOT, data_dir=app_dir)
+            client = dev_host.DevTestClient(app)
+            ctx = app.state.platform_ctx
+            from dataog_plugins.data_migrator.sidecar_bridge import resolve_active_sidecar_binary
+
+            binary = resolve_active_sidecar_binary(ctx.store)
+            self.assertIsNotNone(binary)
+
+            def _wh(t: int, fid: int) -> bytes:
+                return struct.pack(">Bh", t, fid)
+
+            def _wb(b: bytes) -> bytes:
+                return struct.pack(">I", len(b)) + b
+
+            def _ok_status() -> bytes:
+                return _wh(12, 1) + _wh(8, 1) + struct.pack(">i", 0) + b"\x00"
+
+            def _pack_reply(method: str, seq: int, body: bytes) -> bytes:
+                m = method.encode("utf-8")
+                inner = struct.pack(">II", 0x80010002, len(m)) + m + struct.pack(">i", seq) + body + b"\x00"
+                return struct.pack(">I", len(inner)) + inner
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    ch = sock.recv(n - len(buf))
+                    if not ch:
+                        raise EOFError("eof")
+                    buf.extend(ch)
+                return bytes(buf)
+
+            total_inc_rows = 25_000
+            meta_called = [0]
+            meta_lock = threading.Lock()
+
+            def _build_inc_page(offset: int, take: int) -> bytes:
+                out = bytearray()
+                out += _wh(12, 0) + _ok_status()
+                out += _wh(2, 2) + (b"\x01" if offset + take < total_inc_rows else b"\x00")
+                out += _wh(12, 3) + _wh(10, 1) + struct.pack(">q", offset)
+                out += _wh(15, 2) + bytes([12]) + struct.pack(">I", 0)  # empty legacy rows
+                if take == 0:
+                    out += _wh(15, 3) + bytes([12]) + struct.pack(">I", 0)
+                    out += b"\x00\x00"
+                    return bytes(out)
+
+                null_len = (take + 7) // 8
+                zero_nulls = bytes(null_len)
+                out += _wh(15, 3) + bytes([12]) + struct.pack(">I", 4)
+
+                # Col 0: TI64Column (fid=5) -> id (1..N)
+                out += _wh(12, 5) + _wh(15, 1) + bytes([10]) + struct.pack(">I", take)
+                out += struct.pack(f">{take}q", *range(offset + 1, offset + take + 1))
+                out += _wh(11, 2) + _wb(zero_nulls) + b"\x00\x00"
+
+                # Col 1: TStringColumn (fid=7) -> cust_name, every 5th row (0-based gidx % 5 == 0) is NULL via nulls bitmask
+                str_nulls = bytearray(null_len)
+                out += _wh(12, 7) + _wh(15, 1) + bytes([11]) + struct.pack(">I", take)
+                for r in range(take):
+                    gidx = offset + r
+                    if gidx % 5 == 0:
+                        str_nulls[r // 8] |= 1 << (r % 8)
+                        out += _wb(b"")
+                    else:
+                        val = f'北京,客户"{gidx + 1}"'.encode("utf-8")
+                        out += _wb(val)
+                out += _wh(11, 2) + _wb(bytes(str_nulls)) + b"\x00\x00"
+
+                # Col 2: TStringColumn (fid=7) -> mobile
+                out += _wh(12, 7) + _wh(15, 1) + bytes([11]) + struct.pack(">I", take)
+                for r in range(take):
+                    row_id = offset + r + 1
+                    out += _wb(f"139{row_id:08d}".encode("ascii"))
+                out += _wh(11, 2) + _wb(zero_nulls) + b"\x00\x00"
+
+                # Col 3: TBinaryColumn (fid=8) -> raw_bin
+                out += _wh(12, 8) + _wh(15, 1) + bytes([11]) + struct.pack(">I", take)
+                for r in range(take):
+                    out += _wb(b"\xde\xad\xbe\xef" if r % 2 == 0 else b"\x01\x02")
+                out += _wh(11, 2) + _wb(zero_nulls) + b"\x00\x00"
+
+                out += b"\x00\x00"
+                return bytes(out)
+
+            def _serve_inc_out(conn: socket.socket) -> None:
+                try:
+                    h1 = _recv_exact(conn, 5)
+                    _recv_exact(conn, struct.unpack(">BI", h1)[1])
+                    h2 = _recv_exact(conn, 5)
+                    _recv_exact(conn, struct.unpack(">BI", h2)[1])
+                    conn.sendall(struct.pack(">BI", 5, 0))  # SASL_COMPLETE
+
+                    fetched = 0
+                    while True:
+                        flen = struct.unpack(">I", _recv_exact(conn, 4))[0]
+                        raw = _recv_exact(conn, flen)
+                        nlen = struct.unpack_from(">I", raw, 4)[0]
+                        method = raw[8 : 8 + nlen].decode("utf-8")
+                        seq = struct.unpack_from(">i", raw, 8 + nlen)[0]
+                        if method == "OpenSession":
+                            hid = _wh(11, 1) + _wb(b"inc1234567890abc") + _wh(11, 2) + _wb(b"sec1234567890abc") + b"\x00"
+                            sh = _wh(12, 1) + hid + b"\x00"
+                            body = _wh(12, 0) + _ok_status() + _wh(8, 2) + struct.pack(">i", 5) + _wh(12, 3) + sh + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                        elif method == "ExecuteStatement":
+                            fetched = 0
+                            hid = _wh(11, 1) + _wb(b"op_inc_012345678") + _wh(11, 2) + _wb(b"op_sec_012345678") + b"\x00"
+                            oph = _wh(12, 1) + hid + _wh(8, 2) + struct.pack(">i", 0) + _wh(2, 3) + b"\x01\x00"
+                            body = _wh(12, 0) + _ok_status() + _wh(12, 2) + oph + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                        elif method == "GetResultSetMetadata":
+                            with meta_lock:
+                                meta_called[0] += 1
+                            sch = bytearray()
+                            sch += _wh(12, 0) + _ok_status()
+                            sch += _wh(12, 2) + _wh(15, 1) + bytes([12]) + struct.pack(">I", 4)
+                            for pos, cname in enumerate(("t.id", "t.cust_name", "t.mobile", "t.raw_bin"), start=1):
+                                sch += _wh(11, 1) + _wb(cname.encode("utf-8")) + _wh(8, 3) + struct.pack(">i", pos) + b"\x00"
+                            sch += b"\x00\x00"
+                            conn.sendall(_pack_reply(method, seq, bytes(sch)))
+                        elif method == "FetchResults":
+                            take = min(5000, max(0, total_inc_rows - fetched))
+                            body = _build_inc_page(fetched, take)
+                            fetched += take
+                            conn.sendall(_pack_reply(method, seq, body))
+                        elif method in ("CloseOperation", "CloseSession"):
+                            body = _wh(12, 0) + _ok_status() + b"\x00"
+                            conn.sendall(_pack_reply(method, seq, body))
+                            if method == "CloseSession":
+                                break
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            stop_inc = threading.Event()
+            inc_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            inc_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            inc_srv.bind(("127.0.0.1", 0))
+            inc_port = inc_srv.getsockname()[1]
+            inc_srv.listen(32)
+            inc_srv.settimeout(0.2)
+
+            def _accept_inc() -> None:
+                while not stop_inc.is_set():
+                    try:
+                        c, _ = inc_srv.accept()
+                        threading.Thread(target=_serve_inc_out, args=(c,), daemon=True).start()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+            ath = threading.Thread(target=_accept_inc, daemon=True)
+            ath.start()
+
+            ctx.connection_hub._profiles["mock_inc_src"] = types.SimpleNamespace(
+                connection_id="mock_inc_src",
+                name="Mock星环Inceptor源库",
+                db_type="INCEPTOR",
+                driver_track="NATIVE",
+                host="127.0.0.1",
+                port=inc_port,
+                dbname="dw_inc",
+                default_schema="dw_inc",
+                user="hive",
+                password="secret",
+                auth_mode="LDAP",
+                sslmode="prefer",
+                sqlite_path="",
+                extra_props={},
+            )
+            orig_meta = ctx.metadata_hub.get_table_metadata
+            orig_ro = ctx.connection_hub.readonly_session
+
+            def _fake_inc_meta(cid: str, sch: str, tbl: str, **kwargs):
+                _ = kwargs
+                if cid == "mock_inc_src" and tbl == "fact_inc_orders":
+                    return {
+                        "columns": [
+                            {"column_name": "id", "data_type": "BIGINT"},
+                            {"column_name": "cust_name", "data_type": "STRING"},
+                            {"column_name": "mobile", "data_type": "STRING"},
+                            {"column_name": "raw_bin", "data_type": "BINARY"},
+                        ],
+                        "primary_keys": [],
+                    }
+                return orig_meta(cid, sch, tbl)
+
+            class _FakePyInceptorConn:
+                """模拟 InceptorThriftClient 用于测试 Python 内置流式导出回退通道."""
+
+                def execute_query(self, sql: str, max_rows: int = 50000):
+                    _ = sql
+                    n = min(1200, max_rows)
+                    rows = []
+                    for r in range(n):
+                        rid = r + 1
+                        nm = None if r % 5 == 0 else f'北京,客户"{rid}"'
+                        rows.append([rid, nm, f"139{rid:08d}", b"\xde\xad\xbe\xef" if r % 2 == 0 else b"\x01\x02"])
+                    return rows
+
+                def execute_query_with_meta(self, sql: str, max_rows: int = 50000):
+                    cols = [
+                        {"name": "id", "type": "BIGINT"},
+                        {"name": "cust_name", "type": "STRING"},
+                        {"name": "mobile", "type": "STRING"},
+                        {"name": "raw_bin", "type": "BINARY"},
+                    ]
+                    return cols, self.execute_query(sql, max_rows=max_rows), False
+
+            @contextlib.contextmanager
+            def _fake_inc_ro(cid: str, timeout_sec: int = 12):
+                _ = timeout_sec
+                if cid == "mock_inc_src":
+                    yield _FakePyInceptorConn()
+                else:
+                    with orig_ro(cid, timeout_sec=timeout_sec) as c:
+                        yield c
+
+            ctx.metadata_hub.get_table_metadata = _fake_inc_meta
+            ctx.connection_hub.readonly_session = _fake_inc_ro
+            try:
+                # Part A: Rust Sidecar 25,000 行列式表导出 (UTF-8 BOM + TColumn.nulls + 手机脱敏)
+                out_inc_tbl = os.path.join(out_root, "inc_25k_tbl.csv")
+                client.put("/api/modules/data_migrator/sidecar", json={"enabled": True})
+                t0_a = time.perf_counter()
+                r_a = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "mock_inc_src",
+                        "perf_preset": "turbo",
+                        "run_sync": True,
+                        "csv_export_options": {
+                            "output_mode": "local",
+                            "output_path": out_inc_tbl,
+                            "encoding": "utf-8-bom",
+                            "null_token": "NULL",
+                            "include_header": True,
+                        },
+                        "tables": [
+                            {
+                                "src_schema": "dw_inc",
+                                "src_table": "fact_inc_orders",
+                                "column_mappings": [
+                                    {"source_column": "id", "target_column": "id", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "cust_name", "target_column": "cust_name", "keep": True, "mask_rule": "none"},
+                                    {"source_column": "mobile", "target_column": "mobile", "keep": True, "mask_rule": "phone"},
+                                    {"source_column": "raw_bin", "target_column": "raw_bin", "keep": True, "mask_rule": "none"},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                dt_a = time.perf_counter() - t0_a
+                self.assertEqual(r_a.status_code, 200, r_a.text)
+                j_a = r_a.json()["job"]
+                self.assertEqual(j_a["status"], "done", j_a)
+                self.assertEqual(j_a["rows_done"], total_inc_rows)
+                self.assertEqual(j_a["route_mode"], "inceptor_columnar_csv_export")
+                self.assertLess(dt_a, 8.0, f"25,000 行 Inceptor 列式 CSV 导出应极速完成，实际 {dt_a:.2f}s")
+
+                with open(out_inc_tbl, "rb") as fh:
+                    raw_a = fh.read()
+                self.assertTrue(raw_a.startswith(b"\xef\xbb\xbf"))
+                self.assertEqual(hashlib.sha256(raw_a).hexdigest(), j_a["exported_files"][0]["sha256"])
+                rows_a = list(_csv.reader(_io.StringIO(raw_a[3:].decode("utf-8"))))
+                self.assertEqual(rows_a[0], ["id", "cust_name", "mobile", "raw_bin"])
+                self.assertEqual(len(rows_a), total_inc_rows + 1)
+                self.assertEqual(rows_a[1][1], "NULL")  # gidx=0 -> nulls bitmask=1
+                self.assertEqual(rows_a[1][2], "139****0001")
+                self.assertEqual(rows_a[2][1], '北京,客户"2"')
+                self.assertEqual(rows_a[25_000][0], "25000")
+
+                # Part B: Rust Sidecar 自定义只读 SQL + GetResultSetMetadata 自动探测表头 + GB18030 转码
+                # （先暂不注入 Python _FakePyInceptorConn，确保 preflight 不提前填死 headers，强制 Rust 走真 TCP GetResultSetMetadata！）
+                out_inc_sql = os.path.join(out_root, "inc_25k_sql_gbk.csv")
+                ctx.connection_hub.readonly_session = orig_ro
+                r_b = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "mock_inc_src",
+                        "source_mode": "sql",
+                        "variables": {"biz_date": "20261223"},
+                        "run_sync": True,
+                        "csv_export_options": {
+                            "output_mode": "local",
+                            "output_path": out_inc_sql,
+                            "encoding": "gb18030",
+                            "null_token": "",
+                            "include_header": True,
+                        },
+                        "tables": [
+                            {
+                                "source_sql": "SELECT id, cust_name, mobile, raw_bin FROM dw_inc.fact_inc_orders WHERE dt = '${biz_date}'",
+                            }
+                        ],
+                    },
+                )
+                ctx.connection_hub.readonly_session = _fake_inc_ro
+                self.assertEqual(r_b.status_code, 200, r_b.text)
+                j_b = r_b.json()["job"]
+                self.assertEqual(j_b["status"], "done", j_b)
+                self.assertEqual(j_b["rows_done"], total_inc_rows)
+                self.assertGreaterEqual(meta_called[0], 1, "自定义 SQL 无预设列映射时应调用 GetResultSetMetadata")
+                with open(out_inc_sql, "rb") as fh:
+                    raw_b = fh.read()
+                self.assertEqual(hashlib.sha256(raw_b).hexdigest(), j_b["exported_files"][0]["sha256"])
+                rows_b = list(_csv.reader(_io.StringIO(raw_b.decode("gb18030"))))
+                self.assertEqual(rows_b[0], ["id", "cust_name", "mobile", "raw_bin"])
+                self.assertEqual(len(rows_b), total_inc_rows + 1)
+                self.assertEqual(rows_b[1][1], "")
+                self.assertEqual(rows_b[2][1], '北京,客户"2"')
+
+                # Part C: Built-in Python Inceptor 流式回退导出（表导出 + 自定义 SQL）
+                client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+                out_py_inc = os.path.join(out_root, "inc_py_fallback.csv")
+                r_c = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "csv_export",
+                        "src_conn_id": "mock_inc_src",
+                        "source_mode": "sql",
+                        "run_sync": True,
+                        "csv_export_options": {
+                            "output_mode": "local",
+                            "output_path": out_py_inc,
+                            "encoding": "utf-8-bom",
+                            "null_token": "NULL",
+                        },
+                        "tables": [{"source_sql": "SELECT id, cust_name, mobile, raw_bin FROM dw_inc.fact_inc_orders"}],
+                    },
+                )
+                self.assertEqual(r_c.status_code, 200, r_c.text)
+                j_c = r_c.json()["job"]
+                self.assertEqual(j_c["status"], "done", j_c)
+                self.assertEqual(j_c["rows_done"], 1200)
+                with open(out_py_inc, "rb") as fh:
+                    raw_c = fh.read()
+                self.assertTrue(raw_c.startswith(b"\xef\xbb\xbf"))
+                rows_c = list(_csv.reader(_io.StringIO(raw_c[3:].decode("utf-8"))))
+                self.assertEqual(rows_c[0], ["id", "cust_name", "mobile", "raw_bin"])
+                self.assertEqual(len(rows_c), 1201)
+                self.assertEqual(rows_c[1][1], "NULL")
+                self.assertEqual(rows_c[2][1], '北京,客户"2"')
+            finally:
+                ctx.metadata_hub.get_table_metadata = orig_meta
+                ctx.connection_hub.readonly_session = orig_ro
+                stop_inc.set()
+                inc_srv.close()
+                ath.join(timeout=2)
+
+            # Part D: 全部前端 JS/CSS 安全、严格 ESM 语法与新接口契约静态扫描
+            import shutil
+            import subprocess
+
+            fe_root = os.path.join(_ROOT, "frontend")
+            node_bin = shutil.which("node")
+            all_js_text = ""
+            for dirpath, _, filenames in os.walk(fe_root):
+                for fn in filenames:
+                    fp = os.path.join(dirpath, fn)
+                    if fn.endswith(".js"):
+                        with open(fp, "r", encoding="utf-8") as fh:
+                            src_js = fh.read()
+                        all_js_text += "\n" + src_js
+                        if node_bin:
+                            proc = subprocess.run(
+                                [node_bin, "--input-type=module", "--check"],
+                                input=src_js.encode("utf-8"),
+                                capture_output=True,
+                                timeout=10,
+                            )
+                            self.assertEqual(
+                                proc.returncode,
+                                0,
+                                f"{fn} 未通过严格 ESM 语法校验: {proc.stderr.decode('utf-8', errors='replace')}",
+                            )
+                        code_only = re.sub(r"/\*[\s\S]*?\*/", "", src_js)
+                        code_only = re.sub(r"//[^\n]*", "", code_only)
+                        for forbidden in (
+                            ".innerHTML",
+                            ".outerHTML",
+                            "insertAdjacentHTML",
+                            "document.write",
+                            "eval(",
+                            "new Function",
+                            "window.alert",
+                            "window.confirm",
+                            "window.prompt",
+                        ):
+                            self.assertNotIn(forbidden, code_only, f"{fn} 禁止使用 {forbidden}")
+                    elif fn.endswith(".css"):
+                        with open(fp, "r", encoding="utf-8") as fh:
+                            src_css = fh.read()
+                        self.assertNotIn("expression(", src_css.lower(), f"{fn} 禁止使用 CSS expression()")
+
+            with open(os.path.join(fe_root, "api.js"), "r", encoding="utf-8") as fh:
+                api_js = fh.read()
+            for ep in (
+                "/csv/preview-mapped",
+                "/csv-export/pick-output",
+                "/csv-export/preview",
+                "/csv-export/reveal-output",
+                "/csv-export/download",
+            ):
+                self.assertIn(ep, api_js, f"frontend/api.js 必须接入 {ep}")
+
+            for rel in ("view.js", "views/wizard_view.js", "views/history_view.js", "views/plans_view.js"):
+                with open(os.path.join(fe_root, rel), "r", encoding="utf-8") as fh:
+                    txt = fh.read()
+                self.assertIn("csv_export", txt, f"frontend/{rel} 必须支持 csv_export 模式")
+                self.assertIn("csv_import", txt, f"frontend/{rel} 必须保留 csv_import 模式")
+
+            self.assertIn("SidebarResizer", all_js_text, "前端必须保留 SidebarResizer")
+            self.assertIn("DatabaseTree", all_js_text, "前端必须保留 DatabaseTree")
+
+    def test_48_logical_key_upsert_conflict_modes_strategy_options_and_guardrails(self) -> None:
+        """全面验证任意逻辑业务键 Upsert（含 update/skip、全方言 SQL、Rust Sidecar 端到端）、策略元数据、高级选项与空删护栏."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = dev_host.create_dev_app(_ROOT, data_dir=tmp)
+            client = dev_host.DevTestClient(app)
+            client.put(
+                "/api/modules/data_migrator/guards/conn_demo_sqlite",
+                json={"env_tier": "DEV", "write_locked": False},
+            )
+
+            from dataog_plugins.data_migrator.engines.inceptor import InceptorAdapter
+            from dataog_plugins.data_migrator.engines.mysql_family import MysqlFamilyAdapter
+            from dataog_plugins.data_migrator.engines.pg_dws import PgDwsAdapter
+            from dataog_plugins.data_migrator.engines.sqlite_engine import SqliteAdapter
+            from dataog_plugins.data_migrator.planner import PERF_PRESETS
+
+            # 1) 校验 PERF_PRESETS short_name 与紧凑文案（不破坏既有键）
+            self.assertEqual(PERF_PRESETS["gentle"]["short_name"], "温和")
+            self.assertEqual(PERF_PRESETS["balanced"]["short_name"], "均衡")
+            self.assertEqual(PERF_PRESETS["turbo"]["short_name"], "极速")
+            for pid in ("gentle", "balanced", "turbo"):
+                self.assertTrue(str(PERF_PRESETS[pid].get("desc") or "").strip())
+
+            # 2) 全方言 SQL 生成与 42P10 自动回退单测（PG / DWS / MySQL / Inceptor / SQLite）
+            class _FakeCursor:
+                def __init__(self, conn: "_FakeDbConn") -> None:
+                    self._conn = conn
+
+                def execute(self, sql: str, params: Any = None) -> None:
+                    self._conn.executed.append(sql)
+                    if self._conn.raise_42p10_once and "ON CONFLICT" in sql:
+                        self._conn.raise_42p10_once = False
+                        exc = RuntimeError(
+                            "ERROR: [42P10] there is no unique or exclusion constraint matching the ON CONFLICT specification"
+                        )
+                        setattr(exc, "pgcode", "42P10")
+                        raise exc
+
+                def close(self) -> None:
+                    pass
+
+            class _FakeDbConn:
+                def __init__(self, *, raise_42p10_once: bool = False) -> None:
+                    self.executed: List[str] = []
+                    self.commits = 0
+                    self.rollbacks = 0
+                    self.raise_42p10_once = raise_42p10_once
+
+                def cursor(self) -> _FakeCursor:
+                    return _FakeCursor(self)
+
+                def commit(self) -> None:
+                    self.commits += 1
+
+                def rollback(self) -> None:
+                    self.rollbacks += 1
+
+            # 2a) PostgreSQL logical-key merge (update + skip) & native ON CONFLICT + 42P10 auto-fallback
+            pg = PgDwsAdapter("PGSQL")
+            c_pg_upd = _FakeDbConn()
+            sql_pg_upd = pg.merge_staging_to_target(
+                c_pg_upd,
+                schema_name="dw",
+                staging_table="stg_orders",
+                target_table="tgt_orders",
+                target_cols=["biz_id", "amt", "note"],
+                key_cols=["biz_id"],
+                conflict_mode="update",
+                has_physical_unique_key=False,
+            )
+            self.assertEqual(len(c_pg_upd.executed), 2)
+            self.assertIn('UPDATE "dw"."tgt_orders" AS t SET "amt" = s."amt", "note" = s."note"', c_pg_upd.executed[0])
+            self.assertIn('SELECT DISTINCT ON ("biz_id")', c_pg_upd.executed[0])
+            self.assertIn('INSERT INTO "dw"."tgt_orders"', c_pg_upd.executed[1])
+            self.assertIn("WHERE NOT EXISTS", c_pg_upd.executed[1])
+            self.assertEqual(c_pg_upd.commits, 1)
+            self.assertIn("UPDATE", sql_pg_upd)
+
+            c_pg_skip = _FakeDbConn()
+            sql_pg_skip = pg.merge_staging_to_target(
+                c_pg_skip,
+                schema_name="dw",
+                staging_table="stg_orders",
+                target_table="tgt_orders",
+                target_cols=["biz_id", "amt"],
+                key_cols=["biz_id"],
+                conflict_mode="skip",
+                has_physical_unique_key=False,
+            )
+            self.assertEqual(len(c_pg_skip.executed), 1)
+            self.assertNotIn("UPDATE ", sql_pg_skip)
+            self.assertIn("WHERE NOT EXISTS", sql_pg_skip)
+
+            c_pg_nat = _FakeDbConn()
+            sql_pg_nat = pg.merge_staging_to_target(
+                c_pg_nat,
+                schema_name="dw",
+                staging_table="stg_orders",
+                target_table="tgt_orders",
+                target_cols=["biz_id", "amt"],
+                key_cols=["biz_id"],
+                conflict_mode="skip",
+                has_physical_unique_key=True,
+            )
+            self.assertIn('ON CONFLICT ("biz_id") DO NOTHING', sql_pg_nat)
+
+            c_pg_fb = _FakeDbConn(raise_42p10_once=True)
+            sql_pg_fb = pg.merge_staging_to_target(
+                c_pg_fb,
+                schema_name="dw",
+                staging_table="stg_orders",
+                target_table="tgt_orders",
+                target_cols=["biz_id", "amt"],
+                key_cols=["biz_id"],
+                conflict_mode="update",
+                has_physical_unique_key=True,
+            )
+            self.assertEqual(c_pg_fb.rollbacks, 1)
+            self.assertEqual(c_pg_fb.commits, 1)
+            self.assertIn("SELECT DISTINCT ON", sql_pg_fb)
+
+            # 2b) PG truncate_method="delete" vs "truncate"
+            c_pg_tr_del = _FakeDbConn()
+            proofs_del = pg.prepare_target_table(
+                c_pg_tr_del,
+                schema_name="dw",
+                table_name="tgt_orders",
+                create_ddl="",
+                write_mode="truncate",
+                auto_create=False,
+                is_resume=False,
+                truncate_method="delete",
+            )
+            self.assertEqual(proofs_del, ['DELETE FROM "dw"."tgt_orders"'])
+            c_pg_tr_def = _FakeDbConn()
+            proofs_def = pg.prepare_target_table(
+                c_pg_tr_def,
+                schema_name="dw",
+                table_name="tgt_orders",
+                create_ddl="",
+                write_mode="truncate",
+                auto_create=False,
+                is_resume=False,
+                truncate_method="truncate",
+            )
+            self.assertEqual(proofs_def, ['TRUNCATE TABLE "dw"."tgt_orders"'])
+
+            # 2c) DWS ANSI MERGE INTO update vs skip
+            dws = PgDwsAdapter("DWS")
+            c_dws_skip = _FakeDbConn()
+            sql_dws_skip = dws.merge_staging_to_target(
+                c_dws_skip,
+                schema_name="dw",
+                staging_table="stg_orders",
+                target_table="tgt_orders",
+                target_cols=["biz_id", "amt"],
+                key_cols=["biz_id"],
+                conflict_mode="skip",
+            )
+            self.assertIn("MERGE INTO", sql_dws_skip)
+            self.assertNotIn("WHEN MATCHED THEN UPDATE", sql_dws_skip)
+            self.assertIn("WHEN NOT MATCHED THEN INSERT", sql_dws_skip)
+
+            # 2d) MySQL logical-key merge (update + skip) & physical key (ON DUPLICATE KEY / INSERT IGNORE)
+            my = MysqlFamilyAdapter("MYSQL")
+            c_my_upd = _FakeDbConn()
+            my.merge_staging_to_target(
+                c_my_upd,
+                schema_name="db1",
+                staging_table="stg_t",
+                target_table="tgt_t",
+                target_cols=["k1", "v1"],
+                key_cols=["k1"],
+                conflict_mode="update",
+                has_physical_unique_key=False,
+            )
+            self.assertEqual(len(c_my_upd.executed), 2)
+            self.assertIn("UPDATE `db1`.`tgt_t` t INNER JOIN `db1`.`stg_t` s", c_my_upd.executed[0])
+            self.assertIn("LEFT JOIN `db1`.`tgt_t` t", c_my_upd.executed[1])
+            self.assertIn("WHERE t.`k1` IS NULL", c_my_upd.executed[1])
+
+            c_my_skip = _FakeDbConn()
+            my.merge_staging_to_target(
+                c_my_skip,
+                schema_name="db1",
+                staging_table="stg_t",
+                target_table="tgt_t",
+                target_cols=["k1", "v1"],
+                key_cols=["k1"],
+                conflict_mode="skip",
+                has_physical_unique_key=False,
+            )
+            self.assertEqual(len(c_my_skip.executed), 1)
+            self.assertNotIn("UPDATE ", c_my_skip.executed[0])
+            self.assertIn("WHERE t.`k1` IS NULL", c_my_skip.executed[0])
+
+            c_my_phys_skip = _FakeDbConn()
+            sql_my_phys_skip = my.merge_staging_to_target(
+                c_my_phys_skip,
+                schema_name="db1",
+                staging_table="stg_t",
+                target_table="tgt_t",
+                target_cols=["k1", "v1"],
+                key_cols=["k1"],
+                conflict_mode="skip",
+                has_physical_unique_key=True,
+            )
+            self.assertTrue(sql_my_phys_skip.startswith("INSERT IGNORE INTO"))
+
+            # 2e) Inceptor MERGE skip + truncate_method="delete"
+            class _FakeIncConn:
+                def __init__(self) -> None:
+                    self.sqls: List[str] = []
+
+                def execute_statement(self, sql: str) -> None:
+                    self.sqls.append(sql)
+
+            inc = InceptorAdapter()
+            c_inc = _FakeIncConn()
+            sql_inc_skip = inc.merge_staging_to_target(
+                c_inc,
+                schema_name="ods",
+                staging_table="stg_x",
+                target_table="tgt_x",
+                target_cols=["id", "val", "dt"],
+                key_cols=["id"],
+                target_partition_keys=["dt"],
+                conflict_mode="skip",
+            )
+            self.assertNotIn("WHEN MATCHED THEN UPDATE", sql_inc_skip)
+            self.assertIn("WHEN NOT MATCHED THEN INSERT", sql_inc_skip)
+            c_inc_tr = _FakeIncConn()
+            inc_tr_proofs = inc.prepare_target_table(
+                c_inc_tr,
+                schema_name="ods",
+                table_name="tgt_x",
+                create_ddl="",
+                write_mode="truncate",
+                auto_create=False,
+                is_resume=False,
+                truncate_method="delete",
+            )
+            self.assertEqual(inc_tr_proofs, ["DELETE FROM `ods`.`tgt_x`"])
+
+            # 3) 端到端集成校验：overview write_modes、无物理 PK 表逻辑键 Upsert (update/skip + 未映射列保留 + Rust Sidecar)、空删护栏、recreate_inherit_keys、方案持久化
+
+            # 3a) overview write_modes 元数据
+            ov = client.get("/api/modules/data_migrator/overview").json()
+            wm_by_id = {w["id"]: w for w in ov["write_modes"]}
+            self.assertEqual(set(wm_by_id.keys()), {"append", "truncate", "delete_insert", "recreate", "upsert"})
+            self.assertEqual(wm_by_id["delete_insert"]["label"], "按条件先删后写")
+            for wid, meta in wm_by_id.items():
+                self.assertTrue(meta.get("summary"), f"{wid} 缺少 summary")
+
+            # 3b) 创建无任何 PRIMARY KEY / UNIQUE 约束的目标表（且含未映射列 extra_keep）
+            db_path = os.path.join(tmp, "demo_warehouse.sqlite3")
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE tgt_logical_nopk (
+                        tx_id TEXT,
+                        cust_id TEXT,
+                        tx_amt REAL,
+                        extra_keep TEXT DEFAULT 'orig_default'
+                    );
+                    INSERT INTO tgt_logical_nopk VALUES
+                        ('TX1001', 'C001', 1.00, 'keep_tx1001'),
+                        ('TX_LOCAL_ONLY', 'C999', 88.88, 'keep_local');
+                    """
+                )
+                src_tx_cnt = conn.execute("SELECT COUNT(*) FROM fact_transactions").fetchone()[0]
+                src_tx1001_amt = conn.execute(
+                    "SELECT tx_amt FROM fact_transactions WHERE tx_id = 'TX1001'"
+                ).fetchone()[0]
+                conn.commit()
+
+            # 3c) Preflight 校验：physical_key_matched=False, logical_key_merge=True, advanced.upsert_conflict_mode 兜底
+            pf_res = client.post(
+                "/api/modules/data_migrator/preflight",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "upsert",
+                    "advanced": {"upsert_conflict_mode": "skip"},
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                            "key_columns": ["tx_id"],
+                            "column_mappings": [
+                                {"source_column": "tx_id", "target_column": "tx_id", "keep": True},
+                                {"source_column": "cust_id", "target_column": "cust_id", "keep": True},
+                                {"source_column": "tx_amt", "target_column": "tx_amt", "keep": True},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(pf_res.status_code, 200, pf_res.text)
+            pf_t0 = pf_res.json()["tables"][0]
+            self.assertEqual(pf_t0["upsert_conflict_mode"], "skip")
+            self.assertFalse(pf_t0["physical_key_matched"])
+            self.assertTrue(pf_t0["logical_key_merge"])
+            self.assertFalse(pf_t0["empty_delete_blocked"])
+            self.assertFalse(pf_t0["empty_upsert_key_blocked"])
+            self.assertEqual(pf_t0["target_unique_keys"], [])
+            self.assertIsInstance(pf_t0["src_partition_keys"], list)
+            self.assertTrue(pf_t0["create_ddl"])
+
+            # 3d) 内置通道运行逻辑键 Upsert (update)：更新命中行、保留未映射列、新增缺失行
+            client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+            res_upd = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "upsert",
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                            "key_columns": ["tx_id"],
+                            "upsert_conflict_mode": "update",
+                            "column_mappings": [
+                                {"source_column": "tx_id", "target_column": "tx_id", "keep": True},
+                                {"source_column": "cust_id", "target_column": "cust_id", "keep": True},
+                                {"source_column": "tx_amt", "target_column": "tx_amt", "keep": True},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(res_upd.status_code, 200, res_upd.text)
+            self.assertEqual(res_upd.json()["job"]["status"], "done", res_upd.json())
+
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                cnt_after = conn.execute("SELECT COUNT(*) FROM tgt_logical_nopk").fetchone()[0]
+                row_1001 = conn.execute(
+                    "SELECT tx_amt, extra_keep FROM tgt_logical_nopk WHERE tx_id = 'TX1001'"
+                ).fetchone()
+                row_local = conn.execute(
+                    "SELECT tx_amt, extra_keep FROM tgt_logical_nopk WHERE tx_id = 'TX_LOCAL_ONLY'"
+                ).fetchone()
+                self.assertEqual(cnt_after, src_tx_cnt + 1)
+                self.assertAlmostEqual(float(row_1001[0]), float(src_tx1001_amt), places=2)
+                self.assertEqual(row_1001[1], "keep_tx1001")
+                self.assertEqual(row_local, (88.88, "keep_local"))
+
+                # 改写 TX1001 金额并删除一条源记录，验证 skip 模式跳过已存在键且仅插新增行
+                conn.execute("UPDATE tgt_logical_nopk SET tx_amt = 777.77 WHERE tx_id = 'TX1001'")
+                other_tx = conn.execute(
+                    "SELECT tx_id FROM fact_transactions WHERE tx_id != 'TX1001' LIMIT 1"
+                ).fetchone()[0]
+                conn.execute("DELETE FROM tgt_logical_nopk WHERE tx_id = ?", (other_tx,))
+                conn.commit()
+
+            res_skip = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "upsert",
+                    "advanced": {"upsert_conflict_mode": "skip"},
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                            "key_columns": ["tx_id"],
+                            "column_mappings": [
+                                {"source_column": "tx_id", "target_column": "tx_id", "keep": True},
+                                {"source_column": "cust_id", "target_column": "cust_id", "keep": True},
+                                {"source_column": "tx_amt", "target_column": "tx_amt", "keep": True},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(res_skip.status_code, 200, res_skip.text)
+            self.assertEqual(res_skip.json()["job"]["status"], "done", res_skip.json())
+
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                row_1001_skip = conn.execute(
+                    "SELECT tx_amt, extra_keep FROM tgt_logical_nopk WHERE tx_id = 'TX1001'"
+                ).fetchone()
+                re_ins = conn.execute(
+                    "SELECT COUNT(*) FROM tgt_logical_nopk WHERE tx_id = ?", (other_tx,)
+                ).fetchone()[0]
+                self.assertAlmostEqual(float(row_1001_skip[0]), 777.77, places=2)
+                self.assertEqual(row_1001_skip[1], "keep_tx1001")
+                self.assertEqual(re_ins, 1)
+
+            # 3e) SQLite adapter has_physical_unique_key=True 在无物理约束表上自动兜底回退
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE stg_fb_test (tx_id TEXT, cust_id TEXT, tx_amt REAL);
+                    INSERT INTO stg_fb_test VALUES ('TX1001', 'C001', 555.55), ('TX_FB_NEW', 'C888', 12.34);
+                    """
+                )
+                conn.commit()
+                sq_ad = SqliteAdapter()
+                fb_sql = sq_ad.merge_staging_to_target(
+                    conn,
+                    schema_name="main",
+                    staging_table="stg_fb_test",
+                    target_table="tgt_logical_nopk",
+                    target_cols=["tx_id", "cust_id", "tx_amt"],
+                    key_cols=["tx_id"],
+                    conflict_mode="update",
+                    has_physical_unique_key=True,
+                )
+                self.assertIn("UPDATE", fb_sql)
+                self.assertAlmostEqual(
+                    float(conn.execute("SELECT tx_amt FROM tgt_logical_nopk WHERE tx_id = 'TX1001'").fetchone()[0]),
+                    555.55,
+                    places=2,
+                )
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM tgt_logical_nopk WHERE tx_id = 'TX_FB_NEW'").fetchone()[0],
+                    1,
+                )
+
+            # 3f) 若 Rust Sidecar 就绪，额外验证跨 SQLite 库的 Rust 逻辑键 Upsert (update + skip)
+            sc_st = client.put("/api/modules/data_migrator/sidecar", json={"enabled": True}).json()["sidecar"]
+            if sc_st.get("available"):
+                tgt_rs_path = os.path.join(tmp, "tgt_rust_nopk.sqlite3")
+                with contextlib.closing(sqlite3.connect(tgt_rs_path)) as rconn:
+                    rconn.executescript(
+                        """
+                        CREATE TABLE tgt_rs_nopk (
+                            tx_id TEXT,
+                            cust_id TEXT,
+                            tx_amt REAL,
+                            unmapped_col TEXT DEFAULT 'rs_def'
+                        );
+                        INSERT INTO tgt_rs_nopk VALUES ('TX1001', 'C001', 9.99, 'rs_keep');
+                        """
+                    )
+                    rconn.commit()
+                import types
+
+                ctx = app.state.platform_ctx
+                tgt_rs_prof = types.SimpleNamespace(
+                    connection_id="conn_rs_nopk",
+                    name="RustNoPK",
+                    db_type="SQLITE",
+                    host="",
+                    port=0,
+                    sqlite_path=tgt_rs_path,
+                    dbname=tgt_rs_path,
+                    default_schema="main",
+                    standard_format="AUTO",
+                )
+                ctx.connection_hub._profiles["conn_rs_nopk"] = tgt_rs_prof
+                orig_ro_48 = ctx.connection_hub.readonly_session
+
+                @contextlib.contextmanager
+                def _ro_48(connection_id: str, timeout_sec: int = 12):
+                    if connection_id == "conn_rs_nopk":
+                        c = sqlite3.connect(f"file:{tgt_rs_path}?mode=ro", uri=True, timeout=10.0)
+                        c.row_factory = sqlite3.Row
+                        c.execute("PRAGMA query_only = ON;")
+                        try:
+                            yield c
+                        finally:
+                            c.close()
+                    else:
+                        with orig_ro_48(connection_id, timeout_sec=timeout_sec) as c:
+                            yield c
+
+                ctx.connection_hub.readonly_session = _ro_48
+                client.put(
+                    "/api/modules/data_migrator/guards/conn_rs_nopk",
+                    json={"env_tier": "DEV", "write_locked": False},
+                )
+                rs_upd = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "db2db",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "tgt_conn_id": "conn_rs_nopk",
+                        "write_mode": "upsert",
+                        "run_sync": True,
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "fact_transactions",
+                                "tgt_schema": "main",
+                                "tgt_table": "tgt_rs_nopk",
+                                "key_columns": ["tx_id"],
+                                "upsert_conflict_mode": "update",
+                                "column_mappings": [
+                                    {"source_column": "tx_id", "target_column": "tx_id", "keep": True},
+                                    {"source_column": "cust_id", "target_column": "cust_id", "keep": True},
+                                    {"source_column": "tx_amt", "target_column": "tx_amt", "keep": True},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(rs_upd.status_code, 200, rs_upd.text)
+                self.assertEqual(rs_upd.json()["job"]["status"], "done", rs_upd.json())
+                with contextlib.closing(sqlite3.connect(tgt_rs_path)) as rconn:
+                    r1001 = rconn.execute(
+                        "SELECT tx_amt, unmapped_col FROM tgt_rs_nopk WHERE tx_id = 'TX1001'"
+                    ).fetchone()
+                    self.assertAlmostEqual(float(r1001[0]), float(src_tx1001_amt), places=2)
+                    self.assertEqual(r1001[1], "rs_keep")
+                    rconn.execute("UPDATE tgt_rs_nopk SET tx_amt = 666.66 WHERE tx_id = 'TX1001'")
+                    rconn.execute("DELETE FROM tgt_rs_nopk WHERE tx_id = ?", (other_tx,))
+                    rconn.commit()
+                rs_skip = client.post(
+                    "/api/modules/data_migrator/jobs/start",
+                    json={
+                        "job_mode": "db2db",
+                        "src_conn_id": "conn_demo_sqlite",
+                        "tgt_conn_id": "conn_rs_nopk",
+                        "write_mode": "upsert",
+                        "run_sync": True,
+                        "tables": [
+                            {
+                                "src_schema": "main",
+                                "src_table": "fact_transactions",
+                                "tgt_schema": "main",
+                                "tgt_table": "tgt_rs_nopk",
+                                "key_columns": ["tx_id"],
+                                "upsert_conflict_mode": "skip",
+                                "column_mappings": [
+                                    {"source_column": "tx_id", "target_column": "tx_id", "keep": True},
+                                    {"source_column": "cust_id", "target_column": "cust_id", "keep": True},
+                                    {"source_column": "tx_amt", "target_column": "tx_amt", "keep": True},
+                                ],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(rs_skip.status_code, 200, rs_skip.text)
+                self.assertEqual(rs_skip.json()["job"]["status"], "done", rs_skip.json())
+                with contextlib.closing(sqlite3.connect(tgt_rs_path)) as rconn:
+                    r1001_s = rconn.execute("SELECT tx_amt FROM tgt_rs_nopk WHERE tx_id = 'TX1001'").fetchone()[0]
+                    self.assertAlmostEqual(float(r1001_s), 666.66, places=2)
+                    self.assertEqual(
+                        rconn.execute("SELECT COUNT(*) FROM tgt_rs_nopk WHERE tx_id = ?", (other_tx,)).fetchone()[0],
+                        1,
+                    )
+
+            # 3g) delete_insert 空删除条件护栏：preflight 标红不崩溃、start_job 拒绝、补齐条件后放行
+            pf_del_blk = client.post(
+                "/api/modules/data_migrator/preflight",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "delete_insert",
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(pf_del_blk.status_code, 200, pf_del_blk.text)
+            self.assertTrue(pf_del_blk.json()["tables"][0]["empty_delete_blocked"])
+
+            blk_start = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "delete_insert",
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(blk_start.status_code, 400)
+            self.assertIn("按条件先删后写", blk_start.text)
+
+            ok_del_start = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "delete_insert",
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                            "where_sql": "tx_id = 'TX1001'",
+                            "delete_where_sql": "tx_id = 'TX1001'",
+                            "column_mappings": [
+                                {"source_column": "tx_id", "target_column": "tx_id", "keep": True},
+                                {"source_column": "cust_id", "target_column": "cust_id", "keep": True},
+                                {"source_column": "tx_amt", "target_column": "tx_amt", "keep": True},
+                            ],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(ok_del_start.status_code, 200, ok_del_start.text)
+            self.assertEqual(ok_del_start.json()["job"]["status"], "done", ok_del_start.json())
+
+            # 3h) advanced.recreate_inherit_keys=False 剥离建表 DDL 主键
+            pf_rec_no_k = client.post(
+                "/api/modules/data_migrator/preflight",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "recreate",
+                    "advanced": {"recreate_inherit_keys": False},
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_recreate_nokey",
+                            "key_columns": ["tx_id"],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(pf_rec_no_k.status_code, 200, pf_rec_no_k.text)
+            rec_t0 = pf_rec_no_k.json()["tables"][0]
+            self.assertNotIn("PRIMARY KEY", rec_t0["create_ddl"].upper())
+            self.assertFalse(rec_t0["physical_key_matched"])
+
+            pf_rec_with_k = client.post(
+                "/api/modules/data_migrator/preflight",
+                json={
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "recreate",
+                    "advanced": {"recreate_inherit_keys": True},
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_recreate_withkey",
+                            "key_columns": ["tx_id"],
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(pf_rec_with_k.status_code, 200, pf_rec_with_k.text)
+            self.assertIn("PRIMARY KEY", pf_rec_with_k.json()["tables"][0]["create_ddl"].upper())
+            self.assertTrue(pf_rec_with_k.json()["tables"][0]["physical_key_matched"])
+
+            # 3i) Plan save/load 持久化 upsert_conflict_mode
+            save_res = client.post(
+                "/api/modules/data_migrator/plans",
+                json={
+                    "name": "逻辑键仅插新增方案",
+                    "job_mode": "db2db",
+                    "src_conn_id": "conn_demo_sqlite",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "upsert",
+                    "advanced": {"truncate_method": "delete", "recreate_inherit_keys": False},
+                    "tables": [
+                        {
+                            "src_schema": "main",
+                            "src_table": "fact_transactions",
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                            "key_columns": ["tx_id"],
+                            "upsert_conflict_mode": "skip",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(save_res.status_code, 200, save_res.text)
+            saved_plan = save_res.json()["item"]
+            self.assertEqual(saved_plan["tables"][0]["upsert_conflict_mode"], "skip")
+
+            plans_res = client.get("/api/modules/data_migrator/plans").json()
+            reloaded = next(p for p in plans_res["items"] if p["plan_id"] == saved_plan["plan_id"])
+            self.assertEqual(reloaded["tables"][0]["upsert_conflict_mode"], "skip")
+            self.assertEqual(reloaded["advanced"]["truncate_method"], "delete")
+            self.assertFalse(reloaded["advanced"]["recreate_inherit_keys"])
+
+            # 3j) CSV 导入无物理 PK 表逻辑键 Upsert (empty_upsert_key_blocked + update + skip)
+            csv_path = os.path.join(tmp, "logical_upsert.csv")
+            with open(csv_path, "w", encoding="utf-8", newline="") as fh:
+                fh.write("tx_id,cust_id,tx_amt\nTX1001,C001,321.00\nTX_CSV_NEW,C777,45.67\n")
+            pf_csv_nokey = client.post(
+                "/api/modules/data_migrator/preflight",
+                json={
+                    "job_mode": "csv_import",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "upsert",
+                    "tables": [
+                        {
+                            "csv_path": csv_path,
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(pf_csv_nokey.status_code, 200, pf_csv_nokey.text)
+            self.assertTrue(pf_csv_nokey.json()["tables"][0]["empty_upsert_key_blocked"])
+
+            client.put("/api/modules/data_migrator/sidecar", json={"enabled": False})
+            csv_skip_res = client.post(
+                "/api/modules/data_migrator/jobs/start",
+                json={
+                    "job_mode": "csv_import",
+                    "tgt_conn_id": "conn_demo_sqlite",
+                    "write_mode": "upsert",
+                    "run_sync": True,
+                    "tables": [
+                        {
+                            "csv_path": csv_path,
+                            "tgt_schema": "main",
+                            "tgt_table": "tgt_logical_nopk",
+                            "key_columns": ["tx_id"],
+                            "upsert_conflict_mode": "skip",
+                        }
+                    ],
+                },
+            )
+            self.assertEqual(csv_skip_res.status_code, 200, csv_skip_res.text)
+            self.assertEqual(csv_skip_res.json()["job"]["status"], "done", csv_skip_res.json())
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                # TX1001 保留已有值（skip），TX_CSV_NEW 被插入
+                amt_1001 = conn.execute("SELECT tx_amt FROM tgt_logical_nopk WHERE tx_id = 'TX1001'").fetchone()[0]
+                self.assertNotAlmostEqual(float(amt_1001), 321.0, places=2)
+                row_new = conn.execute(
+                    "SELECT cust_id, tx_amt, extra_keep FROM tgt_logical_nopk WHERE tx_id = 'TX_CSV_NEW'"
+                ).fetchone()
+                self.assertEqual(row_new[0], "C777")
+                self.assertAlmostEqual(float(row_new[1]), 45.67, places=2)
+                self.assertEqual(row_new[2], "orig_default")
 
 
 if __name__ == "__main__":

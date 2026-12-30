@@ -826,6 +826,14 @@ class PgDwsAdapter(BaseProtocolAdapter):
         finally:
             cur.close()
 
+    @staticmethod
+    def _is_missing_conflict_constraint_error(exc: BaseException) -> bool:
+        pgcode = str(getattr(exc, "pgcode", "") or "").strip().upper()
+        if pgcode == "42P10":
+            return True
+        low = str(exc or "").lower()
+        return "42p10" in low or "no unique or exclusion constraint matching the on conflict" in low
+
     def merge_staging_to_target(
         self,
         raw_conn: Any,
@@ -835,8 +843,10 @@ class PgDwsAdapter(BaseProtocolAdapter):
         target_table: str,
         target_cols: Sequence[str],
         key_cols: Sequence[str],
+        conflict_mode: str = "update",
+        has_physical_unique_key: Optional[bool] = None,
     ) -> str:
-        # 华为 DWS 兼容 ANSI MERGE INTO，PGSQL 优先 ON CONFLICT DO UPDATE
+        # 华为 DWS 兼容 ANSI MERGE INTO（原生支持任意逻辑业务键）
         if self.dialect_name == "DWS":
             return super().merge_staging_to_target(
                 raw_conn,
@@ -845,40 +855,84 @@ class PgDwsAdapter(BaseProtocolAdapter):
                 target_table=target_table,
                 target_cols=target_cols,
                 key_cols=key_cols,
+                conflict_mode=conflict_mode,
+                has_physical_unique_key=has_physical_unique_key,
             )
-        fq_stg = qualify_table(schema_name, staging_table, self.dialect_name)
-        fq_tgt = qualify_table(schema_name, target_table, self.dialect_name)
+        dt = self.dialect_name
+        fq_stg = qualify_table(schema_name, staging_table, dt)
+        fq_tgt = qualify_table(schema_name, target_table, dt)
         keys = resolve_target_key_cols(key_cols, target_cols)
         if not keys:
             raise ValueError("主键合并模式必须至少指定 1 个主键列")
+        cmode = "skip" if str(conflict_mode or "update").strip().lower() == "skip" else "update"
         key_lowers = {k.lower() for k in keys}
         non_keys = [c for c in target_cols if c.lower() not in key_lowers]
-        cols_csv = ", ".join(quote_ident(c, self.dialect_name) for c in target_cols)
-        keys_csv = ", ".join(quote_ident(k, self.dialect_name) for k in keys)
-        if non_keys:
-            updates = ", ".join(
-                f"{quote_ident(c, self.dialect_name)} = EXCLUDED.{quote_ident(c, self.dialect_name)}" for c in non_keys
+        cols_csv = ", ".join(quote_ident(c, dt) for c in target_cols)
+        keys_csv = ", ".join(quote_ident(k, dt) for k in keys)
+
+        def _exec_logical_merge() -> str:
+            on_clause = " AND ".join(f"t.{quote_ident(k, dt)} = s.{quote_ident(k, dt)}" for k in keys)
+            dedup_src = f"(SELECT DISTINCT ON ({keys_csv}) {cols_csv} FROM {fq_stg}) AS s"
+            ins_sql = (
+                f"INSERT INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {dedup_src} "
+                f"WHERE NOT EXISTS (SELECT 1 FROM {fq_tgt} AS t WHERE {on_clause})"
             )
-            sql = (
-                f"INSERT INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {fq_stg} "
-                f"ON CONFLICT ({keys_csv}) DO UPDATE SET {updates}"
-            )
-        else:
-            sql = (
-                f"INSERT INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {fq_stg} "
-                f"ON CONFLICT ({keys_csv}) DO NOTHING"
-            )
-        cur = raw_conn.cursor()
-        try:
-            cur.execute(sql)
-            raw_conn.commit()
-        except BaseException as exc:
-            _tag_exc(exc, stage="merge", sql=sql)
+            stmts: List[str] = []
+            if cmode == "update" and non_keys:
+                set_clause = ", ".join(f"{quote_ident(c, dt)} = s.{quote_ident(c, dt)}" for c in non_keys)
+                stmts.append(f"UPDATE {fq_tgt} AS t SET {set_clause} FROM {dedup_src} WHERE {on_clause}")
+            stmts.append(ins_sql)
+            cur = raw_conn.cursor()
+            cur_sql = ""
             try:
-                raw_conn.rollback()
-            except Exception:
-                pass
-            raise
-        finally:
-            cur.close()
-        return sql
+                for st in stmts:
+                    cur_sql = st
+                    cur.execute(st)
+                raw_conn.commit()
+            except BaseException as exc:
+                _tag_exc(exc, stage="merge", sql=cur_sql)
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                cur.close()
+            return ";\n".join(stmts)
+
+        if has_physical_unique_key is True:
+            if cmode == "update" and non_keys:
+                updates = ", ".join(
+                    f"{quote_ident(c, dt)} = EXCLUDED.{quote_ident(c, dt)}" for c in non_keys
+                )
+                sql = (
+                    f"INSERT INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {fq_stg} "
+                    f"ON CONFLICT ({keys_csv}) DO UPDATE SET {updates}"
+                )
+            else:
+                sql = (
+                    f"INSERT INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {fq_stg} "
+                    f"ON CONFLICT ({keys_csv}) DO NOTHING"
+                )
+            cur = raw_conn.cursor()
+            fallback_logical = False
+            try:
+                cur.execute(sql)
+                raw_conn.commit()
+                return sql
+            except BaseException as exc:
+                try:
+                    raw_conn.rollback()
+                except Exception:
+                    pass
+                if self._is_missing_conflict_constraint_error(exc):
+                    fallback_logical = True
+                else:
+                    _tag_exc(exc, stage="merge", sql=sql)
+                    raise
+            finally:
+                cur.close()
+            if fallback_logical:
+                return _exec_logical_merge()
+
+        return _exec_logical_merge()

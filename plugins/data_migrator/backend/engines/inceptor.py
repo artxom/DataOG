@@ -1572,10 +1572,13 @@ class InceptorAdapter(BaseProtocolAdapter):
         auto_create: bool = True,
         is_resume: bool = False,
         target_partition_keys: Sequence[str] = (),
+        truncate_method: str = "truncate",
+        allow_empty_delete: bool = False,
     ) -> List[str]:
         executed_sqls: List[str] = []
         fq = qualify_table(schema_name, table_name, "INCEPTOR")
         mode = str(write_mode or "append").lower()
+        trunc_m = str(truncate_method or "truncate").strip().lower()
         current_sql = ""
         try:
             if not is_resume and mode == "recreate":
@@ -1599,27 +1602,35 @@ class InceptorAdapter(BaseProtocolAdapter):
 
             if not is_resume:
                 if mode == "truncate":
-                    trunc_sql = self._truncate_sql(fq)
-                    current_sql = trunc_sql
-                    try:
-                        _exec_with_lock_retry(raw_conn, trunc_sql)
-                        executed_sqls.append(trunc_sql)
-                    except Exception as trunc_exc:
-                        low_t = str(trunc_exc).lower()
-                        # 外部表禁止 TRUNCATE，无需盲试 DELETE；若事务表不支持 TRUNCATE 则尝试等价 DELETE FROM
-                        if "non-managed" not in low_t and "external" not in low_t:
-                            del_all_sql = f"DELETE FROM {fq}"
-                            try:
-                                _exec_dml_with_session_healing(raw_conn, del_all_sql)
-                                executed_sqls.append(del_all_sql)
-                            except Exception:
+                    if trunc_m == "delete":
+                        del_all_sql = f"DELETE FROM {fq}"
+                        current_sql = del_all_sql
+                        _exec_dml_with_session_healing(raw_conn, del_all_sql)
+                        executed_sqls.append(del_all_sql)
+                    else:
+                        trunc_sql = self._truncate_sql(fq)
+                        current_sql = trunc_sql
+                        try:
+                            _exec_with_lock_retry(raw_conn, trunc_sql)
+                            executed_sqls.append(trunc_sql)
+                        except Exception as trunc_exc:
+                            low_t = str(trunc_exc).lower()
+                            # 外部表禁止 TRUNCATE，无需盲试 DELETE；若事务表不支持 TRUNCATE 则尝试等价 DELETE FROM
+                            if "non-managed" not in low_t and "external" not in low_t:
+                                del_all_sql = f"DELETE FROM {fq}"
+                                try:
+                                    _exec_dml_with_session_healing(raw_conn, del_all_sql)
+                                    executed_sqls.append(del_all_sql)
+                                except Exception:
+                                    _tag_exc(trunc_exc, stage="prepare", sql=trunc_sql)
+                                    raise trunc_exc
+                            else:
                                 _tag_exc(trunc_exc, stage="prepare", sql=trunc_sql)
-                                raise trunc_exc
-                        else:
-                            _tag_exc(trunc_exc, stage="prepare", sql=trunc_sql)
-                            raise
+                                raise
                 elif mode == "delete_insert":
                     clean_where = str(delete_where_sql or "").strip()
+                    if not clean_where and not allow_empty_delete:
+                        raise ValueError("「按条件先删后写」必须设置目标删除条件；如需清空整表请改用「清表重灌」")
                     del_sql = f"DELETE FROM {fq} WHERE {clean_where}" if clean_where else f"DELETE FROM {fq}"
                     current_sql = del_sql
                     del_exc: Optional[Exception] = None
@@ -1701,12 +1712,16 @@ class InceptorAdapter(BaseProtocolAdapter):
         target_cols: Sequence[str],
         key_cols: Sequence[str],
         target_partition_keys: Sequence[str] = (),
+        conflict_mode: str = "update",
+        has_physical_unique_key: Optional[bool] = None,
     ) -> str:
+        _ = has_physical_unique_key
         fq_stg = qualify_table(schema_name, staging_table, "INCEPTOR")
         fq_tgt = qualify_table(schema_name, target_table, "INCEPTOR")
         keys = resolve_target_key_cols(key_cols, target_cols)
         if not keys:
             raise ValueError("主键合并模式 (STAGE_UPSERT) 必须至少指定 1 个主键列")
+        cmode = "skip" if str(conflict_mode or "update").strip().lower() == "skip" else "update"
         key_lowers = {k.lower() for k in keys}
         part_lowers = {
             str(pk or "").strip().strip("`").strip('"').lower()
@@ -1721,7 +1736,7 @@ class InceptorAdapter(BaseProtocolAdapter):
         on_clause = " AND ".join(f"t.{quote_ident(k, 'INCEPTOR')} = s.{quote_ident(k, 'INCEPTOR')}" for k in keys)
         cols_csv = ", ".join(quote_ident(c, "INCEPTOR") for c in target_cols)
         src_vals = ", ".join(f"s.{quote_ident(c, 'INCEPTOR')}" for c in target_cols)
-        if non_keys:
+        if cmode == "update" and non_keys:
             set_clause = ", ".join(f"t.{quote_ident(c, 'INCEPTOR')} = s.{quote_ident(c, 'INCEPTOR')}" for c in non_keys)
             sql = (
                 f"MERGE INTO {fq_tgt} t USING {fq_stg} s ON ({on_clause}) "

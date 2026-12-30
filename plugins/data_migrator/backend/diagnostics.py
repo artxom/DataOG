@@ -33,6 +33,7 @@ STAGE_LABELS: Dict[str, str] = {
     "archive_write": "归档写入",
     "archive_read": "归档读取",
     "csv_read": "CSV 读取/解析",
+    "csv_export": "CSV 极速导出",
     "sidecar": "Rust 引擎",
     "fallback": "通道降级",
     "index_restore": "恢复二级索引",

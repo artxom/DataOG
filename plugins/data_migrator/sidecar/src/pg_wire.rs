@@ -286,6 +286,110 @@ fn format_pg_copy_null_literal(null_str: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyOutOptions {
+    pub header: bool,
+    pub delimiter: u8,
+    pub quote: u8,
+    pub escape: u8,
+    pub null_str: String,
+    pub encoding: String,
+}
+
+impl Default for CopyOutOptions {
+    fn default() -> Self {
+        Self {
+            header: false,
+            delimiter: b',',
+            quote: b'"',
+            escape: b'"',
+            null_str: "\\N".to_string(),
+            encoding: "UTF8".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CopyOutResult {
+    pub read_mode: &'static str,
+    pub sql_used: String,
+    pub command_rows: Option<u64>,
+    pub discovered_headers: Vec<String>,
+}
+
+pub fn build_pg_copy_out_sqls(select_sql: &str, opts: &CopyOutOptions) -> Vec<String> {
+    let clean_sql = select_sql.trim().trim_end_matches(';').trim();
+    let hdr_bool = if opts.header { "true" } else { "false" };
+    let hdr_kw = if opts.header { " HEADER" } else { "" };
+    let delim_lit = format_pg_copy_char_literal(opts.delimiter);
+    let quote_lit = format_pg_copy_char_literal(opts.quote);
+    let eff_esc = if opts.escape != 0 { opts.escape } else { opts.quote };
+    let esc_lit = format_pg_copy_char_literal(eff_esc);
+    let null_lit = format_pg_copy_null_literal(&opts.null_str);
+    let enc = if opts.encoding.trim().is_empty() {
+        "UTF8".to_string()
+    } else {
+        opts.encoding.trim().replace('\'', "''")
+    };
+    vec![
+        format!(
+            "COPY ({}) TO STDOUT (FORMAT csv, HEADER {}, DELIMITER {}, NULL {}, QUOTE {}, ESCAPE {}, ENCODING '{}')",
+            clean_sql, hdr_bool, delim_lit, null_lit, quote_lit, esc_lit, enc
+        ),
+        format!(
+            "COPY ({}) TO STDOUT WITH (FORMAT csv, HEADER {}, DELIMITER {}, NULL {}, QUOTE {}, ESCAPE {})",
+            clean_sql, hdr_bool, delim_lit, null_lit, quote_lit, esc_lit
+        ),
+        format!(
+            "COPY ({}) TO STDOUT CSV{} DELIMITER {} NULL {} QUOTE {} ESCAPE {}",
+            clean_sql, hdr_kw, delim_lit, null_lit, quote_lit, esc_lit
+        ),
+    ]
+}
+
+fn write_pg_copy_out_fallback_row(
+    out: &mut Vec<u8>,
+    cells: &[Option<&str>],
+    opts: &CopyOutOptions,
+) {
+    let delim = opts.delimiter;
+    let quote = opts.quote;
+    let eff_esc = if opts.escape != 0 { opts.escape } else { quote };
+    let null_bytes = opts.null_str.as_bytes();
+    let num_cols = cells.len();
+
+    for (idx, cell) in cells.iter().enumerate() {
+        if idx > 0 {
+            out.push(delim);
+        }
+        match cell {
+            None => out.extend_from_slice(null_bytes),
+            Some(s) => {
+                let raw = s.as_bytes();
+                let needs_quote = quote != 0
+                    && ((num_cols == 1 && raw.is_empty())
+                        || (!null_bytes.is_empty() && raw == null_bytes)
+                        || raw
+                            .iter()
+                            .any(|&b| b == delim || b == quote || b == b'\n' || b == b'\r' || (eff_esc != quote && b == eff_esc)));
+                if !needs_quote {
+                    out.extend_from_slice(raw);
+                } else {
+                    out.push(quote);
+                    for &b in raw {
+                        if b == quote || (eff_esc != quote && b == eff_esc) {
+                            out.push(eff_esc);
+                        }
+                        out.push(b);
+                    }
+                    out.push(quote);
+                }
+            }
+        }
+    }
+    out.push(b'\n');
+}
+
 pub fn build_pg_copy_in_sqls(
     schema_name: &str,
     table_name: &str,
@@ -1251,6 +1355,178 @@ impl PgConn {
         }
     }
 
+    /// Stream `COPY (<select_sql>) TO STDOUT` with full custom CSV format options (HEADER, DELIMITER,
+    /// NULL, QUOTE, ESCAPE, ENCODING), capturing exact `CommandComplete` `COPY <N>` row count and
+    /// falling back seamlessly to `SELECT` DataRow streaming (preserving `RowDescription` headers and options).
+    pub fn stream_copy_out_with_opts<F>(
+        &mut self,
+        select_sql: &str,
+        opts: &CopyOutOptions,
+        cancel: &CancelCoordinator,
+        mut on_copy_data: F,
+    ) -> Result<CopyOutResult, String>
+    where
+        F: FnMut(&[u8]) -> Result<(), String>,
+    {
+        let clean_sql = select_sql.trim().trim_end_matches(';').trim().to_string();
+        let copy_variants = build_pg_copy_out_sqls(&clean_sql, opts);
+
+        for copy_sql in &copy_variants {
+            if cancel.is_aborted() {
+                return Err("任务已强行中止".to_string());
+            }
+            let mut q = copy_sql.as_bytes().to_vec();
+            q.push(0);
+            self.io
+                .write_msg(b'Q', &q)
+                .and_then(|_| self.io.flush())
+                .map_err(|e| format!("发送 COPY TO STDOUT 失败: {}", e))?;
+
+            let mut started_copy = false;
+            let mut command_rows: Option<u64> = None;
+            let mut first_err: Option<String> = None;
+
+            loop {
+                let tag = self.io.read_msg(&mut self.scratch).map_err(|e| {
+                    if e.kind() == io::ErrorKind::TimedOut || e.raw_os_error() == Some(10060) {
+                        format!(
+                            "COPY TO STDOUT 读取中断（大表长时间等待或网络/防火墙空闲断开，建议增大分片数拆分拉取）: {}",
+                            e
+                        )
+                    } else {
+                        format!("COPY TO STDOUT 读取中断: {}", e)
+                    }
+                })?;
+                match tag {
+                    b'H' => {
+                        started_copy = true;
+                    }
+                    b'd' => {
+                        if cancel.is_aborted() {
+                            return Err("任务已强行中止".to_string());
+                        }
+                        if let Err(cb_err) = on_copy_data(&self.scratch) {
+                            let (ch, sock) = self.cancel_handle();
+                            ch.cancel_now();
+                            if let Some(s) = sock {
+                                let _ = s.shutdown(Shutdown::Both);
+                            }
+                            return Err(cb_err);
+                        }
+                    }
+                    b'c' => {} // CopyDone
+                    b'C' => {
+                        if let Some(n) = parse_pg_command_rows(&self.scratch) {
+                            command_rows = Some(n);
+                        }
+                    }
+                    b'E' => {
+                        if first_err.is_none() {
+                            first_err = Some(format_pg_error(&self.scratch));
+                        }
+                    }
+                    b'Z' => {
+                        if let Some(err) = first_err {
+                            if !started_copy {
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        if started_copy {
+                            return Ok(CopyOutResult {
+                                read_mode: "copy_out",
+                                sql_used: copy_sql.clone(),
+                                command_rows,
+                                discovered_headers: Vec::new(),
+                            });
+                        }
+                        break;
+                    }
+                    b'N' | b'S' | b'A' => {}
+                    _ => {}
+                }
+            }
+        }
+
+        // Graceful fallback: stream SimpleQuery SELECT DataRows and format with exact CopyOutOptions.
+        let mut q = clean_sql.as_bytes().to_vec();
+        q.push(0);
+        self.io
+            .write_msg(b'Q', &q)
+            .and_then(|_| self.io.flush())
+            .map_err(|e| format!("发送回退 SELECT 失败: {}", e))?;
+
+        let mut row_buf = Vec::with_capacity(8192);
+        let mut first_err: Option<String> = None;
+        let mut discovered_headers: Vec<String> = Vec::new();
+        let mut data_rows = 0u64;
+
+        loop {
+            let tag = self
+                .io
+                .read_msg(&mut self.scratch)
+                .map_err(|e| format!("回退 SELECT 流读取失败: {}", e))?;
+            match tag {
+                b'T' => {
+                    discovered_headers = decode_row_description(&self.scratch);
+                    if opts.header && !discovered_headers.is_empty() {
+                        row_buf.clear();
+                        let hdr_refs: Vec<Option<&str>> = discovered_headers
+                            .iter()
+                            .map(|h| Some(h.as_str()))
+                            .collect();
+                        write_pg_copy_out_fallback_row(&mut row_buf, &hdr_refs, opts);
+                        if let Err(cb_err) = on_copy_data(&row_buf) {
+                            let (ch, sock) = self.cancel_handle();
+                            ch.cancel_now();
+                            if let Some(s) = sock {
+                                let _ = s.shutdown(Shutdown::Both);
+                            }
+                            return Err(cb_err);
+                        }
+                    }
+                }
+                b'D' => {
+                    if cancel.is_aborted() {
+                        return Err("任务已强行中止".to_string());
+                    }
+                    if let Some(row) = decode_data_row(&self.scratch) {
+                        row_buf.clear();
+                        let refs: Vec<Option<&str>> = row.iter().map(|c| c.as_deref()).collect();
+                        write_pg_copy_out_fallback_row(&mut row_buf, &refs, opts);
+                        data_rows += 1;
+                        if let Err(cb_err) = on_copy_data(&row_buf) {
+                            let (ch, sock) = self.cancel_handle();
+                            ch.cancel_now();
+                            if let Some(s) = sock {
+                                let _ = s.shutdown(Shutdown::Both);
+                            }
+                            return Err(cb_err);
+                        }
+                    }
+                }
+                b'E' => {
+                    if first_err.is_none() {
+                        first_err = Some(format_pg_error(&self.scratch));
+                    }
+                }
+                b'Z' => {
+                    if let Some(err) = first_err {
+                        return Err(err);
+                    }
+                    return Ok(CopyOutResult {
+                        read_mode: "select_stream",
+                        sql_used: clean_sql,
+                        command_rows: Some(data_rows),
+                        discovered_headers,
+                    });
+                }
+                b'C' | b'I' | b'N' | b'S' | b'A' => {}
+                _ => {}
+            }
+        }
+    }
+
     /// Begin a persistent streaming `COPY fq (cols) FROM STDIN WITH (FORMAT csv, NULL '\N')` session
     /// with automatic fallback to legacy `CSV NULL '\N'` syntax.
     pub fn begin_copy_in(
@@ -1451,6 +1727,8 @@ pub fn prepare_pg_target_table(
     delete_where_sql: &str,
     auto_create: bool,
     is_resume: bool,
+    truncate_method: &str,
+    allow_empty_delete: bool,
 ) -> Result<Vec<String>, String> {
     let mut proofs = Vec::new();
     let fq = qualify_pg_table(schema_name, table_name);
@@ -1478,14 +1756,22 @@ pub fn prepare_pg_target_table(
 
     if !is_resume {
         if mode == "truncate" {
-            let sql = format!("TRUNCATE TABLE {}", fq);
+            let sql = if truncate_method.trim().eq_ignore_ascii_case("delete") {
+                format!("DELETE FROM {}", fq)
+            } else {
+                format!("TRUNCATE TABLE {}", fq)
+            };
             conn.exec_simple(&sql)?;
             proofs.push(sql);
         } else if mode == "delete_insert" {
-            let sql = if delete_where_sql.trim().is_empty() {
+            let clean_where = delete_where_sql.trim();
+            if clean_where.is_empty() && !allow_empty_delete {
+                return Err("「按条件先删后写」必须设置目标删除条件；如需清空整表请改用「清表重灌」".to_string());
+            }
+            let sql = if clean_where.is_empty() {
                 format!("DELETE FROM {}", fq)
             } else {
-                format!("DELETE FROM {} WHERE {}", fq, delete_where_sql.trim())
+                format!("DELETE FROM {} WHERE {}", fq, clean_where)
             };
             conn.exec_simple(&sql)?;
             proofs.push(sql);
@@ -1495,6 +1781,56 @@ pub fn prepare_pg_target_table(
     Ok(proofs)
 }
 
+fn build_pg_logical_merge_sqls(
+    fq_tgt: &str,
+    fq_stg: &str,
+    target_cols: &[String],
+    keys: &[String],
+    non_keys: &[String],
+    is_skip: bool,
+) -> Vec<String> {
+    let cols_csv = target_cols
+        .iter()
+        .map(|c| quote_pg_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let keys_csv = keys
+        .iter()
+        .map(|k| quote_pg_ident(k))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let on_clause = keys
+        .iter()
+        .map(|k| format!("t.{} = s.{}", quote_pg_ident(k), quote_pg_ident(k)))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let dedup_src = format!("(SELECT DISTINCT ON ({}) {} FROM {}) AS s", keys_csv, cols_csv, fq_stg);
+
+    let mut stmts = Vec::new();
+    if !is_skip && !non_keys.is_empty() {
+        let set_clause = non_keys
+            .iter()
+            .map(|c| format!("{} = s.{}", quote_pg_ident(c), quote_pg_ident(c)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        stmts.push(format!(
+            "UPDATE {} AS t SET {} FROM {} WHERE {}",
+            fq_tgt, set_clause, dedup_src, on_clause
+        ));
+    }
+    stmts.push(format!(
+        "INSERT INTO {} ({}) SELECT {} FROM {} WHERE NOT EXISTS (SELECT 1 FROM {} AS t WHERE {})",
+        fq_tgt, cols_csv, cols_csv, dedup_src, fq_tgt, on_clause
+    ));
+    stmts
+}
+
+fn is_pg_missing_conflict_constraint_err(err: &str) -> bool {
+    let low = err.to_lowercase();
+    low.contains("42p10") || low.contains("no unique or exclusion constraint matching the on conflict")
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn merge_pg_staging_to_target(
     conn: &mut PgConn,
     dialect: &str,
@@ -1503,21 +1839,41 @@ pub fn merge_pg_staging_to_target(
     target_table: &str,
     target_cols: &[String],
     key_cols: &[String],
+    conflict_mode: &str,
+    has_physical_unique_key: Option<bool>,
 ) -> Result<String, String> {
     let fq_stg = qualify_pg_table(schema_name, staging_table);
     let fq_tgt = qualify_pg_table(schema_name, target_table);
-    let keys: Vec<&String> = key_cols.iter().filter(|k| target_cols.contains(k)).collect();
+    let tgt_lookup: std::collections::HashMap<String, String> = target_cols
+        .iter()
+        .map(|c| (c.trim().to_lowercase(), c.clone()))
+        .collect();
+    let mut keys: Vec<String> = Vec::new();
+    let mut key_lowers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for k in key_cols {
+        let kl = k.trim().to_lowercase();
+        if let Some(real_c) = tgt_lookup.get(&kl) {
+            if key_lowers.insert(kl) {
+                keys.push(real_c.clone());
+            }
+        }
+    }
     if keys.is_empty() {
         return Err("主键合并模式 (STAGE_UPSERT) 必须至少指定 1 个主键列".to_string());
     }
-    let non_keys: Vec<&String> = target_cols.iter().filter(|c| !keys.contains(c)).collect();
+    let is_skip = conflict_mode.trim().eq_ignore_ascii_case("skip");
+    let non_keys: Vec<String> = target_cols
+        .iter()
+        .filter(|c| !key_lowers.contains(&c.trim().to_lowercase()))
+        .cloned()
+        .collect();
     let cols_csv = target_cols
         .iter()
         .map(|c| quote_pg_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
 
-    let sql = if dialect == "DWS" {
+    if dialect == "DWS" {
         let on_clause = keys
             .iter()
             .map(|k| format!("t.{} = s.{}", quote_pg_ident(k), quote_pg_ident(k)))
@@ -1528,7 +1884,7 @@ pub fn merge_pg_staging_to_target(
             .map(|c| format!("s.{}", quote_pg_ident(c)))
             .collect::<Vec<_>>()
             .join(", ");
-        if !non_keys.is_empty() {
+        let sql = if !is_skip && !non_keys.is_empty() {
             let set_clause = non_keys
                 .iter()
                 .map(|c| format!("t.{} = s.{}", quote_pg_ident(c), quote_pg_ident(c)))
@@ -1543,14 +1899,34 @@ pub fn merge_pg_staging_to_target(
                 "MERGE INTO {} t USING {} s ON ({}) WHEN NOT MATCHED THEN INSERT ({}) VALUES ({})",
                 fq_tgt, fq_stg, on_clause, cols_csv, src_vals
             )
+        };
+        conn.exec_simple(&sql)?;
+        return Ok(sql);
+    }
+
+    let exec_logical = |c: &mut PgConn| -> Result<String, String> {
+        let stmts = build_pg_logical_merge_sqls(&fq_tgt, &fq_stg, target_cols, &keys, &non_keys, is_skip);
+        c.exec_simple("BEGIN")?;
+        for st in &stmts {
+            if let Err(e) = c.exec_simple(st) {
+                let _ = c.exec_simple("ROLLBACK");
+                return Err(e);
+            }
         }
-    } else {
+        if let Err(e) = c.exec_simple("COMMIT") {
+            let _ = c.exec_simple("ROLLBACK");
+            return Err(e);
+        }
+        Ok(stmts.join(";\n"))
+    };
+
+    if has_physical_unique_key == Some(true) {
         let keys_csv = keys
             .iter()
             .map(|k| quote_pg_ident(k))
             .collect::<Vec<_>>()
             .join(", ");
-        if !non_keys.is_empty() {
+        let native_sql = if !is_skip && !non_keys.is_empty() {
             let updates = non_keys
                 .iter()
                 .map(|c| format!("{} = EXCLUDED.{}", quote_pg_ident(c), quote_pg_ident(c)))
@@ -1565,11 +1941,17 @@ pub fn merge_pg_staging_to_target(
                 "INSERT INTO {} ({}) SELECT {} FROM {} ON CONFLICT ({}) DO NOTHING",
                 fq_tgt, cols_csv, cols_csv, fq_stg, keys_csv
             )
+        };
+        match conn.exec_simple(&native_sql) {
+            Ok(_) => return Ok(native_sql),
+            Err(e) if is_pg_missing_conflict_constraint_err(&e) => {
+                return exec_logical(conn);
+            }
+            Err(e) => return Err(e),
         }
-    };
+    }
 
-    conn.exec_simple(&sql)?;
-    Ok(sql)
+    exec_logical(conn)
 }
 
 fn open_plain_transport(
@@ -1786,6 +2168,44 @@ fn format_pg_error(payload: &[u8]) -> String {
     } else {
         "PG/DWS 返回未知错误".to_string()
     }
+}
+
+fn parse_pg_command_rows(payload: &[u8]) -> Option<u64> {
+    let s = String::from_utf8_lossy(payload);
+    let trimmed = s.trim_end_matches('\0').trim();
+    let mut parts = trimmed.split_whitespace();
+    let cmd = parts.next()?;
+    if cmd.eq_ignore_ascii_case("COPY") || cmd.eq_ignore_ascii_case("SELECT") {
+        parts.last()?.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn decode_row_description(payload: &[u8]) -> Vec<String> {
+    if payload.len() < 2 {
+        return Vec::new();
+    }
+    let ncols = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+    let mut pos = 2usize;
+    let mut cols = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let name_start = pos;
+        while pos < payload.len() && payload[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= payload.len() {
+            break;
+        }
+        let name = String::from_utf8_lossy(&payload[name_start..pos]).to_string();
+        cols.push(name);
+        pos += 1; // skip NUL terminator
+        if pos + 18 > payload.len() {
+            break;
+        }
+        pos += 18; // table_oid(4) + attr_num(2) + type_oid(4) + type_len(2) + type_mod(4) + fmt(2)
+    }
+    cols
 }
 
 fn decode_data_row(payload: &[u8]) -> Option<Vec<Option<String>>> {
@@ -2701,5 +3121,41 @@ mod tests {
         drop(c1);
         t1.join().unwrap();
         t2.join().unwrap();
+    }
+
+    #[test]
+    fn test_pg_logical_merge_sqls_and_42p10_detection() {
+        let cols = vec!["biz_id".to_string(), "amt".to_string(), "note".to_string()];
+        let keys = vec!["biz_id".to_string()];
+        let non_keys = vec!["amt".to_string(), "note".to_string()];
+
+        let upd_stmts = build_pg_logical_merge_sqls(
+            "\"dw\".\"tgt\"",
+            "\"dw\".\"stg\"",
+            &cols,
+            &keys,
+            &non_keys,
+            false,
+        );
+        assert_eq!(upd_stmts.len(), 2);
+        assert!(upd_stmts[0].contains("UPDATE \"dw\".\"tgt\" AS t SET \"amt\" = s.\"amt\", \"note\" = s.\"note\" FROM (SELECT DISTINCT ON (\"biz_id\")"));
+        assert!(upd_stmts[1].contains("INSERT INTO \"dw\".\"tgt\""));
+        assert!(upd_stmts[1].contains("WHERE NOT EXISTS"));
+
+        let skip_stmts = build_pg_logical_merge_sqls(
+            "\"dw\".\"tgt\"",
+            "\"dw\".\"stg\"",
+            &cols,
+            &keys,
+            &non_keys,
+            true,
+        );
+        assert_eq!(skip_stmts.len(), 1);
+        assert!(!skip_stmts[0].contains("UPDATE "));
+        assert!(skip_stmts[0].contains("WHERE NOT EXISTS"));
+
+        assert!(is_pg_missing_conflict_constraint_err(
+            "ERROR: [42P10] there is no unique or exclusion constraint matching the ON CONFLICT specification"
+        ));
     }
 }

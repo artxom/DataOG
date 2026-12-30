@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, AsyncIterator, Dict
+from typing import Any, AsyncIterator, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Query, UploadFile
 from fastapi.responses import StreamingResponse
@@ -17,13 +17,18 @@ from core.platform.http_utils import MEDIA_TYPE_HTML, MEDIA_TYPE_JSON, file_down
 
 from .archive import inspect_archive
 from .audit import get_receipt, list_receipts, render_receipt_html, render_receipt_log
+from .csv_export import pick_local_export_output
 from .csv_import import browse_local_csv_file, inspect_csv_file, save_uploaded_csv_fileobj
 from .guard import WriteGuardBlockedError, list_connection_guards, update_connection_guard
 from .index_guard import list_index_backups, restore_index_backup
 from .schemas import (
     ArchiveInspectPayload,
     CompareImportPayload,
+    CsvExportPickOutputPayload,
+    CsvExportPreviewPayload,
+    CsvExportRevealPayload,
     CsvInspectPayload,
+    CsvPreviewMappedPayload,
     CsvSmartMatchPayload,
     DiagnosticSettingsPayload,
     GuardUpdatePayload,
@@ -348,6 +353,85 @@ def api_csv_smart_match(
             tgt_table=payload.tgt_table,
             mode=payload.mode,
         )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/csv/preview-mapped")
+async def api_csv_preview_mapped(
+    payload: CsvPreviewMappedPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return await asyncio.to_thread(DataMigratorService(ctx).preview_csv_mapped, payload.model_dump())
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+# ---------- 高速 CSV 导出：原生选址、预览校验、定位与流式下载 ----------
+
+
+@router.post("/csv-export/pick-output")
+async def api_csv_export_pick_output(
+    payload: CsvExportPickOutputPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        DataMigratorService(ctx)
+        return await asyncio.to_thread(
+            pick_local_export_output,
+            mode=payload.mode,
+            default_name=payload.default_name,
+        )
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/csv-export/preview")
+async def api_csv_export_preview(
+    payload: CsvExportPreviewPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return await asyncio.to_thread(DataMigratorService(ctx).preview_csv_export, payload.model_dump())
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.post("/csv-export/reveal-output")
+async def api_csv_export_reveal_output(
+    payload: CsvExportRevealPayload,
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        return await asyncio.to_thread(
+            DataMigratorService(ctx).reveal_csv_export_output,
+            job_id=payload.job_id,
+            receipt_id=payload.receipt_id,
+            file_index=payload.file_index,
+        )
+    except PermissionError as exc:
+        return json_error(str(exc), 403)
+    except FileNotFoundError as exc:
+        return json_error(str(exc), 404)
+    except Exception as exc:
+        return json_error(str(exc), 400)
+
+
+@router.get("/jobs/{job_id}/csv-export/download")
+def api_csv_export_download(
+    job_id: str,
+    part: Optional[int] = Query(default=None, ge=0, le=10000),
+    ctx: PlatformContext = Depends(get_platform_context),
+) -> Any:
+    try:
+        stream_iter, media_type, _fname, headers = DataMigratorService(ctx).open_csv_export_download(
+            job_id,
+            part=part,
+        )
+        return StreamingResponse(stream_iter, media_type=media_type, headers=headers)
+    except FileNotFoundError as exc:
+        return json_error(str(exc), 404)
     except Exception as exc:
         return json_error(str(exc), 400)
 

@@ -402,7 +402,7 @@ impl Drop for RawChunk {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DialectFamily {
+pub(crate) enum DialectFamily {
     PgDws(String), // DWS | PGSQL | KINGBASE
     Mysql,         // MYSQL | OCEANBASE | TIDB | GBASE
     Doris,         // DORIS | STARROCKS
@@ -410,7 +410,7 @@ enum DialectFamily {
     Sqlite,
 }
 
-fn classify_dialect(raw: &str) -> Result<DialectFamily, String> {
+pub(crate) fn classify_dialect(raw: &str) -> Result<DialectFamily, String> {
     let u = raw.trim().to_uppercase();
     if u.contains("DWS") || u.contains("GAUSS") {
         Ok(DialectFamily::PgDws("DWS".to_string()))
@@ -464,7 +464,7 @@ fn build_select_sql(
     }
 }
 
-fn resolve_shard_select_sqls(
+pub(crate) fn resolve_shard_select_sqls(
     family: &DialectFamily,
     schema_name: &str,
     table_name: &str,
@@ -589,14 +589,14 @@ fn make_staging_ddl(
 }
 
 #[derive(Debug, Clone)]
-struct StageError {
-    stage: String,
-    sql: String,
-    message: String,
+pub(crate) struct StageError {
+    pub(crate) stage: String,
+    pub(crate) sql: String,
+    pub(crate) message: String,
 }
 
 impl StageError {
-    fn new(stage: &str, sql: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(stage: &str, sql: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             stage: stage.to_string(),
             sql: sql.into(),
@@ -683,6 +683,7 @@ fn format_target_write_sql(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn infer_prepare_sql_hint(
     family: &DialectFamily,
     schema_name: &str,
@@ -691,6 +692,7 @@ fn infer_prepare_sql_hint(
     write_mode: &str,
     delete_where_sql: &str,
     is_resume: bool,
+    truncate_method: &str,
 ) -> String {
     let fq = match family {
         DialectFamily::PgDws(_) => qualify_pg_table(schema_name, table_name),
@@ -700,7 +702,11 @@ fn infer_prepare_sql_hint(
     };
     let mode = write_mode.trim().to_lowercase();
     if !is_resume && mode == "truncate" {
-        return format!("TRUNCATE TABLE {}", fq);
+        return if truncate_method.trim().eq_ignore_ascii_case("delete") || matches!(family, DialectFamily::Sqlite) {
+            format!("DELETE FROM {}", fq)
+        } else {
+            format!("TRUNCATE TABLE {}", fq)
+        };
     }
     if !is_resume && mode == "delete_insert" {
         return if delete_where_sql.trim().is_empty() {
@@ -740,6 +746,7 @@ pub fn execute_job_envelope(
         "export" => run_export_job(env, emitter, cancel, &telemetry, &diag),
         "restore" => run_restore_job(env, emitter, cancel, &telemetry, &diag),
         "csv_import" => run_csv_import_job(env, emitter, cancel, &telemetry, &diag),
+        "csv_export" => crate::csv_export::run_csv_export_job(env, emitter, cancel, &telemetry, &diag),
         _ => run_db2db_job(env, emitter, cancel, &telemetry, &diag),
     };
 
@@ -835,6 +842,7 @@ fn prepare_target_and_staging(
         eff_mode,
         &env.delete_where_sql,
         env.is_resume,
+        &env.truncate_method,
     );
     let mut proofs = Vec::new();
     match tgt_fam {
@@ -853,6 +861,8 @@ fn prepare_target_and_staging(
                         &env.delete_where_sql,
                         env.auto_create_target,
                         env.is_resume,
+                        &env.truncate_method,
+                        env.allow_empty_delete,
                     )
                     .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
                 );
@@ -891,6 +901,8 @@ fn prepare_target_and_staging(
                         &env.delete_where_sql,
                         env.auto_create_target,
                         env.is_resume,
+                        &env.truncate_method,
+                        env.allow_empty_delete,
                     )
                     .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
                 );
@@ -929,6 +941,8 @@ fn prepare_target_and_staging(
                         env.auto_create_target,
                         env.is_resume,
                         &env.target_partition_keys,
+                        &env.truncate_method,
+                        env.allow_empty_delete,
                     )
                     .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
                 );
@@ -966,6 +980,8 @@ fn prepare_target_and_staging(
                         &env.delete_where_sql,
                         env.auto_create_target,
                         env.is_resume,
+                        &env.truncate_method,
+                        env.allow_empty_delete,
                     )
                     .map_err(|e| StageError::new("prepare", prep_hint_sql.clone(), e))?,
                 );
@@ -1038,6 +1054,8 @@ fn finalize_staging_merge(
                     &env.tgt_table,
                     &env.target_cols,
                     &env.key_columns,
+                    &env.upsert_conflict_mode,
+                    env.has_physical_unique_key,
                 );
                 cancel.unregister_hook(hook_id);
                 let sql = res?;
@@ -1054,6 +1072,8 @@ fn finalize_staging_merge(
                     &env.tgt_table,
                     &env.target_cols,
                     &env.key_columns,
+                    &env.upsert_conflict_mode,
+                    env.has_physical_unique_key,
                 );
                 cancel.unregister_hook(hook_id);
                 let sql = res?;
@@ -1071,6 +1091,8 @@ fn finalize_staging_merge(
                     &env.target_cols,
                     &env.key_columns,
                     &env.target_partition_keys,
+                    &env.upsert_conflict_mode,
+                    env.has_physical_unique_key,
                 );
                 cancel.unregister_hook(hook_id);
                 let sql = res?;
@@ -1087,6 +1109,8 @@ fn finalize_staging_merge(
                     &env.tgt_table,
                     &env.target_cols,
                     &env.key_columns,
+                    &env.upsert_conflict_mode,
+                    env.has_physical_unique_key,
                 );
                 cancel.unregister_hook(hook_id);
                 let sql = res?;
@@ -4854,8 +4878,21 @@ mod tests {
             "delete_insert",
             "dw_snsh_dt = '2026-07-31'",
             false,
+            "truncate",
         );
         assert_eq!(del_hint, "DELETE FROM `dw_bank`.`t_out` WHERE dw_snsh_dt = '2026-07-31'");
+
+        let trunc_del_hint = infer_prepare_sql_hint(
+            &DialectFamily::PgDws("DWS".to_string()),
+            "dw",
+            "t_out",
+            "",
+            "truncate",
+            "",
+            false,
+            "delete",
+        );
+        assert_eq!(trunc_del_hint, "DELETE FROM \"dw\".\"t_out\"");
     }
 
     #[test]

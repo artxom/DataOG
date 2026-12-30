@@ -83,6 +83,8 @@ pub fn prepare_mysql_target_table(
     delete_where_sql: &str,
     auto_create: bool,
     is_resume: bool,
+    truncate_method: &str,
+    allow_empty_delete: bool,
 ) -> Result<Vec<String>, String> {
     let mut proofs = Vec::new();
     let fq = qualify_mysql_table(schema_name, table_name);
@@ -111,15 +113,23 @@ pub fn prepare_mysql_target_table(
 
     if !is_resume {
         if mode == "truncate" {
-            let sql = format!("TRUNCATE TABLE {}", fq);
+            let sql = if truncate_method.trim().eq_ignore_ascii_case("delete") {
+                format!("DELETE FROM {}", fq)
+            } else {
+                format!("TRUNCATE TABLE {}", fq)
+            };
             conn.query_drop(&sql)
                 .map_err(|e| format!("清表失败: {}", e))?;
             proofs.push(sql);
         } else if mode == "delete_insert" {
-            let sql = if delete_where_sql.trim().is_empty() {
+            let clean_where = delete_where_sql.trim();
+            if clean_where.is_empty() && !allow_empty_delete {
+                return Err("「按条件先删后写」必须设置目标删除条件；如需清空整表请改用「清表重灌」".to_string());
+            }
+            let sql = if clean_where.is_empty() {
                 format!("DELETE FROM {}", fq)
             } else {
-                format!("DELETE FROM {} WHERE {}", fq, delete_where_sql.trim())
+                format!("DELETE FROM {} WHERE {}", fq, clean_where)
             };
             conn.query_drop(&sql)
                 .map_err(|e| format!("条件删除失败: {}", e))?;
@@ -129,6 +139,7 @@ pub fn prepare_mysql_target_table(
     Ok(proofs)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn merge_mysql_staging_to_target(
     conn: &mut Conn,
     schema_name: &str,
@@ -136,38 +147,104 @@ pub fn merge_mysql_staging_to_target(
     target_table: &str,
     target_cols: &[String],
     key_cols: &[String],
+    conflict_mode: &str,
+    has_physical_unique_key: Option<bool>,
 ) -> Result<String, String> {
     let fq_stg = qualify_mysql_table(schema_name, staging_table);
     let fq_tgt = qualify_mysql_table(schema_name, target_table);
-    let keys: Vec<&String> = key_cols.iter().filter(|k| target_cols.contains(k)).collect();
+    let tgt_lookup: std::collections::HashMap<String, String> = target_cols
+        .iter()
+        .map(|c| (c.trim().to_lowercase(), c.clone()))
+        .collect();
+    let mut keys: Vec<String> = Vec::new();
+    let mut key_lowers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for k in key_cols {
+        let kl = k.trim().to_lowercase();
+        if let Some(real_c) = tgt_lookup.get(&kl) {
+            if key_lowers.insert(kl) {
+                keys.push(real_c.clone());
+            }
+        }
+    }
     if keys.is_empty() {
         return Err("主键合并模式必须至少指定 1 个主键列".to_string());
     }
-    let non_keys: Vec<&String> = target_cols.iter().filter(|c| !keys.contains(c)).collect();
+    let is_skip = conflict_mode.trim().eq_ignore_ascii_case("skip");
+    let non_keys: Vec<String> = target_cols
+        .iter()
+        .filter(|c| !key_lowers.contains(&c.trim().to_lowercase()))
+        .cloned()
+        .collect();
     let cols_csv = target_cols
         .iter()
         .map(|c| quote_mysql_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
-    let sql = if !non_keys.is_empty() {
-        let updates = non_keys
+
+    let stmts: Vec<String> = if has_physical_unique_key == Some(true) {
+        if !is_skip && !non_keys.is_empty() {
+            let updates = non_keys
+                .iter()
+                .map(|c| format!("{} = VALUES({})", quote_mysql_ident(c), quote_mysql_ident(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            vec![format!(
+                "INSERT INTO {} ({}) SELECT {} FROM {} ON DUPLICATE KEY UPDATE {}",
+                fq_tgt, cols_csv, cols_csv, fq_stg, updates
+            )]
+        } else {
+            vec![format!(
+                "INSERT IGNORE INTO {} ({}) SELECT {} FROM {}",
+                fq_tgt, cols_csv, cols_csv, fq_stg
+            )]
+        }
+    } else {
+        let on_clause = keys
             .iter()
-            .map(|c| format!("{} = VALUES({})", quote_mysql_ident(c), quote_mysql_ident(c)))
+            .map(|k| format!("t.{} = s.{}", quote_mysql_ident(k), quote_mysql_ident(k)))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let s_cols_csv = target_cols
+            .iter()
+            .map(|c| format!("s.{}", quote_mysql_ident(c)))
             .collect::<Vec<_>>()
             .join(", ");
-        format!(
-            "INSERT INTO {} ({}) SELECT {} FROM {} ON DUPLICATE KEY UPDATE {}",
-            fq_tgt, cols_csv, cols_csv, fq_stg, updates
-        )
-    } else {
-        format!(
-            "INSERT IGNORE INTO {} ({}) SELECT {} FROM {}",
-            fq_tgt, cols_csv, cols_csv, fq_stg
-        )
+        let first_key = quote_mysql_ident(&keys[0]);
+        let mut out = Vec::new();
+        if !is_skip && !non_keys.is_empty() {
+            let set_clause = non_keys
+                .iter()
+                .map(|c| format!("t.{} = s.{}", quote_mysql_ident(c), quote_mysql_ident(c)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push(format!(
+                "UPDATE {} t INNER JOIN {} s ON ({}) SET {}",
+                fq_tgt, fq_stg, on_clause, set_clause
+            ));
+        }
+        out.push(format!(
+            "INSERT INTO {} ({}) SELECT {} FROM {} s LEFT JOIN {} t ON ({}) WHERE t.{} IS NULL",
+            fq_tgt, cols_csv, s_cols_csv, fq_stg, fq_tgt, on_clause, first_key
+        ));
+        out
     };
-    conn.query_drop(&sql)
-        .map_err(|e| format!("MySQL 临时表合并失败: {}", e))?;
-    Ok(sql)
+
+    let tx_started = stmts.len() > 1 && conn.query_drop("START TRANSACTION").is_ok();
+    for st in &stmts {
+        if let Err(e) = conn.query_drop(st) {
+            if tx_started {
+                let _ = conn.query_drop("ROLLBACK");
+            }
+            return Err(format!("MySQL 临时表合并失败: {}", e));
+        }
+    }
+    if tx_started {
+        conn.query_drop("COMMIT").map_err(|e| {
+            let _ = conn.query_drop("ROLLBACK");
+            format!("提交 MySQL 合并事务失败: {}", e)
+        })?;
+    }
+    Ok(stmts.join(";\n"))
 }
 
 pub fn drop_mysql_table_if_exists(conn: &mut Conn, schema_name: &str, table_name: &str) {
@@ -213,14 +290,40 @@ pub fn stream_mysql_to_csv<F>(
     select_sql: &str,
     target_chunk_bytes: usize,
     cancel: &CancelCoordinator,
+    on_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(Vec<u8>, u64) -> Result<(), String>,
+{
+    stream_mysql_to_csv_with_headers(conn, select_sql, target_chunk_bytes, cancel, |_| {}, on_chunk)
+}
+
+/// Stream MySQL SELECT query into PG-CSV byte chunks (`NULL '\N'`), also exposing discovered column names.
+pub fn stream_mysql_to_csv_with_headers<H, F>(
+    conn: &mut Conn,
+    select_sql: &str,
+    target_chunk_bytes: usize,
+    cancel: &CancelCoordinator,
+    mut on_headers: H,
     mut on_chunk: F,
 ) -> Result<(), String>
 where
+    H: FnMut(Vec<String>),
     F: FnMut(Vec<u8>, u64) -> Result<(), String>,
 {
     let result = conn
         .query_iter(select_sql)
         .map_err(|e| format!("MySQL 查询执行失败: {}", e))?;
+
+    let cols: Vec<String> = result
+        .columns()
+        .as_ref()
+        .iter()
+        .map(|c| c.name_str().into_owned())
+        .collect();
+    if !cols.is_empty() {
+        on_headers(cols);
+    }
 
     let cap = target_chunk_bytes.max(64 * 1024);
     let mut chunk_buf = Vec::with_capacity(cap + 8192);

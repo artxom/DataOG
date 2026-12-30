@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterator, List, Sequence
+from typing import Any, Iterator, List, Optional, Sequence
 
 from ..type_mapper import qualify_table, quote_ident
 from .base import BaseProtocolAdapter, CancelToken, JobAbortedError, _tag_exc, resolve_target_key_cols
@@ -88,26 +88,52 @@ class MysqlFamilyAdapter(BaseProtocolAdapter):
         target_table: str,
         target_cols: Sequence[str],
         key_cols: Sequence[str],
+        conflict_mode: str = "update",
+        has_physical_unique_key: Optional[bool] = None,
     ) -> str:
-        fq_stg = qualify_table(schema_name, staging_table, self.dialect_name)
-        fq_tgt = qualify_table(schema_name, target_table, self.dialect_name)
+        dt = self.dialect_name
+        fq_stg = qualify_table(schema_name, staging_table, dt)
+        fq_tgt = qualify_table(schema_name, target_table, dt)
         keys = resolve_target_key_cols(key_cols, target_cols)
+        if not keys:
+            raise ValueError("主键合并模式必须至少指定 1 个主键列")
+        cmode = "skip" if str(conflict_mode or "update").strip().lower() == "skip" else "update"
         key_lowers = {k.lower() for k in keys}
         non_keys = [c for c in target_cols if c.lower() not in key_lowers]
-        cols_csv = ", ".join(quote_ident(c, self.dialect_name) for c in target_cols)
-        if non_keys:
-            updates = ", ".join(
-                f"{quote_ident(c, self.dialect_name)} = VALUES({quote_ident(c, self.dialect_name)})" for c in non_keys
-            )
-            sql = f"INSERT INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {fq_stg} ON DUPLICATE KEY UPDATE {updates}"
+        cols_csv = ", ".join(quote_ident(c, dt) for c in target_cols)
+
+        if has_physical_unique_key is True:
+            if cmode == "update" and non_keys:
+                updates = ", ".join(
+                    f"{quote_ident(c, dt)} = VALUES({quote_ident(c, dt)})" for c in non_keys
+                )
+                stmts = [
+                    f"INSERT INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {fq_stg} ON DUPLICATE KEY UPDATE {updates}"
+                ]
+            else:
+                stmts = [f"INSERT IGNORE INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {fq_stg}"]
         else:
-            sql = f"INSERT IGNORE INTO {fq_tgt} ({cols_csv}) SELECT {cols_csv} FROM {fq_stg}"
+            on_clause = " AND ".join(f"t.{quote_ident(k, dt)} = s.{quote_ident(k, dt)}" for k in keys)
+            s_cols_csv = ", ".join(f"s.{quote_ident(c, dt)}" for c in target_cols)
+            first_key = quote_ident(keys[0], dt)
+            stmts = []
+            if cmode == "update" and non_keys:
+                set_clause = ", ".join(f"t.{quote_ident(c, dt)} = s.{quote_ident(c, dt)}" for c in non_keys)
+                stmts.append(f"UPDATE {fq_tgt} t INNER JOIN {fq_stg} s ON ({on_clause}) SET {set_clause}")
+            stmts.append(
+                f"INSERT INTO {fq_tgt} ({cols_csv}) SELECT {s_cols_csv} "
+                f"FROM {fq_stg} s LEFT JOIN {fq_tgt} t ON ({on_clause}) WHERE t.{first_key} IS NULL"
+            )
+
         cur = raw_conn.cursor()
+        cur_sql = ""
         try:
-            cur.execute(sql)
+            for st in stmts:
+                cur_sql = st
+                cur.execute(st)
             raw_conn.commit()
         except BaseException as exc:
-            _tag_exc(exc, stage="merge", sql=sql)
+            _tag_exc(exc, stage="merge", sql=cur_sql)
             try:
                 raw_conn.rollback()
             except Exception:
@@ -115,4 +141,4 @@ class MysqlFamilyAdapter(BaseProtocolAdapter):
             raise
         finally:
             cur.close()
-        return sql
+        return ";\n".join(stmts)

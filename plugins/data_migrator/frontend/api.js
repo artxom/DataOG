@@ -71,6 +71,44 @@ export const migratorApi = {
       method: "POST",
       body: payload,
     }),
+  previewMappedCsv: (payload, opts = {}) =>
+    requestJson(
+      `${BASE}/csv/preview-mapped`,
+      withRequestOpts(
+        {
+          method: "POST",
+          body: payload,
+        },
+        opts
+      )
+    ),
+  pickCsvExportOutput: (payload) =>
+    requestJson(`${BASE}/csv-export/pick-output`, {
+      method: "POST",
+      body: payload,
+    }),
+  previewCsvExport: (payload, opts = {}) =>
+    requestJson(
+      `${BASE}/csv-export/preview`,
+      withRequestOpts(
+        {
+          method: "POST",
+          body: payload,
+        },
+        opts
+      )
+    ),
+  revealCsvExportOutput: (payload) =>
+    requestJson(`${BASE}/csv-export/reveal-output`, {
+      method: "POST",
+      body: payload,
+    }),
+  downloadCsvExport: (jobId, { part = null, fallbackName = "export.csv" } = {}) => {
+    const qs = part !== null && part !== undefined && part !== "" ? `?part=${encodeURIComponent(part)}` : "";
+    return downloadApiFile(`${BASE}/jobs/${encodeURIComponent(jobId)}/csv-export/download${qs}`, {
+      fallbackName,
+    });
+  },
   listGuards: () => requestJson(`${BASE}/guards`),
   updateGuard: (connectionId, payload) =>
     requestJson(`${BASE}/guards/${encodeURIComponent(connectionId)}`, {
