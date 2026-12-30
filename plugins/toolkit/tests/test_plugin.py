@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ast
+import io
 import os
 import re
 import sys
 import tempfile
+import tokenize
 import unittest
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -390,6 +393,64 @@ class TestPluginStandalone(unittest.TestCase):
             self.assertNotIn("this.render()", poll_body)
             self.assertIn("this._patchStep3Progress()", poll_body)
             self.assertIn("this._handleExecutionSettled(", poll_body)
+
+    def test_python311_syntax_compatibility_all_py_files(self) -> None:
+        """守卫 Python 3.11 语法兼容性（杜绝 Python 3.12+ PEP 701 f-string 反斜杠/同引号嵌套在 CI 3.11 报错）."""
+        fstring_start = getattr(tokenize, "FSTRING_START", None)
+        fstring_end = getattr(tokenize, "FSTRING_END", None)
+        issues = []
+        for sub in ("backend", "tests"):
+            sub_dir = os.path.join(_ROOT, sub)
+            if not os.path.isdir(sub_dir):
+                continue
+            for root_dir, dirs, files in os.walk(sub_dir):
+                dirs[:] = [d for d in dirs if d != "__pycache__"]
+                for fname in sorted(files):
+                    if not fname.endswith(".py"):
+                        continue
+                    fpath = os.path.join(root_dir, fname)
+                    rel = os.path.relpath(fpath, _ROOT)
+                    with open(fpath, "r", encoding="utf-8") as fh:
+                        src = fh.read()
+                    try:
+                        ast.parse(src, filename=rel, feature_version=(3, 11))
+                    except SyntaxError as exc:
+                        issues.append(f"{rel}:{exc.lineno}: ast(3.11) {exc.msg}")
+                        continue
+                    if fstring_start is None or fstring_end is None:
+                        continue
+                    stack = []
+                    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                        tt, tstr, (sline, _scol), _end, _line_txt = tok
+                        if tt == fstring_start:
+                            q = tstr.lstrip("fFrRuUbB")
+                            if stack:
+                                parent_q, parent_depth = stack[-1]
+                                if parent_depth > 0 and len(parent_q) == 1 and parent_q in q:
+                                    issues.append(f"{rel}:{sline}: PEP701 nested f-string same quote {q!r}")
+                            stack.append([q, 0])
+                        elif tt == fstring_end:
+                            if stack:
+                                stack.pop()
+                        elif stack:
+                            outer_q, depth = stack[-1]
+                            if tt == tokenize.OP and tstr == "{":
+                                stack[-1][1] += 1
+                            elif tt == tokenize.OP and tstr == "}":
+                                stack[-1][1] = max(0, depth - 1)
+                            elif depth > 0:
+                                if tt == tokenize.NL and len(outer_q) == 1:
+                                    issues.append(f"{rel}:{sline}: PEP701 newline in single-quote f-string expr")
+                                elif tt == tokenize.COMMENT:
+                                    issues.append(f"{rel}:{sline}: PEP701 comment in f-string expr")
+                                elif tt == tokenize.STRING:
+                                    if "\\" in tstr:
+                                        issues.append(f"{rel}:{sline}: PEP701 backslash in f-string expr: {tstr!r}")
+                                    if len(outer_q) == 1 and outer_q in tstr:
+                                        issues.append(f"{rel}:{sline}: PEP701 same-quote ({outer_q}) in f-string expr: {tstr!r}")
+                                elif "\\" in tstr:
+                                    issues.append(f"{rel}:{sline}: PEP701 backslash token in f-string expr: {tstr!r}")
+        self.assertEqual(issues, [], msg="Python 3.11 语法不兼容项:\n" + "\n".join(issues))
 
 
 if __name__ == "__main__":

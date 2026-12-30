@@ -986,7 +986,7 @@ class DdlSyncTool(BaseTool):
             tool_id="ddl_extract_restore",
             name="表结构提取与跨库同步",
             category=ToolCategory.DDL_MIGRATION,
-            version="1.4.0",
+            version="1.4.1",
             summary=(
                 "脱胎于 rdam.ddl_sync 存储过程，支持 PG / 华为 DWS / 星环 Inceptor / ArgoDB 跨库直连同步与离线快照搬迁、"
                 "目标缺表自动新建、63 字节安全备份重建、同名列类型安全回插、序列自动重同步、Pass 2 延迟外键、一键备份表清理与 SHA-256 审计账本。"

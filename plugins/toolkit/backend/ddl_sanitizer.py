@@ -2167,7 +2167,8 @@ def _map_inceptor_col_to_pg_dws(raw_col_clause: str) -> Optional[Tuple[str, str,
             pg_type = "text"
 
     nn_sql = " NOT NULL" if has_not_null else ""
-    col_sql = f"    {_quote_ident(col_name, '\"')} {pg_type}{nn_sql}"
+    q_col = _quote_ident(col_name, '"')
+    col_sql = f"    {q_col} {pg_type}{nn_sql}"
     return (col_name, col_sql, col_comment)
 
 
@@ -2214,7 +2215,9 @@ def _convert_inceptor_create_table_to_pg_dws(
         return head_clean, []
 
     if sch_name and target_dialect != "SQLITE":
-        fq_tbl = f"{_quote_ident(sch_name, '\"')}.{_quote_ident(tbl_name, '\"')}"
+        q_sch = _quote_ident(sch_name, '"')
+        q_tbl = _quote_ident(tbl_name, '"')
+        fq_tbl = f"{q_sch}.{q_tbl}"
     else:
         fq_tbl = _quote_ident(tbl_name, '"')
 
@@ -2287,8 +2290,9 @@ def _convert_inceptor_create_table_to_pg_dws(
         if table_comment:
             extra_comments.append(f"COMMENT ON TABLE {fq_tbl} IS {_pg_quote_literal(table_comment)}")
         for cname, ccmt in col_comments:
+            q_cname = _quote_ident(cname, '"')
             extra_comments.append(
-                f"COMMENT ON COLUMN {fq_tbl}.{_quote_ident(cname, '\"')} IS {_pg_quote_literal(ccmt)}"
+                f"COMMENT ON COLUMN {fq_tbl}.{q_cname} IS {_pg_quote_literal(ccmt)}"
             )
         if extra_comments:
             _add_note(notes, f"转换 Inceptor 内联注释为 {len(extra_comments)} 条 COMMENT ON")
