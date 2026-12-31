@@ -292,6 +292,7 @@ export class AuditPanel {
       report_text: run.report_text || "",
       date_flow_label: dateFlow,
       days_label: daysCnt > 0 ? `${daysCnt} 天` : "-",
+      options: run.options || {},
       summary: {
         matched_tables: Number(run.matched_tables || tables.length),
         succeeded_tables: Number(run.succeeded_tables || 0),
@@ -303,6 +304,7 @@ export class AuditPanel {
         total_added_partitions: Number(run.total_added_partitions || 0),
         total_split_partitions: Number(run.total_split_partitions || 0),
         duration_ms: Number(run.duration_ms || 0),
+        sampling: snap.sampling || null,
       },
       tables,
       failed_tables: failedTables,

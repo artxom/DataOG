@@ -70,6 +70,12 @@ class SqliteDialectAdapter(DialectAdapter):
             return f"'{d.strftime('%Y-%m-%d')} 00:00:00'"
         return f"'{d.strftime('%Y-%m-%d')}'"
 
+    def format_random_sample_predicate(self, percent: float) -> str:
+        if percent >= 100.0:
+            return ""
+        threshold = max(1, min(9999, int(round(float(percent) * 100.0))))
+        return f"((RANDOM() & 9223372036854775807) % 10000) < {threshold}"
+
     def format_target_date_select_expr(
         self,
         col_name: str,
@@ -255,8 +261,8 @@ class SqliteDialectAdapter(DialectAdapter):
         target_date: datetime.date,
         options: Dict[str, Any],
     ) -> List[DayStepAction]:
-        _ = (live_part_info, options)
-        return self.build_standard_delete_insert_steps(meta, source_date, target_date)
+        _ = live_part_info
+        return self.build_standard_delete_insert_steps(meta, source_date, target_date, options=options)
 
     # ------------------------------------------------------------------
     # SQLite DDL 提取、目标探查、安全备份与数据回插（供离线沙箱与端到端测试）

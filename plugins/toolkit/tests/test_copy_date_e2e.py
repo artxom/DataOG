@@ -1877,6 +1877,189 @@ class TestCopyDateEndToEnd(unittest.TestCase):
         # DELETE 重连到 open:4 后才重放 set:4
         self.assertLess(timeline.index("open:4"), timeline.index("set:4"), msg=f"SET replay must follow reconnect: {timeline}")
 
+    def test_sampling_limit_percent_cap_validation_and_ai_assist_e2e(self) -> None:
+        # 构造一张 200 行的源日大样本表用于验证 LIMIT、按比例抽样及按比例+封顶的真实写入行为
+        conn = sqlite3.connect(self.demo_db)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE fact_big_sample (
+                    biz_dt CHAR(8) NOT NULL,
+                    seq_id INTEGER NOT NULL,
+                    amt REAL NOT NULL,
+                    PRIMARY KEY (biz_dt, seq_id)
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO fact_big_sample VALUES (?, ?, ?)",
+                [("20260301", i, float(i) * 1.5) for i in range(1, 201)],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        # 1. LIMIT 模式：预检精确估算 + 执行每表每天精确复制 15 行 + 幂等重跑
+        plan_lim = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/plan",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_big_sample"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02 ~ 2026-03-03",
+                "options": {"sample_mode": "limit", "sample_limit": 15},
+            },
+        ).json()
+        self.assertTrue(plan_lim["ok"])
+        self.assertEqual(plan_lim["sampling"]["mode"], "limit")
+        self.assertEqual(plan_lim["sampling"]["limit"], 15)
+        self.assertEqual(plan_lim["sampling"]["label"], "限 15 行/天")
+        self.assertEqual(plan_lim["tables"][0]["source_row_count"], 200)
+        self.assertEqual(plan_lim["tables"][0]["estimated_rows_per_day"], 15)
+
+        ex_lim = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_big_sample"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-02 ~ 2026-03-03",
+                "options": {"sample_mode": "limit", "sample_limit": 15},
+            },
+        ).json()
+        self.assertEqual(ex_lim["status"], "SUCCESS")
+        self.assertEqual(ex_lim["summary"]["total_inserted_rows"], 30)
+        self.assertEqual(ex_lim["summary"]["sampling"]["label"], "限 15 行/天")
+        self.assertIn("抽样规则: 限 15 行/天", ex_lim["report_text"])
+        self.assertEqual(
+            self._query_demo("SELECT biz_dt, COUNT(1) FROM fact_big_sample GROUP BY biz_dt ORDER BY biz_dt"),
+            [("20260301", 200), ("20260302", 15), ("20260303", 15)],
+        )
+
+        # 确认审计 SQL 存证中仅 INSERT 带 LIMIT 15，DELETE 绝不带 LIMIT
+        detail = self.client.get(f"/api/modules/toolkit/audit/runs/{ex_lim['run_id']}").json()
+        self.assertTrue(detail["digest_valid"])
+        del_sqls = [it["executed_sql"] for it in detail["items"] if it["action_type"] == "DELETE"]
+        ins_sqls = [it["executed_sql"] for it in detail["items"] if it["action_type"] == "INSERT"]
+        self.assertEqual(len(del_sqls), 2)
+        self.assertEqual(len(ins_sqls), 2)
+        for s in del_sqls:
+            self.assertNotIn("LIMIT", s)
+        for s in ins_sqls:
+            self.assertTrue(s.endswith("LIMIT 15"), s)
+
+        # 2. 按比例抽样 + 封顶行数：50% 抽样且最多 25 行/天 -> 实际行数严格 <= 25 且 > 0（P(0) = 0.5^200 ≈ 0）
+        plan_pct = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/plan",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_big_sample"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-04",
+                "options": {"sample_mode": "percent", "sample_percent": 50, "sample_limit": 25},
+            },
+        ).json()
+        self.assertTrue(plan_pct["ok"])
+        self.assertEqual(plan_pct["tables"][0]["estimated_rows_per_day"], 25)
+        self.assertEqual(plan_pct["sampling"]["label"], "抽样 50% · 封顶 25 行/天")
+
+        ex_pct = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_big_sample"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-04",
+                "options": {"sample_mode": "percent", "sample_percent": 50, "sample_limit": 25},
+            },
+        ).json()
+        self.assertEqual(ex_pct["status"], "SUCCESS")
+        cnt_0304 = self._query_demo("SELECT COUNT(1) FROM fact_big_sample WHERE biz_dt = '20260304'")[0][0]
+        self.assertGreater(cnt_0304, 0)
+        self.assertLessEqual(cnt_0304, 25)
+        self.assertEqual(ex_pct["summary"]["total_inserted_rows"], cnt_0304)
+
+        # 3. 纯按比例抽样（不封顶）：30% 抽样 -> 严格少于全量 200 行且 > 0
+        ex_pct_only = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/execute",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_big_sample"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-05",
+                "options": {"sample_mode": "percent", "sample_percent": 30},
+            },
+        ).json()
+        self.assertEqual(ex_pct_only["status"], "SUCCESS")
+        cnt_0305 = self._query_demo("SELECT COUNT(1) FROM fact_big_sample WHERE biz_dt = '20260305'")[0][0]
+        self.assertGreater(cnt_0305, 0)
+        self.assertLess(cnt_0305, 200)
+
+        # 4. 极小表（2 行）配 10% 抽样：预检应给出可能出现 0 行的友善提醒
+        plan_tiny = self.client.post(
+            "/api/modules/toolkit/tools/copy-date/plan",
+            json={
+                "connection_id": "conn_demo_sqlite",
+                "selected_tables": ["main.fact_sales_ymd"],
+                "date_column": "biz_dt",
+                "source_date": "2026-03-01",
+                "target_date": "2026-03-06",
+                "options": {"sample_mode": "percent", "sample_percent": 10},
+            },
+        ).json()
+        self.assertTrue(plan_tiny["ok"])
+        self.assertEqual(plan_tiny["tables"][0]["status"], "WARNING")
+        self.assertTrue(any("0 行" in w for w in plan_tiny["tables"][0]["warnings"]))
+
+        # 5. 非法抽样入参必须被 Pydantic 严格拦截 (HTTP 422)
+        for bad_opts in (
+            {"sample_mode": "invalid_mode"},
+            {"sample_mode": "limit", "sample_limit": 0},
+            {"sample_mode": "percent", "sample_percent": 0},
+            {"sample_mode": "percent", "sample_percent": 101},
+        ):
+            r_bad = self.client.post(
+                "/api/modules/toolkit/tools/copy-date/execute",
+                json={
+                    "connection_id": "conn_demo_sqlite",
+                    "selected_tables": ["main.fact_big_sample"],
+                    "date_column": "biz_dt",
+                    "source_date": "2026-03-01",
+                    "target_date": "2026-03-02",
+                    "options": bad_opts,
+                },
+            )
+            self.assertEqual(r_bad.status_code, 422, msg=f"Expected 422 for {bad_opts!r}")
+
+        # 6. AI 自然语言填参支持解析 LIMIT 与按比例抽样
+        ai_lim = self.client.post(
+            "/api/modules/toolkit/ai/assist-params",
+            json={
+                "instruction": "把 main.fact_big_sample 从 2026-03-01 复制到 2026-03-02，日期列 biz_dt，每表限制 1000 行",
+                "connection_id": "conn_demo_sqlite",
+            },
+        ).json()
+        self.assertTrue(ai_lim["ok"])
+        self.assertEqual(ai_lim["suggestion"]["sample_mode"], "limit")
+        self.assertEqual(ai_lim["suggestion"]["sample_limit"], 1000)
+
+        ai_pct = self.client.post(
+            "/api/modules/toolkit/ai/assist-params",
+            json={
+                "instruction": "把 main.fact_big_sample 从 2026-03-01 补到 2026-03-02，日期列 biz_dt，随机抽样 5% 最多 2万 条",
+                "connection_id": "conn_demo_sqlite",
+            },
+        ).json()
+        self.assertTrue(ai_pct["ok"])
+        self.assertEqual(ai_pct["suggestion"]["sample_mode"], "percent")
+        self.assertEqual(ai_pct["suggestion"]["sample_percent"], 5.0)
+        self.assertEqual(ai_pct["suggestion"]["sample_limit"], 20000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,25 @@ export function formatCompactCount(val) {
   return n.toLocaleString("zh-CN");
 }
 
+export function formatSamplingLabel(src) {
+  if (!src || typeof src !== "object") return "";
+  if (typeof src.label === "string" && src.label.trim()) return src.label.trim();
+  const mode = String(src.sample_mode ?? src.mode ?? "all").trim().toLowerCase();
+  const limitN = Math.round(Number(src.sample_limit ?? src.limit ?? 0));
+  const pctNum = Number(src.sample_percent ?? src.percent ?? 10);
+  if (mode === "limit" && Number.isFinite(limitN) && limitN >= 1) {
+    return `限 ${limitN.toLocaleString("zh-CN")} 行/天`;
+  }
+  if (mode === "percent" && Number.isFinite(pctNum) && pctNum >= 0.01 && pctNum <= 100) {
+    const pctStr = pctNum.toFixed(2).replace(/\.?0+$/, "");
+    if (Number.isFinite(limitN) && limitN >= 1) {
+      return `抽样 ${pctStr}% · 封顶 ${limitN.toLocaleString("zh-CN")} 行/天`;
+    }
+    return `抽样 ${pctStr}%`;
+  }
+  return "";
+}
+
 export function formatDurationCompact(ms) {
   const sec = Number(ms || 0) / 1000;
   if (!Number.isFinite(sec) || sec <= 0) return "0.0s";
@@ -1091,6 +1110,10 @@ export function buildReceiptCard({
     isParallelTool && Number.isFinite(effConcNum) && effConcNum > 1
       ? `${effConcNum} 线程并行`
       : "";
+  const samplingMetaText =
+    toolId === "copy_date"
+      ? formatSamplingLabel(summary.sampling || receipt.sampling || receipt.options || receipt.run?.options)
+      : "";
 
   return el(
     "section",
@@ -1110,6 +1133,13 @@ export function buildReceiptCard({
         el("span", { className: "mono", text: runId || "-" }),
         receipt.connection_name ? el("span", { text: "·" }) : null,
         receipt.connection_name ? el("span", { text: receipt.connection_name }) : null,
+        samplingMetaText ? el("span", { text: "·" }) : null,
+        samplingMetaText
+          ? el("span", {
+              className: "tk-receipt-conc-meta",
+              text: samplingMetaText,
+            })
+          : null,
         parallelMetaText ? el("span", { text: "·" }) : null,
         parallelMetaText
           ? el("span", {

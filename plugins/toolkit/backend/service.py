@@ -523,6 +523,7 @@ class ToolkitService:
             "requested_concurrency",
             "effective_concurrency",
             "concurrency_note",
+            "sampling",
         ):
             if extra_k in snap:
                 summary[extra_k] = snap[extra_k]
@@ -540,6 +541,7 @@ class ToolkitService:
             "report_text": str(run_row.get("report_text") or ""),
             "error": err_msg,
             "message": err_msg or f"执行结束 ({status})",
+            "options": run_row.get("options") if isinstance(run_row.get("options"), dict) else {},
             "summary": summary,
             "tables": tables,
             "failed_tables": failed_tables,

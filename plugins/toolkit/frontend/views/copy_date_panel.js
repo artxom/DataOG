@@ -18,12 +18,22 @@ import {
   buildReceiptCard,
   confirmAndTerminateLockConflict,
   formatCompactCount,
+  formatSamplingLabel,
   statusVisualMeta,
 } from "./receipt_card.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const DEFAULT_CONCURRENCY = 4;
 const CONCURRENCY_PRESETS = [1, 2, 4, 8];
+const SAMPLE_LIMIT_PRESETS = [
+  [100, "100"],
+  [1000, "1千"],
+  [5000, "5千"],
+  [10000, "1万"],
+];
+const SAMPLE_PERCENT_PRESETS = [1, 5, 10, 20, 50];
+const MAX_SAMPLE_LIMIT = 100000000;
+const VALID_SAMPLE_MODES = new Set(["all", "limit", "percent"]);
 const INCEPTOR_DB_TYPES = new Set([
   "INCEPTOR",
   "ARGODB",
@@ -52,6 +62,34 @@ function normalizeConcurrency(raw, fallback = DEFAULT_CONCURRENCY) {
   const n = Math.round(Number(raw));
   if (!Number.isFinite(n) || n < 1) return fallback;
   return Math.max(1, Math.min(16, n));
+}
+
+function normalizeSampleMode(raw) {
+  const v = String(raw || "all").trim().toLowerCase();
+  return VALID_SAMPLE_MODES.has(v) ? v : "all";
+}
+
+function validateSamplingOptions(opts) {
+  const mode = normalizeSampleMode(opts?.sample_mode);
+  if (mode === "all") return { valid: true, mode, limit: 0, percent: 10, error: "" };
+  const rawLim = opts?.sample_limit;
+  const limEmpty = rawLim === "" || rawLim === null || rawLim === undefined;
+  const limNum = limEmpty ? 0 : Number(rawLim);
+  if (mode === "limit") {
+    if (!Number.isFinite(limNum) || !Number.isInteger(limNum) || limNum < 1 || limNum > MAX_SAMPLE_LIMIT) {
+      return { valid: false, mode, limit: 0, percent: 10, error: "请填写 1 ~ 1亿 之间的正整数行数上限" };
+    }
+    return { valid: true, mode, limit: limNum, percent: 100, error: "" };
+  }
+  const rawPct = opts?.sample_percent;
+  const pctNum = rawPct === "" || rawPct === null || rawPct === undefined ? NaN : Number(rawPct);
+  if (!Number.isFinite(pctNum) || pctNum < 0.01 || pctNum > 100) {
+    return { valid: false, mode, limit: 0, percent: 10, error: "请填写 0.01 ~ 100 之间的抽样比例" };
+  }
+  if (!limEmpty && (!Number.isFinite(limNum) || !Number.isInteger(limNum) || limNum < 0 || limNum > MAX_SAMPLE_LIMIT)) {
+    return { valid: false, mode, limit: 0, percent: pctNum, error: "封顶行数须为正整数或留空" };
+  }
+  return { valid: true, mode, limit: limEmpty ? 0 : Math.max(0, limNum), percent: Math.round(pctNum * 10000) / 10000, error: "" };
 }
 
 function shortTableName(fq) {
@@ -170,6 +208,9 @@ function estimateTargetSummary(srcRaw, tgtRaw, maxDays = 90, skipSource = true) 
 function defaultOptions() {
   return {
     concurrency: DEFAULT_CONCURRENCY,
+    sample_mode: "all",
+    sample_limit: 0,
+    sample_percent: 10,
     date_format_override: "auto",
     skip_source_date: true,
     skip_empty_source: true,
@@ -257,6 +298,8 @@ export class CopyDatePanel {
     this._aiDiagCache = new Map();
     this._userTouchedOptions = new Set();
     this._lastDefaultedConnId = "";
+    this._lastSampleLimit = 1000;
+    this._lastPercentCap = 0;
   }
 
   _attachPageHideGuard() {
@@ -369,7 +412,7 @@ export class CopyDatePanel {
     };
     const cur = this.form.options;
     return Object.keys(def).some((k) => {
-      if (k === "concurrency") return false;
+      if (k === "concurrency" || k === "sample_mode" || k === "sample_limit" || k === "sample_percent") return false;
       if (isInc && (k === "split_partition_mode" || k === "update_global_index" || k === "commit_mode")) {
         return false;
       }
@@ -435,6 +478,12 @@ export class CopyDatePanel {
       this.form.options = { ...defaultOptions(), ...run.options };
       this.form.options.concurrency = normalizeConcurrency(this.form.options.concurrency, DEFAULT_CONCURRENCY);
       this.form.options.verify_rowcount = normalizeVerifyRowcount(this.form.options.verify_rowcount);
+      this.form.options.sample_mode = normalizeSampleMode(this.form.options.sample_mode);
+      if (this.form.options.sample_mode === "limit" && Number(this.form.options.sample_limit) >= 1) {
+        this._lastSampleLimit = Math.round(Number(this.form.options.sample_limit));
+      } else if (this.form.options.sample_mode === "percent") {
+        this._lastPercentCap = Math.max(0, Math.round(Number(this.form.options.sample_limit) || 0));
+      }
       for (const k of ["concurrency", "timeout_sec", "verify_rowcount", "retry_transient"]) {
         if (k in run.options) this._userTouchedOptions.add(k);
       }
@@ -521,6 +570,7 @@ export class CopyDatePanel {
       this.form.options.max_days,
       this.form.options.skip_source_date
     );
+    const sampleCheck = validateSamplingOptions(this.form.options);
     const hasTarget = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
     nextBtn.disabled =
       this.busyPlan ||
@@ -528,13 +578,33 @@ export class CopyDatePanel {
       !hasTarget ||
       !this.form.dateColumn.trim() ||
       !parseIsoDayStrict(this.form.sourceDate) ||
-      !sum.valid;
+      !sum.valid ||
+      !sampleCheck.valid;
     nextBtn.textContent = this.busyPlan ? "预检中…" : "下一步：预检 →";
+    const footEl = this.root.querySelector("#tkStep1DialectFoot");
+    if (footEl) {
+      footEl.textContent = this._formatStep1FooterText();
+    }
+  }
+
+  _formatStep1FooterText() {
+    const conn = this._activeConnection();
+    const dialect = conn?.dialect || {};
+    if (!conn) return "请先在右上角选择数据源";
+    const defaultCommitMode = dialect.capabilities?.default_commit_mode || dialect.default_commit_mode;
+    const isPerDayCommit =
+      this._isInceptorConn(conn) ||
+      (this.form.options.commit_mode === "auto" ? defaultCommitMode : this.form.options.commit_mode) === "per_day";
+    const sampleLbl = formatSamplingLabel(this.form.options);
+    return `${dialect.display_name || conn.db_type} · ${isPerDayCommit ? "按天提交" : "单表原子回滚"}${
+      sampleLbl ? ` · ${sampleLbl}` : ""
+    }`;
   }
 
   _buildPayload({ overrideTables = null, parentRunId = "" } = {}) {
     const connId = this.getActiveConnectionId();
     const hasOverride = Array.isArray(overrideTables);
+    const sampleCheck = validateSamplingOptions(this.form.options);
     return {
       connection_id: connId,
       selected_tables: hasOverride ? [...overrideTables] : [...this.form.selectedTables],
@@ -550,6 +620,9 @@ export class CopyDatePanel {
         verify_rowcount: normalizeVerifyRowcount(this.form.options.verify_rowcount),
         retry_transient: Boolean(this.form.options.retry_transient ?? true),
         max_retries: Math.max(0, Math.min(5, Math.round(Number(this.form.options.max_retries ?? 2) || 0))),
+        sample_mode: sampleCheck.mode,
+        sample_limit: sampleCheck.mode === "all" ? 0 : sampleCheck.limit,
+        sample_percent: sampleCheck.mode === "percent" ? sampleCheck.percent : 10,
       },
     };
   }
@@ -577,6 +650,11 @@ export class CopyDatePanel {
     );
     if (!sum.valid) {
       Toast.warn(`目标日期无效：${sum.text}`);
+      return;
+    }
+    const sampleCheck = validateSamplingOptions(this.form.options);
+    if (!sampleCheck.valid) {
+      Toast.warn(sampleCheck.error || "抽样规则配置无效");
       return;
     }
 
@@ -630,6 +708,11 @@ export class CopyDatePanel {
       Toast.warn(`目标日期无效：${sum.text}`);
       return;
     }
+    const sampleCheck = validateSamplingOptions(this.form.options);
+    if (!sampleCheck.valid) {
+      Toast.warn(sampleCheck.error || "抽样规则配置无效");
+      return;
+    }
 
     const planRows = this.planResult?.tables || [];
     const selectedPlanRows = Array.isArray(overrideTables)
@@ -648,12 +731,13 @@ export class CopyDatePanel {
     const initNote =
       this.planResult?.concurrency_note ||
       (isSqlite && reqConc > 1 ? "SQLite 单文件写入仅支持单线程，已自动降级为 1 线程" : "");
+    const sampleLabel = formatSamplingLabel(this.form.options);
     if (!skipConfirm) {
       const confirmed = await Modal.confirm({
         title: parentRunId ? "重试失败表" : "开始批量日期复制",
         message: `将在「${conn?.name || connId}」对 ${tblCount} 张表执行 ${this.form.sourceDate} → ${tgtExpr}（${sum.text}${
-          initConc > 1 ? ` · ${initConc} 线程并行` : ""
-        }），全程写入不可变审计回执。`,
+          sampleLabel ? ` · ${sampleLabel}` : ""
+        }${initConc > 1 ? ` · ${initConc} 线程并行` : ""}），全程写入不可变审计回执。`,
         confirmText: "开始复制",
         cancelText: "取消",
         danger: true,
@@ -1056,6 +1140,21 @@ export class CopyDatePanel {
           if (s.target_date) this._syncRangeFromRaw(s.target_date);
           if (s.split_partition_mode) this.form.options.split_partition_mode = s.split_partition_mode;
           if (s.inceptor_write_mode) this.form.options.inceptor_write_mode = s.inceptor_write_mode;
+          if (s.sample_mode && VALID_SAMPLE_MODES.has(String(s.sample_mode).toLowerCase())) {
+            this.form.options.sample_mode = normalizeSampleMode(s.sample_mode);
+            if (s.sample_limit !== undefined && s.sample_limit !== null) {
+              const lim = Math.max(0, Math.round(Number(s.sample_limit) || 0));
+              this.form.options.sample_limit = lim;
+              if (this.form.options.sample_mode === "limit" && lim >= 1) this._lastSampleLimit = lim;
+              if (this.form.options.sample_mode === "percent") this._lastPercentCap = lim;
+            }
+            if (s.sample_percent !== undefined && s.sample_percent !== null) {
+              const pct = Number(s.sample_percent);
+              if (Number.isFinite(pct) && pct >= 0.01 && pct <= 100) {
+                this.form.options.sample_percent = pct;
+              }
+            }
+          }
           Modal.close("apply");
           this.render();
           Toast.success(res.source === "llm" ? `已由 ${res.model} 回填参数` : "已由规则回填参数");
@@ -1138,7 +1237,14 @@ export class CopyDatePanel {
             { className: "tk-inset-group" },
             presets.map((p) => {
               const cfg = p.config || {};
-              const metaTxt = `${(cfg.selected_tables || []).length} 表${cfg.date_column ? ` · ${cfg.date_column}` : ""}`;
+              const sampleTag = formatSamplingLabel(cfg.options);
+              const metaTxt = [
+                `${(cfg.selected_tables || []).length} 表`,
+                cfg.date_column || "",
+                sampleTag,
+              ]
+                .filter(Boolean)
+                .join(" · ");
               return el(
                 "div",
                 { className: "tk-inset-row tk-row-between" },
@@ -1176,6 +1282,12 @@ export class CopyDatePanel {
                         this.form.options.verify_rowcount = normalizeVerifyRowcount(
                           this.form.options.verify_rowcount
                         );
+                        this.form.options.sample_mode = normalizeSampleMode(this.form.options.sample_mode);
+                        if (this.form.options.sample_mode === "limit" && Number(this.form.options.sample_limit) >= 1) {
+                          this._lastSampleLimit = Math.round(Number(this.form.options.sample_limit));
+                        } else if (this.form.options.sample_mode === "percent") {
+                          this._lastPercentCap = Math.max(0, Math.round(Number(this.form.options.sample_limit) || 0));
+                        }
                         for (const k of ["concurrency", "timeout_sec", "verify_rowcount", "retry_transient"]) {
                           if (k in cfg.options) this._userTouchedOptions.add(k);
                         }
@@ -1547,13 +1659,15 @@ export class CopyDatePanel {
       this.form.options.skip_source_date
     );
     const hasTarget = this.form.selectedTables.length > 0 || Boolean(this.form.tablePatterns.trim());
+    const sampleCheck = validateSamplingOptions(this.form.options);
     const canNext =
       !this.busyPlan &&
       Boolean(conn) &&
       hasTarget &&
       Boolean(this.form.dateColumn.trim()) &&
       Boolean(parseIsoDayStrict(this.form.sourceDate)) &&
-      sum.valid;
+      sum.valid &&
+      sampleCheck.valid;
 
     // 候选列容器（保留引用以便异步联想原地更新而不丢焦点）
     this._suggestHost = el("div", { className: "tk-row" });
@@ -1690,14 +1804,224 @@ export class CopyDatePanel {
         : null
     );
 
+    const curSampleMode = normalizeSampleMode(this.form.options.sample_mode);
+    const setSampleMode = (nextMode) => {
+      if (curSampleMode === nextMode) return;
+      if (curSampleMode === "limit" && Number(this.form.options.sample_limit) >= 1) {
+        this._lastSampleLimit = Math.round(Number(this.form.options.sample_limit));
+      } else if (curSampleMode === "percent") {
+        this._lastPercentCap = Math.max(0, Math.round(Number(this.form.options.sample_limit) || 0));
+      }
+      this.form.options.sample_mode = nextMode;
+      if (nextMode === "limit") {
+        this.form.options.sample_limit = this._lastSampleLimit >= 1 ? this._lastSampleLimit : 1000;
+      } else if (nextMode === "percent") {
+        const p = Number(this.form.options.sample_percent);
+        if (!Number.isFinite(p) || p < 0.01 || p > 100) this.form.options.sample_percent = 10;
+        this.form.options.sample_limit = this._lastPercentCap > 0 ? this._lastPercentCap : 0;
+      } else {
+        this.form.options.sample_limit = 0;
+      }
+      this.render();
+    };
+
+    const sampleModePills = el(
+      "div",
+      { className: "tk-conc-group", role: "group", "aria-label": "复制数据量规则" },
+      [
+        ["all", "全量", "复制基准来源日全部数据"],
+        ["limit", "限行数", "每表每天最多复制指定行数 (LIMIT)"],
+        ["percent", "按比例", "每表每天按百分比随机抽样复制"],
+      ].map(([modeVal, lbl, tip]) =>
+        el("button", {
+          type: "button",
+          className: `tk-conc-pill ${curSampleMode === modeVal ? "is-active" : ""}`.trim(),
+          "aria-pressed": curSampleMode === modeVal ? "true" : "false",
+          title: tip,
+          text: lbl,
+          onClick: () => setSampleMode(modeVal),
+        })
+      )
+    );
+
+    let sampleSubRow = null;
+    if (curSampleMode === "limit") {
+      const curLim = Number(this.form.options.sample_limit || 0);
+      const presetBtns = [];
+      const syncLimitPresetBtns = (val) => {
+        for (const { n, btn } of presetBtns) {
+          btn.classList.toggle("is-active", Number(val) === n);
+        }
+      };
+      const limitInput = el("input", {
+        id: "tkSampleLimitInput",
+        type: "number",
+        min: "1",
+        max: String(MAX_SAMPLE_LIMIT),
+        step: "1",
+        className: "mac-input tk-sample-num tabular-nums",
+        "aria-label": "每表每天最多复制行数",
+        placeholder: "1000",
+        value: curLim > 0 ? String(curLim) : "",
+        onInput: (e) => {
+          const raw = e.target.value.trim();
+          const n = raw === "" ? "" : Number(raw);
+          this.form.options.sample_limit = n;
+          if (Number.isInteger(n) && n >= 1) this._lastSampleLimit = n;
+          syncLimitPresetBtns(n);
+          this._syncStep1CtaDom();
+        },
+        onBlur: (e) => {
+          const n = Math.round(Number(e.target.value));
+          if (Number.isFinite(n) && n >= 1) {
+            const clamped = Math.min(MAX_SAMPLE_LIMIT, n);
+            this.form.options.sample_limit = clamped;
+            this._lastSampleLimit = clamped;
+            e.target.value = String(clamped);
+            syncLimitPresetBtns(clamped);
+            this._syncStep1CtaDom();
+          }
+        },
+      });
+      sampleSubRow = el(
+        "div",
+        { className: "tk-sample-subrow" },
+        el(
+          "div",
+          { className: "tk-row" },
+          SAMPLE_LIMIT_PRESETS.map(([n, lbl]) => {
+            const btn = el("button", {
+              type: "button",
+              className: `tk-quick-btn tabular-nums ${curLim === n ? "is-active" : ""}`.trim(),
+              text: lbl,
+              onClick: () => {
+                this.form.options.sample_limit = n;
+                this._lastSampleLimit = n;
+                limitInput.value = String(n);
+                syncLimitPresetBtns(n);
+                this._syncStep1CtaDom();
+              },
+            });
+            presetBtns.push({ n, btn });
+            return btn;
+          })
+        ),
+        el(
+          "div",
+          { className: "tk-sample-input-wrap" },
+          limitInput,
+          el("span", { className: "tk-muted-line", text: "行/天" })
+        )
+      );
+    } else if (curSampleMode === "percent") {
+      const curPct = Number(this.form.options.sample_percent);
+      const curCap = Number(this.form.options.sample_limit || 0);
+      const pctPresetBtns = [];
+      const syncPctPresetBtns = (val) => {
+        for (const { p, btn } of pctPresetBtns) {
+          btn.classList.toggle("is-active", Number(val) === p);
+        }
+      };
+      const pctInput = el("input", {
+        id: "tkSamplePercentInput",
+        type: "number",
+        min: "0.01",
+        max: "100",
+        step: "any",
+        className: "mac-input tk-sample-pct tabular-nums",
+        "aria-label": "抽样比例百分比",
+        placeholder: "10",
+        value: Number.isFinite(curPct) && curPct > 0 ? String(curPct) : "",
+        onInput: (e) => {
+          const raw = e.target.value.trim();
+          const n = raw === "" ? "" : Number(raw);
+          this.form.options.sample_percent = n;
+          syncPctPresetBtns(n);
+          this._syncStep1CtaDom();
+        },
+        onBlur: (e) => {
+          const n = Number(e.target.value);
+          if (Number.isFinite(n) && n >= 0.01) {
+            const clamped = Math.round(Math.min(100, n) * 100) / 100;
+            this.form.options.sample_percent = clamped;
+            e.target.value = String(clamped);
+            syncPctPresetBtns(clamped);
+            this._syncStep1CtaDom();
+          }
+        },
+      });
+      const capInput = el("input", {
+        id: "tkSampleCapInput",
+        type: "number",
+        min: "0",
+        max: String(MAX_SAMPLE_LIMIT),
+        step: "1",
+        className: "mac-input tk-sample-num tabular-nums",
+        "aria-label": "按比例抽样封顶行数",
+        placeholder: "不限",
+        value: curCap > 0 ? String(curCap) : "",
+        onInput: (e) => {
+          const raw = e.target.value.trim();
+          const n = raw === "" ? 0 : Number(raw);
+          this.form.options.sample_limit = n;
+          if (Number.isInteger(n) && n >= 0) this._lastPercentCap = n;
+          this._syncStep1CtaDom();
+        },
+        onBlur: (e) => {
+          const raw = e.target.value.trim();
+          if (!raw || Number(raw) <= 0) {
+            this.form.options.sample_limit = 0;
+            this._lastPercentCap = 0;
+            e.target.value = "";
+            this._syncStep1CtaDom();
+            return;
+          }
+          const n = Math.round(Number(raw));
+          if (Number.isFinite(n) && n >= 1) {
+            const clamped = Math.min(MAX_SAMPLE_LIMIT, n);
+            this.form.options.sample_limit = clamped;
+            this._lastPercentCap = clamped;
+            e.target.value = String(clamped);
+            this._syncStep1CtaDom();
+          }
+        },
+      });
+      sampleSubRow = el(
+        "div",
+        { className: "tk-sample-subrow" },
+        el(
+          "div",
+          { className: "tk-row" },
+          SAMPLE_PERCENT_PRESETS.map((p) => {
+            const btn = el("button", {
+              type: "button",
+              className: `tk-quick-btn tabular-nums ${curPct === p ? "is-active" : ""}`.trim(),
+              text: `${p}%`,
+              onClick: () => {
+                this.form.options.sample_percent = p;
+                pctInput.value = String(p);
+                syncPctPresetBtns(p);
+                this._syncStep1CtaDom();
+              },
+            });
+            pctPresetBtns.push({ p, btn });
+            return btn;
+          })
+        ),
+        el(
+          "div",
+          { className: "tk-sample-input-wrap" },
+          pctInput,
+          el("span", { className: "tk-muted-line", text: "%" }),
+          el("span", { className: "tk-muted-line tk-sample-sep", text: "· 封顶" }),
+          capInput,
+          el("span", { className: "tk-muted-line", text: "行/天" })
+        )
+      );
+    }
+
     const customDot = this._hasCustomStrategy() ? el("span", { className: "tk-accent-dot" }) : null;
-    const defaultCommitMode = dialect.capabilities?.default_commit_mode || dialect.default_commit_mode;
-    const isPerDayCommit =
-      this._isInceptorConn(conn) ||
-      (this.form.options.commit_mode === "auto" ? defaultCommitMode : this.form.options.commit_mode) === "per_day";
-    const dialectFoot = conn
-      ? `${dialect.display_name || conn.db_type} · ${isPerDayCommit ? "按天提交" : "单表原子回滚"}`
-      : "请先在右上角选择数据源";
+    const dialectFoot = this._formatStep1FooterText();
 
     return el(
       "section",
@@ -1852,7 +2176,20 @@ export class CopyDatePanel {
           )
         ),
 
-        // 行 4：并发线程
+        // 行 4：复制数据量（全量 / 限行数 / 按比例抽样）
+        el(
+          "div",
+          { className: "tk-inset-row" },
+          el(
+            "div",
+            { className: "tk-row-between" },
+            el("span", { className: "tk-field-label", text: "数据量" }),
+            sampleModePills
+          ),
+          sampleSubRow
+        ),
+
+        // 行 5：并发线程
         el(
           "div",
           { className: "tk-inset-row tk-row-between" },
@@ -1865,7 +2202,7 @@ export class CopyDatePanel {
       el(
         "div",
         { className: "tk-card-footer" },
-        el("span", { className: "tk-muted-line", text: dialectFoot }),
+        el("span", { id: "tkStep1DialectFoot", className: "tk-muted-line", text: dialectFoot }),
         el("button", {
           id: "tkGoPreflightBtn",
           type: "button",
@@ -1890,10 +2227,23 @@ export class CopyDatePanel {
     const selectedExec = tables.filter((t) => t.status !== "BLOCKED" && !this.excludedInPlan.has(t.fq_name));
     const daysCnt = Number(pr.total_days ?? (Array.isArray(pr.target_dates) ? pr.target_dates.length : 0));
     const rangeDisplay = String(pr.target_range_display || this._effectiveTargetDateExpr() || "");
+    const samplingInfo = pr.sampling || { mode: normalizeSampleMode(this.form.options.sample_mode) };
+    const sampleMode = normalizeSampleMode(samplingInfo.mode || this.form.options.sample_mode);
+    const sampleBadgeText = formatSamplingLabel(samplingInfo.label ? samplingInfo : this.form.options);
+    const isSampled = sampleMode !== "all" && Boolean(sampleBadgeText);
     const estRows = selectedExec.reduce((acc, t) => {
       const effD = Number(t.effective_target_days ?? daysCnt);
-      return acc + Math.max(0, Number(t.source_row_count || 0)) * Math.max(0, effD);
+      const perDay = t.estimated_rows_per_day != null ? Number(t.estimated_rows_per_day) : Number(t.source_row_count || 0);
+      return acc + Math.max(0, perDay) * Math.max(0, effD);
     }, 0);
+    const estRowsLabel =
+      estRows <= 0
+        ? "0"
+        : sampleMode === "percent"
+        ? `≈ ${formatCompactCount(estRows)}`
+        : sampleMode === "limit"
+        ? `≤ ${formatCompactCount(estRows)}`
+        : formatCompactCount(estRows);
     const unmatched = pr.unmatched_rules || [];
     const reqConc = normalizeConcurrency(pr.requested_concurrency ?? this.form.options.concurrency, DEFAULT_CONCURRENCY);
     const planEffConc =
@@ -1944,10 +2294,19 @@ export class CopyDatePanel {
           const isPartKey = Boolean(t.is_date_column_partition_key || t.date_col_is_partition_key);
           const metaBadgeTxt = [colTypeTxt, fmtTxt, isPartKey ? "分区键" : ""].filter(Boolean).join(" · ");
           const subLine = `${stratTxt}${extraNote ? (stratTxt ? ` · ${extraNote}` : extraNote) : ""}`;
+          const rawSrcCount = t.source_row_count != null ? Number(t.source_row_count) : -1;
+          const estPerDay =
+            t.estimated_rows_per_day != null ? Number(t.estimated_rows_per_day) : rawSrcCount;
           const srcTxt =
-            t.source_row_count != null && t.source_row_count >= 0
-              ? `${formatCompactCount(t.source_row_count)}/天`
+            rawSrcCount >= 0
+              ? isSampled
+                ? `${sampleMode === "percent" && estPerDay > 0 ? "~" : ""}${formatCompactCount(estPerDay)}/天`
+                : `${formatCompactCount(rawSrcCount)}/天`
               : "-";
+          const srcTip =
+            rawSrcCount >= 0 && isSampled
+              ? `源日 ${formatCompactCount(rawSrcCount)} 行 → 预计复制 ${formatCompactCount(estPerDay)} 行/天（${sampleBadgeText}）`
+              : "";
 
           return el(
             "label",
@@ -1982,7 +2341,7 @@ export class CopyDatePanel {
             el(
               "div",
               { className: "tk-check-right" },
-              el("span", { className: "tk-muted-line tabular-nums", text: srcTxt }),
+              el("span", { className: "tk-muted-line tabular-nums", title: srcTip, text: srcTxt }),
               el("span", { className: `tk-pill is-${tone}`, text: label })
             )
           );
@@ -2023,6 +2382,13 @@ export class CopyDatePanel {
             className: "tk-muted-line tabular-nums",
             text: `${pr.source_date} → ${rangeDisplay}`,
           }),
+          isSampled
+            ? el("span", {
+                className: "tk-conc-meta-badge",
+                title: `当前已启用减量抽样：${sampleBadgeText}`,
+                text: sampleBadgeText,
+              })
+            : null,
           concBadge,
           el("button", {
             type: "button",
@@ -2063,7 +2429,7 @@ export class CopyDatePanel {
           "div",
           { className: "tk-kpi-tile is-left" },
           el("div", { className: "tk-kpi-label", text: "预计写入" }),
-          el("div", { className: "tk-kpi-val tabular-nums", text: formatCompactCount(estRows) })
+          el("div", { className: "tk-kpi-val tabular-nums", text: estRowsLabel })
         )
       ),
 

@@ -1692,6 +1692,43 @@ select.tk-sheet-select,
   color: var(--os-text-secondary);
 }
 
+/* 第 1 步复制数据量 / 抽样规则次级输入条 */
+.tk-sample-subrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--os-border);
+}
+
+.tk-sample-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tk-sample-num {
+  width: 92px;
+  height: 26px !important;
+  padding: 2px 8px !important;
+  font-size: 12px !important;
+}
+
+.tk-sample-pct {
+  width: 66px;
+  height: 26px !important;
+  padding: 2px 8px !important;
+  font-size: 12px !important;
+}
+
+.tk-sample-sep {
+  margin-left: 2px;
+}
+
 @media (max-width: 780px) {
   .tk-mode-grid {
     grid-template-columns: 1fr;

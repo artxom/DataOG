@@ -23,6 +23,7 @@ from .base import (
     TableInspectMeta,
     clean_column_name_input,
     compile_table_rule,
+    format_ratio_literal,
     is_string_column_type,
     pattern_matches,
 )
@@ -70,6 +71,17 @@ class OracleStyleDialectAdapter(DialectAdapter):
 
     def format_limit_one_query(self, select_sql: str) -> str:
         return f"SELECT * FROM ({select_sql}) WHERE ROWNUM = 1"
+
+    def format_random_sample_predicate(self, percent: float) -> str:
+        if percent >= 100.0:
+            return ""
+        return f"DBMS_RANDOM.VALUE < {format_ratio_literal(percent)}"
+
+    def format_where_with_limit(self, where_expr: str, limit_rows: int) -> str:
+        if limit_rows > 0:
+            base = f"({where_expr})" if " OR " in where_expr.upper() else where_expr
+            return f"WHERE {base} AND ROWNUM <= {int(limit_rows)}"
+        return f"WHERE {where_expr}"
 
     def format_date_literal(self, d: datetime.date, fmt: DateFormatKind, col_raw_type: str = "") -> str:
         if fmt == DateFormatKind.YYYYMMDD:
@@ -220,8 +232,8 @@ class OracleStyleDialectAdapter(DialectAdapter):
         target_date: datetime.date,
         options: Dict[str, Any],
     ) -> List[DayStepAction]:
-        _ = (live_part_info, options)
-        return self.build_standard_delete_insert_steps(meta, source_date, target_date)
+        _ = live_part_info
+        return self.build_standard_delete_insert_steps(meta, source_date, target_date, options=options)
 
 
 class MysqlStyleDialectAdapter(DialectAdapter):
@@ -268,6 +280,11 @@ class MysqlStyleDialectAdapter(DialectAdapter):
 
     def format_string_timestamp_select_expr(self, qcol: str, target_date: datetime.date) -> str:
         return f"CONCAT('{target_date.strftime('%Y-%m-%d')}', SUBSTR({qcol}, 11))"
+
+    def format_random_sample_predicate(self, percent: float) -> str:
+        if percent >= 100.0:
+            return ""
+        return f"RAND() < {format_ratio_literal(percent)}"
 
     def format_target_date_select_expr(
         self,
@@ -408,5 +425,5 @@ class MysqlStyleDialectAdapter(DialectAdapter):
         target_date: datetime.date,
         options: Dict[str, Any],
     ) -> List[DayStepAction]:
-        _ = (live_part_info, options)
-        return self.build_standard_delete_insert_steps(meta, source_date, target_date)
+        _ = live_part_info
+        return self.build_standard_delete_insert_steps(meta, source_date, target_date, options=options)

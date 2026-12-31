@@ -162,6 +162,101 @@ def match_query_against_tables(
     return hits
 
 
+VALID_SAMPLE_MODES = frozenset({"all", "limit", "percent"})
+MAX_SAMPLE_LIMIT = 100_000_000
+
+
+def parse_sampling_options(options: Optional[Dict[str, Any]]) -> Tuple[str, int, float]:
+    """解析并校验复制数据抽样/限流规则，返回 (sample_mode, sample_limit, sample_percent).
+
+    - all: 全量复制 -> ("all", 0, 100.0)
+    - limit: 每表每天限制最多 sample_limit 行 -> ("limit", N >= 1, 100.0)
+    - percent: 每表每天按比例随机抽样（可叠加 sample_limit 封顶）-> ("percent", cap >= 0, 0.01 <= pct <= 100.0)
+    """
+    opts = options if isinstance(options, dict) else {}
+    raw_mode = str(opts.get("sample_mode") or "all").strip().lower()
+    if raw_mode not in VALID_SAMPLE_MODES:
+        raise ValueError(f"非法抽样模式 [{raw_mode}]，可选: {', '.join(sorted(VALID_SAMPLE_MODES))}")
+
+    if raw_mode == "all":
+        return ("all", 0, 100.0)
+
+    raw_limit = opts.get("sample_limit")
+    try:
+        limit_val = int(raw_limit) if (raw_limit is not None and str(raw_limit).strip() != "") else 0
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"非法抽样行数上限 [{raw_limit}]，请填写正整数") from exc
+    if limit_val < 0 or limit_val > MAX_SAMPLE_LIMIT:
+        raise ValueError(f"抽样行数上限 [{limit_val}] 超出合法范围 (0 ~ {MAX_SAMPLE_LIMIT:,})")
+
+    if raw_mode == "limit":
+        if limit_val < 1:
+            raise ValueError("限行数模式下 sample_limit 必须大于等于 1")
+        return ("limit", limit_val, 100.0)
+
+    # raw_mode == "percent"
+    raw_pct = opts.get("sample_percent")
+    try:
+        pct_val = float(10.0 if (raw_pct is None or str(raw_pct).strip() == "") else raw_pct)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"非法抽样比例 [{raw_pct}]，请填写 0.01 ~ 100 之间的数字") from exc
+    if pct_val < 0.01 or pct_val > 100.0:
+        raise ValueError(f"抽样比例 [{pct_val}] 超出合法范围 (0.01 ~ 100)")
+    return ("percent", limit_val, round(pct_val, 4))
+
+
+def format_sample_percent(percent: float) -> str:
+    """将抽样百分比格式化为紧凑文本（如 10.0 -> '10', 0.5 -> '0.5', 12.25 -> '12.25'）."""
+    txt = f"{float(percent):.2f}".rstrip("0").rstrip(".")
+    return txt or "0"
+
+
+def format_sampling_label(options: Optional[Dict[str, Any]]) -> str:
+    """生成人类可读的简明抽样规则标签（全量模式返回空串）."""
+    mode, limit_n, pct = parse_sampling_options(options)
+    if mode == "limit":
+        return f"限 {limit_n:,} 行/天"
+    if mode == "percent":
+        pct_str = format_sample_percent(pct)
+        if limit_n > 0:
+            return f"抽样 {pct_str}% · 封顶 {limit_n:,} 行/天"
+        return f"抽样 {pct_str}%"
+    return ""
+
+
+def build_sampling_summary(options: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """构造用于预检、审计快照与回执展示的结构化抽样摘要."""
+    mode, limit_n, pct = parse_sampling_options(options)
+    return {
+        "mode": mode,
+        "limit": limit_n,
+        "percent": pct,
+        "label": format_sampling_label({"sample_mode": mode, "sample_limit": limit_n, "sample_percent": pct}),
+    }
+
+
+def estimate_sampled_rows(source_rows: int, options: Optional[Dict[str, Any]]) -> int:
+    """根据源日行数与抽样配置估算单日写入行数（保留负数表示源日统计失败）."""
+    if source_rows <= 0:
+        return int(source_rows)
+    mode, limit_n, pct = parse_sampling_options(options)
+    if mode == "all":
+        return int(source_rows)
+    if mode == "limit":
+        return min(int(source_rows), limit_n)
+    est = int(round(int(source_rows) * (pct / 100.0)))
+    if limit_n > 0:
+        est = min(est, limit_n)
+    return max(0, min(int(source_rows), est))
+
+
+def format_ratio_literal(percent: float) -> str:
+    """将百分比转为不含科学计数法的 SQL 浮点字面量（如 0.01% -> '0.0001', 10% -> '0.1'）."""
+    ratio = max(0.000001, min(1.0, float(percent) / 100.0))
+    txt = f"{ratio:.6f}".rstrip("0").rstrip(".")
+    return txt or "0"
+
+
 def clean_column_name_input(raw: Any) -> str:
     """清洗用户或元数据中的列名（剥离反引号、双引号、首尾空白及零宽/不间断空格）."""
     s = str(raw or "").strip()
@@ -662,6 +757,36 @@ class DialectAdapter(abc.ABC):
         """为轻量探针查询附加单行截断限制（Oracle/DM8 子类覆写为 ROWNUM = 1）."""
         return f"{select_sql} LIMIT 1"
 
+    def format_random_sample_predicate(self, percent: float) -> str:
+        """生成方言原生的单行伯努利随机抽样谓词（默认适用于 PostgreSQL / DWS）."""
+        if percent >= 100.0:
+            return ""
+        return f"random() < {format_ratio_literal(percent)}"
+
+    def format_where_with_limit(self, where_expr: str, limit_rows: int) -> str:
+        """构造带可选行数上限的 WHERE ... [LIMIT N] 子句（Oracle/DM8 子类覆写为 ROWNUM <= N）."""
+        if limit_rows > 0:
+            return f"WHERE {where_expr} LIMIT {int(limit_rows)}"
+        return f"WHERE {where_expr}"
+
+    def format_source_select_clause(
+        self,
+        src_pred: str,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """为源日 SELECT 构造带可选随机抽样与行数限制的 WHERE / LIMIT 子句（不影响分区裁剪）."""
+        mode, limit_n, pct = parse_sampling_options(options)
+        if mode == "all":
+            return f"WHERE {src_pred}"
+        base_pred = f"({src_pred})" if " OR " in src_pred.upper() else src_pred
+        where_expr = base_pred
+        if mode == "percent" and pct < 100.0:
+            sample_pred = self.format_random_sample_predicate(pct)
+            if sample_pred:
+                where_expr = f"{base_pred} AND {sample_pred}"
+        eff_limit = limit_n if limit_n > 0 else 0
+        return self.format_where_with_limit(where_expr, eff_limit)
+
     def format_string_timestamp_select_expr(self, qcol: str, target_date: datetime.date) -> str:
         """对字符型时间戳列（如 VARCHAR 存 '2026-03-01 14:25:30'）安全替换前 10 位日期并保留时分秒/毫秒后缀."""
         return f"('{target_date.strftime('%Y-%m-%d')}' || SUBSTR({qcol}, 11))"
@@ -834,6 +959,7 @@ class DialectAdapter(abc.ABC):
         meta: TableInspectMeta,
         source_date: datetime.date,
         target_date: datetime.date,
+        options: Optional[Dict[str, Any]] = None,
     ) -> List[DayStepAction]:
         assert meta.date_column is not None
         fq = self.format_fq_table(meta.schema_name, meta.table_name)
@@ -842,6 +968,7 @@ class DialectAdapter(abc.ABC):
 
         tgt_pred = self.format_date_predicate(dcol.name, target_date, fmt, dcol.raw_type)
         src_pred = self.format_date_predicate(dcol.name, source_date, fmt, dcol.raw_type)
+        src_clause = self.format_source_select_clause(src_pred, options)
 
         cols = self.get_insertable_columns(meta)
         col_names_sql = ", ".join(self.quote_ident(c.name) for c in cols)
@@ -854,7 +981,11 @@ class DialectAdapter(abc.ABC):
         select_sql = ", ".join(select_exprs)
 
         del_sql = f"DELETE FROM {fq} WHERE {tgt_pred}"
-        ins_sql = f"INSERT INTO {fq} ({col_names_sql}) SELECT {select_sql} FROM {fq} WHERE {src_pred}"
+        ins_sql = f"INSERT INTO {fq} ({col_names_sql}) SELECT {select_sql} FROM {fq} {src_clause}"
+        sample_lbl = format_sampling_label(options)
+        ins_desc = f"从基准日 {source_date.isoformat()} 复制写入 {target_date.isoformat()}"
+        if sample_lbl:
+            ins_desc = f"{ins_desc}（{sample_lbl}）"
         return [
             DayStepAction(
                 phase="CLEANUP",
@@ -866,7 +997,7 @@ class DialectAdapter(abc.ABC):
                 phase="INSERT",
                 action_type="INSERT",
                 sql=ins_sql,
-                description=f"从基准日 {source_date.isoformat()} 复制写入 {target_date.isoformat()}",
+                description=ins_desc,
             ),
         ]
 

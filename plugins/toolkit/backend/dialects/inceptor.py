@@ -37,6 +37,7 @@ from .base import (
     clean_column_name_input,
     compile_table_rule,
     extract_string_type_length,
+    format_ratio_literal,
     is_string_column_type,
     make_short_query,
     match_query_against_tables,
@@ -906,6 +907,11 @@ class InceptorDialectAdapter(DialectAdapter):
 
     def format_string_timestamp_select_expr(self, qcol: str, target_date: datetime.date) -> str:
         return f"CONCAT('{target_date.strftime('%Y-%m-%d')}', SUBSTR({qcol}, 11))"
+
+    def format_random_sample_predicate(self, percent: float) -> str:
+        if percent >= 100.0:
+            return ""
+        return f"RAND() < {format_ratio_literal(percent)}"
 
     def format_date_literal(self, d: datetime.date, fmt: DateFormatKind, col_raw_type: str = "") -> str:
         if fmt == DateFormatKind.YYYYMMDD:
@@ -2118,6 +2124,7 @@ class InceptorDialectAdapter(DialectAdapter):
         target_date: datetime.date,
         *,
         description: str,
+        options: Optional[Dict[str, Any]] = None,
     ) -> DayStepAction:
         """构造 Range/List/非分区表的 INSERT 步骤（非 ACID 直出位置对齐 INSERT INTO TABLE，事务表挂接位置对齐兜底）."""
         assert meta.date_column is not None
@@ -2125,6 +2132,7 @@ class InceptorDialectAdapter(DialectAdapter):
         dcol = meta.date_column
         fmt = meta.detected_date_format
         src_pred = self.format_date_predicate(dcol.name, source_date, fmt, dcol.raw_type)
+        src_clause = self.format_source_select_clause(src_pred, options)
 
         cols = self.get_insertable_columns(meta)
         col_names_sql = ", ".join(self.quote_ident(c.name) for c in cols)
@@ -2134,8 +2142,8 @@ class InceptorDialectAdapter(DialectAdapter):
             else self.quote_ident(c.name)
             for c in cols
         )
-        pos_sql = f"INSERT INTO TABLE {fq} SELECT {select_sql} FROM {fq} WHERE {src_pred}"
-        col_list_sql = f"INSERT INTO {fq} ({col_names_sql}) SELECT {select_sql} FROM {fq} WHERE {src_pred}"
+        pos_sql = f"INSERT INTO TABLE {fq} SELECT {select_sql} FROM {fq} {src_clause}"
+        col_list_sql = f"INSERT INTO {fq} ({col_names_sql}) SELECT {select_sql} FROM {fq} {src_clause}"
         if not meta.is_transactional:
             return DayStepAction(phase="INSERT", action_type="INSERT", sql=pos_sql, description=description)
         return DayStepAction(
@@ -2162,6 +2170,7 @@ class InceptorDialectAdapter(DialectAdapter):
         write_mode = str((options or {}).get("inceptor_write_mode") or "auto").lower()
 
         src_pred = self.format_date_predicate(dcol.name, source_date, fmt, dcol.raw_type)
+        src_clause = self.format_source_select_clause(src_pred, options)
         tgt_pred = self.format_date_predicate(dcol.name, target_date, fmt, dcol.raw_type)
         tgt_part_lit = self.format_partition_bound_literal(target_date, fmt, dcol.raw_type)
 
@@ -2213,7 +2222,7 @@ class InceptorDialectAdapter(DialectAdapter):
                             action_type="INSERT",
                             sql=(
                                 f"INSERT INTO TABLE {fq} PARTITION ({part_spec_single}) "
-                                f"SELECT {select_non_part} FROM {fq} WHERE {src_pred}"
+                                f"SELECT {select_non_part} FROM {fq} {src_clause}"
                             ),
                             description=f"写入目标分区 {dcol.name}={target_date.isoformat()}",
                         ),
@@ -2228,7 +2237,7 @@ class InceptorDialectAdapter(DialectAdapter):
                         action_type="INSERT_OVERWRITE",
                         sql=(
                             f"INSERT OVERWRITE TABLE {fq} PARTITION ({part_spec_single}) "
-                            f"SELECT {select_non_part} FROM {fq} WHERE {src_pred}"
+                            f"SELECT {select_non_part} FROM {fq} {src_clause}"
                         ),
                         description=f"原子覆写目标单键分区 {dcol.name}={target_date.isoformat()}",
                     )
@@ -2270,7 +2279,7 @@ class InceptorDialectAdapter(DialectAdapter):
                     DayStepAction(
                         phase="INSERT",
                         action_type="INSERT",
-                        sql=f"INSERT INTO TABLE {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} WHERE {src_pred}",
+                        sql=f"INSERT INTO TABLE {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} {src_clause}",
                         description=f"动态分区写入目标日 {target_date.isoformat()}",
                     ),
                 ]
@@ -2285,7 +2294,7 @@ class InceptorDialectAdapter(DialectAdapter):
                     DayStepAction(
                         phase="OVERWRITE",
                         action_type="INSERT_OVERWRITE",
-                        sql=f"INSERT OVERWRITE TABLE {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} WHERE {src_pred}",
+                        sql=f"INSERT OVERWRITE TABLE {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} {src_clause}",
                         description=f"静态日+动态子分区覆写 {target_date.isoformat()}",
                     )
                 ]
@@ -2315,7 +2324,7 @@ class InceptorDialectAdapter(DialectAdapter):
                 DayStepAction(
                     phase="INSERT",
                     action_type="INSERT",
-                    sql=f"INSERT INTO TABLE {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} WHERE {src_pred}",
+                    sql=f"INSERT INTO TABLE {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} {src_clause}",
                     description=f"动态分区写入目标日 {target_date.isoformat()}",
                 ),
             ]
@@ -2325,7 +2334,7 @@ class InceptorDialectAdapter(DialectAdapter):
             prep = self._build_session_prep_steps(options, need_dynamic_partition=False)
             _, cleanup_steps = self._plan_range_cleanup(meta, live_part_info, target_date, options)
             ins_action = self._build_table_insert_action(
-                meta, source_date, target_date, description=f"写入 Range 分区表目标日 {target_date.isoformat()}"
+                meta, source_date, target_date, description=f"写入 Range 分区表目标日 {target_date.isoformat()}", options=options
             )
             return prep + cleanup_steps + [ins_action]
 
@@ -2334,7 +2343,7 @@ class InceptorDialectAdapter(DialectAdapter):
             prep = self._build_session_prep_steps(options, need_dynamic_partition=False)
             _, cleanup_steps = self._plan_list_cleanup(meta, live_part_info, target_date, options)
             ins_action = self._build_table_insert_action(
-                meta, source_date, target_date, description=f"写入 List 分区表目标日 {target_date.isoformat()}"
+                meta, source_date, target_date, description=f"写入 List 分区表目标日 {target_date.isoformat()}", options=options
             )
             return prep + cleanup_steps + [ins_action]
 
@@ -2363,7 +2372,7 @@ class InceptorDialectAdapter(DialectAdapter):
                 DayStepAction(
                     phase="INSERT",
                     action_type="INSERT",
-                    sql=f"INSERT INTO TABLE {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} WHERE {src_pred}",
+                    sql=f"INSERT INTO TABLE {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} {src_clause}",
                     description=f"保留原分区键并写入目标日 {target_date.isoformat()}",
                 ),
             ]
@@ -2377,7 +2386,7 @@ class InceptorDialectAdapter(DialectAdapter):
             description=f"按日期条件安全删除目标日 {target_date.isoformat()} 数据",
         )
         ins_action = self._build_table_insert_action(
-            meta, source_date, target_date, description=f"从基准日 {source_date.isoformat()} 复制写入 {target_date.isoformat()}"
+            meta, source_date, target_date, description=f"从基准日 {source_date.isoformat()} 复制写入 {target_date.isoformat()}", options=options
         )
         return prep + [del_action, ins_action]
 
@@ -2397,7 +2406,7 @@ class InceptorDialectAdapter(DialectAdapter):
         3. hive.crud.dynamic.partition / Code=11335..11397 -> 自动开启并按需切换纯动态分区语句重放；
         4. Holodesk / ACID 单键分区拒绝 INSERT OVERWRITE -> 自动降级为 ACID DELETE + 预建分区 + INSERT INTO。
         """
-        _ = (session, options)
+        _ = session
         if isinstance(exc, InterruptedError) or is_transport_broken_error(exc):
             return None
         low = str(exc or "").lower()
@@ -2515,6 +2524,7 @@ class InceptorDialectAdapter(DialectAdapter):
                 reg_cols = [c for c in raw_reg if c.lower() not in hive_part_low]
                 if reg_cols:
                     src_pred = self.format_date_predicate(dcol.name, source_date, fmt, dcol.raw_type)
+                    src_clause = self.format_source_select_clause(src_pred, options)
                     part_spec = ", ".join(self.quote_ident(c) for c in hive_part_names)
                     part_selects = [
                         self.format_target_date_select_expr(c, source_date, target_date, fmt, dcol.raw_type)
@@ -2524,7 +2534,7 @@ class InceptorDialectAdapter(DialectAdapter):
                     ]
                     select_all = ", ".join([self.quote_ident(c) for c in reg_cols] + part_selects)
                     ins_verb = "INSERT OVERWRITE TABLE" if step.action_type == "INSERT_OVERWRITE" else "INSERT INTO TABLE"
-                    retry_sql = f"{ins_verb} {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} WHERE {src_pred}"
+                    retry_sql = f"{ins_verb} {fq} PARTITION ({part_spec}) SELECT {select_all} FROM {fq} {src_clause}"
             return (
                 [
                     DayStepAction(

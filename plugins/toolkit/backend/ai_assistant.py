@@ -19,6 +19,7 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 _VALID_SPLIT_MODES = frozenset({"auto_maxvalue_and_gap", "maxvalue_only", "always_split", "disabled"})
 _VALID_INCEPTOR_MODES = frozenset({"auto", "insert_overwrite", "acid_dml"})
+_VALID_SAMPLE_MODES = frozenset({"all", "limit", "percent"})
 _INCEPTOR_DB_TYPES = frozenset({"INCEPTOR", "ARGODB", "TRANSWARP_INCEPTOR", "TDH", "HOLODESK", "HIVE"})
 _CRUD_DYN_CODE_RE = re.compile(r"\b113(?:3[5-9]|[4-8]\d|9[0-7])\b")
 _TABLE_TOKEN_RE = re.compile(
@@ -134,6 +135,9 @@ class ToolkitAIAssistant:
                 '"target_date": "YYYY-MM-DD 或 YYYY-MM-DD ~ YYYY-MM-DD", '
                 '"inceptor_write_mode": "auto 或 insert_overwrite 或 acid_dml", '
                 '"inceptor_txn_type": "可选如 inceptor 或 holodesk，未指定则留空", '
+                '"sample_mode": "all 或 limit 或 percent", '
+                '"sample_limit": 0, '
+                '"sample_percent": 10, '
                 '"timeout_sec": 600, '
                 '"concurrency": 2, '
                 '"notes": "一句话解释解析依据"}'
@@ -149,6 +153,9 @@ class ToolkitAIAssistant:
                 '"target_date": "YYYY-MM-DD 或 YYYY-MM-DD ~ YYYY-MM-DD", '
                 '"split_partition_mode": "auto_maxvalue_and_gap 或 disabled", '
                 '"inceptor_write_mode": "auto 或 insert_overwrite 或 acid_dml", '
+                '"sample_mode": "all 或 limit 或 percent", '
+                '"sample_limit": 0, '
+                '"sample_percent": 10, '
                 '"notes": "一句话解释解析依据"}'
             )
         user_prompt = f"用户指令: {text}"
@@ -166,8 +173,20 @@ class ToolkitAIAssistant:
         if parsed and any(parsed.get(k) for k in ("table_patterns", "date_column", "source_date", "target_date")):
             raw_split = str(parsed.get("split_partition_mode") or "auto_maxvalue_and_gap").strip().lower()
             raw_inc = str(parsed.get("inceptor_write_mode") or "auto").strip().lower()
+            raw_sm = str(parsed.get("sample_mode") or "all").strip().lower()
             eff_split = raw_split if raw_split in _VALID_SPLIT_MODES else "auto_maxvalue_and_gap"
             eff_inc = raw_inc if raw_inc in _VALID_INCEPTOR_MODES else "auto"
+            eff_sm = raw_sm if raw_sm in _VALID_SAMPLE_MODES else "all"
+            try:
+                eff_sl = max(0, min(100_000_000, int(parsed.get("sample_limit") or 0)))
+            except Exception:
+                eff_sl = 0
+            try:
+                eff_sp = round(max(0.01, min(100.0, float(parsed.get("sample_percent") or 10.0))), 2)
+            except Exception:
+                eff_sp = 10.0
+            if eff_sm == "limit" and eff_sl < 1:
+                eff_sm = "all"
             suggestion: Dict[str, Any] = {
                 "table_patterns": str(parsed.get("table_patterns") or "").strip(),
                 "date_column": str(parsed.get("date_column") or "").strip(),
@@ -175,6 +194,9 @@ class ToolkitAIAssistant:
                 "target_date": str(parsed.get("target_date") or "").strip(),
                 "split_partition_mode": eff_split,
                 "inceptor_write_mode": eff_inc,
+                "sample_mode": eff_sm,
+                "sample_limit": eff_sl,
+                "sample_percent": eff_sp,
                 "notes": str(parsed.get("notes") or "由大模型从自然语言解析，请核对后执行预检").strip(),
             }
             if is_inceptor:
@@ -270,6 +292,38 @@ class ToolkitAIAssistant:
         inc_mode = "acid_dml" if ("acid" in low_t or "delete" in low_t) else (
             "insert_overwrite" if "overwrite" in low_t else "auto"
         )
+
+        # 4. 提取简单抽样规则（百分比 / LIMIT 行数上限）
+        sample_mode = "all"
+        sample_limit = 0
+        sample_percent = 10.0
+
+        pct_m = re.search(
+            r"(?:抽样|采样|随机|比例|取|复制)\s*(?:约)?\s*(\d+(?:\.\d+)?)\s*%|(\d+(?:\.\d+)?)\s*%\s*(?:抽样|采样|数据|随机)",
+            text,
+            re.IGNORECASE,
+        )
+        if pct_m:
+            raw_p = float(pct_m.group(1) or pct_m.group(2))
+            if 0.01 <= raw_p <= 100.0:
+                sample_mode = "percent"
+                sample_percent = round(raw_p, 2)
+
+        lim_m = re.search(
+            r"(?:limit\s+|限制\s*|上限\s*|封顶\s*|最多\s*|前\s*|只复制\s*|每表(?:每天)?\s*(?:最多|限|取)?\s*)(\d+(?:\.\d+)?)\s*(万|w|k|千)?\s*(?:行|条)?",
+            text,
+            re.IGNORECASE,
+        )
+        if lim_m:
+            num_v = float(lim_m.group(1))
+            unit = str(lim_m.group(2) or "").lower()
+            mult = 10000 if unit in ("万", "w") else (1000 if unit in ("k", "千") else 1)
+            lim_int = max(0, min(100_000_000, int(round(num_v * mult))))
+            if lim_int >= 1:
+                sample_limit = lim_int
+                if sample_mode == "all":
+                    sample_mode = "limit"
+
         out: Dict[str, Any] = {
             "table_patterns": ", ".join(dict.fromkeys(tbl_hits)),
             "date_column": date_col,
@@ -277,6 +331,9 @@ class ToolkitAIAssistant:
             "target_date": target_date,
             "split_partition_mode": split_mode,
             "inceptor_write_mode": inc_mode,
+            "sample_mode": sample_mode,
+            "sample_limit": sample_limit,
+            "sample_percent": sample_percent,
             "notes": (
                 "已按星环 Inceptor/ArgoDB 推荐策略（超时 600s · 2 线程）从文本提取候选参数"
                 if is_inceptor
@@ -443,6 +500,9 @@ class ToolkitAIAssistant:
         empty_hits = [t for t in tables if int(t.get("source_row_count") or 0) == 0 and t.get("status") != "BLOCKED"]
         if empty_hits:
             pts.append(f"{len(empty_hits)} 张表在基准来源日无数据（0 行），默认将自动跳过，防止误清空目标区间。")
+        sampling = plan_result.get("sampling") or {}
+        if sampling.get("mode") in ("limit", "percent") and sampling.get("label"):
+            pts.append(f"本次已启用减量抽样（{sampling['label']}），仅作用于源日 SELECT，目标日清理仍保持完整幂等。")
         if not pts:
             pts.append("全部命中表均已通过安全边界与日期格式校验，可直接发起执行。")
         return pts

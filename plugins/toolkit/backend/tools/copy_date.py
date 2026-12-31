@@ -41,7 +41,17 @@ from ..dialects import (
     parse_single_date,
     parse_target_dates,
 )
-from ..dialects.base import DayStepAction, clean_column_name_input, compile_table_rule, pattern_matches
+from ..dialects.base import (
+    DayStepAction,
+    build_sampling_summary,
+    clean_column_name_input,
+    compile_table_rule,
+    estimate_sampled_rows,
+    format_sample_percent,
+    format_sampling_label,
+    parse_sampling_options,
+    pattern_matches,
+)
 from .base import BaseTool, ToolCategory, ToolDescriptor
 
 _VALID_DATE_FORMATS = frozenset(
@@ -346,6 +356,9 @@ DEFAULT_OPTIONS: Dict[str, Any] = {
     "retry_transient": True,
     "max_retries": 2,
     "concurrency": DEFAULT_CONCURRENCY,
+    "sample_mode": "all",  # all | limit | percent
+    "sample_limit": 0,
+    "sample_percent": 10.0,
 }
 
 
@@ -386,6 +399,11 @@ def _merge_options(raw_opts: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if vm not in _VALID_VERIFY_MODES:
         raise ValueError(f"非法行数核验策略 [{vm}]，可选: {', '.join(sorted(_VALID_VERIFY_MODES))}")
     merged["verify_rowcount"] = vm
+
+    s_mode, s_limit, s_pct = parse_sampling_options(merged)
+    merged["sample_mode"] = s_mode
+    merged["sample_limit"] = s_limit
+    merged["sample_percent"] = s_pct
 
     return merged
 
@@ -435,10 +453,11 @@ class CopyDateTool(BaseTool):
             tool_id="copy_date",
             name="批量日期数据复制",
             category=ToolCategory.DATA_OPS,
-            version="1.4.0",
+            version="1.5.0",
             summary=(
                 "脱胎于 rdam.copy_date 存储过程，支持多表精确勾选/通配批量按日复制、区间/离散多日补数、"
-                "DWS ORA 兼容模式与 MAXVALUE/空洞 SPLIT 分区、星环 Inceptor ORC ACID 与 ArgoDB Holodesk 表、单表原子回滚与不可变审计账本。"
+                "行数上限 (LIMIT) 与按比例抽样减量复制、DWS ORA 兼容模式与 MAXVALUE/空洞 SPLIT 分区、"
+                "星环 Inceptor ORC ACID 与 ArgoDB Holodesk 表、单表原子回滚与不可变审计账本。"
             ),
             status="active",
             supported_dialects=("DWS", "POSTGRESQL", "INCEPTOR", "ARGODB", "DM8", "KINGBASE_ORA", "OCEANBASE", "MYSQL", "SQLITE"),
@@ -502,6 +521,8 @@ class CopyDateTool(BaseTool):
             d for d in tgt_parsed.dates if not (d == src_date and bool(options.get("skip_source_date", True)))
         ]
         strategy = dialect.describe_table_strategy(meta, effective_days or tgt_parsed.dates, options)
+        s_mode, _s_limit, s_pct = parse_sampling_options(options)
+        est_rows_per_day = estimate_sampled_rows(src_rows, options)
 
         warnings = list(meta.warnings)
         blockers = list(meta.blockers)
@@ -519,6 +540,10 @@ class CopyDateTool(BaseTool):
         else:
             if src_rows == 0:
                 warnings.append(f"基准日 {src_date.isoformat()} 源数据为 0 行，但已关闭空源保护，将清空目标区间")
+            elif s_mode == "percent" and src_rows > 0 and (src_rows * (s_pct / 100.0)) < 1.0:
+                warnings.append(
+                    f"基准日仅 {src_rows} 行，按 {format_sample_percent(s_pct)}% 随机抽样可能出现 0 行结果"
+                )
             status = "WARNING" if warnings else "READY"
 
         pinfo = meta.partition_info
@@ -547,6 +572,7 @@ class CopyDateTool(BaseTool):
             "has_global_index": pinfo.has_global_index,
             "pk_columns": meta.pk_columns,
             "source_row_count": src_rows,
+            "estimated_rows_per_day": est_rows_per_day,
             "effective_target_days": len(effective_days),
             "strategy": strategy,
             "status": status,
@@ -776,6 +802,7 @@ class CopyDateTool(BaseTool):
             "requested_concurrency": req_conc,
             "effective_concurrency": int(exec_eff_conc),
             "concurrency_note": exec_conc_note,
+            "sampling": build_sampling_summary(options),
             "source_date": src_date.isoformat(),
             "target_dates": [d.isoformat() for d in tgt_parsed.dates],
             "target_range_display": tgt_parsed.display_range(),
@@ -907,6 +934,7 @@ class CopyDateTool(BaseTool):
                     "requested_concurrency": req_conc,
                     "effective_concurrency": eff_workers,
                     "concurrency_note": conc_note,
+                    "sampling": build_sampling_summary(options),
                 },
                 task_id=prog_key,
                 parent_run_id=parent_run_id,
@@ -1886,10 +1914,16 @@ class CopyDateTool(BaseTool):
                                     session.mark_broken(str(v_exc))
                                 if verify_mode == "auto" and is_inc and (v_broken or v_trans):
                                     # Inceptor INSERT 已提交落库；auto 模式下复核超时记录 WARNING 并估算行数，绝不推翻已提交的当日结果
-                                    est_rows = src_cnt if day_insert_rc_unreliable else 0
+                                    sampled_est = max(0, estimate_sampled_rows(src_cnt, options))
+                                    est_rows = sampled_est if day_insert_rc_unreliable else 0
                                     if day_insert_rc_unreliable:
                                         day_ins += est_rows
                                     tbl_verify_warnings += 1
+                                    est_note = (
+                                        f"按抽样预估行数 {sampled_est} 估算"
+                                        if format_sampling_label(options)
+                                        else f"按源日行数 {src_cnt} 估算"
+                                    )
                                     audit.append_item(
                                         run_id=run_id,
                                         seq=_next_seq(),
@@ -1902,7 +1936,7 @@ class CopyDateTool(BaseTool):
                                         affected_rows=est_rows,
                                         duration_ms=v_ms,
                                         executed_sql=v_sql,
-                                        error_message=f"已写入，但行数复核超时（按源日行数 {src_cnt} 估算）: {v_exc}",
+                                        error_message=f"已写入，但行数复核超时（{est_note}）: {v_exc}",
                                     )
                                     if session.is_broken and d_idx < tgt_parsed.total_days:
                                         session, dialect, applied_session_sets = _reconnect_worker_session(
@@ -2540,6 +2574,9 @@ class CopyDateTool(BaseTool):
                 rule_desc = f"{rule_desc} | 规则: {table_patterns}" if rule_desc else table_patterns
 
             conc_desc = f"{eff_workers} 线程" + (f"（请求 {req_conc} 线程，{conc_note}）" if conc_note else "")
+            sampling_info = build_sampling_summary(options)
+            sampling_label = str(sampling_info.get("label") or "")
+            sampling_seg = f" | 抽样规则: {sampling_label}" if sampling_label else ""
 
             report_text = "\n".join(
                 [
@@ -2548,7 +2585,7 @@ class CopyDateTool(BaseTool):
                     f"审计批次: {run_id}" + (f" (重试自 {parent_run_id})" if parent_run_id else ""),
                     f"目标数据源: {prof_snap['connection_name']} [{prof_snap['db_type']}]",
                     f"目标表规则: {rule_desc}",
-                    f"日期字段: {date_column} | 提交粒度: {eff_commit_mode} | 并发线程: {conc_desc}",
+                    f"日期字段: {date_column} | 提交粒度: {eff_commit_mode} | 并发线程: {conc_desc}{sampling_seg}",
                     f"基准来源日: {src_date.isoformat()}",
                     f"目标日期: {tgt_parsed.display_range()} (共 {tgt_parsed.total_days} 天)",
                     f"执行状态: {final_status} | 命中 {len(matched)} 表 | 成功 {succ_tables} 表 | 失败 {fail_tables} 表 | 跳过 {skip_tables} 表",
@@ -2630,6 +2667,7 @@ class CopyDateTool(BaseTool):
                     "requested_concurrency": req_conc,
                     "effective_concurrency": eff_workers,
                     "concurrency_note": conc_note,
+                    "sampling": sampling_info,
                 },
                 "failed_tables": failed_tables_list,
                 "tables": table_results,

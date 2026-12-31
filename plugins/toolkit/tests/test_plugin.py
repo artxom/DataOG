@@ -307,7 +307,7 @@ class TestPluginStandalone(unittest.TestCase):
             body = _extract_api_member(fn_name)
             self.assertIn("run_id=", body, msg=f"{fn_name} must forward optional run_id query param")
 
-        # 3. copy_date_panel.js: dialect-smart defaults, Inceptor-honest copy, DWS preservation, async + backoff polling
+        # 3. copy_date_panel.js: dialect-smart defaults, Inceptor-honest copy, DWS preservation, async + backoff polling & sampling controls
         for token in (
             "_isInceptorConn",
             "_userTouchedOptions",
@@ -321,6 +321,14 @@ class TestPluginStandalone(unittest.TestCase):
             "_handleExecutionSettled",
             "POLL_BACKOFF_DELAYS_MS",
             "连接波动，重连探询中…",
+            "sample_mode",
+            "sample_limit",
+            "sample_percent",
+            "validateSamplingOptions",
+            "formatSamplingLabel",
+            "tkSampleLimitInput",
+            "tkSamplePercentInput",
+            "tkSampleCapInput",
         ):
             self.assertIn(token, copy_src, msg=f"copy_date_panel.js missing expected token: {token}")
 

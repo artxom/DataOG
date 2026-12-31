@@ -1719,5 +1719,230 @@ class TestInceptorHardeningAndDwsNonRegression(unittest.TestCase):
         self.assertTrue(sess.is_broken)
 
 
+class TestCopyDateSamplingDialects(unittest.TestCase):
+    def test_sampling_option_parsing_estimation_and_labels(self) -> None:
+        from backend.dialects.base import (
+            build_sampling_summary,
+            estimate_sampled_rows,
+            format_sampling_label,
+            parse_sampling_options,
+        )
+
+        self.assertEqual(parse_sampling_options({}), ("all", 0, 100.0))
+        self.assertEqual(parse_sampling_options({"sample_mode": "limit", "sample_limit": 500}), ("limit", 500, 100.0))
+        self.assertEqual(
+            parse_sampling_options({"sample_mode": "percent", "sample_percent": 12.5, "sample_limit": 2000}),
+            ("percent", 2000, 12.5),
+        )
+        self.assertEqual(format_sampling_label({"sample_mode": "all"}), "")
+        self.assertEqual(format_sampling_label({"sample_mode": "limit", "sample_limit": 1000}), "限 1,000 行/天")
+        self.assertEqual(format_sampling_label({"sample_mode": "percent", "sample_percent": 10}), "抽样 10%")
+        self.assertEqual(
+            format_sampling_label({"sample_mode": "percent", "sample_percent": 0.5, "sample_limit": 5000}),
+            "抽样 0.5% · 封顶 5,000 行/天",
+        )
+        self.assertEqual(estimate_sampled_rows(10000, {"sample_mode": "limit", "sample_limit": 500}), 500)
+        self.assertEqual(estimate_sampled_rows(200, {"sample_mode": "limit", "sample_limit": 500}), 200)
+        self.assertEqual(estimate_sampled_rows(10000, {"sample_mode": "percent", "sample_percent": 10}), 1000)
+        self.assertEqual(
+            estimate_sampled_rows(10000, {"sample_mode": "percent", "sample_percent": 20, "sample_limit": 500}),
+            500,
+        )
+        self.assertEqual(estimate_sampled_rows(-1, {"sample_mode": "limit", "sample_limit": 100}), -1)
+        summary = build_sampling_summary({"sample_mode": "percent", "sample_percent": 5})
+        self.assertEqual(summary, {"mode": "percent", "limit": 0, "percent": 5.0, "label": "抽样 5%"})
+
+        for bad in (
+            {"sample_mode": "bogus"},
+            {"sample_mode": "limit", "sample_limit": 0},
+            {"sample_mode": "percent", "sample_percent": 0},
+            {"sample_mode": "percent", "sample_percent": 120},
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                parse_sampling_options(bad)
+
+    def test_cross_dialect_limit_and_percent_sql_generation(self) -> None:
+        from backend.dialects.sqlite import SqliteDialectAdapter
+
+        src_d = datetime.date(2026, 3, 1)
+        tgt_d = datetime.date(2026, 3, 2)
+        dcol = ColumnMeta(name="biz_dt", raw_type="varchar(8)", ordinal=1)
+        cols = [dcol, ColumnMeta(name="acct_id", raw_type="varchar(32)", ordinal=2)]
+
+        # 1. PostgreSQL & Huawei DWS: random() < ratio + LIMIT N（且 DELETE 严禁带抽样或 LIMIT）
+        for adapter in (
+            PostgresDialectAdapter(db_type="POSTGRESQL", default_schema="public"),
+            DwsDialectAdapter(db_type="DWS", default_schema="rdam"),
+        ):
+            meta = TableInspectMeta(
+                schema_name="rdam",
+                table_name="fact_bal",
+                columns=cols,
+                date_column=dcol,
+                detected_date_format=DateFormatKind.YYYYMMDD,
+                partition_info=PartitionInfo(),
+            )
+            steps_lim = adapter.build_day_steps(
+                meta, PartitionInfo(), src_d, tgt_d, {"sample_mode": "limit", "sample_limit": 1000}
+            )
+            self.assertNotIn("LIMIT", steps_lim[0].sql)
+            self.assertTrue(steps_lim[1].sql.endswith("WHERE \"biz_dt\" = '20260301' LIMIT 1000"))
+
+            steps_pct = adapter.build_day_steps(
+                meta,
+                PartitionInfo(),
+                src_d,
+                tgt_d,
+                {"sample_mode": "percent", "sample_percent": 0.05, "sample_limit": 5000},
+            )
+            self.assertNotIn("random()", steps_pct[0].sql)
+            self.assertIn("WHERE \"biz_dt\" = '20260301' AND random() < 0.0005 LIMIT 5000", steps_pct[1].sql)
+
+        # 2. 星环 Inceptor / ArgoDB：覆盖单键 OVERWRITE、ACID DML、多键分区、Range 分区及 CRUD 动态分区自愈
+        inc = InceptorDialectAdapter(db_type="INCEPTOR", default_schema="dw")
+        inc_dcol = ColumnMeta(name="biz_dt", raw_type="varchar(8)", ordinal=2, is_partition_key=True)
+        inc_single = TableInspectMeta(
+            schema_name="dw",
+            table_name="t_part",
+            storage_engine="HIVE_NON_ACID",
+            is_transactional=False,
+            columns=[ColumnMeta("id", "string", 1), inc_dcol],
+            date_column=inc_dcol,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=PartitionInfo(
+                is_partitioned=True, strategy="hive_single", partition_keys=["biz_dt"], date_col_is_partition_key=True
+            ),
+            extra={"regular_columns": ["id"], "hive_part_columns": ["biz_dt"], "date_col_is_first_part_key": True},
+        )
+        inc_steps = inc.build_day_steps(
+            inc_single,
+            inc_single.partition_info.clone(),
+            src_d,
+            tgt_d,
+            {"sample_mode": "percent", "sample_percent": 10, "sample_limit": 2000},
+        )
+        self.assertEqual(inc_steps[-1].action_type, "INSERT_OVERWRITE")
+        self.assertIn("WHERE `biz_dt` = '20260301' AND RAND() < 0.1 LIMIT 2000", inc_steps[-1].sql)
+
+        inc_nonpart = TableInspectMeta(
+            schema_name="dw",
+            table_name="t_holo",
+            storage_engine="HOLODESK",
+            is_transactional=True,
+            columns=[ColumnMeta("id", "string", 1), ColumnMeta("biz_dt", "varchar(8)", 2)],
+            date_column=ColumnMeta("biz_dt", "varchar(8)", 2),
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=PartitionInfo(),
+        )
+        inc_np_steps = inc.build_day_steps(
+            inc_nonpart,
+            PartitionInfo(),
+            src_d,
+            tgt_d,
+            {"sample_mode": "limit", "sample_limit": 300},
+        )
+        self.assertNotIn("LIMIT", inc_np_steps[0].sql)
+        self.assertTrue(inc_np_steps[1].sql.endswith("WHERE `biz_dt` = '20260301' LIMIT 300"))
+        self.assertTrue(inc_np_steps[1].fallback_sql.endswith("WHERE `biz_dt` = '20260301' LIMIT 300"))
+
+        # 验证星环 CRUD 动态分区自愈重放时保留 LIMIT / RAND() 抽样条件
+        inc_multi = TableInspectMeta(
+            schema_name="dw",
+            table_name="t_multi",
+            storage_engine="ORC_ACID",
+            is_transactional=True,
+            columns=[
+                ColumnMeta("id", "string", 1),
+                inc_dcol,
+                ColumnMeta("org_cd", "varchar(8)", 3, is_partition_key=True),
+            ],
+            date_column=inc_dcol,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=PartitionInfo(
+                is_partitioned=True,
+                strategy="hive_multi",
+                partition_keys=["biz_dt", "org_cd"],
+                date_col_is_partition_key=True,
+            ),
+            extra={
+                "regular_columns": ["id"],
+                "hive_part_columns": ["biz_dt", "org_cd"],
+                "date_col_is_first_part_key": True,
+            },
+        )
+        m_opts = {"sample_mode": "percent", "sample_percent": 5, "sample_limit": 100}
+        m_steps = inc.build_day_steps(inc_multi, inc_multi.partition_info.clone(), src_d, tgt_d, m_opts)
+        rec = inc.try_recover_step_error(
+            None,  # type: ignore[arg-type]
+            inc_multi,
+            m_steps[-1],
+            src_d,
+            tgt_d,
+            RuntimeError("hive.crud.dynamic.partition must be enabled"),
+            m_opts,
+        )
+        self.assertIsNotNone(rec)
+        assert rec is not None
+        self.assertIn("AND RAND() < 0.05 LIMIT 100", rec[1])
+
+        # 3. Oracle / 达梦 DM8：使用 ROWNUM <= N 与 DBMS_RANDOM.VALUE < ratio
+        ora = OracleStyleDialectAdapter(db_type="DM8", default_schema="APP")
+        ora_meta = TableInspectMeta(
+            schema_name="APP",
+            table_name="FACT_T",
+            columns=cols,
+            date_column=dcol,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=PartitionInfo(),
+        )
+        ora_lim = ora.build_day_steps(
+            ora_meta, PartitionInfo(), src_d, tgt_d, {"sample_mode": "limit", "sample_limit": 250}
+        )
+        self.assertIn("WHERE \"biz_dt\" = '20260301' AND ROWNUM <= 250", ora_lim[1].sql)
+        self.assertNotIn("LIMIT", ora_lim[1].sql)
+        ora_pct = ora.build_day_steps(
+            ora_meta,
+            PartitionInfo(),
+            src_d,
+            tgt_d,
+            {"sample_mode": "percent", "sample_percent": 20, "sample_limit": 500},
+        )
+        self.assertIn("WHERE \"biz_dt\" = '20260301' AND DBMS_RANDOM.VALUE < 0.2 AND ROWNUM <= 500", ora_pct[1].sql)
+
+        # 4. MySQL / Doris / StarRocks：RAND() < ratio + LIMIT N
+        my = MysqlStyleDialectAdapter(db_type="MYSQL", default_schema="dw")
+        my_meta = TableInspectMeta(
+            schema_name="dw",
+            table_name="fact_t",
+            columns=cols,
+            date_column=dcol,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=PartitionInfo(),
+        )
+        my_pct = my.build_day_steps(
+            my_meta, PartitionInfo(), src_d, tgt_d, {"sample_mode": "percent", "sample_percent": 15}
+        )
+        self.assertIn("WHERE `biz_dt` = '20260301' AND RAND() < 0.15", my_pct[1].sql)
+
+        # 5. SQLite：无溢出位掩码 RANDOM() + LIMIT N
+        sq = SqliteDialectAdapter(db_type="SQLITE", default_schema="main")
+        sq_meta = TableInspectMeta(
+            schema_name="main",
+            table_name="fact_t",
+            columns=cols,
+            date_column=dcol,
+            detected_date_format=DateFormatKind.YYYYMMDD,
+            partition_info=PartitionInfo(),
+        )
+        sq_pct = sq.build_day_steps(
+            sq_meta,
+            PartitionInfo(),
+            src_d,
+            tgt_d,
+            {"sample_mode": "percent", "sample_percent": 25, "sample_limit": 40},
+        )
+        self.assertIn("((RANDOM() & 9223372036854775807) % 10000) < 2500 LIMIT 40", sq_pct[1].sql)
+
+
 if __name__ == "__main__":
     unittest.main()

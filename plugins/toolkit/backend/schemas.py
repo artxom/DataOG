@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .concurrency import DEFAULT_CONCURRENCY, MAX_CONCURRENCY, MIN_CONCURRENCY
 
@@ -40,6 +40,17 @@ class CopyDateOptionsPayload(BaseModel):
     retry_transient: bool = Field(default=True)
     max_retries: int = Field(default=2, ge=0, le=5)
     concurrency: int = Field(default=DEFAULT_CONCURRENCY, ge=MIN_CONCURRENCY, le=MAX_CONCURRENCY)
+    sample_mode: Literal["all", "limit", "percent"] = Field(default="all")
+    sample_limit: int = Field(default=0, ge=0, le=100_000_000)
+    sample_percent: float = Field(default=10.0, ge=0.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _validate_sampling(self) -> "CopyDateOptionsPayload":
+        if self.sample_mode == "limit" and self.sample_limit < 1:
+            raise ValueError("限行数模式下 sample_limit 必须大于等于 1")
+        if self.sample_mode == "percent" and (self.sample_percent < 0.01 or self.sample_percent > 100.0):
+            raise ValueError("按比例抽样模式下 sample_percent 必须在 0.01 ~ 100 之间")
+        return self
 
 
 class CopyDateRequestPayload(BaseModel):

@@ -29,6 +29,7 @@ from .base import (
     TableInspectMeta,
     clean_column_name_input,
     compile_table_rule,
+    format_sampling_label,
     is_meta_monitor_query,
     is_string_column_type,
     make_short_query,
@@ -952,11 +953,16 @@ class DwsDialectAdapter(DialectAdapter):
             for c in cols
         )
         src_pred = self.format_date_predicate(dcol.name, source_date, fmt, dcol.raw_type)
+        src_clause = self.format_source_select_clause(src_pred, options)
+        sample_lbl = format_sampling_label(options)
+        ins_desc = f"从基准日 {source_date.isoformat()} 复制写入 {target_date.isoformat()}"
+        if sample_lbl:
+            ins_desc = f"{ins_desc}（{sample_lbl}）"
         ins_step = DayStepAction(
             phase="INSERT",
             action_type="INSERT",
-            sql=f"INSERT INTO {fq} ({col_names_sql}) SELECT {select_sql} FROM {fq} WHERE {src_pred}",
-            description=f"从基准日 {source_date.isoformat()} 复制写入 {target_date.isoformat()}",
+            sql=f"INSERT INTO {fq} ({col_names_sql}) SELECT {select_sql} FROM {fq} {src_clause}",
+            description=ins_desc,
         )
         return cleanup_steps + [ins_step]
 
